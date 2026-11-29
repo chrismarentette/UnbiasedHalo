@@ -1,5 +1,11 @@
 # Relationship to upstream
 
+> **Divergence notice (`v0.2.0`):** `chrismarentette/UnbiasedHalo` permanently diverges from
+> `robertkarl/UnbiasedStrata` at `v0.2.0` to focus exclusively on AMD ROCm/HIP hardware
+> (Strix Halo `gfx1151` primary; RDNA 3/3.5/4). Non-AMD backends (Apple Silicon Metal,
+> Intel Arc SYCL, and NVIDIA CUDA subtrees/harnesses) are removed rather than tracked.
+> The sections below preserve historical provenance from the initial `UnbiasedStrata` import.
+
 ## Sources
 
 | What | Where | Version |
