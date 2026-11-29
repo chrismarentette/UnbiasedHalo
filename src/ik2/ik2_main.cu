@@ -4042,7 +4042,39 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
 #else
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
 #endif
-        if (ex && !(exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F))) {
+        const bool use_tc = exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        const bool use_iq_gu = exp_mma && !use_tc && k::experts_iq_gu_fits(Ly.ty[0], Ly.ty[1], C, c.F);
+        const bool use_iq_dn = exp_mma && !use_tc && k::experts_iq_down_fits(Ly.ty[2], C, c.F);
+        if (use_tc) {
+            uint16_t* limbs = (uint16_t*) W.gu32;
+            k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
+            k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
+                                g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            k::experts_block_down(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32, g_s);
+        } else if (use_iq_gu || use_iq_dn) {
+            if (use_iq_gu) {
+                uint16_t* limbs = (uint16_t*) W.gu32;
+                k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
+                k::experts_block_gu_iq(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.ty[0], Ly.eb[0], C, c.F,
+                                       limbs, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            } else if (ex) {
+                k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                              W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            } else {
+                k::experts_gate_up_swiglu_g(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
+                                            W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+            }
+            if (use_iq_dn) {
+                k::experts_block_down_iq(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], C, c.F,
+                                         W.h16, W.y32, g_s);
+            } else if (ex) {
+                k::experts_down_mem(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
+                                    W.y32, g_s);
+            } else {
+                k::experts_down_g(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F,
+                                  W.y32, g_s);
+            }
+        } else if (ex) {
             k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, Ly.ty[0], Ly.ty[1], Ly.eb[0],
                                           W.xq, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down_mem(g_blk.blob, g_blk.n, g_blk.row, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32,
