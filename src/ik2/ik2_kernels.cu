@@ -2586,18 +2586,6 @@ __global__ void softcap_kernel(float* x, size_t n, float cap) {
 // The loop's message gates, up to three (a layer's q, k and v inputs) in two launches that spread over the SMs.
 // sc [n][T][2 R + 2]: per gate and token, the two halves of each g before the norms (D's x columns . x, its m columns
 // . m), then the two sums of squares.
-__device__ __forceinline__ float fmaf_u4_f4(uint4 w, float4 a, float4 b, float acc) {
-    const uint32_t w0 = w.x, w1 = w.y, w2 = w.z, w3 = w.w;
-    acc = fmaf(h2f((uint16_t) w0), a.x, acc);
-    acc = fmaf(h2f((uint16_t) (w0 >> 16)), a.y, acc);
-    acc = fmaf(h2f((uint16_t) w1), a.z, acc);
-    acc = fmaf(h2f((uint16_t) (w1 >> 16)), a.w, acc);
-    acc = fmaf(h2f((uint16_t) w2), b.x, acc);
-    acc = fmaf(h2f((uint16_t) (w2 >> 16)), b.y, acc);
-    acc = fmaf(h2f((uint16_t) w3), b.z, acc);
-    acc = fmaf(h2f((uint16_t) (w3 >> 16)), b.w, acc);
-    return acc;
-}
 #if defined(__HIP_DEVICE_COMPILE__)
 using FdotHalf2 = _Float16 __attribute__((ext_vector_type(2)));
 #endif
@@ -4514,15 +4502,7 @@ __global__ void mv_f16_kernel(const uint16_t* __restrict__ W, int N, int K, cons
     if (row >= N) return;
     const uint16_t* w = W + (size_t) row * K;
     float a = 0.0f;
-    if ((K & 7) == 0 && (((uintptr_t) w & 15) == 0) && (((uintptr_t) x & 15) == 0)) {
-        const int n8 = K >> 3;
-        const uint4* w8 = (const uint4*) w;
-        const float4* x4 = (const float4*) x;
-        for (int i8 = lane; i8 < n8; i8 += 32)
-            a = fmaf_u4_f4(__ldg(w8 + i8), __ldg(x4 + 2 * i8), __ldg(x4 + 2 * i8 + 1), a);
-    } else {
-        for (int i = lane; i < K; i += 32) a += h2f(w[i]) * x[i];
-    }
+    for (int i = lane; i < K; i += 32) a += h2f(w[i]) * x[i];
     a = wsum(a);
     if (lane == 0) y[row] = a;
 }
@@ -5577,15 +5557,7 @@ __global__ void mv_f16_rows_kernel(const uint16_t* __restrict__ W, int N, int K,
     const uint16_t* w = W + (size_t) row * K;
     const float* xt = x + (size_t) t * x_ld;
     float a = 0.0f;
-    if ((K & 7) == 0 && (((uintptr_t) w & 15) == 0) && (((uintptr_t) xt & 15) == 0)) {
-        const int n8 = K >> 3;
-        const uint4* w8 = (const uint4*) w;
-        const float4* x4 = (const float4*) xt;
-        for (int i8 = lane; i8 < n8; i8 += 32)
-            a = fmaf_u4_f4(__ldg(w8 + i8), __ldg(x4 + 2 * i8), __ldg(x4 + 2 * i8 + 1), a);
-    } else {
-        for (int i = lane; i < K; i += 32) a += h2f(w[i]) * xt[i];
-    }
+    for (int i = lane; i < K; i += 32) a += h2f(w[i]) * xt[i];
     a = wsum(a);
     if (lane == 0) y[(size_t) t * y_ld + row] = a;
 }
