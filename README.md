@@ -1,3 +1,7 @@
+# Unbiased Halo
+
+> **Unbiased Halo** (`chrismarentette/UnbiasedHalo`) — AMD Strix Halo (`gfx1151`) & ROCm/HIP fork of [`robertkarl/UnbiasedStrata`](https://github.com/robertkarl/UnbiasedStrata). Internal CMake/binary names (`unbiased-strata`, `strata`, `strata-ik2`) are kept for clean upstream merges.
+
 ## Credits and license
 
 The engines are PolyStrata's, by VecSzn and contributors, built on [Strata](https://github.com/Niko1221/Strata) by
@@ -8,7 +12,7 @@ mtmd code. Qwen3.8-Flash-Next and Qwen3.6-35B-A3B are by the Qwen team; the IQ3_
 MIT License ([LICENSE](LICENSE)); some parts and every model have their own licenses
 ([which ones](docs/HOW_IT_WORKS.md#license)).
 
-## AMD ROCm / HIP Fork (Strix Halo `gfx1151`, RDNA 3 / 3.5 / 4)
+## Unbiased Halo — AMD ROCm / HIP Fork (Strix Halo `gfx1151`, RDNA 3 / 3.5 / 4)
 
 This fork extends **[robertkarl/UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata)** (`UnbiasedStrata 2`) with a tested Linux AMD ROCm/HIP build for unified-memory APUs (**Strix Halo / Radeon 8060S `gfx1151`**) and discrete RDNA 3 / 4 GPUs (`gfx1100`, `gfx1201`), covering both **`strata`** (`Qwen3.8-Flash-Next` + MTP + vision) and **`strata-ik2`** (`Inkling-2-Mini` + RDNA WMMA + `--drafting` pass-through).
 
@@ -24,7 +28,7 @@ It also adds `llama.cpp`-compatible `/slots` and `/metrics` endpoints with live 
 ### Build on Linux AMD ROCm / TheRock
 
 ```bash
-git clone https://github.com/chrismarentette/UnbiasedStrata && cd UnbiasedStrata
+git clone https://github.com/chrismarentette/UnbiasedHalo && cd UnbiasedHalo
 git submodule update --init --depth 1
 
 # Build strata + strata-poly + unbiased-strata (e.g. for Qwen3.8-Flash-Next)
