@@ -61,18 +61,11 @@ configure:
 	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))/bin \
 	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))/bin -DSTRATA_BUILD_IK2=$(BUILD_IK2) $(CMAKE_EXTRA)
 
-# Inkling 2 Mini, on Linux x86-64 with an Ampere or newer GPU.
+# Inkling 2 Mini, on Linux x86-64 with an Ampere or newer GPU.  Darwin (Metal) is no longer supported.
 .PHONY: inkling
-ifeq ($(shell uname -s),Darwin)
-inkling:
-	cmake -S . -B $(BUILD_DIR)-frontend -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF \
-	      -DSTRATA_BUILD_IK2=ON -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))-frontend/bin $(CMAKE_EXTRA)
-	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target strata-inkling unbiased-strata
-else
 inkling: BUILD_IK2 = ON
 inkling: configure
 	cmake --build $(BUILD_DIR) -j $(JOBS) --target strata-ik2 unbiased-strata
-endif
 
 # AMD ROCm/HIP targets (RDNA 3 / 3.5 / 4). Override ROCM_PATH if ROCm / TheRock lives outside /opt/rocm.
 AMDGPU_TARGETS    ?= gfx1100;gfx1151;gfx1201
@@ -150,12 +143,8 @@ HY4_CUDA_ARCHS = $(shell echo '$(CUDA_ARCHS)' | tr ';' '\n' | awk 'int($$0) >= 7
 hy4: frontend hy4-engine
 
 hy4-engine:
-ifeq ($(shell uname -s),Darwin)
-	cmake -S src/hy4flash -B $(HY4_DIR) -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HY4_DIR))/bin
-else
 	@test -n "$(NVCC)" || { echo "Hy4 needs nvcc on Linux (set NVCC=/path/to/nvcc)"; exit 1; }
 	@test -n "$(HY4_CUDA_ARCHS)" || { echo "Hy4 requires CUDA_ARCHS of 70 or newer"; exit 1; }
 	cmake -S src/hy4flash -B $(HY4_DIR) -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HY4_DIR))/bin \
 	      $(COMPILER_FLAGS) -DCMAKE_CUDA_COMPILER=$(NVCC) "-DCMAKE_CUDA_ARCHITECTURES=$(HY4_CUDA_ARCHS)"
-endif
 	cmake --build $(HY4_DIR) -j $(JOBS) --target strata-hy4

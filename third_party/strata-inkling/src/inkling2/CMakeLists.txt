@@ -61,6 +61,5 @@ if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-inkling)
 endif()
 
-add_subdirectory(metal)
 
 install(TARGETS strata-inkling RUNTIME DESTINATION bin COMPONENT inkling2)
