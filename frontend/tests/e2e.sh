@@ -31,7 +31,9 @@ for i in $(seq 1 100); do
     sleep 0.2
 done
 
-# /health and /v1/models
+# /, /health and /v1/models
+root_code=$(curl -s -o /dev/null -w "%{http_code}" "$URL/")
+root_h=$(curl -s "$URL/"); check $([ "$root_code" = 200 ] && [ "$(echo "$root_h" | j 'd["status"]')" = ok ] && echo 0 || echo 1) "/ -> $root_code: $root_h"
 h=$(curl -s "$URL/health"); check $([ "$(echo "$h" | j 'd["status"]')" = ok ] && echo 0 || echo 1) "/health: $h"
 # upstream PolyStrata clients (tools/strata_bench.py) require these two to treat the server as a loaded strata server
 check $([ "$(echo "$h" | j 'd["service"]')" = strata ] && [ "$(echo "$h" | j 'd["loaded"]')" = true ] && echo 0 || echo 1) "/health: service=strata loaded=true"

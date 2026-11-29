@@ -241,6 +241,7 @@ struct Layer {
     // a looped core's layer: its later passes' message gates by module (0 q's, 1 k's, 2 v's, 3 the MoE's) -
     // down [rank][2 C], forget and gain [rank][C] - and the four messages' queries [4][C] in that order (F32)
     float *lp_down[4] = {}, *lp_forget[4] = {}, *lp_gain[4] = {}, *lp_query = nullptr;
+    uint16_t *lp_down16[4] = {}, *lp_forget16[4] = {}, *lp_gain16[4] = {};
     // the resident token path (every expert in VRAM): where each expert's blocks are, and the experts' scales, on the
     // device ([E] each; a scale's null: 1)
     const uint8_t** tab_blob = nullptr;
@@ -1419,6 +1420,14 @@ void matmul_rows(const Mat& m, int r0, int n, const float* x32, const uint16_t* 
 // A looped layer's message gates over a chunk of tokens.  A gate is two matrix products - g = D [rms(x); rms(m)],
 // then F g and G g - and k::loop_gates' kernels take them a token at a time: over a prefill chunk that was a quarter
 // of the prefill.  Here the products go through cuBLAS and the kernels are what is left around them.
+inline bool use_loop_f16() {
+#ifdef STRATA_USE_HIP
+    static const bool on = !(getenv("IK2_LOOP_F16") && !std::atoi(getenv("IK2_LOOP_F16")));
+#else
+    static const bool on = getenv("IK2_LOOP_F16") && std::atoi(getenv("IK2_LOOP_F16"));
+#endif
+    return on;
+}
 constexpr int kLoopGemmMin = 32;   // tokens from which the products are cuBLAS's
 void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R, float eps) {
     if (T < kLoopGemmMin) {
@@ -1483,13 +1492,23 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                               Ly.sliding ? Ly.attn_norm : Ly.v_in_norm};
         uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
         float* y32[3] = {W.xq, W.xk, W.xv};
-        k::LoopGate gt[3];
+        if (T < kLoopGemmMin && use_loop_f16()) {
+            k::LoopGate16 gt16[3];
+            for (int j = 0; j < 3; ++j)
+                gt16[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down16[j],
+                           Ly.lp_forget16[j], Ly.lp_gain16[j], y32[j]};
+            k::loop_gates16(gt16, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+        } else {
+            k::LoopGate gt[3];
+            for (int j = 0; j < 3; ++j)
+                gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
+                         Ly.lp_forget[j], Ly.lp_gain[j], y32[j]};
+            loop_gates_chunk(W, gt, 3, T, C, c.rank, 1e-6f);
+        }
+        k::RmsOuts outs{};
         for (int j = 0; j < 3; ++j)
-            gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
-                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j]};
-        loop_gates_chunk(W, gt, 3, T, C, c.rank, 1e-6f);
-        for (int j = 0; j < 3; ++j)
-            k::rms_f16(y32[j], nw[j], T, C, c.eps, y16[j], need_x32 ? y32[j] : nullptr, g_s);
+            outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = need_x32 ? y32[j] : nullptr;
+        k::rms_multi_f16(y32, outs, 3, T, C, c.eps, g_s);
         in_q = W.xq, in_k = W.xk, in_v = W.xv;
         xk16 = W.xk16, xv16 = W.xv16;
     } else if (l > 0) {
@@ -1709,8 +1728,17 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         } else
         if (g_flash && c.D == 128 && W.relb && extent <= W.relb_ext) {
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
-            for (int ts = 0; ts < T; ts += Work::kRelbRows) {
-                const int Tq = std::min(Work::kRelbRows, T - ts);
+            static const int relb_rows = [] {
+                const char* e = getenv("IK2_RELB_ROWS");
+#ifdef STRATA_USE_HIP
+                const int v = e ? std::atoi(e) : 256;
+#else
+                const int v = e ? std::atoi(e) : Work::kRelbRows;
+#endif
+                return std::max(64, std::min(Work::kRelbRows, v));
+            }();
+            for (int ts = 0; ts < T; ts += relb_rows) {
+                const int Tq = std::min(relb_rows, T - ts);
                 const float one_f = 1.0f, zero_f = 0.0f;
                 CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
                                 CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
@@ -2504,11 +2532,19 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             st.st[nb] = W.h;
             if (msg) {
                 k::attn_res(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, W.lp_in, g_s);
-                k::LoopGate gt[3];
-                for (int j = 0; j < 3; ++j)
-                    gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * C, msg + (size_t) j * C, Ly.lp_down[j],
-                             Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
-                k::loop_gates(gt, 3, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
+                if (use_loop_f16()) {
+                    k::LoopGate16 gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * C, msg + (size_t) j * C, Ly.lp_down16[j],
+                                 Ly.lp_forget16[j], Ly.lp_gain16[j], x3[j]};
+                    k::loop_gates16(gt, 3, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    k::LoopGate gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * C, msg + (size_t) j * C, Ly.lp_down[j],
+                                 Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
+                    k::loop_gates(gt, 3, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
+                }
                 k::rms_multi(k::RmsJobs{{x3[0], x3[1], x3[2]}, {nw[0], nw[1], nw[2]}, {x3[0], x3[1], x3[2]}}, 3, C, c.eps,
                              g_s);
                 sep = true;
@@ -2633,8 +2669,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             st.st[nb] = W.r;
             if (msg) {
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, 1, C, 1e-6f, W.xq, g_s);
-                k::loop_gate(W.xq, msg + (size_t) 3 * C, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], 1, C, c.rank,
-                             1e-6f, W.lp_g, W.xq, g_s);
+                if (use_loop_f16()) {
+                    const k::LoopGate16 gt{W.xq, msg + (size_t) 3 * C, Ly.lp_down16[3], Ly.lp_forget16[3], Ly.lp_gain16[3], W.xq};
+                    k::loop_gates16(&gt, 1, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    k::loop_gate(W.xq, msg + (size_t) 3 * C, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], 1, C, c.rank,
+                                 1e-6f, W.lp_g, W.xq, g_s);
+                }
                 k::rms(W.xq, Ly.ffn_norm, 1, C, c.eps, W.xq, g_s);
             } else {
                 k::RmsOuts outs{};
@@ -3417,12 +3458,22 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             st.st[nb] = W.h;
             if (msg) {
                 k::attn_res(st, nb + 1, Ly.res_score, Ly.n_res_q, T, C, 1e-6f, W.lp_in, g_s);
-                k::LoopGate gt[3];
-                for (int j = 0; j < 3; ++j)
-                    gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
-                             Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
-                k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
-                for (int j = 0; j < 3; ++j) k::rms_f16(x3[j], nw[j], T, C, c.eps, y16[j], x3[j], g_s);
+                if (use_loop_f16()) {
+                    k::LoopGate16 gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down16[j],
+                                 Ly.lp_forget16[j], Ly.lp_gain16[j], x3[j]};
+                    k::loop_gates16(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    k::LoopGate gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
+                                 Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
+                    k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                }
+                k::RmsOuts outs{};
+                for (int j = 0; j < 3; ++j) outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = x3[j];
+                k::rms_multi_f16(x3, outs, 3, T, C, c.eps, g_s);
                 sep = true;
             } else if (l > 0) {
                 k::RmsOuts outs{};
@@ -3555,8 +3606,13 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             st.st[nb] = W.r;
             if (msg) {
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
-                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
-                k::loop_gates(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                if (use_loop_f16()) {
+                    const k::LoopGate16 gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down16[3], Ly.lp_forget16[3], Ly.lp_gain16[3], W.xq};
+                    k::loop_gates16(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                    k::loop_gates(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                }
                 k::rms(W.xq, Ly.ffn_norm, T, C, c.eps, W.xq, g_s);
             } else {
                 k::RmsOuts outs{};
@@ -6162,13 +6218,18 @@ int main(int argc, char** argv) {
             static const char* mod[4] = {"attn", "k", "v", "mlp"};
             for (int m = 0; m < 4; ++m) {
                 const std::string p = b + "loop_" + mod[m] + "_";
-                Ly.lp_down[m] = load_f32(S, p + "down.weight", (size_t) c.rank * 2 * C);
+                {
+                    const auto dw = host_f32(S, p + "down.weight", (size_t) c.rank * 2 * C);
+                    Ly.lp_down[m] = dev_f32(dw);
+                    Ly.lp_down16[m] = dev_f16(dw);
+                }
                 for (int fg = 0; fg < 2; ++fg) {   // (the file's [C][rank] by rank, [rank][C]: k::loop_gate's layout)
                     const auto w = host_f32(S, p + (fg ? "gain.weight" : "forget.weight"), C * c.rank);
                     std::vector<float> t(w.size());
                     for (size_t ch = 0; ch < C; ++ch)
                         for (int r = 0; r < c.rank; ++r) t[(size_t) r * C + ch] = w[ch * c.rank + r];
                     (fg ? Ly.lp_gain[m] : Ly.lp_forget[m]) = dev_f32(t);
+                    (fg ? Ly.lp_gain16[m] : Ly.lp_forget16[m]) = dev_f16(t);
                 }
             }
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's

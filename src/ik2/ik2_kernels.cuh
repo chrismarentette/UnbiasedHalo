@@ -65,6 +65,7 @@ struct RmsOuts {
     uint16_t* y16[3] = {};
     float* y32[3] = {};
 };
+void rms_multi_f16(const float* const* x, const RmsOuts& outs, int n, int T, int D, float eps, cudaStream_t s);
 /// Fused attn_res + per-query RMSNorm (res_eps for attn_res, rms_eps for output RMSNorm); writes FP16 outs.y16[qi]
 /// and optional F32 outs.y32[qi] (outs.w[qi] may be null).  nq <= 3.
 void attn_res_rms_f16(const ResStates& states, int n, const float* q, int nq, int T, int C, float res_eps,
@@ -196,6 +197,12 @@ struct LoopGate {
     float* y;
 };
 void loop_gates(const LoopGate* gates, int n, int T, int C, int R, float eps, float* sc, cudaStream_t s);
+struct LoopGate16 {
+    const float *x, *m;
+    const uint16_t *D, *F, *G;
+    float* y;
+};
+void loop_gates16(const LoopGate16* gates, int n, int T, int C, int R, float eps, float* sc, cudaStream_t s);
 void loop_gate(const float* x, const float* m, const float* D, const float* F, const float* G, int T, int C, int R,
                float eps, float* sc, float* y, cudaStream_t s);
 /// Sampling's candidates found on the device: of x [n] (its values within [lo, hi]: softcapped logits) every value

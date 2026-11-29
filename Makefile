@@ -78,8 +78,10 @@ endif
 AMDGPU_TARGETS    ?= gfx1100;gfx1151;gfx1201
 ROCM_PATH         ?= $(firstword $(wildcard /opt/rocm $(HOME)/rocm/install))
 HIP_CXX           ?= $(firstword $(wildcard $(ROCM_PATH)/bin/amdclang++ $(ROCM_PATH)/llvm/bin/clang++ $(shell command -v clang++ 2>/dev/null)))
+HIP_CC            ?= $(patsubst %++,%,$(HIP_CXX))
 HIP_BUILD_DIR     ?= build-hip-ik2
 HIP_STRATA_DIR    ?= build-hip
+HIP_RPATH         ?= \$$ORIGIN;$(ROCM_PATH)/lib;$(ROCM_PATH)/lib/rocm_sysdeps/lib;$(ROCM_PATH)/lib/llvm/lib
 .PHONY: hip strata-hip ik2-hip
 
 hip: strata-hip ik2-hip
@@ -93,8 +95,9 @@ strata-hip:
 	      -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_IK2=OFF \
 	      -DSTRATA_PREFILL_MMQ=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_Q6K_EXPERTS=ON \
 	      -DSTRATA_BUILD_DSV41=OFF -DSTRATA_BUILD_TESTS=OFF \
-	      -DCMAKE_PREFIX_PATH="$(ROCM_PATH)" -DCMAKE_CXX_COMPILER="$(HIP_CXX)" -DCMAKE_HIP_COMPILER="$(HIP_CXX)" \
+	      -DCMAKE_PREFIX_PATH="$(ROCM_PATH)" -DCMAKE_C_COMPILER="$(HIP_CC)" -DCMAKE_CXX_COMPILER="$(HIP_CXX)" -DCMAKE_HIP_COMPILER="$(HIP_CXX)" \
 	      -DCMAKE_HIP_ARCHITECTURES="$(AMDGPU_TARGETS)" \
+	      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=$(HIP_RPATH)" \
 	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HIP_STRATA_DIR))/bin \
 	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(HIP_STRATA_DIR))/bin $(CMAKE_EXTRA)
 	cmake --build $(HIP_STRATA_DIR) -j $(JOBS) --target strata strata-poly unbiased-strata
@@ -108,8 +111,9 @@ ik2-hip:
 	cmake -S . -B $(HIP_BUILD_DIR) -DCMAKE_BUILD_TYPE=Release \
 	      -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_IK2=ON \
 	      -DSTRATA_BUILD_DSV41=OFF -DSTRATA_BUILD_TESTS=OFF \
-	      -DCMAKE_PREFIX_PATH="$(ROCM_PATH)" -DCMAKE_CXX_COMPILER="$(HIP_CXX)" -DCMAKE_HIP_COMPILER="$(HIP_CXX)" \
+	      -DCMAKE_PREFIX_PATH="$(ROCM_PATH)" -DCMAKE_C_COMPILER="$(HIP_CC)" -DCMAKE_CXX_COMPILER="$(HIP_CXX)" -DCMAKE_HIP_COMPILER="$(HIP_CXX)" \
 	      -DCMAKE_HIP_ARCHITECTURES="$(AMDGPU_TARGETS)" \
+	      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=$(HIP_RPATH)" \
 	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HIP_BUILD_DIR))/bin \
 	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(HIP_BUILD_DIR))/bin $(CMAKE_EXTRA)
 	cmake --build $(HIP_BUILD_DIR) -j $(JOBS) --target strata-ik2 unbiased-strata

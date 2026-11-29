@@ -267,6 +267,53 @@ __global__ void rms_multi_kernel(RmsJobs jobs, int D, float eps) {
     }
 }
 
+struct RmsPtrs {
+    const float* x[3];
+    const float* w[3];
+    uint16_t* y16[3];
+    float* y32[3];
+};
+__global__ void rms_multi_f16_kernel(RmsPtrs jobs, int D, float eps) {
+    __shared__ float sh[kBlk];
+    const int j = blockIdx.x, t = blockIdx.y;
+    const float* xr = jobs.x[j] + (size_t) t * D;
+    const float* w = jobs.w[j];
+    uint16_t* y16r = jobs.y16[j] ? jobs.y16[j] + (size_t) t * D : nullptr;
+    float* y32r = jobs.y32[j] ? jobs.y32[j] + (size_t) t * D : nullptr;
+    const bool vec4 = (((uintptr_t) xr & 15) == 0) && (!w || ((uintptr_t) w & 15) == 0) &&
+                      (!y16r || ((uintptr_t) y16r & 7) == 0) && (!y32r || ((uintptr_t) y32r & 15) == 0) &&
+                      ((D & 3) == 0);
+    float a = 0.0f;
+    if (vec4) {
+        const int n4 = D >> 2;
+        const float4* x4 = (const float4*) xr;
+        for (int d4 = threadIdx.x; d4 < n4; d4 += kBlk) {
+            const float4 v = __ldg(x4 + d4);
+            a += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float rs = rsqrtf(bsum(a, sh) / (float) D + eps);
+        const float4* w4 = (const float4*) w;
+        uint2* y16_4 = (uint2*) y16r;
+        float4* y32_4 = (float4*) y32r;
+        for (int d4 = threadIdx.x; d4 < n4; d4 += kBlk) {
+            const float4 v = __ldg(x4 + d4);
+            const float4 ww = w4 ? __ldg(w4 + d4) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            const float r0 = v.x * rs * ww.x, r1 = v.y * rs * ww.y, r2 = v.z * rs * ww.z, r3 = v.w * rs * ww.w;
+            if (y16_4) y16_4[d4] = make_uint2((uint32_t) f2h(r0) | ((uint32_t) f2h(r1) << 16),
+                                              (uint32_t) f2h(r2) | ((uint32_t) f2h(r3) << 16));
+            if (y32_4) y32_4[d4] = make_float4(r0, r1, r2, r3);
+        }
+    } else {
+        for (int d = threadIdx.x; d < D; d += kBlk) a += xr[d] * xr[d];
+        const float rs = rsqrtf(bsum(a, sh) / (float) D + eps);
+        for (int d = threadIdx.x; d < D; d += kBlk) {
+            const float y = xr[d] * rs * (w ? w[d] : 1.0f);
+            if (y16r) y16r[d] = f2h(y);
+            if (y32r) y32r[d] = y;
+        }
+    }
+}
+
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -2539,8 +2586,39 @@ __global__ void softcap_kernel(float* x, size_t n, float cap) {
 // The loop's message gates, up to three (a layer's q, k and v inputs) in two launches that spread over the SMs.
 // sc [n][T][2 R + 2]: per gate and token, the two halves of each g before the norms (D's x columns . x, its m columns
 // . m), then the two sums of squares.
+#if defined(__HIP_DEVICE_COMPILE__)
+using FdotHalf2 = _Float16 __attribute__((ext_vector_type(2)));
+#endif
+__device__ __forceinline__ float fdot2_u4_f4(uint4 w, float4 a, float4 b, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    FdotHalf2 pw[4];
+    __builtin_memcpy(pw, &w, 16);
+    const FdotHalf2 px0 = {(_Float16) a.x, (_Float16) a.y};
+    const FdotHalf2 px1 = {(_Float16) a.z, (_Float16) a.w};
+    const FdotHalf2 px2 = {(_Float16) b.x, (_Float16) b.y};
+    const FdotHalf2 px3 = {(_Float16) b.z, (_Float16) b.w};
+    acc = __builtin_amdgcn_fdot2(pw[0], px0, acc, false);
+    acc = __builtin_amdgcn_fdot2(pw[1], px1, acc, false);
+    acc = __builtin_amdgcn_fdot2(pw[2], px2, acc, false);
+    acc = __builtin_amdgcn_fdot2(pw[3], px3, acc, false);
+    return acc;
+#else
+    const uint16_t* h = (const uint16_t*) &w;
+    acc = fmaf(h2f(h[0]), a.x, acc); acc = fmaf(h2f(h[1]), a.y, acc);
+    acc = fmaf(h2f(h[2]), a.z, acc); acc = fmaf(h2f(h[3]), a.w, acc);
+    acc = fmaf(h2f(h[4]), b.x, acc); acc = fmaf(h2f(h[5]), b.y, acc);
+    acc = fmaf(h2f(h[6]), b.z, acc); acc = fmaf(h2f(h[7]), b.w, acc);
+    return acc;
+#endif
+}
+
 struct LoopGateArgs {
     const float *x[3], *m[3], *D[3], *F[3], *G[3];
+    float* y[3];
+};
+struct LoopGate16Args {
+    const float *x[3], *m[3];
+    const uint16_t *D[3], *F[3], *G[3];
     float* y[3];
 };
 constexpr int kLoopRankMax = 128;
@@ -2552,12 +2630,78 @@ __global__ void loop_gate_dots_kernel(LoopGateArgs a, int T, int C, int R, float
     const float* mr = a.m[j] + (size_t) t * C;
     const float* dr = a.D[j] + (size_t) r * 2 * C;
     float ax = 0.0f, am = 0.0f, sx = 0.0f, sm = 0.0f;
-    for (int c = tid; c < C; c += 128) {
-        const float xv = xr[c], mv = mr[c];
-        ax += dr[c] * xv, am += dr[C + c] * mv;
-        sx += xv * xv, sm += mv * mv;
+    if ((C & 3) == 0 && (((uintptr_t) xr & 15) == 0) && (((uintptr_t) mr & 15) == 0) && (((uintptr_t) dr & 15) == 0)) {
+        const int n4 = C >> 2;
+        const float4* x4 = (const float4*) xr;
+        const float4* m4 = (const float4*) mr;
+        const float4* d4x = (const float4*) dr;
+        const float4* d4m = (const float4*) (dr + C);
+        for (int c4 = tid; c4 < n4; c4 += 128) {
+            const float4 xv = __ldg(x4 + c4), mv = __ldg(m4 + c4);
+            const float4 dx = __ldg(d4x + c4), dm = __ldg(d4m + c4);
+            ax = fmaf(dx.x, xv.x, fmaf(dx.y, xv.y, fmaf(dx.z, xv.z, fmaf(dx.w, xv.w, ax))));
+            am = fmaf(dm.x, mv.x, fmaf(dm.y, mv.y, fmaf(dm.z, mv.z, fmaf(dm.w, mv.w, am))));
+            if (r == 0) {
+                sx = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, sx))));
+                sm = fmaf(mv.x, mv.x, fmaf(mv.y, mv.y, fmaf(mv.z, mv.z, fmaf(mv.w, mv.w, sm))));
+            }
+        }
+    } else {
+        for (int c = tid; c < C; c += 128) {
+            const float xv = xr[c], mv = mr[c];
+            ax += dr[c] * xv, am += dr[C + c] * mv;
+            if (r == 0) sx += xv * xv, sm += mv * mv;
+        }
     }
-    ax = wsum(ax), am = wsum(am), sx = wsum(sx), sm = wsum(sm);
+    ax = wsum(ax), am = wsum(am);
+    if (r == 0) sx = wsum(sx), sm = wsum(sm);
+    if ((tid & 31) == 0) sh[warp][0] = ax, sh[warp][1] = am, sh[warp][2] = sx, sh[warp][3] = sm;
+    __syncthreads();
+    if (tid == 0) {
+        float* o = sc + ((size_t) j * T + t) * (2 * R + 2);
+        o[2 * r] = sh[0][0] + sh[1][0] + sh[2][0] + sh[3][0];
+        o[2 * r + 1] = sh[0][1] + sh[1][1] + sh[2][1] + sh[3][1];
+        if (r == 0) {
+            o[2 * R] = sh[0][2] + sh[1][2] + sh[2][2] + sh[3][2];
+            o[2 * R + 1] = sh[0][3] + sh[1][3] + sh[2][3] + sh[3][3];
+        }
+    }
+}
+
+__global__ void loop_gate_dots16_kernel(LoopGate16Args a, int T, int C, int R, float* sc) {
+    __shared__ float sh[4][4];
+    const int r = blockIdx.x, j = blockIdx.y, t = blockIdx.z, tid = threadIdx.x, warp = tid >> 5;
+    const float* xr = a.x[j] + (size_t) t * C;
+    const float* mr = a.m[j] + (size_t) t * C;
+    const uint16_t* dr = a.D[j] + (size_t) r * 2 * C;
+    float ax = 0.0f, am = 0.0f, sx = 0.0f, sm = 0.0f;
+    if ((C & 7) == 0 && (((uintptr_t) xr & 15) == 0) && (((uintptr_t) mr & 15) == 0) && (((uintptr_t) dr & 15) == 0)) {
+        const int n8 = C >> 3;
+        const float4* x4 = (const float4*) xr;
+        const float4* m4 = (const float4*) mr;
+        const uint4* d8x = (const uint4*) dr;
+        const uint4* d8m = (const uint4*) (dr + C);
+        for (int c8 = tid; c8 < n8; c8 += 128) {
+            const float4 xv0 = __ldg(x4 + 2 * c8), xv1 = __ldg(x4 + 2 * c8 + 1);
+            const float4 mv0 = __ldg(m4 + 2 * c8), mv1 = __ldg(m4 + 2 * c8 + 1);
+            ax = fdot2_u4_f4(__ldg(d8x + c8), xv0, xv1, ax);
+            am = fdot2_u4_f4(__ldg(d8m + c8), mv0, mv1, am);
+            if (r == 0) {
+                sx = fmaf(xv0.x, xv0.x, fmaf(xv0.y, xv0.y, fmaf(xv0.z, xv0.z, fmaf(xv0.w, xv0.w, sx))));
+                sx = fmaf(xv1.x, xv1.x, fmaf(xv1.y, xv1.y, fmaf(xv1.z, xv1.z, fmaf(xv1.w, xv1.w, sx))));
+                sm = fmaf(mv0.x, mv0.x, fmaf(mv0.y, mv0.y, fmaf(mv0.z, mv0.z, fmaf(mv0.w, mv0.w, sm))));
+                sm = fmaf(mv1.x, mv1.x, fmaf(mv1.y, mv1.y, fmaf(mv1.z, mv1.z, fmaf(mv1.w, mv1.w, sm))));
+            }
+        }
+    } else {
+        for (int c = tid; c < C; c += 128) {
+            const float xv = xr[c], mv = mr[c];
+            ax += h2f(dr[c]) * xv, am += h2f(dr[C + c]) * mv;
+            if (r == 0) sx += xv * xv, sm += mv * mv;
+        }
+    }
+    ax = wsum(ax), am = wsum(am);
+    if (r == 0) sx = wsum(sx), sm = wsum(sm);
     if ((tid & 31) == 0) sh[warp][0] = ax, sh[warp][1] = am, sh[warp][2] = sx, sh[warp][3] = sm;
     __syncthreads();
     if (tid == 0) {
@@ -2600,6 +2744,50 @@ __global__ void __launch_bounds__(kGateWarps * 32) loop_gate_apply_kernel(LoopGa
         for (int q = 0; q < kGateRows; ++q) {
             const int r = warp + q * kGateWarps;
             if (r < R) sF[r * kGateCh + lane] = vf[q], sG[r * kGateCh + lane] = vg[q];
+        }
+    }
+    for (int i = tid; i < nt * R; i += kGateWarps * 32) {
+        const int tt = i / R, r = i - tt * R;
+        const float* o = sc + ((size_t) j * T + t0 + tt) * (2 * R + 2);
+        const float rx = rsqrtf(o[2 * R] / (float) C + eps), rm = rsqrtf(o[2 * R + 1] / (float) C + eps);
+        sg[tt * R + r] = rx * o[2 * r] + rm * o[2 * r + 1];
+    }
+    __syncthreads();
+    if (warp >= nt || c >= C) return;
+    const float* g = sg + warp * R;
+    float f = 0.0f, gn = 0.0f;
+    for (int r = 0; r < R; ++r) {
+        const float gv = g[r];
+        f += sF[r * kGateCh + lane] * gv, gn += sG[r * kGateCh + lane] * gv;
+    }
+    const size_t i = (size_t) (t0 + warp) * C + c;
+    a.y[j][i] = (1.0f - tanhf(f)) * a.x[j][i] + tanhf(gn) * a.m[j][i];
+}
+
+__global__ void __launch_bounds__(kGateWarps * 32) loop_gate_apply16_kernel(LoopGate16Args a, int T, int C, int R,
+                                                                            float eps, const float* __restrict__ sc) {
+    extern __shared__ float sh_lg[];
+    float* sF = sh_lg;
+    float* sG = sF + (size_t) R * kGateCh;
+    float* sg = sG + (size_t) R * kGateCh;
+    const int j = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int c = (int) blockIdx.x * kGateCh + lane, t0 = (int) blockIdx.z * kGateWarps;
+    const int nt = min(kGateWarps, T - t0);
+    {
+        const uint16_t* F = a.F[j];
+        const uint16_t* G = a.G[j];
+        uint16_t vf[kGateRows], vg[kGateRows];
+#pragma unroll
+        for (int q = 0; q < kGateRows; ++q) {
+            const int r = warp + q * kGateWarps;
+            const bool in = r < R && c < C;
+            vf[q] = in ? __ldg(F + (size_t) r * C + c) : (uint16_t) 0;
+            vg[q] = in ? __ldg(G + (size_t) r * C + c) : (uint16_t) 0;
+        }
+#pragma unroll
+        for (int q = 0; q < kGateRows; ++q) {
+            const int r = warp + q * kGateWarps;
+            if (r < R) sF[r * kGateCh + lane] = h2f(vf[q]), sG[r * kGateCh + lane] = h2f(vg[q]);
         }
     }
     for (int i = tid; i < nt * R; i += kGateWarps * 32) {
@@ -5919,6 +6107,17 @@ void rms_multi(const RmsJobs& jobs, int n, int D, float eps, cudaStream_t s) {
     rms_multi_kernel<<<(unsigned) n, kBlk, 0, s>>>(jobs, D, eps);
     check("rms_multi");
 }
+void rms_multi_f16(const float* const* x, const RmsOuts& outs, int n, int T, int D, float eps, cudaStream_t s) {
+    if (n <= 0 || T <= 0) return;
+    if (n > 3) {
+        std::fprintf(stderr, "ik2::k::rms_multi_f16: %d vectors\n", n);
+        std::abort();
+    }
+    RmsPtrs p{};
+    for (int j = 0; j < n; ++j) p.x[j] = x[j], p.w[j] = outs.w[j], p.y16[j] = outs.y16[j], p.y32[j] = outs.y32[j];
+    rms_multi_f16_kernel<<<dim3((unsigned) n, (unsigned) T), kBlk, 0, s>>>(p, D, eps);
+    check("rms_multi_f16");
+}
 void rms_f16(const float* x, const float* w, int rows, int D, float eps, uint16_t* y16, float* y32, cudaStream_t s) {
     if (rows <= 0) return;
     if (y16 && y32) rms_impl_kernel<true, true><<<rows, kBlk, 0, s>>>(x, w, D, eps, y16, y32);
@@ -6280,6 +6479,23 @@ void loop_gates(const LoopGate* gt, int n, int T, int C, int R, float eps, float
                              kGateWarps * 32, (size_t) R * (2 * kGateCh + kGateWarps) * sizeof(float), s>>>(
         a, T, C, R, eps, sc);
     check("loop_gates (apply)");
+}
+void loop_gates16(const LoopGate16* gt, int n, int T, int C, int R, float eps, float* sc, cudaStream_t s) {
+    if (T <= 0 || n <= 0) return;
+    if (n > 3 || R > kLoopRankMax || T > 65535) {
+        std::fprintf(stderr, "ik2::k::loop_gates16: %d gates, rank %d, %d tokens\n", n, R, T);
+        std::abort();
+    }
+    LoopGate16Args a{};
+    for (int j = 0; j < n; ++j)
+        a.x[j] = gt[j].x, a.m[j] = gt[j].m, a.D[j] = gt[j].D, a.F[j] = gt[j].F, a.G[j] = gt[j].G, a.y[j] = gt[j].y;
+    loop_gate_dots16_kernel<<<dim3((unsigned) R, (unsigned) n, (unsigned) T), 128, 0, s>>>(a, T, C, R, sc);
+    check("loop_gates16 (dots)");
+    loop_gate_apply16_kernel<<<dim3((unsigned) ((C + kGateCh - 1) / kGateCh), (unsigned) n,
+                                    (unsigned) ((T + kGateWarps - 1) / kGateWarps)),
+                               kGateWarps * 32, (size_t) R * (2 * kGateCh + kGateWarps) * sizeof(float), s>>>(
+        a, T, C, R, eps, sc);
+    check("loop_gates16 (apply)");
 }
 void loop_gate(const float* x, const float* m, const float* D, const float* F, const float* G, int T, int C, int R,
                float eps, float* sc, float* y, cudaStream_t s) {
