@@ -1964,6 +1964,7 @@ void strata_context::init_routes(server_http_context & http) {
         return res;
     };
 
+    http.get ("/",                    ex_wrapper(get_health));
     http.get ("/health",              ex_wrapper(get_health));
     http.get ("/v1/health",           ex_wrapper(get_health));
     http.get ("/props",               ex_wrapper(get_props));
