@@ -7,9 +7,6 @@
 #include "engine.hpp"
 #include "hy4_vocab.hpp"
 #include "inkling.hpp"
-#ifdef STRATA_INKLING_PACK
-#include "inkling_vocab.hpp"
-#endif
 #include "literals.hpp"
 #include "picture_cache.hpp"
 
@@ -219,7 +216,6 @@ struct strata_context_impl {
     bool                     engine_is_poly = false;
     bool                     engine_is_hy4 = false;
     bool                     engine_is_ik2 = false;
-    bool                     engine_is_inkling_metal = false;
 
     long long                n_ctx = 0;
     std::atomic<bool>        stopping{false};
@@ -293,7 +289,6 @@ struct strata_context_impl {
 
     const char * engine_name() const {
         if (engine_is_hy4) return "strata-hy4";
-        if (engine_is_inkling_metal) return "strata-inkling";
         if (engine_is_ik2) return "strata-ik2";
         return engine_is_poly ? "strata-poly" : "strata";
     }
@@ -480,8 +475,7 @@ struct strata_context_impl {
             if (s.top_p > 0.0f && s.top_p < 1.0f) { std::snprintf(b, sizeof b, " top_p=%g", (double) s.top_p); h += b; }
             // Hy4 supports the whole vocabulary. Inkling bounds sampling to its candidate buffer.
             int32_t top_k = std::max<int32_t>(0, s.top_k);
-            if (engine_is_inkling_metal && top_k == 0) top_k = 128;
-            if (!engine_is_hy4 && !engine_is_ik2 && !engine_is_inkling_metal) top_k = top_k == 0 ? 64 : std::min<int32_t>(top_k, 64);
+            if (!engine_is_hy4 && !engine_is_ik2) top_k = top_k == 0 ? 64 : std::min<int32_t>(top_k, 64);
             std::snprintf(b, sizeof b, " top_k=%d", top_k); h += b;
             if (s.min_p > 0.0f) { std::snprintf(b, sizeof b, " min_p=%g", (double) s.min_p); h += b; }
             if (s.seed != LLAMA_DEFAULT_SEED) { std::snprintf(b, sizeof b, " seed=%u", s.seed); h += b; }
@@ -1367,16 +1361,16 @@ struct strata_context_impl {
             if (engine_is_hy4 && (!task.params.sampling.logit_bias.empty() || data.value("ignore_eos", false))) {
                 throw std::invalid_argument("Hy4 does not implement logit_bias or ignore_eos");
             }
-            if (engine_is_ik2 || engine_is_inkling_metal) {
+            if (engine_is_ik2) {
                 const auto & s = task.params.sampling;
                 if (!s.logit_bias.empty() || data.value("ignore_eos", false)) {
                     throw std::invalid_argument("Inkling does not implement logit_bias or ignore_eos");
                 }
-                if (engine_is_ik2 && s.penalty_last_n != 0 &&
+                if (s.penalty_last_n != 0 &&
                     (s.penalty_repeat != 1.0f || s.penalty_present != 0.0f || s.penalty_freq != 0.0f)) {
-                    throw std::invalid_argument("Inkling CUDA does not implement repetition, presence, or frequency penalties");
+                    throw std::invalid_argument("Inkling does not implement repetition, presence, or frequency penalties");
                 }
-                const int limit = engine_is_ik2 ? 1000 : 128;
+                const int limit = 1000;
                 if (s.top_k > limit) {
                     throw std::invalid_argument("Inkling top_k exceeds the engine limit of " + std::to_string(limit));
                 }
@@ -1536,10 +1530,7 @@ bool strata_context::start_engine(const common_params & params, const std::strin
 
     const std::filesystem::path checkpoint(params.model.path);
     const bool is_pack = checkpoint.extension() == ".strata";
-#ifdef STRATA_INKLING_PACK
-    if (is_pack && !identify_inkling_pack(checkpoint.string(), impl->engine_is_inkling_metal, err)) return false;
-#endif
-    impl->engine_is_hy4 = is_pack && !impl->engine_is_inkling_metal;
+    impl->engine_is_hy4 = is_pack;
     std::vector<std::string> argv;
     argv.push_back(engine_exe);
     argv.push_back("--serve");
@@ -1552,9 +1543,6 @@ bool strata_context::start_engine(const common_params & params, const std::strin
                 return false;
             }
         }
-    }
-    if (impl->engine_is_inkling_metal) {
-        argv.insert(argv.end(), {"--native", checkpoint.string()});
     }
     if (impl->engine_is_hy4) {
 #ifndef STRATA_HY4_VOCAB
@@ -1604,12 +1592,6 @@ bool strata_context::load(common_params & params, std::string & err) {
     if (I.engine_is_hy4) {
         I.model = load_hy4_vocab(params.model.path, mparams, err);
 
-    } else
-#endif
-#ifdef STRATA_INKLING_PACK
-    if (I.engine_is_inkling_metal) {
-        I.model = load_inkling_vocab(params.model.path, mparams, err);
-        if (!I.model) return false;
     } else
 #endif
     {
@@ -1717,7 +1699,6 @@ bool strata_context::load(common_params & params, std::string & err) {
         return false;
     }
     const auto & info = I.engine.info();
-    I.engine_is_inkling_metal = info.count("engine_kind") && info.at("engine_kind") == "inkling-metal";
     I.engine_is_ik2 = info.count("engine_kind") && info.at("engine_kind") == "ik2";
     I.n_ctx = I.engine.max_context() > 0 ? I.engine.max_context() : params.n_ctx;
     if (I.n_ctx <= 0) {
