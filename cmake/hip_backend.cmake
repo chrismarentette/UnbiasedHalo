@@ -1,8 +1,7 @@
-# Opt-in HIP configuration. Strata's CUDA-shaped kernels target wave32 RDNA2 / RDNA3 / RDNA4 (64 KiB LDS per
-# workgroup, a signed dot4 instruction). CMake/compiler discovery stays machine-independent; pass CMAKE_HIP_COMPILER when it
-# is not on PATH.
+# HIP configuration. Strata's kernels target wave32 RDNA3 / RDNA3.5 / RDNA4 (64 KiB LDS per
+# workgroup, a signed dot4 instruction). Primary target: Strix Halo (gfx1151).
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
-  set(CMAKE_HIP_ARCHITECTURES gfx1100 CACHE STRING "Strata HIP target architecture(s), e.g. gfx1100 or gfx1100;gfx1201")
+  set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "Strata HIP target architecture(s), e.g. gfx1151 or gfx1100;gfx1151;gfx1201")
 endif()
 # Validated on real cards: gfx1100 (RX 7900 XT / XTX) and gfx1201 (RX 9070 / 9070 XT, Radeon AI PRO R9700) by the
 # maintainers; gfx1101 (RX 7800 XT, #254) and gfx1200 (RX 9060 XT, #256) by their owners. gfx1102 (RX 7600) has the

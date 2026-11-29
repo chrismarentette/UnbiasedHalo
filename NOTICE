@@ -1,0 +1,40 @@
+Unbiased Halo (chrismarentette/UnbiasedHalo)
+=============================================
+
+Unbiased Halo is a diverged AMD ROCm/HIP fork (Strix Halo gfx1151 primary)
+originating from robertkarl/UnbiasedStrata.
+
+This project incorporates and builds upon the work of the following upstream
+projects and contributors (MIT / respective licenses preserved in-tree):
+
+1. robertkarl/UnbiasedStrata & robertkarl/llama.cpp
+   - Pure-C++ `unbiased-strata` HTTP front end (`frontend/`), submodule build
+     layout, and unconstrained tool-call parser fixes.
+   - https://github.com/robertkarl/UnbiasedStrata
+
+2. alesha-pro/maya-inkling-mini & PR #7 (DeseretSaint/hip-build-amd, Keaton Brumley)
+   - `maya-ik2` Inkling 2 Mini engine (`src/ik2/`), RDNA 3/3.5/4 WMMA kernels
+     (`include/strata/kernels/rdna_wmma.hpp`, `src/ik2/ik2_rdna.inc`), CPU lane
+     parity helpers (`src/ik2/compat/{ds4,hy4,mm3}`), and AMD HIP bring-up.
+   - https://github.com/alesha-pro/maya-inkling-mini
+   - https://github.com/alesha-pro/maya-inkling-mini/pull/7
+
+3. Project Maya (mw00/project-maya)
+   - DeepSeek-V4.1 engine (`src/dsv41/`), EXL3 / sampler / window vendor
+     kernels; see `third_party/project-maya/NOTICE.md`.
+   - https://github.com/mw00/project-maya
+
+4. Niko1221/Strata
+   - Strata core engine architecture, Hy4-Flash runner, S-quant codecs, and
+     `include/strata/hip_compat/` HIP translation layer.
+   - https://github.com/Niko1221/Strata
+
+5. VecSzn/PolyStrata
+   - `strata` and `strata-poly` engines, multi-architecture GGUF support,
+     offline pack tools, and technical documentation.
+   - https://github.com/VecSzn/PolyStrata
+
+6. ggml-org/llama.cpp
+   - `ggml`, `llama`, `common`, `mtmd`, and `tools/server` components in
+     `third_party/llama.cpp` (forked at `chrismarentette/llama.cpp`).
+   - https://github.com/ggml-org/llama.cpp

@@ -10,21 +10,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.45 LANGUAGES CXX)
 
-option(STRATA_BUILD_IK2 "Build the native Inkling 2 engine for CUDA or Apple Silicon Metal" OFF)
-if(STRATA_BUILD_IK2 AND APPLE)
-  enable_language(C OBJCXX OBJC)
-endif()
-# EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
-# own project that takes the unported sources from src/; with this on, nothing below is configured.
-option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
-if(STRATA_ENABLE_SYCL)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-    message(FATAL_ERROR "STRATA_ENABLE_SYCL is a separate backend; leave STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP off")
-  endif()
-  message(WARNING "STRATA_ENABLE_SYCL: the Intel Arc engine is experimental (community port, docs/INTEL_ARC.md)")
-  add_subdirectory(sycl)
-  return()
-endif()
+option(STRATA_BUILD_IK2 "Build the native Inkling 2 engine for AMD HIP (gfx1151)" OFF)
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
@@ -628,7 +614,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
     # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
     # runs on a CPU-only PC.
-    if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(NOT STRATA_ENABLE_HIP AND UNIX AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       add_executable(split_lend_complement_test tests/core/split_lend_complement_test.cpp)
       target_link_libraries(split_lend_complement_test PRIVATE strata_engine)
       target_link_options(split_lend_complement_test PRIVATE
@@ -693,7 +679,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(conversation_validation_test PRIVATE strata_engine)
     add_test(NAME conversation_validation_test COMMAND conversation_validation_test)
     set_tests_properties(conversation_validation_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
-    if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(NOT STRATA_ENABLE_HIP AND UNIX AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       add_executable(conversation_transfer_test src/core/conversation_validation_test.cpp)
       target_compile_definitions(conversation_transfer_test PRIVATE CONVERSATION_TEST_TRANSFERS)
       target_link_options(conversation_transfer_test PRIVATE
@@ -1989,7 +1975,7 @@ if(STRATA_BUILD_TESTS)
     endforeach()
   endif()
 
-  if(UNIX AND NOT APPLE)
+  if(UNIX)
     add_executable(direct_file_async_test tests/platform/direct_file_async.cpp src/platform/direct_file.cpp)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
@@ -2170,12 +2156,10 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
 endif()
 
 if(STRATA_BUILD_IK2)
-  if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
-    add_subdirectory(third_party/strata-inkling/src/inkling2)
-  elseif((STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906) OR (STRATA_ENABLE_HIP AND NOT WIN32))
+  if(STRATA_ENABLE_HIP AND NOT WIN32)
     add_subdirectory(src/ik2)
   else()
-    message(FATAL_ERROR "Inkling requires Apple Silicon Metal, NVIDIA CUDA, or AMD HIP on Linux x86-64")
+    message(FATAL_ERROR "Inkling requires AMD HIP on Linux x86-64 (gfx1151)")
   endif()
 endif()
 
@@ -2296,11 +2280,6 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   add_executable(unbiased-strata frontend/main.cpp frontend/strata_context.cpp)
   target_include_directories(unbiased-strata PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
   target_link_libraries(unbiased-strata PRIVATE strata_llama_server)
-  if(TARGET strata_inkling_metal)
-    target_sources(unbiased-strata PRIVATE frontend/inkling_vocab.cpp)
-    target_include_directories(unbiased-strata PRIVATE include)
-    target_compile_definitions(unbiased-strata PRIVATE STRATA_INKLING_PACK=1)
-  endif()
   target_compile_features(unbiased-strata PRIVATE cxx_std_20)
   find_path(ZSTD_INCLUDE_DIR zstd.h)
   find_library(ZSTD_LIBRARY zstd)

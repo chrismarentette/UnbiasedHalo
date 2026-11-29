@@ -72,3 +72,6 @@ dist-hip/
 
 # macOS Finder metadata
 .DS_Store
+
+# local CodeGraph index (local, untracked)
+/.codegraph/

@@ -673,8 +673,7 @@ run it; the report below is from a community machine: an RX 6900 XT 16 GB (gfx10
   +8-18% decode over the 6800 alone. Its 14 WGP make a helper row about 2-3x the 6800's cost, so it pays as a
   cache tier for the CPU pool, not as a compute peer. No report of it as a primary card.
 - **Not validated:** setup's own build path and the
-  `gfx103X-all` wheels on gfx1030, images, answer-quality benchmarks. RDNA1 (gfx1012, RX 5500 XT) builds by hand:
-  [OLDER_GPUS.md](OLDER_GPUS.md#amd-building-gfx906-and-gfx1012).
+  `gfx103X-all` wheels on gfx1030, images, answer-quality benchmarks. RDNA1 (gfx1012, RX 5500 XT) builds by hand with `-DCMAKE_HIP_ARCHITECTURES=gfx1012` (unvalidated).
 
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 
