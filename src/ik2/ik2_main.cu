@@ -476,6 +476,7 @@ uint8_t* g_stage = nullptr;   // a raw tensor on its way to its FP16 decode
 size_t g_stage_bytes = 0;
 
 bool g_dense_q8 = false;
+bool g_repack_dense = false;   // IK2_REPACK_DENSE=0: keep non-Q8 dense weights as raw blocks (default: repack to planar Q8_0 when VRAM allows)
 // The KV cache in FP16 (IK2_KV=fp8: E4M3, half the bytes).  Against ref/inkling2.py over 48 tokens FP16 kept every
 // top-1 token (KL mean 8.5e-4) and FP8 changed 5 (KL 8.3e-3): Inkling's router is full of near-ties, so FP8's 1.5% in
 // layer 0's attention output already moves 7 of 48 tokens' experts.  The full layers' cache is 32 KB a token in FP16.
@@ -551,6 +552,95 @@ bool plain_type(uint32_t type) { return type == 0 || type == 1 || type == 30; }
 std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect);
 uint16_t* dev_f16(const std::vector<float>& v);
 
+struct MatPart {
+    std::string name;
+    int N = 0;
+    std::vector<float> f32;
+};
+
+void ensure_stage(size_t nb) {
+    if (nb > g_stage_bytes) {
+        if (g_stage) cudaFree(g_stage);
+        g_stage = dalloc<uint8_t>(g_stage_bytes = nb);
+    }
+}
+
+float* g_repack_f32 = nullptr;
+size_t g_repack_f32_n = 0;
+void ensure_repack_f32(size_t n) {
+    if (n > g_repack_f32_n) {
+        if (g_repack_f32) cudaFree(g_repack_f32);
+        g_repack_f32 = dalloc<float>(g_repack_f32_n = n);
+    }
+}
+
+// Repack one or more dense parts (of any decoded block type, mixed or uniform) into a single planar Q8_0 matrix on GPU.
+// Q8_0 parts are unpacked losslessly; non-Q8_0 parts are decoded to F32 in chunks and quantized to planar Q8_0 on device.
+bool upload_repack_planar(Mat& m, const Shards& S, const std::vector<MatPart>& parts, int Kd) {
+    if (!g_repack_dense || Kd % 128 != 0) return false;
+    int N_tot = 0;
+    bool all_q8 = true;
+    for (const auto& pt : parts) {
+        if (!pt.f32.empty()) return false;
+        const auto* t = S.info(pt.name);
+        if (!t) die("no tensor " + pt.name);
+        if (t->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": " + std::to_string(t->elements()) + " values");
+        if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
+            die(pt.name + ": type " + t->type_name() + " not read here");
+        if ((int) t->type != k::kQ8_0) all_q8 = false;
+        N_tot += pt.N;
+    }
+    m = Mat{};
+    m.type = k::kQ8_0;
+    m.N = N_tot;
+    m.K = Kd;
+    if (all_q8) {
+        std::vector<const uint8_t*> ps;
+        std::vector<size_t> vs;
+        for (const auto& pt : parts) ps.push_back(S.data(pt.name)), vs.push_back((size_t) pt.N * Kd);
+        return upload_planar(m, ps, vs);
+    }
+    const size_t n_tot = (size_t) N_tot * Kd;
+    m.q8 = dalloc<int8_t>(n_tot);
+    m.q8d = dalloc<uint16_t>(n_tot / 32);
+    constexpr size_t kRepackMaxFloats = 16u << 20;   // 64 MiB temporary F32 decode buffer
+    int row = 0;
+    for (const auto& pt : parts) {
+        const auto* t = S.info(pt.name);
+        const uint8_t* src = S.data(pt.name);
+        const int ty = (int) t->type;
+        if (ty == k::kQ8_0) {
+            const size_t nv = (size_t) pt.N * Kd;
+            std::vector<int8_t> q(nv);
+            std::vector<uint16_t> d(nv / 32);
+            const uint8_t* p = src;
+            for (size_t b = 0; b < nv / 32; ++b, p += 34) {
+                std::memcpy(&d[b], p, 2);
+                std::memcpy(&q[b * 32], p + 2, 32);
+            }
+            CU(cudaMemcpy(m.q8 + (size_t) row * Kd, q.data(), nv, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(m.q8d + (size_t) row * (Kd >> 5), d.data(), nv / 32 * 2, cudaMemcpyHostToDevice));
+        } else {
+            const size_t rb = (size_t) (Kd / k::block_values(ty)) * k::block_bytes(ty);
+            const int chunk_rows = std::max(1, (int) (kRepackMaxFloats / (size_t) Kd));
+            for (int r = 0; r < pt.N; r += chunk_rows) {
+                const int nr = std::min(chunk_rows, pt.N - r);
+                const size_t nv = (size_t) nr * Kd;
+                const size_t nb = (size_t) nr * rb;
+                ensure_stage(nb);
+                ensure_repack_f32(nv);
+                CU(cudaMemcpyAsync(g_stage, src + (size_t) r * rb, nb, cudaMemcpyHostToDevice, g_s));
+                k::decode_f32(ty, g_stage, nv, g_repack_f32, g_s);
+                k::quantize_f32_to_q8p(g_repack_f32, nv, m.q8 + (size_t) (row + r) * Kd,
+                                       m.q8d + (size_t) (row + r) * (Kd >> 5), g_s);
+            }
+        }
+        row += pt.N;
+    }
+    CU(cudaStreamSynchronize(g_s));
+    return true;
+}
+
 Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
     const auto* t = S.info(n);
     if (!t) die("no tensor " + n);
@@ -568,14 +658,12 @@ Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
     const size_t nb = tensor_bytes(*t);
     if (g_dense_q8) {
         if (upload_planar(m, {S.data(n)}, {(size_t) N * Kd})) return m;
+        if (upload_repack_planar(m, S, {{n, N, {}}}, Kd)) return m;
         m.raw = dalloc<uint8_t>(nb);
         CU(cudaMemcpy(m.raw, S.data(n), nb, cudaMemcpyHostToDevice));
         return m;
     }
-    if (nb > g_stage_bytes) {
-        if (g_stage) cudaFree(g_stage);
-        g_stage = dalloc<uint8_t>(g_stage_bytes = nb);
-    }
+    ensure_stage(nb);
     CU(cudaMemcpy(g_stage, S.data(n), nb, cudaMemcpyHostToDevice));
     m.f16 = dalloc<uint16_t>((size_t) N * Kd);
     k::decode_f16(m.type, g_stage, (size_t) N * Kd, m.f16, g_s);
@@ -639,19 +727,6 @@ void unpack_segments(const float* src, int T, const std::initializer_list<std::p
     }
 }
 
-struct MatPart {
-    std::string name;
-    int N = 0;
-    std::vector<float> f32;
-};
-
-void ensure_stage(size_t nb) {
-    if (nb > g_stage_bytes) {
-        if (g_stage) cudaFree(g_stage);
-        g_stage = dalloc<uint8_t>(g_stage_bytes = nb);
-    }
-}
-
 Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
     int N_tot = 0;
     for (const auto& pt : parts) N_tot += pt.N;
@@ -692,6 +767,7 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
 }
 
 bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int Kd, Mat& out) {
+    if (g_repack_dense && upload_repack_planar(out, S, parts, Kd)) return true;
     int ty = -1, N_tot = 0;
     size_t nb_tot = 0;
     for (const auto& pt : parts) {
@@ -1662,7 +1738,8 @@ bool sc_report(size_t prompt_tokens, int cached_tokens, int new_tokens, double p
 }
 void use_dev(int d) {
     if (d == g_cur) return;
-    if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;   // (the previous device's)
+    if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
+    if (g_repack_f32) cudaFree(g_repack_f32), g_repack_f32 = nullptr, g_repack_f32_n = 0;   // (the previous device's)
     CU(cudaSetDevice(d));
     g_cur = d;
     g_s = g_dev[d].s, g_cs = g_dev[d].cs, g_ev = g_dev[d].ev, g_blas = g_dev[d].blas;
@@ -6181,19 +6258,35 @@ int main(int argc, char** argv) {
         }
     }
     if (n_gpu == 1 && !g_pool) {
-        size_t exp_b = 0, dense_b = 0, kv_b = 0;
+        size_t exp_b = 0, dense_b = 0, dense_b_q8 = 0, kv_b = 0;
+        bool has_non_q8_dense = false;
+        auto is_repack_dense = [](const strata::TensorInfo& t) {
+            if (t.name.find("_exps.weight") != std::string::npos) return false;
+            if (t.name == "token_embd.weight") return false;
+            if (t.name.find("attn_sink_proj.weight") != std::string::npos) return false;
+            if (t.name.find("conv_proj.weight") != std::string::npos || t.name.find("_dyn.weight") != std::string::npos) return false;
+            return k::block_values((int) t.type) > 0 && t.shape.size() >= 2 && (t.shape[0] % 128) == 0;
+        };
         for (const auto& kv : S.by_name) {
             const auto& t = *kv.second.second;
             if (!k::block_values((int) t.type)) continue;
             if (t.name.find("_exps.weight") != std::string::npos) exp_b += tensor_bytes(t);
-            else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
+            else if (t.name != "token_embd.weight") {
+                const size_t tb = tensor_bytes(t);
+                dense_b += tb;
+                if (is_repack_dense(t) && (int) t.type != k::kQ8_0) {
+                    has_non_q8_dense = true;
+                    dense_b_q8 += (size_t) (t.elements() / 32) * 34;
+                } else {
+                    dense_b_q8 += tb;
+                }
+            }
         }
         for (int l = 0; l < c.n_layer; ++l) {
             const size_t cap = c.sliding[l] ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : (size_t) ctx;
             kv_b += (size_t) g_n_seq * (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2 *
                     (c.sliding[l] && serve ? g_par : 1);   // (--parallel: a sliding ring a conversation; --slots: a KV a conversation)
         }
-        g_dense_bytes = dense_b, g_exp_bytes = exp_b;
         size_t fr0 = 0, tot0 = 0;
         CU(cudaMemGetInfo(&fr0, &tot0));
 #ifdef STRATA_USE_HIP
@@ -6217,6 +6310,13 @@ int main(int argc, char** argv) {
         }
 #endif
         const size_t reserve = (size_t) 3 << 29;   // (the work buffers and a quarter of a GiB of room: 1.5 GiB)
+        const char* rp_env = getenv("IK2_REPACK_DENSE");
+        const int rp_set = rp_env && *rp_env ? std::atoi(rp_env) : -1;
+        if (has_non_q8_dense && (rp_set == 1 || (rp_set != 0 && exp_b + dense_b_q8 + kv_b + reserve <= fr0))) {
+            g_repack_dense = true;
+            dense_b = dense_b_q8;
+        }
+        g_dense_bytes = dense_b, g_exp_bytes = exp_b;
         bool fits = exp_b + dense_b + kv_b + reserve <= fr0 && exp_b <= (size_t) (cache_gb * 1073741824.0);
         // KV streaming (g_kv_stream): auto takes it only where the cache alone does not fit beside the dense weights
         // and a half-GiB tier of experts (the offload layout, below), and only where the RAM holds the rows beside its
@@ -6344,8 +6444,11 @@ int main(int argc, char** argv) {
         if (off_set != 1) g_off_want = false;
 #endif
         if (g_off_want) g_dense_q8 = true;
-        std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
-                    exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
+        if (!g_dense_q8) g_repack_dense = false;
+        std::printf("experts %.1f GiB, dense weights %.1f GiB %s, K / V cache %.1f GiB, %.1f GiB free: %s\n",
+                    exp_b / 1073741824.0, dense_b / 1073741824.0,
+                    g_repack_dense ? "as planar Q8_0 (repacked)" : "as blocks",
+                    kv_b / 1073741824.0, fr0 / 1073741824.0,
                     fits && !g_off_want ? "every expert stays in VRAM"
                     : g_off_want ? "the experts in host memory, a tier of them in VRAM, the rest fetched by the GPU"
                                  : "the experts in host memory, a cache of them in VRAM");
@@ -6697,6 +6800,7 @@ int main(int argc, char** argv) {
                         g_hv.keep_full ? "FULL (fallback mode: batches stay on it)" : "compact subset");
     }
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
+    if (g_repack_f32) cudaFree(g_repack_f32), g_repack_f32 = nullptr, g_repack_f32_n = 0;
     {
         size_t kv_bytes = 0;
         for (const auto& Vi : M.V) kv_bytes += (size_t) g_n_seq * Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2) * 2;
