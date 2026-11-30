@@ -192,9 +192,9 @@ check $? "stream preserves split UTF-8 token IDs and assembled text"
 rm -f "$FAKE_GEN_LOG"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}]}')
 check $([ "$code" = 200 ] && echo 0 || echo 1) "plain request -> $code"
-check $([ "$(grep -c 'head_vocab=' "$FAKE_GEN_LOG" 2>/dev/null | wc -w)" = 0 ] && echo 0 || echo 1) "no head_vocab without a request field"
+check $([ "$(grep -c 'head_vocab=' "$FAKE_GEN_LOG" 2>/dev/null)" = 0 ] && echo 0 || echo 1) "no head_vocab without a request field"
 for mode in auto subset full; do
-  code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d "{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"head_vocab":"$mode"}")
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d "{\"model\":\"fake\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"head_vocab\":\"$mode\"}")
   check $([ "$code" = 200 ] && echo 0 || echo 1) "head_vocab=$mode -> $code"
   check $(grep -q "head_vocab=$mode " "$FAKE_GEN_LOG" && echo 0 || echo 1) "GEN line carries head_vocab=$mode"
 done

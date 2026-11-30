@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
+#include <map>
 #include <set>
 #include <chrono>
 #include <thread>
@@ -77,6 +78,7 @@ struct Slot {
     bool        has_next_token = true;
 
     int32_t n_predict = -1;
+    std::string head_vocab; // auto|subset|full, for head_vocab= on the GEN line (frontend-only)
 
     std::string images_path; // the request's picture rows for GENI (step 8); unlinked when the slot is released
     std::vector<uint64_t> image_keys; // one per picture, for img_keys= on the GENI line (0: none)
@@ -202,6 +204,8 @@ struct strata_context_impl {
     bool                         inkling_chat = false;
     server_chat_params           chat_params;
     std::map<std::string, bool>  chat_caps;
+    std::mutex head_vocab_mtx;
+    std::map<size_t, std::string> head_vocab_by_id; // task id -> auto|subset|full (frontend-only)
     std::vector<llama_logit_bias> logit_bias_eog; // empty: the engine applies logit bias itself
 
     std::string model_name;
@@ -382,6 +386,16 @@ struct strata_context_impl {
         slot.task = std::make_unique<server_task>(std::move(task));
         const server_task & t = *slot.task;
 
+        // the request's head_vocab (frontend-only: the parser keeps its own copy per task id)
+        {
+            std::lock_guard<std::mutex> lk(head_vocab_mtx);
+            auto it_hv = head_vocab_by_id.find(t.id);
+            if (it_hv != head_vocab_by_id.end()) {
+                slot.head_vocab = it_hv->second;
+                head_vocab_by_id.erase(it_hv);
+            }
+        }
+
         if (!engine.alive()) {
             send_error(t, "the engine is not running", ERROR_TYPE_UNAVAILABLE);
             slot.release();
@@ -429,7 +443,7 @@ struct strata_context_impl {
                     t.id, t.params.sampling.grammar.grammar.size());
         }
 
-        const std::string header = gen_header(t, slot.n_predict, slot.images_path, slot.image_keys);
+        const std::string header = gen_header(t, slot.n_predict, slot.images_path, slot.image_keys, slot.head_vocab);
         if (!engine.send_request(header, ids)) {
             send_error(t, "the engine is not running", ERROR_TYPE_UNAVAILABLE);
             slot.release();
@@ -465,8 +479,8 @@ struct strata_context_impl {
 
     // `GEN <max_new> key=value...` from the request's sampling parameters. Absent keys mean greedy to the engine
     // (generate.cpp: "Absent = greedy"), so temperature <= 0 sends none of them.
-    std::string gen_header(const server_task & t, int32_t max_new, const std::string & images_path = std::string(),
-                           const std::vector<uint64_t> & image_keys = {}) const {
+    std::string gen_header(const server_task & t, int32_t max_new, const std::string & images_path,
+                           const std::vector<uint64_t> & image_keys, const std::string & head_vocab) const {
         const auto & s = t.params.sampling;
         std::string h = (images_path.empty() ? "GEN " : "GENI ") + std::to_string(max_new);
         char b[128];
@@ -496,12 +510,8 @@ struct strata_context_impl {
             }
             h += lb;
         }
-        if (!t.params.head_vocab.empty()) {
-            h += " head_vocab=" + t.params.head_vocab;
-        }
-
-        if (!t.params.head_vocab.empty()) {
-            h += " head_vocab=" + t.params.head_vocab;
+        if (!head_vocab.empty()) {
+            h += " head_vocab=" + head_vocab;
         }
 
         if (!images_path.empty()) {
@@ -1376,7 +1386,10 @@ struct strata_context_impl {
                 if (hv_mode != "auto" && hv_mode != "subset" && hv_mode != "full") {
                     throw std::invalid_argument("head_vocab: expected auto, subset or full");
                 }
-                task.params.head_vocab = hv_mode;
+                {
+                    std::lock_guard<std::mutex> lk(head_vocab_mtx);
+                    head_vocab_by_id[task.id] = hv_mode;
+                }
             }
             if (engine_is_hy4 && (!task.params.sampling.logit_bias.empty() || data.value("ignore_eos", false))) {
                 throw std::invalid_argument("Hy4 does not implement logit_bias or ignore_eos");
