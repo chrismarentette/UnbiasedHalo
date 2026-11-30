@@ -76,6 +76,14 @@ struct VerifyHits {
     int64_t blob = 0;
 };
 
+/// WHICH head a window runs on (--head-vocab, core/head_subset.hpp).  The compact rows and the full ones are
+/// two captured graphs per window width, so this is decided per request, before its first window.
+enum class HeadVocab : uint8_t {
+    Auto,     ///< the engine decides: the compact rows when the prompt and the bias fit them, the full otherwise
+    Subset,   ///< insist on the compact rows: a request that needs more is an error
+    Full,     ///< insist on the whole vocabulary: an error when the full rows were released for the subset
+};
+
 class Verifier {
 public:
     Verifier() = default;
@@ -133,6 +141,37 @@ public:
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+
+    // ---- THE COMPACT-VOCAB HEAD (--head-vocab, core/head_subset.hpp) --------------------------------------
+    //
+    // The head may hold a GATHERED subset of the vocabulary's rows (tools/head_vocab.py's id list): fewer GEMV
+    // rows per token, and in compact-only mode the full matrix is not resident at all.  Which matrix a window
+    // runs is baked into its captured graph, so both variants exist per window width whenever both matrices are
+    // resident (see capture()) and a REQUEST picks one.  Everything above the head's GEMV - the history, out[],
+    // logit_bias, the sampler's Philox/Gumbel keys - stays in CANONICAL token ids: the columns are mapped back
+    // inside the head's own kernels (kernels/sampler.hpp), so no caller ever sees a compact index.
+    /// Does the head hold a compact row subset at all (a --head-vocab subset applied to it)?
+    bool head_vocab_active() const;
+    /// ... and is the FULL matrix resident beside it (--head-vocab-fallback)?  That is what makes a request that
+    /// needs a row outside the subset switchable rather than a start-up error.
+    bool head_vocab_fallback() const;
+    /// Head rows the NEXT window computes: the subset's count in compact mode, the vocabulary's otherwise.
+    int64_t head_vocab_rows() const;
+    /// ... of the window the last launch actually ran - what the host-side sampler and diagnostics read back.
+    int64_t last_head_vocab_rows() const;
+    /// The engine's default head, until a request decides otherwise: `init` picks the compact rows when those are
+    /// all the head holds, and generate.cpp resolves a plain (non-serve) run's `auto` from its prompt.
+    void set_head_vocab_subset(bool on);
+    bool head_vocab_subset() const { return head_vocab_subset_; }
+    /// One request's head, decided BEFORE its first window (it selects the graph).  `Auto` lets the engine pick,
+    /// `Subset`/`Full` insist.  Decided on the stage that owns the head; the caller mirrors it onto a pipelined
+    /// twin the way it mirrors set_logit_bias.  `prompt` (canonical ids; may be null) is what `auto` checks
+    /// against the subset; `bias` is the request's logit_bias - a POSITIVE weight on an excluded token is the
+    /// one thing the compact head cannot do, since it has no row to add it to (a BAN on one is a no-op: that
+    /// token cannot be produced either way, so it never promotes anything); `needs_full_logits` for consumers
+    /// that want every column of every row (--dump-logits, a logprob dump).
+    bool request_head_vocab(HeadVocab want, const int64_t* prompt, int64_t n_prompt, const std::vector<float>& bias,
+                            bool needs_full_logits, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -361,6 +400,19 @@ public:
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
+    /// The window graph of one HEAD SLOT (see head_slot): `capture` takes the current one, `capture_all` walks
+    /// both when the head holds both matrices (a request may then switch without a recapture).
+    bool capture_slot(int T, int slot, std::string& err);
+    /// The head slot `record_window` is recording INTO (see capture_slot; the batch capture records the current
+    /// mode, since its graph key already carries the slot).
+    int rec_head_slot_ = 0;
+    /// 1 when the compact rows are the head of the next window and the head actually holds them, else 0.
+    int head_slot() const;
+    /// The sampler parameters of the head the LAST launched window ran: the subset's mapping tables in compact
+    /// mode, nulls otherwise (the identity every sampler kernel already takes).
+    void map_head_sampling(strata::kernels::SamplerParams& sp) const;
+    bool head_vocab_subset_ = false;        ///< which head the NEXT window runs (see HeadVocab)
+    bool last_head_vocab_subset_ = false;   ///< ... and the one the window in flight/last launched ran
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
@@ -375,6 +427,7 @@ private:
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
+        k.push_back(head_slot());   // the compact rows and the full ones are different graphs (head_vocab)
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -525,8 +578,8 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_[9][2] = {};      ///< [window T][head slot: 0 full rows, 1 the compact subset's]
+    cudaGraphExec_t exec_nr_[9][2] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;

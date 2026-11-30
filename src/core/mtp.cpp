@@ -7,6 +7,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/head_subset.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -519,14 +520,34 @@ void MtpDrafter::record_top2(int j) {
     top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
 }
 
-uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
+uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const HeadSubset* head_sub) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
     if (dhead_ == nullptr && owns_draft_head_ && !full_head_env()) {
         if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                int64_t n = size / 4;
+                // S27: bind() builds the INTERSECTION of the draft vocabulary with the head's compact vocab, so
+                // the reservation must cover the intersected rows, not the file's.  A file that fails validation
+                // is not sized here - bind() reports it.
+                if (head_sub != nullptr && head_sub->loaded()) {
+                    std::vector<uint8_t> raw((size_t) size);
+                    if (FILE* g = std::fopen(vocab_file().c_str(), "rb")) {
+                        const size_t got = std::fread(raw.data(), 1, (size_t) size, g);
+                        std::fclose(g);
+                        if (got == (size_t) size) {
+                            std::vector<int32_t> ids((size_t) n);
+                            std::memcpy(ids.data(), raw.data(), raw.size());
+                            std::vector<int32_t> both;
+                            std::string ierr;
+                            if (head_sub->intersect_ids(ids, both, ierr)) n = (int64_t) both.size();
+                        }
+                    }
+                }
+                bytes += (uint64_t) n * head_row_bytes + (uint64_t) n * sizeof(int32_t);
+            }
         }
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
@@ -640,7 +661,7 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 }  // namespace
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
-                      const MtpDrafter* shared) {
+                      const MtpDrafter* shared, const HeadSubset* head_sub) {
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;
@@ -649,6 +670,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
+    // S27: `head_sub` describes rows the head must actually hold.  A subset that was loaded but never
+    // `apply_subset`-ed would intersect the draft vocabulary against rows nobody gathered.
+    const bool sub_live = head_sub != nullptr && head_sub->loaded();
+    if (sub_live && !head->has_subset()) {
+        err = "mtp: the head subset is not applied to the head (apply it before bind)";
+        return false;
+    }
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
         err = "mtp: the draft logits do not fit";
@@ -667,11 +695,46 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         owns_draft_head_ = false;
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
+    //
+    // S27 (`--head-vocab`): the head may hold only the COMPACT rows, and two things follow.  (1) The draft
+    // vocabulary is INTERSECTED with it - `draft_vocab ⊆ head_vocab` - because a draft the verifier cannot
+    // even score is a wasted step.  (2) The rows are gathered out of whatever matrix is RESIDENT: the full
+    // one when `--head-vocab-fallback` kept it, the compact one otherwise, where an id's row is the head
+    // subset's own inverse table.  `dvocab_` stays the CANONICAL-id table either way - it is the draft
+    // sampler's `sub_to_id`, and everything outside the head's GEMV speaks canonical ids.
+    // A compact head also overrides STRATA_MTP_FULL_HEAD: that diagnostic GEMVs `head->weights()`, which is
+    // precisely the pointer the compact head gave back.
+    const bool from_sub_rows = sub_live && !head->has_full();
+    if (dhead_ == nullptr && shared == nullptr && (!full_head_env() || from_sub_rows)) {
         std::vector<uint8_t> raw;
         if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
-            n_dvocab_ = (int64_t) (raw.size() / 4);
+            std::vector<int32_t> ids((size_t) (raw.size() / 4));
+            std::memcpy(ids.data(), raw.data(), raw.size());
+            if (sub_live) {
+                std::vector<int32_t> both;
+                std::string ierr;
+                if (!head_sub->intersect_ids(ids, both, ierr)) { err = "mtp: " + ierr; return false; }
+                std::fprintf(stderr, "strata mtp: intersected draft_vocab %lld -> %lld\n", (long long) ids.size(),
+                             (long long) both.size());
+                if (both.empty()) {
+                    err = "mtp: draft_vocab intersection with head_vocab is empty";
+                    return false;
+                }
+                ids.swap(both);
+            }
+            raw.assign((const uint8_t*) ids.data(), (const uint8_t*) ids.data() + ids.size() * sizeof(int32_t));
+            // The gather's row index table: with the full matrix an id IS its row; with the compact one the
+            // row of an id is the head subset's column for it - and every id here is in the subset, the
+            // intersection above made sure of that.
+            std::vector<int32_t> rows = ids;
+            if (from_sub_rows) {
+                const int32_t* inv = head_sub->id_to_sub();
+                for (int32_t& id : rows) id = inv[(size_t) id];
+            }
+            n_dvocab_ = (int64_t) ids.size();
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+            const void* head_w = from_sub_rows ? head->sub_weights() : head->weights();
+            if (head_w == nullptr) { err = "mtp: the head holds no matrix the draft rows can be gathered from"; return false; }
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
                 cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) {
                 err = "mtp: the draft head does not fit";
@@ -692,9 +755,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     const OnDevice on_head(head_dev);
                     ok_x = cudaMalloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == cudaSuccess &&
                            cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
-                           cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                           cudaMemcpy(dv, rows.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
                     if (ok_x) {
-                        strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
+                        strata::kernels::gather_rows((const uint8_t*) head_w, row_bytes, dv, n_dvocab_,
                                                      (uint8_t*) tmp, nullptr);
                         ok_x = cudaDeviceSynchronize() == cudaSuccess;
                     }
@@ -707,7 +770,20 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 }
                 if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
             } else {
-                strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
+                // `dvocab_` doubles as the row index table when the FULL matrix is resident (ids are rows there);
+                // the compact matrix needs the columns, uploaded beside it for the one launch.
+                int32_t* idx_tmp = nullptr;
+                if (from_sub_rows &&
+                    (cudaMalloc((void**) &idx_tmp, raw.size()) != cudaSuccess ||
+                     cudaMemcpy(idx_tmp, rows.data(), raw.size(), cudaMemcpyHostToDevice) != cudaSuccess)) {
+                    if (idx_tmp != nullptr) cudaFree(idx_tmp);
+                    (void) cudaGetLastError();
+                    err = "mtp: the draft rows' index table does not fit";
+                    return false;
+                }
+                strata::kernels::gather_rows((const uint8_t*) head_w, row_bytes, idx_tmp != nullptr ? idx_tmp : dvocab_,
+                                             n_dvocab_, dhead_, nullptr);
+                if (idx_tmp != nullptr) cudaFree(idx_tmp);
             }
             cudaDeviceSynchronize();
             vram_ += (uint64_t) (n_dvocab_ * row_bytes) + raw.size();
@@ -719,6 +795,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
                                                   "MTP draft head");
         }
+    }
+    // A compact-only head has no full matrix behind it: draft()'s fallback GEMVs `head_->weights()`, which the
+    // compact head released.  The draft head over the intersected vocabulary is not optional there.
+    if (sub_live && !head->has_full() && dhead_ == nullptr) {
+        err = "mtp: the compact head (head_vocab without the fallback) needs a draft vocabulary to gather its rows from";
+        return false;
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;

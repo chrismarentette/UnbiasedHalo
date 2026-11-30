@@ -33,6 +33,7 @@
 namespace strata::core {
 
 class NativeHead;
+class HeadSubset;    // include/strata/core/head_subset.hpp — the compact-vocab row subset (S27)
 
 class MtpDrafter {
 public:
@@ -78,10 +79,19 @@ public:
     void kv_restore(int64_t upto);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
-    uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;
+    /// `head_sub` (S27) is the head's compact vocab when one is applied: the reservation shrinks with the
+    /// INTERSECTED draft vocabulary bind() actually builds, so the expert cache is not sized for rows that
+    /// will never be gathered.
+    uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const HeadSubset* head_sub = nullptr) const;
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
+    /// `head_sub` is the head's COMPACT VOCAB when `--head-vocab` applied one: the draft vocabulary is
+    /// intersected with it, because `draft_vocab ⊆ head_vocab` is the invariant that makes a draft scoreable.
+    /// A draft outside the head's rows is a step the verifier can only reject - and with the full rows
+    /// released (compact-only mode) its row is not even resident to gather.  With `--head-vocab-fallback`
+    /// the intersection still holds: the FULL verifier head scores every token the full vocabulary can
+    /// produce, so an intersected draft head only ever costs acceptance, never correctness.
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
-              const MtpDrafter* shared = nullptr);
+              const MtpDrafter* shared = nullptr, const HeadSubset* head_sub = nullptr);
     void set_window_R(const float* window_R) { window_R_ = window_R; }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,

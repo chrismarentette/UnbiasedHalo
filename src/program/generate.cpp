@@ -59,6 +59,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/head_subset.hpp"   // --head-vocab: the compact row subset a NativeHead applies (S27)
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -452,6 +453,12 @@ struct Options {
     bool native_router = false;       // pinned fused 512-expert top-10 router
     bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages
     std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack
+    /// --head-vocab FILE: run the LM head over a SUBSET of its vocabulary rows (tools/head_vocab.py writes the
+    /// file: headerless, sorted int32 token ids).  Fewer GEMV rows per token, and --head-vocab-fallback decides
+    /// whether the full matrix stays resident beside it (a request that needs a dropped row can then switch to
+    /// it) or is released for the memory.  Requires --native; see core/head_subset.hpp.
+    std::string head_vocab;
+    bool head_vocab_fallback = false;
     std::vector<std::string> native_dense_gguf; // repeat for native GDN/QSA projection shards
     /// Every shard of --native's model (strata::gguf_split_paths: the metadata shard first; a missing shard is an
     /// error) and of --native-head-gguf's (the same list unless that names another model).
@@ -829,6 +836,11 @@ void usage() {
                  "                       indexer, RoPE, PLE postops, and the CPU q8_0 contract unless the\n"
                  "                       expert cache is on. Individual --native-* flags stay for A/B.\n"
                  "  --native-head-gguf PATH  native Q5_K head from model shard 1; requires --stream-token\n"
+                 "  --head-vocab FILE      run the LM head over a subset of its rows (tools/head_vocab.py: sorted\n"
+                 "                       int32 token ids): fewer GEMV rows per token, smaller logits; requires --native\n"
+                 "  --head-vocab-fallback  keep the FULL head resident next to the subset so a request whose prompt or\n"
+                 "                       logit_bias needs a dropped row can run on it (head_vocab=full); without this\n"
+                 "                       flag the full rows are released and such a request is an error\n"
                  "  --embd-gguf PATH     the token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py:\n"
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
@@ -2348,6 +2360,8 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-oracle-q8-0") o.cpu_oracle_q8_0 = true;
         else if (a == "--native") o.native_preset = next("--native");
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
+        else if (a == "--head-vocab") o.head_vocab = next("--head-vocab");
+        else if (a == "--head-vocab-fallback") o.head_vocab_fallback = true;
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
         else if (a == "--no-capture") o.no_capture = true;
@@ -2992,6 +3006,33 @@ int main(int argc, char** argv) {
         o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyMaxT
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    // ---- --head-vocab (S27): the flag combination, refused BEFORE any model file is opened ------------------
+    // The compact head is gathered out of the native output.weight, so there is nothing to subset without
+    // --native; a fallback needs something to fall back FROM; and both belong to a head matrix that
+    // --prefill-head-alias hands back to the prompt workspace.
+    if (!o.head_vocab.empty() && o.native_preset.empty() && o.native_head_gguf.empty()) {
+        std::fprintf(stderr, "--head-vocab requires --native (the subset is gathered out of the native output head)\n");
+        return 2;
+    }
+    if (o.head_vocab_fallback && o.head_vocab.empty()) {
+        std::fprintf(stderr, "--head-vocab-fallback needs --head-vocab FILE (without a subset the head is already full)\n");
+        return 2;
+    }
+    // --prefill-head-alias answers the prompt's last row from the PREFILL's head mix and then unloads the head
+    // matrix to reuse its VRAM; a subset belongs to that matrix (and its reload would drop it), so the two are
+    // each other's opposite rather than a combination worth half-supporting.
+    if (!o.head_vocab.empty() && o.prefill_head_alias) {
+        std::fprintf(stderr, "--head-vocab cannot be combined with --prefill-head-alias (that path unloads and reloads "
+                             "the head matrix, which is exactly what a subset lives inside)\n");
+        return 2;
+    }
+    // --dump-logits / --check-logits write or compare a WHOLE logits row: in compact-only mode the vocabulary's
+    // row does not exist, and a row of the subset's columns is not what those flags promise.
+    if (!o.head_vocab.empty() && !o.head_vocab_fallback && (!o.dump_logits.empty() || o.check_logits)) {
+        std::fprintf(stderr, "--dump-logits/--check-logits want every vocabulary column, which --head-vocab releases; "
+                             "add --head-vocab-fallback (the full head stays resident) or drop --head-vocab\n");
+        return 2;
+    }
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
@@ -4979,6 +5020,45 @@ int main(int argc, char** argv) {
         }
     }
     mem_mark("the session (KV, GDN state, PLE history)");
+    // ---- THE COMPACT-VOCAB HEAD (--head-vocab, S27) ---------------------------------------------------
+    //
+    // ONE subset for the process, loaded here — before every NativeHead, because a head BORROWS its device id
+    // tables (the sampler maps the head's columns with them): the subset must outlive every head that applies it,
+    // which declaring it ahead of the stage heads and the main one gives (destruction runs in reverse).
+    // `apply_head_subset` then puts it on whatever head is loaded: the last stage's, in a layer split, and the
+    // main one below.  `--head-vocab-fallback` keeps the full matrix resident beside it, which is what lets a
+    // request whose prompt or logit_bias needs a dropped row run on the full head; without it the full rows go
+    // back, and the engine runs compact-only.
+    strata::core::HeadSubset head_sub;
+    if (!o.head_vocab.empty()) {
+        // Validate the ids against the HEAD's row count (`output.weight`'s ne1), not the tokenizer's: that is what
+        // `apply_subset` compares its own vocabulary to, and on a model whose two numbers disagree the tokenizer's
+        // would let a file through that the head then refuses.
+        const strata::core::WeightRef* wo_full = wt.find("output.weight");
+        const int32_t hv_vocab = (int32_t) (wo_full != nullptr ? wo_full->ne1 : g.n_vocab);
+        std::string hs_err;
+        if (!head_sub.load_file(o.head_vocab.c_str(), hv_vocab, hs_err)) {
+            std::fprintf(stderr, "strata generate: --head-vocab: %s\n", hs_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: --head-vocab %s: %lld of %lld rows, %s\n", o.head_vocab.c_str(),
+                     (long long) head_sub.size(), (long long) head_sub.n_vocab(),
+                     o.head_vocab_fallback ? "the full head stays resident (head_vocab=full is available)"
+                                           : "compact-only (the full rows are released)");
+    }
+    // The head loads in more than one place (a split's last stage, the main path); all of them come through here.
+    const bool head_sub_keep_full = o.head_vocab_fallback;
+    const strata::core::HeadSubset* head_sub_p = head_sub.loaded() ? &head_sub : nullptr;
+    auto apply_head_subset = [&](strata::core::NativeHead& h) -> bool {
+        if (!head_sub.loaded() || !h.loaded()) return true;
+        std::string se;
+        if (!h.apply_subset(head_sub, head_sub_keep_full, se)) {
+            std::fprintf(stderr, "strata generate: --head-vocab: %s\n", se.c_str());
+            err = se;   // the callers below report through their own message
+            return false;
+        }
+        return true;
+    };
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
@@ -4991,7 +5071,8 @@ int main(int argc, char** argv) {
         const bool last = i + 1 == stages.size();
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
-            (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err))) {
+            (last && !o.native_head_gguf.empty() && (!st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err) ||
+                                                      !apply_head_subset(st.head)))) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d head: %s%s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
@@ -5248,6 +5329,9 @@ int main(int argc, char** argv) {
             if (!native_head.ensure_q8_counter(qerr))
                 std::fprintf(stderr, "strata generate: %s (head mix stays unfused)\n", qerr.c_str());
         }
+        // --head-vocab: gather the subset's rows next to (or instead of) the matrix that was just uploaded.
+        // AFTER the size line above, which reports what the head itself cost.
+        if (!apply_head_subset(native_head)) return 1;
     }
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
@@ -5273,6 +5357,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias is unavailable: %s\n", why);
             return 2;
         }
+        // No `head_sub` here by construction: --head-vocab with --prefill-head-alias is refused at start-up, so
+        // the head this binds to is the full one.
         if (!mtp.bind(wt, &native_head, nullptr, err)) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias: %s\n", err.c_str());
             return 1;
@@ -5524,9 +5610,10 @@ int main(int argc, char** argv) {
                     } else {
                         const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
-                                            ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+                                            ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p) : 0;
                         if (stages.empty())
-                            for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+                            for (const auto& d : slot_mtp)
+                                mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p);
                         const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
                             : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
                         const int64_t room = (int64_t) strata::core::device_free_bytes() -
@@ -5720,12 +5807,14 @@ int main(int argc, char** argv) {
         // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
         // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
-                               ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
-                               : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+                               ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p)
+                               : (mtp_first && last_st->head.loaded())
+                                     ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab, head_sub_p)
+                                     : 0;
         // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
         if (stages.empty())
             for (const auto& d : slot_mtp)
-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p);
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -6599,6 +6688,29 @@ int main(int argc, char** argv) {
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
+    // --head-vocab in a PLAIN (non-serve) run: ONE head for the whole run, resolved here.  Compact-only has no
+    // choice to make; with both matrices resident this is the serve path's `auto` rule (the subset while the
+    // prompt lives inside it, the full head when the prompt leans on a dropped token).  A logits dump always
+    // wants the whole row, which is why a compact-only dump was refused at start-up.
+    const bool hv_needs_full_logits = !o.dump_logits.empty() || o.check_logits;
+    bool head_plain_subset = false;
+    if (head_sub.loaded() && native_head.has_subset() && !hv_needs_full_logits) {
+        head_plain_subset = !native_head.has_full();
+        // A SERVE engine has no single answer: every request picks its head below (`head_vocab=`, `auto` by
+        // default), and the synthetic bootstrap token is not a prompt to read a policy from.  What is left here
+        // is the plain run's own head - and `--gpu-only-full`, which measures exactly the rows this picks.
+        if (!o.serve) {
+            for (const int64_t t : o.tokens) {
+                if (!head_plain_subset) break;
+                if (t < 0 || t >= (int64_t) head_sub.n_vocab() || !head_sub.contains((int32_t) t)) head_plain_subset = false;
+            }
+        }
+    }
+    const int64_t plain_head_rows = head_plain_subset ? (int64_t) head_sub.size() : n_vocab;
+    if (head_sub.loaded())
+        std::fprintf(stderr, "strata generate: head_vocab=%s head_vocab_fallback=%d%s\n",
+                     head_plain_subset ? "subset" : "full", o.head_vocab_fallback ? 1 : 0,
+                     o.serve ? " (each request chooses: head_vocab=auto|subset|full)" : "");
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
             return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
@@ -6610,9 +6722,12 @@ int main(int argc, char** argv) {
         if (native_head.has_full() && native_head.q8_counter() != nullptr &&
             strata::core::lm_head_mix_q8_1(wt, g, ss.block, native_head.scratch(), native_head.q8_counter(),
                                            stream, err))
-            return native_head.run_prequant(native_head.scratch(), d_logits, stream, err);
+            return head_plain_subset
+                       ? native_head.run_subset_prequant(native_head.scratch(), d_logits, stream, err)
+                       : native_head.run_prequant(native_head.scratch(), d_logits, stream, err);
         return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
-               native_head.run(ss.block.mixed, d_logits, stream, err);
+               (head_plain_subset ? native_head.run_subset(ss.block.mixed, d_logits, stream, err)
+                                  : native_head.run(ss.block.mixed, d_logits, stream, err));
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -6658,6 +6773,15 @@ int main(int argc, char** argv) {
     sp.top_k = o.top_k;
     sp.top_p = o.top_p;
     sp.temperature = o.temperature;
+    // --head-vocab: a compact head's COLUMNS are not token ids.  The sampler maps them (its sub_to_id/id_to_sub
+    // pair, kernels/sampler.hpp), so `next` below, the penalties, logit_bias and the Philox/Gumbel keys all stay
+    // in CANONICAL ids: the compact index never leaves the head's own kernels.  Both tables or neither — a
+    // half-set is refused by sample_tokens.
+    if (head_plain_subset) {
+        sp.sub_to_id = head_sub.dev_sub_to_id();
+        sp.id_to_sub = head_sub.dev_id_to_sub();
+        sp.id_vocab = (int) n_vocab;
+    }
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
     if (!o.serve) {
@@ -8589,7 +8713,7 @@ int main(int argc, char** argv) {
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
-                                  pipe ? pl_mtp_R : ver.final_R_all(), err))) {
+                                  pipe ? pl_mtp_R : ver.final_R_all(), err, nullptr, head_sub_p))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
@@ -8611,7 +8735,7 @@ int main(int argc, char** argv) {
                 }
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
                 if (!slot_mtp[(size_t) b]->bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
-                                                &mtp)) {
+                                                &mtp, head_sub_p)) {
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -10489,7 +10613,7 @@ int main(int argc, char** argv) {
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
-                        "tail_role_token=%lld vram_elastic=%d "
+                        "tail_role_token=%lld vram_elastic=%d head_vocab=%lld head_vocab_fallback=%d "
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -10503,6 +10627,11 @@ int main(int argc, char** argv) {
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
+                        // S27: the head's row count this engine keeps (its subset's rows, or the whole vocabulary
+                        // when it runs without --head-vocab) and whether the FULL rows stayed resident beside it
+                        // (1: a request may answer with `head_vocab=full`).
+                        (long long) (head_sub.loaded() ? (int64_t) head_sub.size() : (int64_t) n_vocab),
+                        head_sub.loaded() && o.head_vocab_fallback ? 1 : 0,
                         // the prompt path: its chunk cap (the VRAM command's relend can lower it later), the stages a
                         // prompt flows through, the chunk size from which a chunk streams every expert, --prefill-pipe
                         (long long) o.prefill_chunk, sp.stage_count(),
@@ -11678,6 +11807,21 @@ int main(int argc, char** argv) {
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
+            // head_vocab=auto|subset|full (S27): WHICH head this request reads.  `subset` = the compact rows
+            // (fast, and only the tokens the policy kept); `full` = every row; `auto` = the subset when the
+            // prompt lives inside it and the full head when the request leans on a dropped token.  Absent means
+            // `auto` with --head-vocab-fallback, `subset` when only the compact rows are resident, and `full`
+            // when the engine started without --head-vocab (request_head_vocab makes that out of the engine).
+            int req_head_vocab = 0;   // 0 absent/auto, 1 subset, 2 full, -1 a bad value (reported below)
+            // The two serve diagnostics that write a WHOLE logits row: STRATA_LOGPOS's teacher-forced
+            // log-probabilities and STRATA_DUMP_FIRST_LOGITS' KL dump.  A row of the model's vocabulary is what
+            // they promise, so while either is on a request wants the full head: `auto` gets it, and asking for
+            // `subset` explicitly is refused instead of quietly measuring the wrong thing.
+            static const bool hv_writes_full_logits = [] {
+                const char* a = std::getenv("STRATA_LOGPOS");
+                const char* b = std::getenv("STRATA_DUMP_FIRST_LOGITS");
+                return (a != nullptr && *a != '\0') || (b != nullptr && *b != '\0');
+            }();
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
             // in prompt order.  With them the conversation cache matches a picture by its key and grid, not by its
             // embedding floats, so a picture encoded again with other bits still matches.  Absent: the embeddings' hash.
@@ -11712,6 +11856,10 @@ int main(int argc, char** argv) {
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
+                    else if (key == "head_vocab") {
+                        const std::string v = tok.substr(eq + 1);
+                        req_head_vocab = v == "auto" ? 0 : v == "subset" ? 1 : v == "full" ? 2 : -1;
+                    }
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -13281,6 +13429,36 @@ int main(int argc, char** argv) {
             if (!adapt_tick(true)) {   // --adapt-async: the round in flight lands before the prompt lends any slot
                 std::printf("ERR an adaptive refill failed\n");
                 return 1;
+            }
+            // ---- head_vocab=auto|subset|full: WHICH head this request reads (S27) -------------------------
+            // Decided here, before any window of the request runs: with --head-vocab-fallback both graphs were
+            // captured at start-up, so the choice costs the request nothing but a flag, and `auto` reads the
+            // prompt itself (every token kept in the subset means the compact rows answer the whole request;
+            // a token the policy dropped means the full head).  The two answers the engine cannot give are an
+            // error and not a silent pick: `subset` with a positive logit_bias on a dropped token (a BAN is a
+            // no-op there - the row cannot be picked either way), and anything that needs a row a compact-only
+            // engine released.  A rejected request changes nothing on the device, so it goes back as ERR.
+            if (req_head_vocab < 0) {
+                std::printf("ERR head_vocab: expected auto, subset or full\n");
+                continue;
+            }
+            if (head_sub_p != nullptr || req_head_vocab != 0) {
+                const strata::core::HeadVocab want =
+                    req_head_vocab == 1   ? strata::core::HeadVocab::Subset
+                    : req_head_vocab == 2 ? strata::core::HeadVocab::Full
+                                          : strata::core::HeadVocab::Auto;
+                if (!ver.request_head_vocab(want, ids.data(), (int64_t) ids.size(), req_bias, hv_writes_full_logits,
+                                            err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    continue;
+                }
+                // the later stage's odd verifier answers the same request (it holds the head when the split puts
+                // it there; request_head_vocab walks to the stage that does)
+                if (pipe && !ver_b.request_head_vocab(want, ids.data(), (int64_t) ids.size(), req_bias,
+                                                      hv_writes_full_logits, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    continue;
+                }
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp;
@@ -14982,7 +15160,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!o.mtp.empty()) {
-            if (!mtp.bind(wt, &native_head, nullptr, err)) {
+            if (!mtp.bind(wt, &native_head, nullptr, err, nullptr, head_sub_p)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
@@ -15178,17 +15356,21 @@ int main(int argc, char** argv) {
         const bool emit_logits = dump != nullptr &&
             strata::program::logits_selection::selected(pos, dump_positions, o.logits_stride);
         const bool read_logits = !o.stream_token || o.check_logits || emit_logits;
-        if (read_logits && (cudaMemcpyAsync(logits.data(), d_logits, (size_t) n_vocab * 4,
+        // --head-vocab: the compact head wrote the subset's columns, so that is what is read back and scanned
+        // (a dump or a check forces the full head above, so `emit_logits` here still means `n_vocab` floats).
+        if (read_logits && (cudaMemcpyAsync(logits.data(), d_logits, (size_t) plain_head_rows * 4,
                                            cudaMemcpyDeviceToHost, (cudaStream_t) token_stream) != cudaSuccess ||
                             cudaStreamSynchronize((cudaStream_t) token_stream) != cudaSuccess)) {
             std::fprintf(stderr, "strata generate: reading the logits back failed\n");
             return 1;
         }
         int bad = 0;
-        if (read_logits) for (float v : logits) if (!std::isfinite(v)) ++bad;
+        if (read_logits)
+            for (int64_t v = 0; v < plain_head_rows; ++v)
+                if (!std::isfinite(logits[(size_t) v])) ++bad;
         if (bad != 0) {
             std::fprintf(stderr, "strata generate: %d of %lld logits are not finite at position %lld\n", bad,
-                         (long long) n_vocab, (long long) pos);
+                         (long long) plain_head_rows, (long long) pos);
             return 1;
         }
         // the header with the first row (see `hdr`): a run that dumps nothing leaves an empty file
@@ -15219,7 +15401,9 @@ int main(int argc, char** argv) {
         // The draw is Philox(seed, position), as in a verify window (row t at pos0 draws pos0 + t): a seed gives
         // the same text whether a token comes from this path or from the speculative loop below.
         sp.counter = (uint64_t) pos;
-        strata::kernels::sample_tokens(d_logits, 1, (int) n_vocab, nullptr, 0, sp, d_next, token_stream);
+        // The width is the head's row (the subset's columns under --head-vocab); `sp` maps the column back to the
+        // canonical id, so `next` is a vocabulary id either way (sampler.hpp: n_vocab MUST be the row width).
+        strata::kernels::sample_tokens(d_logits, 1, (int) plain_head_rows, nullptr, 0, sp, d_next, token_stream);
         if (cudaMemcpyAsync(&next, d_next, sizeof(int), cudaMemcpyDeviceToHost,
                             (cudaStream_t) token_stream) != cudaSuccess ||
             cudaStreamSynchronize((cudaStream_t) token_stream) != cudaSuccess) {
@@ -15321,8 +15505,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // --head-vocab: this loop's windows run on the head the run resolved above (capture records it), and the
+        // MTP draft head is gathered from the INTERSECTION of its vocab and the head's (MtpDrafter::bind).
+        ver.set_head_vocab_subset(head_plain_subset);
         const bool use_mtp = !o.mtp.empty();
-        if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
+        if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err, nullptr, head_sub_p)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }

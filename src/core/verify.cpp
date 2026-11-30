@@ -18,6 +18,7 @@
 #endif
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/head_subset.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -555,10 +556,12 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
-    for (auto& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
-    for (auto& e : exec_nr_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& slot : exec_)
+        for (auto& e : slot)
+            if (e) cudaGraphExecDestroy(e);
+    for (auto& slot : exec_nr_)
+        for (auto& e : slot)
+            if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -614,6 +617,129 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+// ---- THE COMPACT-VOCAB HEAD: WHO RUNS WHICH ROWS (see verify.hpp) ----------------------------------
+//
+// The compact rows and the full ones are two captured graphs, so switching between them costs a request nothing
+// and the decision belongs to the request.  What it cannot buy is a row that is not there: the compact head has
+// no row for a token outside the subset, so a POSITIVE logit_bias on such a token is the one bias mode it cannot
+// serve (a BAN is a no-op there - the token cannot be produced either way, so banning it changes no pick).  A
+// compact-only head was started precisely to give the full matrix's VRAM back: for it, needing more than the
+// subset is an error the caller reports, not something to fall back from in silence.
+
+bool Verifier::head_vocab_active() const {
+    if (next_ != nullptr) return next_->head_vocab_active();   // the head lives on the last stage
+    return head_ != nullptr && head_->has_subset();
+}
+
+bool Verifier::head_vocab_fallback() const {
+    if (next_ != nullptr) return next_->head_vocab_fallback();
+    return head_ != nullptr && head_->has_subset() && head_->has_full();
+}
+
+int64_t Verifier::head_vocab_rows() const {
+    if (next_ != nullptr) return next_->head_vocab_rows();
+    return head_slot() != 0 ? (int64_t) head_->subset_size() : n_vocab_;
+}
+
+int64_t Verifier::last_head_vocab_rows() const {
+    if (next_ != nullptr) return next_->last_head_vocab_rows();
+    return last_head_vocab_subset_ && head_ != nullptr && head_->has_subset() ? (int64_t) head_->subset_size()
+                                                                              : n_vocab_;
+}
+
+int Verifier::head_slot() const {
+    return head_vocab_subset_ && head_ != nullptr && head_->has_subset() ? 1 : 0;
+}
+
+void Verifier::map_head_sampling(strata::kernels::SamplerParams& sp) const {
+    // Both tables or neither: sample_tokens refuses a half-set (sampler.hpp), and nulls are the identity a full
+    // head already wants.  `id_vocab` is the VOCABULARY the tables span, not the row count they describe.
+    if (!last_head_vocab_subset_ || head_ == nullptr || !head_->has_subset() || head_->subset() == nullptr) {
+        sp.sub_to_id = nullptr;
+        sp.id_to_sub = nullptr;
+        sp.id_vocab = 0;
+        return;
+    }
+    sp.sub_to_id = head_->subset()->dev_sub_to_id();
+    sp.id_to_sub = head_->subset()->dev_id_to_sub();
+    sp.id_vocab = (int) n_vocab_;
+}
+
+void Verifier::set_head_vocab_subset(bool on) {
+    if (next_ != nullptr) { next_->set_head_vocab_subset(on); return; }
+    // A compact-only head has no full rows to run INSTEAD: its logits arena is the subset's width, so a window
+    // pointed at the whole vocabulary would write rows that were never allocated.  Such a head is always the
+    // compact one - which is also what `init` picks, so this only closes the door behind a caller.
+    head_vocab_subset_ = head_ != nullptr && head_->has_subset() && (on || !head_->has_full());
+}
+
+bool Verifier::request_head_vocab(HeadVocab want, const int64_t* prompt, int64_t n_prompt,
+                                  const std::vector<float>& bias, bool needs_full_logits, std::string& err) {
+    if (next_ != nullptr) return next_->request_head_vocab(want, prompt, n_prompt, bias, needs_full_logits, err);
+    const HeadSubset* sub = head_vocab_active() ? head_->subset() : nullptr;
+    if (sub == nullptr) {   // no --head-vocab: every request runs on the whole vocabulary, whatever it asks for
+        if (want == HeadVocab::Subset) {
+            err = "head_vocab=subset: this engine started without --head-vocab, so there is no row subset to run";
+            return false;
+        }
+        head_vocab_subset_ = false;
+        return true;
+    }
+    // The one bias the compact rows cannot honour (see the note above): a positive weight on an excluded token.
+    int64_t boosted = -1;
+    for (size_t i = 0; i < bias.size() && boosted < 0; ++i)
+        if (bias[i] > 0.0f && !sub->contains((int32_t) i)) boosted = (int64_t) i;
+    switch (want) {
+        case HeadVocab::Full:
+            if (!head_->has_full()) {
+                err = "head_vocab=full: the full rows were released for the subset (start with --head-vocab-fallback to keep them)";
+                return false;
+            }
+            head_vocab_subset_ = false;
+            return true;
+        case HeadVocab::Subset:
+            if (boosted >= 0) {
+                err = "head_vocab=subset: logit_bias raises token " + std::to_string((long long) boosted) +
+                      ", which has no row in --head-vocab";
+                return false;
+            }
+            if (needs_full_logits) {
+                err = "head_vocab=subset: the full logits this request writes need the full head (--head-vocab-fallback)";
+                return false;
+            }
+            head_vocab_subset_ = true;
+            return true;
+        case HeadVocab::Auto: break;
+    }
+    // `auto`: the compact rows when they serve everything the request asks for, the full head when they do not.
+    if (boosted >= 0) {
+        if (!head_->has_full()) {
+            err = "logit_bias: token " + std::to_string((long long) boosted) +
+                  " is outside --head-vocab and only the compact head is resident (start with --head-vocab-fallback "
+                  "to let such a request use the full head)";
+            return false;
+        }
+        head_vocab_subset_ = false;
+        return true;
+    }
+    if (needs_full_logits) {   // --dump-logits / a logprob dump: a row of the model's vocabulary, not of the subset
+        if (!head_->has_full()) {
+            err = "this request writes the full logits, but only the compact head is resident (start with --head-vocab-fallback)";
+            return false;
+        }
+        head_vocab_subset_ = false;
+        return true;
+    }
+    if (!head_->has_full()) { head_vocab_subset_ = true; return true; }   // compact-only: there is nothing else
+    // A prompt whose tokens were all kept in the subset is a prompt the compact head can answer; one that leans
+    // on a dropped token (a script the policy pruned) gets the full head, which is why it costs VRAM to keep both.
+    bool covered = true;
+    for (int64_t i = 0; i < n_prompt && covered; ++i)
+        covered = prompt[i] >= 0 && prompt[i] < (int64_t) sub->n_vocab() && sub->contains((int32_t) prompt[i]);
+    head_vocab_subset_ = covered;
+    return true;
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -632,6 +758,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     ss_ = &ss;
     hits_ = hits;
     head_ = head;
+    // S27: a head that holds ONLY the compact rows has no other head to run, so the compact slot is the default
+    // and no request can ask for the full one.  With both matrices resident the full head stays the default: a
+    // request asks for the compact rows explicitly, or `auto` picks them (request_head_vocab).
+    head_vocab_subset_ = head_ != nullptr && head_->has_subset() && !head_->has_full();
+    last_head_vocab_subset_ = head_vocab_subset_;
     max_t_ = max_t;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
@@ -767,7 +898,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
-        head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        // S27: a compact-only head never computes the vocabulary's whole row, so the arena holds T rows of the
+        // SUBSET's columns (with both matrices resident the full width covers either mode).
+        head_logits_ = b.take<float>(T * (uint64_t) (head_vocab_subset_ && head_ != nullptr ? head_->subset_size()
+                                                                                            : n_vocab_));
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
@@ -2154,18 +2288,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
         }
+        // S27 (`--head-vocab`): WHICH matrix this window's head reads is the graph's head slot - the whole
+        // vocabulary's rows, or the compact subset's gathered ones - and it is frozen into the capture, so
+        // everything below the GEMV is sized by the rows it actually computed (`n_rows`, not `n_vocab_`) and the
+        // picks map back to canonical ids before they leave the graph.  `run`/`pl_finish`/`sample_rows` sample
+        // the same rows with the same tables (see map_head_sampling).
         if (head_ != nullptr && head_->loaded()) {
+            const int slot = rec_head_slot_;
+            const int64_t n_rows = slot != 0 ? (int64_t) head_->subset_size() : n_vocab_;
+            const void* w_ptr = slot != 0 ? (const void*) head_->sub_weights() : (const void*) head_->weights();
             try {
                 // S27: when the head mix's multi read ran WITH the q8_1 destinations wired, the image is
                 // already in `xq_` (the QFUSE tail wrote it); quantizing again would be a wasted launch
                 // over bytes that are already final.
                 if (!head_q8_img) native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) T, (int) n_vocab_)) {
+                if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) T, (int) n_rows)) {
                     if (T >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) T, cs);
-                    strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, head_logits_, (int) N,
-                                                    (int) n_vocab_, (int) T, cs);
+                    strata::kernels::native_mmvq_il(head_->type(), w_ptr, xq_, xil_, head_logits_, (int) N,
+                                                    (int) n_rows, (int) T, cs);
                 } else
-                native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                native_mmvq(head_->type(), w_ptr, xq_, head_logits_, (int) N, (int) n_rows, T, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
@@ -2174,16 +2316,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+        const int rec_slot = head_ != nullptr && head_->loaded() ? rec_head_slot_ : 0;
+        const int64_t rec_rows = rec_slot != 0 ? (int64_t) head_->subset_size() : n_vocab_;
+        const HeadSubset* rec_sub = rec_slot != 0 ? head_->subset() : nullptr;
         if (argmax_rows_wanted()) {   // sm_80 to sm_89: the pick over many blocks a row (bitwise the one-block kernel's)
-            argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
+            argmax_rows(head_logits_, T, (int) rec_rows, arg_scratch_, m_out_, cs);
+            // A compact head's argmax is a COLUMN, not a token; the pick maps back before the host reads it.
+            // On the full head the table is null and the remap is a no-op.
+            strata::kernels::remap_token_ids(m_out_, T, rec_sub != nullptr ? rec_sub->dev_sub_to_id() : nullptr, cs);
         } else {
             SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
-            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+            sp.sub_to_id = rec_sub != nullptr ? rec_sub->dev_sub_to_id() : nullptr;
+            sp.id_to_sub = rec_sub != nullptr ? rec_sub->dev_id_to_sub() : nullptr;
+            sp.id_vocab = rec_sub != nullptr ? (int) n_vocab_ : 0;
+            sample_tokens(head_logits_, T, (int) rec_rows, nullptr, 0, sp, m_out_, cs);
         }
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
-        if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+        if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) rec_rows, m_nf_, cs);
     }
     stamp(g.n_layers, 1, 0);
     return true;
@@ -2234,13 +2385,22 @@ void Verifier::refresh_ar() {
     }
 }
 
-bool Verifier::capture(int T, std::string& err) {
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
+bool Verifier::capture(int T, std::string& err) { return capture_slot(T, head_slot(), err); }
+
+// The window graph of ONE head slot (0: the whole vocabulary's rows, 1: the compact subset's).  Both slots exist
+// for a width only when the head holds both matrices: a compact-only head can never run the full graph, so it
+// does not pay for a capture it cannot use (and a full-only head has no compact graph to capture either).
+bool Verifier::capture_slot(int T, int slot, std::string& err) {
+    if (slot != 0 && !head_vocab_active()) slot = 0;   // no subset on this head: there is only one graph
+    rec_head_slot_ = slot;
+    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T][slot] : exec_[T][slot];
     if (exec_t != nullptr) return true;
+    const char* hv = head_vocab_active() ? (slot != 0 ? ", compact head" : ", full head") : "";
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
-            std::fprintf(stderr, "strata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free_b >> 20);
+            std::fprintf(stderr, "strata verify: capturing the %d-token window%s (%zu MiB of VRAM free)\n", T, hv,
+                         free_b >> 20);
         else
             (void) cudaGetLastError();
     }
@@ -2363,7 +2523,7 @@ bool Verifier::capture(int T, std::string& err) {
     if (!made) return false;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
-    std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s)\n", T,
+    std::fprintf(stderr, "strata verify: captured the %d-token window%s (upload %s, sync %s)\n", T, hv,
                  cudaGetErrorString(ue), cudaGetErrorString(us));
     return true;
 }
@@ -2606,8 +2766,9 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[T] : exec_[T];   // #871: the variant the previous stage refreshed
+    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[T][head_slot()] : exec_[T][head_slot()];   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    last_head_vocab_subset_ = head_slot() != 0;   // the graph launched here is the current slot's
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const Clock::time_point t0 = Clock::now();
@@ -2653,6 +2814,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
     }
     VDBG("captured; staging\n");
+    // Which head THIS window runs is now frozen (its graph is chosen below): the host-side sampler and the
+    // diagnostics read the window back with the same width and the same mapping tables.
+    last_head_vocab_subset_ = head_slot() != 0;
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
@@ -2687,11 +2851,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return value != nullptr && value[0] == '1';
         }();
-        launch_o.emplace(ar_off_ ? exec_nr_[T] : exec_[T], cs_, device_, threaded_launch,
+        launch_o.emplace(ar_off_ ? exec_nr_[T][head_slot()] : exec_[T][head_slot()], cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
 #else
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T][head_slot()] : exec_[T][head_slot()], cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -2912,6 +3076,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
+        // S27: re-sampling reads the SAME logits the graph computed, so its width and its mapping tables are the
+        // window head's: the subset's columns and their tables after a compact window, n_vocab and nulls after a
+        // full one.  Passing the canonical width over compact rows would read past the row (sampler.hpp).
+        const int head_rows = (int) last_head_vocab_rows();
+        map_head_sampling(sp);
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
         if (sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) {
@@ -2928,14 +3097,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                         cudaSuccess &&
                     cudaMemcpyAsync(d_q, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, cs_) == cudaSuccess)
-                    judged = sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, d_spec_, d_q, nq,
+                    judged = sample_tokens_spec(head_logits_, T, head_rows, hist_d_, hist_len_, sp, d_spec_, d_q, nq,
                                                 m_out_, cs_);
             }
         }
         spec_q_ = nullptr;
         spec_nq_ = 0;
         if (judged) ++spec_windows;
-        else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        else sample_tokens(head_logits_, T, head_rows, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
@@ -2946,11 +3115,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported) {
-            std::vector<float> h((size_t) T * (size_t) n_vocab_);
+            const int64_t dbg_rows = last_head_vocab_rows();   // the width the last window actually wrote
+            std::vector<float> h((size_t) T * (size_t) dbg_rows);
             cudaMemcpy(h.data(), head_logits_, h.size() * 4, cudaMemcpyDeviceToHost);
             for (int t = 0; t < T && !reported; ++t) {
                 int64_t bad = 0;
-                for (int64_t v = 0; v < n_vocab_; ++v) bad += !std::isfinite(h[(size_t) t * n_vocab_ + v]);
+                for (int64_t v = 0; v < dbg_rows; ++v) bad += !std::isfinite(h[(size_t) t * dbg_rows + v]);
                 if (bad) {
                     reported = true;
                     std::fprintf(stderr, "strata dbg: verify window at position %lld, row %d: %lld of %lld logits non-finite "
@@ -3057,6 +3227,12 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     const OnDevice on_device(device_);
     if (head_logits_ == nullptr || n_vocab_ <= 0 || T <= 0 || targets == nullptr || out == nullptr) {
         err = "window_logprobs: no head logits for this window";
+        return false;
+    }
+    // S27: a logprob of EVERY token (the softmax over the row's columns) needs the whole row; a compact head's row
+    // is only the subset's, so its probabilities are not the model's.  The request runs on the full head instead.
+    if (last_head_vocab_subset_) {
+        err = "window_logprobs: the last window ran the compact head; logprob dumps need the full one";
         return false;
     }
     // run() synchronized cs_ before returning, so the head of this window is complete
@@ -3217,6 +3393,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
+    // The batch graph is keyed by bkey(), which carries the head slot: record the window with that same head so
+    // the layout and its rows agree (the batch path never switches heads mid-run, so this is the current mode).
+    rec_head_slot_ = head_slot();
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -3508,6 +3687,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+    last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows came out of
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
@@ -3655,12 +3835,16 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
 
 bool Verifier::sample_rows(int S, std::string& err) {
     bool any = false;
+    // The batch window's rows are as wide as its head's columns (the graph key carries the head slot, so the
+    // layout this samples was captured with the same one).
+    const int64_t srows = last_head_vocab_rows();
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         if (sp.greedy || sp.temperature <= 0.0f) continue;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         sp.penalty_last_n = 0;
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0, sp,
+        map_head_sampling(sp);
+        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) srows, 1, (int) srows, nullptr, 0, sp,
                                        m_out_ + t, cs_);
         any = true;
     }
@@ -3676,6 +3860,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
     cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
+    last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows come out of
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -3864,6 +4049,10 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    // S27: the last window's rows are the SUBSET's columns, not the vocabulary's - handing back `n_vocab` floats
+    // would read the next row's logits as this row's tail.  The full head is the mode that answers this; the
+    // caller asked for a full row, so it gets a clean "no" rather than a row of shifted numbers.
+    if (last_head_vocab_subset_) return false;
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
@@ -3897,8 +4086,14 @@ bool Verifier::capture_all(std::string& err) {
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
-    for (int T = 1; T <= max_t_; ++T)
+    for (int T = 1; T <= max_t_; ++T) {
         if (!capture(T, err)) return false;
+        // S27: pipelined windows are never captured lazily (pl_launch refuses an uncaptured graph), so a switch
+        // between the two heads needs BOTH graphs up front.  Asked of THIS stage's head, not the pipeline's: a
+        // stage without the head has one head and one graph whatever the last stage holds.
+        if (head_ != nullptr && head_->has_subset() && head_->has_full() &&
+            !capture_slot(T, head_slot() == 0 ? 1 : 0, err)) return false;
+    }
     if (!capture_commit(err)) return false;
     if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
         (ev_commit_ == nullptr && cudaEventCreateWithFlags(&ev_commit_, cudaEventDisableTiming) != cudaSuccess)) {
@@ -3953,7 +4148,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
-    if (exec_[T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    if (exec_[T][head_slot()] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -3975,7 +4170,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    const cudaError_t le = cudaGraphLaunch(exec_[T], cs_);
+    const cudaError_t le = cudaGraphLaunch(exec_[T][head_slot()], cs_);
+    last_head_vocab_subset_ = head_slot() != 0;   // pl_finish samples this window's rows
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
@@ -4113,7 +4309,10 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
-        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        // S27: the pipelined window's columns belong to the head it ran (pl_launch latched it at launch)
+        const int head_rows = (int) last_head_vocab_rows();
+        map_head_sampling(sp);
+        sample_tokens(head_logits_, T, head_rows, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
