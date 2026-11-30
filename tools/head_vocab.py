@@ -76,14 +76,18 @@ def subset_ids(tok, policy: str, keep_chars: str = "", drop_chars: str = "") -> 
     return sorted(set(ids))
 
 
-def estimated_mib_saved(gguf_path, n_vocab, kept) -> int | None:
-    """MiB saved by a subset of `kept` tokens, estimated from output.weight's quant/shape."""
+def estimated_mib_saved(gguf_path, n_vocab, kept) -> float | None:
+    """MiB saved by a subset of `kept` tokens, estimated from output.weight's quant/shape.
+
+    Per-row ratio fallback: when the tensor's own row count differs from n_vocab (padded vocab
+    rows), derive bytes-per-row from the tensor's total bytes and the tensor's row count, then
+    estimate over the dropped rows. Returns None only when output.weight or its quant is missing
+    (or the tensor's shape/quant cannot be derived).
+    """
     import gguf_reader as GR
     fh = GR.GGUFFile(Path(gguf_path))
     for t in fh.tensors:
         if "output.weight" not in t.name:
-            continue
-        if n_vocab not in t.shape:
             continue
         geom = GR.BLOCK_GEOMETRY.get(t.type_name)
         if geom is None:
@@ -92,9 +96,13 @@ def estimated_mib_saved(gguf_path, n_vocab, kept) -> int | None:
         n_elems = 1
         for d in t.shape:
             n_elems *= d
-        if n_elems % block_elems or n_vocab > n_elems:
+        if n_elems % block_elems:
             return None
-        per_row = (n_elems // block_elems * block_bytes) // n_vocab
+        tensor_rows = t.shape[-1] if t.shape else None
+        if not tensor_rows:
+            return None
+        total_bytes = (n_elems // block_elems) * block_bytes
+        per_row = total_bytes // tensor_rows
         return ((n_vocab - kept) * per_row) / (1024 * 1024)
     return None
 
@@ -153,14 +161,14 @@ def main(argv=None, tokenizer=None):
         want = ids
         have = list(array("i", path.read_bytes()))
         err = None
-        if have != want:
-            err = "subset mismatch"
-        elif any(x < 0 or x >= n for x in have):
+        if any(x < 0 or x >= n for x in have):
             err = "id out of range"
         elif len(set(have)) != len(have):
             err = "duplicate ids"
         elif have != sorted(have):
             err = "ids not strictly ascending"
+        elif have != want:
+            err = "subset mismatch"
         if err:
             print(f"FAILED verify: {err}", file=sys.stderr)
             return 1
