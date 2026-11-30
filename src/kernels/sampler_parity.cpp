@@ -12,8 +12,12 @@
 
 #include <cuda_runtime.h>
 
+#include <sys/wait.h>
+#include <unistd.h>   // control (c): readlink("/proc/self/exe") for the fresh-process negative control
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -464,11 +468,24 @@ void bench_sampled() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool selftest = false, bench = false;
+    bool selftest = false, bench = false, halfset = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
         else if (std::string(argv[i]) == "--bench") bench = true;
-        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench]\n"); return 2; }
+        else if (std::string(argv[i]) == "--halfset-guard") halfset = true;
+        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--halfset-guard]\n"); return 2; }
+    }
+    if (halfset) {
+        // Negative control for fixture 20, run as a fresh process (the guard it exercises `exit(1)`s): a
+        // half-set subset mapping must be refused by `sample_tokens` BEFORE it touches the device, so this
+        // reaches the guard with no CUDA context at all.  Reached-past-guard is exit 3, guard-fired is exit 1.
+        strata::kernels::SamplerParams p;
+        static const int32_t dummy = 0;
+        p.sub_to_id = &dummy;    // deliberately no id_to_sub
+        p.id_vocab = 8;
+        strata::kernels::sample_tokens(nullptr, 1, 8, nullptr, 0, p, nullptr, nullptr);
+        std::printf("half-set guard did not fire\n");
+        return 3;
     }
     {
         // the sampled path under test; ctest runs this binary once per path
@@ -1422,6 +1439,369 @@ int main(int argc, char** argv) {
         std::printf("  %-34s %s (%d of %d sampled picks equal the inverse-CDF ones; greedy %s)\n", "gumbel: flag read, greedy unchanged",
                     flag_bad ? "*** WRONG ***" : "matches", same, T, greedy_same ? "unchanged" : "CHANGED");
         bad += flag_bad;
+    }
+
+    // ---- fixture 19: THE COMPACT-VOCAB SUBSET PARITY (the head-vocab plan, S27).  The whole point of
+    // `SamplerParams::sub_to_id`/`id_to_sub`/`id_vocab` is that a draw is a property of the DISTRIBUTION,
+    // not of which rows the head computed: sampling 128 columns of a 512-vocab row through the mapping
+    // must equal sampling all 512 with the rest poisoned to -inf — same history (canonical ids), same
+    // `[n_vocab]` logit_bias, same Philox draw, same Gumbel keys.  Every chain checks three things: the
+    // mapped subset run equals the full-head run, both equal the host reference (which only knows
+    // canonical ids), and the picks are genuinely mapped (a subset pick that equals its COLUMN index
+    // everywhere would prove the mapping was never applied).
+    {
+        const int NV19 = 512, SUB = 128, T19 = 16, H19 = 64;
+        std::mt19937 rng(19);
+        std::vector<int32_t> ids(NV19);
+        for (int v = 0; v < NV19; ++v) ids[(size_t) v] = v;
+        std::shuffle(ids.begin(), ids.end(), rng);
+        ids.resize((size_t) SUB);
+        std::sort(ids.begin(), ids.end());                       // the HeadSubset contract: ascending
+        std::vector<int32_t> inv((size_t) NV19, -1);
+        for (int j = 0; j < SUB; ++j) inv[(size_t) ids[(size_t) j]] = j;
+        int32_t *d_sub = nullptr, *d_inv = nullptr;
+        check(cudaMalloc(&d_sub, ids.size() * sizeof(int32_t)), "19 sub");
+        check(cudaMalloc(&d_inv, inv.size() * sizeof(int32_t)), "19 inv");
+        check(cudaMemcpy(d_sub, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "19 sub up");
+        check(cudaMemcpy(d_inv, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice), "19 inv up");
+
+        std::normal_distribution<float> g(0.0f, 2.0f);
+        const float ninf = -std::numeric_limits<float>::infinity();
+        std::vector<float> l((size_t) NV19 * T19, ninf), bias((size_t) NV19, 0.0f);
+        for (int t = 0; t < T19; ++t)
+            for (int j = 0; j < SUB; ++j) l[(size_t) t * NV19 + ids[(size_t) j]] = g(rng);
+        std::mt19937 rb19(1900);
+        for (int v = 0; v < NV19; ++v) if (rb19() % 8 == 0) bias[(size_t) v] = (float) (rb19() % 400) / 100.0f - 2.0f;
+        bias[(size_t) ids[3]] = ninf;                            // a banned token INSIDE the subset
+        std::vector<float> pb = l;                               // pre-biased: the host reference has no bias stage
+        for (int t = 0; t < T19; ++t)
+            for (int v = 0; v < NV19; ++v) pb[(size_t) t * NV19 + v] += bias[(size_t) v];
+        std::vector<float> rl((size_t) SUB * T19);               // the compact rows (pre-biased)
+        for (int t = 0; t < T19; ++t)
+            for (int j = 0; j < SUB; ++j) rl[(size_t) t * SUB + j] = pb[(size_t) t * NV19 + ids[(size_t) j]];
+        std::vector<float> rl_raw((size_t) SUB * T19);           // the compact rows, UN-biased: they pair with
+        for (int t = 0; t < T19; ++t)                            // the canonical `bias` through the mapping
+            for (int j = 0; j < SUB; ++j) rl_raw[(size_t) t * SUB + j] = l[(size_t) t * NV19 + ids[(size_t) j]];
+
+        std::vector<int> hist((size_t) T19 * H19);
+        for (int t = 0; t < T19; ++t)
+            for (int j = 0; j < H19; ++j) {
+                if (j % 7 == 6) { hist[(size_t) t * H19 + j] = j % 2 ? -3 : NV19 + 5; continue; }   // junk
+                const bool in_s = j % 2 == 0;                    // half inside the subset, half outside
+                int v;
+                if (in_s) v = ids[(size_t) (rb19() % (unsigned) SUB)];
+                do { v = (int) (rb19() % (unsigned) NV19); } while (inv[(size_t) v] >= 0);
+                hist[(size_t) t * H19 + j] = v;
+            }
+
+        int wrong = 0, probes = 0;
+        std::vector<int> greedy_picks;
+        auto penal_argmax = [&](const std::vector<float>& row, const std::vector<int>& win,
+                                const strata::kernels::SamplerParams& p) {
+            int best = 0; float bv = 0; bool first = true;
+            for (int v = 0; v < (int) row.size(); ++v) {
+                int c = 0; for (int h : win) if (h == v) ++c;
+                float s = row[(size_t) v];
+                if (c > 0) {
+                    if (s <= 0.0f) s *= p.penalty_repeat; else s /= p.penalty_repeat;
+                    s -= (float) c * p.penalty_freq + p.penalty_present;
+                }
+                if (first || s > bv) { bv = s; best = v; first = false; }
+            }
+            return best;
+        };
+        struct Chain { const char* name; bool greedy, gumbel; int top_k; float top_p, min_p, temp; };
+        for (const Chain c : {Chain{"subset parity: greedy", true, false, 0, 1.0f, 0.0f, 0.0f},
+                              Chain{"subset parity: sampled", false, false, 20, 0.9f, 0.05f, 0.8f},
+                              Chain{"subset parity: gumbel", false, true, 40, 1.0f, 0.0f, 1.3f}}) {
+            strata::kernels::SamplerParams p;
+            p.greedy = c.greedy; p.gumbel = c.gumbel; p.top_k = c.top_k; p.top_p = c.top_p; p.min_p = c.min_p;
+            p.temperature = c.temp; p.seed = 1919; p.counter = (uint64_t) (c.greedy ? 0 : 41);
+            p.penalty_last_n = H19; p.penalty_repeat = 1.1f; p.penalty_freq = 0.1f; p.penalty_present = 2.0f;
+            strata::kernels::SamplerParams mapped = p;
+            mapped.sub_to_id = d_sub; mapped.id_to_sub = d_inv; mapped.id_vocab = NV19;
+            std::vector<int> want((size_t) T19);
+            DeviceRows full_rows(pb, T19, hist, H19), sub_rows(rl, T19, hist, H19),
+                         raw_rows(l, T19, hist, H19), sub_raw(rl_raw, T19, hist, H19);
+            float* d_bias = nullptr;
+            check(cudaMalloc(&d_bias, bias.size() * sizeof(float)), "19 bias");
+            check(cudaMemcpy(d_bias, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice), "19 bias up");
+            const std::vector<int> got_full = full_rows.sample(p, nullptr);
+            const std::vector<int> got_sub = sub_rows.sample(mapped, nullptr);
+            // the MAPPED head with the canonical [id_vocab] bias: un-biased COMPACT rows + tables + the full
+            // bias table.  With a live mapping `n_vocab` IS the compact row width - 512-wide raw rows against
+            // the 128-entry table would read the table out of bounds, which is the caller's contract, not a
+            // mode the kernels defend (see SamplerParams).
+            mapped.logit_bias = d_bias;
+            const std::vector<int> got_bias = sub_raw.sample(mapped, nullptr);
+            mapped.logit_bias = nullptr;
+            // the FULL head with the bias table: the same draws, no mapping anywhere.
+            p.logit_bias = d_bias;
+            const std::vector<int> got_full_bias = raw_rows.sample(p, nullptr);
+            p.logit_bias = nullptr;
+            for (int t = 0; t < T19; ++t) {
+                const std::vector<float> row(pb.begin() + (size_t) t * NV19, pb.begin() + (size_t) (t + 1) * NV19);
+                const std::vector<int> win = window_of(hist, H19, t, H19);
+                want[(size_t) t] = c.greedy ? penal_argmax(row, win, p) : sampled_reference(row, win, p, t);
+                ++probes;
+                if (got_full[(size_t) t] != want[(size_t) t] || got_sub[(size_t) t] != want[(size_t) t] ||
+                    got_bias[(size_t) t] != want[(size_t) t] || got_full_bias[(size_t) t] != want[(size_t) t]) {
+                    if (wrong < 6)
+                        std::printf("    %s row %d: want %d got full %d / sub %d / sub+bias %d / full+bias %d\n",
+                                    c.name, t, want[(size_t) t], got_full[(size_t) t], got_sub[(size_t) t],
+                                    got_bias[(size_t) t], got_full_bias[(size_t) t]);
+                    ++wrong;
+                }
+                if (inv[(size_t) got_full[(size_t) t]] < 0) {   // a pick outside the subset: parity broken
+                    if (wrong < 6) std::printf("    %s row %d: pick %d is outside the subset\n", c.name, t,
+                                               got_full[(size_t) t]);
+                    ++wrong;
+                }
+            }
+            // the greedy COLUMN, mapped by the primitive the verify window's `argmax_rows` will use.
+            // UNPENALISED, and compared against the UNPENALISED mapped run: without tables the kernel
+            // reads history entries as COLUMN indices, so a penalties-on column run would be a different
+            // distribution (a fixture bug, not a kernel one); penalties themselves are pinned mapped-vs-
+            // reference above.
+            if (c.greedy) {
+                strata::kernels::SamplerParams clean = p;
+                clean.penalty_last_n = 0;
+                strata::kernels::SamplerParams mapped_clean = mapped;
+                mapped_clean.penalty_last_n = 0;
+                DeviceRows sub_plain(rl, T19, hist, H19);
+                const std::vector<int> cols = sub_plain.sample(clean, nullptr);
+                const std::vector<int> mapped_clean_picks = sub_rows.sample(mapped_clean, nullptr);
+                int32_t* d_cols = nullptr;
+                check(cudaMalloc(&d_cols, cols.size() * sizeof(int32_t)), "19 cols");
+                strata::kernels::remap_token_ids(d_cols, 0, nullptr, nullptr);        // the null-table no-op
+                check(cudaMemcpy(d_cols, cols.data(), cols.size() * 4, cudaMemcpyHostToDevice), "19 cols up");
+                strata::kernels::remap_token_ids(d_cols, (int) cols.size(), d_sub, nullptr);
+                std::vector<int32_t> back(cols.size(), -7);
+                check(cudaMemcpy(back.data(), d_cols, cols.size() * 4, cudaMemcpyDeviceToHost), "19 cols back");
+                for (size_t t = 0; t < back.size(); ++t)
+                    if (back[t] != mapped_clean_picks[t]) { ++wrong;
+                        if (wrong < 6) std::printf("    remap_token_ids row %zu: want %d got %d\n", t,
+                                                   mapped_clean_picks[t], (int) back[t]); }
+                cudaFree(d_cols);
+                greedy_picks = mapped_clean_picks;    // the observability count below reads these
+            }
+            cudaFree(d_bias);
+            std::printf("  %-34s %s (%d of %d rows differ)\n", c.name, wrong ? "*** WRONG (see above) ***" : "matches",
+                        wrong, probes);
+        }
+        // The mapping is only proven if a mapped pick differs from its column index somewhere: every
+        // subset id is a shuffled pick, so an unmapped kernel could only survive by luck.
+        int identity_hits = 0;
+        for (int t = 0; t < T19; ++t) identity_hits += inv[(size_t) greedy_picks[(size_t) t]] == greedy_picks[(size_t) t];
+        const bool mapped_visible = identity_hits < T19;
+        std::printf("  %-34s %s (%d of %d greedy picks equal their own column index)\n",
+                    "subset mapping is observable", mapped_visible ? "yes" : "*** NO ***", identity_hits, T19);
+        bad += wrong + (mapped_visible ? 0 : 1);
+        cudaFree(d_sub);
+        cudaFree(d_inv);
+    }
+
+    // ---- fixture 20: 64 KiB POISONED RED ZONES on every buffer the mapped sampler reads or writes,
+    // with negative controls that PROVE each guard is sharp.  Every block below is
+    // `[payload][64 KiB of poison]` in ONE cudaMalloc, so a one-past-the-end access lands on known bytes
+    // instead of someone else's allocation: written poisons are overruns the sampler committed, read
+    // poisons are made LOUD by their values (NaN logits never win an argmax, -inf biases kill a column,
+    // 0x7AD0BAD0 table words surface as an impossible token id).  Controls: (a) an output overrun must
+    // DIMPLE the out block's poison (then re-poison: the real runs must leave every tail intact);
+    // (b) an over-wide `n_vocab` against the compact table must surface the poison sentinel; (c) a
+    // half-set mapping must be refused by `sample_tokens` in a fresh process (it exits 1 at the guard).
+    {
+        const int NV20 = 512, SUB20 = 128, T20 = 8, H20 = 64;
+        const uint32_t kWordPoison = 0x7AD0BAD0u, kNaNPoison = 0x7FC00000u, kNegInfPoison = 0xFF800000u;
+        const size_t kTail = 64u << 10;
+        std::mt19937 rng(2020);
+        std::vector<int32_t> ids20;
+        {
+            std::vector<int32_t> all(NV20);
+            for (int v = 0; v < NV20; ++v) all[(size_t) v] = v;
+            std::shuffle(all.begin(), all.end(), rng);
+            all.resize((size_t) SUB20);
+            std::sort(all.begin(), all.end());
+            ids20 = all;
+        }
+        std::vector<int32_t> inv20((size_t) NV20, -1);
+        for (int j = 0; j < SUB20; ++j) inv20[(size_t) ids20[(size_t) j]] = j;
+
+        auto mk_block = [&](void** d, const void* payload, size_t bytes, uint32_t poison) {
+            check(cudaMalloc(d, bytes + kTail), "red-zone block");
+            check(cudaMemcpy(*d, payload, bytes, cudaMemcpyHostToDevice), "red-zone payload");
+            std::vector<uint32_t> po(kTail / 4, poison);
+            check(cudaMemcpy((char*) *d + bytes, po.data(), kTail, cudaMemcpyHostToDevice), "red-zone fill");
+        };
+        auto poison_state = [&](const void* d, size_t payload_bytes, uint32_t poison) {
+            std::vector<uint32_t> got(kTail / 4);
+            check(cudaMemcpy(got.data(), (const char*) d + payload_bytes, kTail, cudaMemcpyDeviceToHost),
+                  "red-zone read");
+            int dimples = 0;
+            for (uint32_t w : got) dimples += w != poison;
+            return dimples;
+        };
+        auto repoison = [&](void* d, size_t payload_bytes, uint32_t poison) {
+            std::vector<uint32_t> po(kTail / 4, poison);
+            check(cudaMemcpy((char*) d + payload_bytes, po.data(), kTail, cudaMemcpyHostToDevice), "red-zone refill");
+        };
+
+        // payloads: compact rows (finite), canonical history (with junk), zero bias, the tables, out
+        std::normal_distribution<float> g(0.0f, 2.0f);
+        std::vector<float> rows((size_t) SUB20 * T20);
+        for (auto& v : rows) v = g(rng);
+        std::vector<float> row_full((size_t) NV20 * T20, -std::numeric_limits<float>::infinity());
+        for (int t = 0; t < T20; ++t)
+            for (int j = 0; j < SUB20; ++j) row_full[(size_t) t * NV20 + ids20[(size_t) j]] = rows[(size_t) t * SUB20 + j];
+        std::vector<float> bias20((size_t) NV20, 0.0f);
+        std::vector<int32_t> hist20((size_t) T20 * H20);
+        for (int t = 0; t < T20; ++t)
+            for (int j = 0; j < H20; ++j)
+                hist20[(size_t) t * H20 + j] =
+                    j % 7 == 6 ? (int32_t) (j % 2 ? -2 : NV20 + 9) : ids20[(size_t) (rng() % (unsigned) SUB20)];
+        std::vector<int32_t> out20((size_t) T20, -1);
+
+        void *d_l = nullptr, *d_h = nullptr, *d_b = nullptr, *d_sub = nullptr, *d_inv = nullptr, *d_o = nullptr;
+        // control (b)'s bait columns must live inside the ROW THE OVER-WIDE READ ACTUALLY TOUCHES (row 0's
+        // columns 128..143, which physically overlap row 1's head): only then does the pick reach past the
+        // compact table into its poison.  They are payload bytes, restored with the rows afterwards.
+        std::vector<float> bait(16, 1e30f);
+        mk_block(&d_l, rows.data(), rows.size() * 4, kNaNPoison);
+        mk_block(&d_h, hist20.data(), hist20.size() * 4, kWordPoison);
+        mk_block(&d_b, bias20.data(), bias20.size() * 4, kNegInfPoison);
+        mk_block(&d_sub, ids20.data(), ids20.size() * 4, kWordPoison);
+        mk_block(&d_inv, inv20.data(), inv20.size() * 4, kWordPoison);
+        mk_block(&d_o, out20.data(), out20.size() * 4, kWordPoison);
+        const size_t l_payload = rows.size() * 4;
+
+        int wrong = 0;
+        // (a) write control: 12 rows too many into an out block sized for T20 -> the poison DIMPLES
+        {
+            strata::kernels::SamplerParams gp; gp.greedy = true; gp.temperature = 0.0f;
+            strata::kernels::sample_tokens((const float*) d_l, T20 + 12, SUB20, nullptr, 0, gp, (int*) d_o,
+                                           nullptr);
+            const int dimples = poison_state(d_o, out20.size() * 4, kWordPoison);
+            const bool seen = dimples > 0;
+            const int l_dimples = poison_state(d_l, l_payload, kNaNPoison);
+            std::printf("  %-34s %s (%d poisoned words dimpled by the overrun; logits tail %s)\n",
+                        "red zone: write overrun is seen", seen ? "yes" : "*** THE GUARD IS BLIND ***", dimples,
+                        l_dimples ? "ALSO DIMPLED" : "intact (reads are not writes)");
+            wrong += !seen + (l_dimples != 0);
+            repoison(d_o, out20.size() * 4, kWordPoison);
+            check(cudaMemcpy(d_o, out20.data(), out20.size() * 4, cudaMemcpyHostToDevice), "red-zone out refill");
+        }
+        // (b) read control: `n_vocab` over-wide past the compact table -> the sentinel surfaces LOUD
+        {
+            strata::kernels::SamplerParams gp; gp.greedy = true; gp.temperature = 0.0f;
+            strata::kernels::SamplerParams mp = gp;
+            mp.sub_to_id = (const int32_t*) d_sub; mp.id_to_sub = (const int32_t*) d_inv; mp.id_vocab = NV20;
+            check(cudaMemcpy((char*) d_l + (size_t) SUB20 * 4, bait.data(), bait.size() * 4, cudaMemcpyHostToDevice),
+                  "red-zone bait in");   // columns SUB20..15 of row 0: inside the payload, unseen by the real runs
+            check(cudaMemset(d_o, 0xFF, (size_t) T20 * 4), "red-zone out fill");
+            strata::kernels::sample_tokens((const float*) d_l, 1, SUB20 + 16, nullptr, 0, mp, (int*) d_o,
+                                           nullptr);
+            int got = 0;
+            check(cudaMemcpy(&got, d_o, 4, cudaMemcpyDeviceToHost), "red-zone control back");
+            const bool loud = (uint32_t) got == kWordPoison;   // sub_to_id[SUB20] is pure poison
+            std::printf("  %-34s %s (pick 0x%08X %s)\n", "red zone: table overrun is loud",
+                        loud ? "yes" : "*** SURFACED QUIETLY ***", (unsigned) got,
+                        loud ? "= the sentinel id" : "!= the sentinel id");
+            wrong += !loud;
+            check(cudaMemcpy(d_l, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice), "red-zone rows refill");
+        }
+        // (c) half-set refusal: `sample_tokens` exits 1 at its guard, in a fresh process (no CUDA there).
+        // `/proc/self` must be read HERE - inside the shell `system` spawns it is the shell's own exe.
+        char self[4096];
+        const ssize_t self_n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+        int code = -1;
+        if (self_n > 0) {
+            self[self_n] = '\0';
+            const int status = std::system((std::string(self) + " --halfset-guard >/dev/null 2>&1").c_str());
+            code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
+        std::printf("  %-34s %s (child exit %d, want 1)\n", "half-set mapping is refused",
+                    code == 1 ? "yes" : "*** NO ***", code);
+        wrong += code != 1;
+
+        // the real runs: greedy / sampled / gumbel through the mapping, then `remap_token_ids` — every
+        // pick canonical, every tail intact afterwards
+        int probes = 0, oov = 0;
+        auto penal_argmax20 = [&](const std::vector<float>& row, const std::vector<int>& win,
+                                  const strata::kernels::SamplerParams& p) {
+            int best = 0; float bv = 0; bool first = true;
+            for (int v = 0; v < (int) row.size(); ++v) {
+                int c = 0; for (int h : win) if (h == v) ++c;
+                float s = row[(size_t) v];
+                if (c > 0) {
+                    if (s <= 0.0f) s *= p.penalty_repeat; else s /= p.penalty_repeat;
+                    s -= (float) c * p.penalty_freq + p.penalty_present;
+                }
+                if (first || s > bv) { bv = s; best = v; first = false; }
+            }
+            return best;
+        };
+        for (int chain = 0; chain < 4; ++chain) {
+            strata::kernels::SamplerParams p;
+            p.penalty_last_n = H20; p.penalty_repeat = 1.1f; p.penalty_freq = 0.1f; p.penalty_present = 2.0f;
+            if (chain == 0) { p.greedy = true; p.temperature = 0.0f; }
+            else if (chain == 1) { p.temperature = 0.8f; p.top_k = 20; p.top_p = 0.9f; p.seed = 20; }
+            else if (chain == 2) { p.temperature = 1.3f; p.top_k = 40; p.gumbel = true; p.seed = 21; }
+            else { p.greedy = true; p.temperature = 0.0f; }       // remap_token_ids, below
+            p.sub_to_id = (const int32_t*) d_sub;
+            p.id_to_sub = (const int32_t*) d_inv;
+            p.id_vocab = NV20;
+            p.logit_bias = (const float*) d_b;
+            check(cudaMemset(d_o, 0xFF, (size_t) T20 * 4), "red-zone run fill");
+            if (chain < 3) {
+                strata::kernels::sample_tokens((const float*) d_l, T20, SUB20, (const int*) d_h, H20, p,
+                                               (int*) d_o, nullptr);
+            } else {
+                // the greedy-COLUMN -> canonical-id primitive at its real scale: seed `d_o` with columns
+                // and remap them in place through the poisoned table block
+                std::vector<int32_t> cols((size_t) T20);
+                for (int t = 0; t < T20; ++t) cols[(size_t) t] = (int32_t) (rng() % (unsigned) SUB20);
+                strata::kernels::remap_token_ids((int32_t*) d_o, T20, nullptr, nullptr);   // no-op guard
+                check(cudaMemcpy(d_o, cols.data(), cols.size() * 4, cudaMemcpyHostToDevice), "20 cols up");
+                strata::kernels::remap_token_ids((int32_t*) d_o, T20, (const int32_t*) d_sub, nullptr);
+                std::vector<int32_t> want_raw = cols;
+                for (auto& v : want_raw) v = ids20[(size_t) v];
+                check(cudaMemcpy(cols.data(), d_o, cols.size() * 4, cudaMemcpyDeviceToHost), "20 cols back");
+                for (int t = 0; t < T20; ++t) wrong += cols[(size_t) t] != want_raw[(size_t) t];
+                probes += T20;
+                continue;
+            }
+            std::vector<int> got((size_t) T20);
+            check(cudaMemcpy(got.data(), d_o, got.size() * 4, cudaMemcpyDeviceToHost), "20 back");
+            for (int t = 0; t < T20; ++t) {
+                const std::vector<float> row(row_full.begin() + (size_t) t * NV20,
+                                             row_full.begin() + (size_t) (t + 1) * NV20);
+                const std::vector<int> win = window_of(hist20, H20, t, H20);
+                const int want = chain == 0 ? penal_argmax20(row, win, p) : sampled_reference(row, win, p, t);
+                ++probes;
+                if (got[(size_t) t] != want) {
+                    if (wrong < 6) std::printf("    red-zone chain %d row %d: want %d got %d\n", chain, t, want,
+                                               got[(size_t) t]);
+                    ++wrong;
+                }
+                oov += got[(size_t) t] < 0 || got[(size_t) t] >= NV20;
+            }
+        }
+        const char* names[6] = {"logits", "history", "logit_bias", "sub_to_id", "id_to_sub", "out"};
+        const void* blocks[6] = {d_l, d_h, d_b, d_sub, d_inv, d_o};
+        const size_t payloads[6] = {l_payload, hist20.size() * 4, bias20.size() * 4, ids20.size() * 4,
+                                    inv20.size() * 4, out20.size() * 4};
+        const uint32_t poisons[6] = {kNaNPoison, kWordPoison, kNegInfPoison, kWordPoison, kWordPoison, kWordPoison};
+        int torn = 0;
+        for (int i = 0; i < 6; ++i) {
+            const int dimples = poison_state(blocks[i], payloads[i], poisons[i]);
+            if (dimples) { std::printf("    red zone %s: %d poisoned words written past the end\n", names[i],
+                                       dimples); ++torn; }
+        }
+        std::printf("  %-34s %s (%d of %d picks wrong, %d out of range, %d of 6 red zones torn)\n",
+                    "red zones survive the mapped sampler", wrong || oov || torn ? "*** WRONG ***" : "matches",
+                    wrong, probes, oov, torn);
+        bad += wrong + oov + torn;
+        cudaFree(d_l); cudaFree(d_h); cudaFree(d_b); cudaFree(d_sub); cudaFree(d_inv); cudaFree(d_o);
     }
 
     std::printf("\nsampler: %d failures\n", bad);

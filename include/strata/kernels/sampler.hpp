@@ -27,9 +27,28 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
+
+    // ---- THE COMPACT-VOCAB HEAD (the head-vocab plan, S27).  A `NativeHead` running a row subset
+    // produces logits [n_tokens, n_sub] where column s is the head row of CANONICAL id sub_to_id[s].
+    // The engine keeps speaking canonical ids everywhere - `history`, `out`, `dtok`, and
+    // `logit_bias` below - so the sampler takes the pair of device tables and does the mapping where
+    // it already touches an id: penalties count via id_to_sub (excluded ids no-op; the SAME id twice
+    // in a history can only be one column), `logit_bias` is read at the CANONICAL index a column
+    // stands for, and the Philox/Gumbel keys use the canonical id so a draw is INVARIANT to which
+    // rows the head happens to compute.  Both null (default): the whole vocabulary, today's exact
+    // behaviour.  Set one without the other and sample_tokens exits (a half-map is a bug, not a mode).
+    // `id_vocab` is the canonical n_vocab (the size of id_to_sub and of any logit_bias) and is only
+    // read when the mapping is set.
+    const int32_t* sub_to_id = nullptr;   // device [n_vocab argument]: column -> canonical id
+    const int32_t* id_to_sub = nullptr;   // device [id_vocab]: canonical id -> column, -1 when excluded
+    int id_vocab = 0;
 };
 
-// logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
+// logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.  With the subset mapping set
+// (`p.sub_to_id`), `n_vocab` is the COMPACT width and the ids written to `out` are canonical.
+// `n_vocab` MUST be exactly the row width the tables describe: `sub_to_id` is indexed by COLUMN, so
+// rows wider than the table read it out of bounds - the same caller contract as passing a device
+// pointer, not a mode the kernels defend at sample time.
 //
 // **`logits` AND `out` ARE DEVICE POINTERS.**  This is a CUDA kernel launch, not a host function, and nothing
 // in the parameter names or the types says so - `const float* logits` reads exactly like a host buffer.
@@ -48,6 +67,14 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 // sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
 // cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+
+// Maps `n` device-side token ids in place through `sub_to_id` (column -> canonical id; a null table
+// is a no-op, so greedy paths can pass `p.sub_to_id` unconditionally).  This is the sampler's own
+// output mapping, split out for the callers that sample outside the chain — the verify window's
+// greedy `argmax_rows` answers "which column", and the engine only speaks canonical ids.  Device
+// pointers, capturable; ids are read as columns, so garbage-in (id >= the table's length) is a
+// caller bug in the same way an out-of-range argmax would be.
+void remap_token_ids(int32_t* ids, int n, const int32_t* sub_to_id, void* stream);
 
 // ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp, STRATA_SPEC_COUPLED=1).  Device pointers
 // throughout; every per-request / per-round value comes from device memory, so the calls can be captured.

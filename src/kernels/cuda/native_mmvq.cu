@@ -2177,6 +2177,25 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
 #endif
 constexpr int Q8P_PERSIST_GRID = 640;
 constexpr int Q8P_PERSIST_MAX_IN = 4096;
+// STRATA_Q8P_GRID overrides the persistent grid (the same knob STRATA_Q6P_GRID is for the Q6_K pack,
+// see the measured table near `native_q6_k_packed_kernel`); the measured 640 stays the default.
+// The 40-CU wave32 audit of `__launch_bounds__(WARPS * WARP, 1)`: a block is 4*32 = 128 threads, so
+// residency is never the limit and the grid-stride `row_step` loop wants FAR more work groups than
+// resident blocks — 640 = 16 per CU, and the CU churn across the non-temporal `qs` loads is what
+// hides the per-row reduction tail.  A head SUBSET shrinks `n_out`; eligibility already floors it
+// at 2048, and the launch takes min(n_out, grid), so small subsets simply stop striding.  Any
+// re-tuning belongs to the benchmark sweep (the exclusive-GPU windows), not to inference time.
+static int q8p_grid() {
+    static const int g = [] {
+        int v = Q8P_PERSIST_GRID;
+        if (const char* s = std::getenv("STRATA_Q8P_GRID")) {
+            const int x = std::atoi(s);
+            if (x > 0) v = x;
+        }
+        return v;
+    }();
+    return g;
+}
 
 template<int NCOLS, bool TS = false>
 __launch_bounds__(WARPS * WARP, 1)
@@ -2247,7 +2266,7 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
-    const int grid = persist ? (std::min)(w.n_out, Q8P_PERSIST_GRID) : w.n_out;
+    const int grid = persist ? (std::min)(w.n_out, q8p_grid()) : w.n_out;
     if (s26_tsum_on())
         native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
                                                                                           persist ? grid : w.n_out);
@@ -2440,6 +2459,35 @@ void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_o
         std::memcpy(qs + b * 32, blocks[b].qs, 32);
         std::memcpy(d + b, &blocks[b].d, sizeof(half));
     }
+}
+
+// The device twin of `native_q8_0_pack_host`, for matrices the runtime BUILDS rather than reads out
+// of the GGUF: the row-gathered head subset (NativeHead::apply_subset) must reach the planar layout
+// too, and staging a few hundred MB through the host to repack what the GPU just wrote is silly.
+// Same contract: `packed` is `native_mmvq_weight_bytes(8, n_in, n_out)` bytes, `qs` plane first
+// (row-major, n_in bytes per row) then the fp16 `d` plane (n_in / 32 per row).
+__global__ void native_q8_0_pack_kernel(const Q80Block* __restrict__ src, int8_t* __restrict__ qs,
+                                        half* __restrict__ dpl, long count) {
+    for (long b = long(blockIdx.x) * blockDim.x + threadIdx.x; b < count;
+         b += long(gridDim.x) * blockDim.x) {
+        const Q80Block v = src[b];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) qs[b * 32 + k] = v.qs[k];
+        dpl[b] = v.d;
+    }
+}
+
+void native_q8_0_pack_device(const void* gguf_weights, void* packed, int n_in, int n_out, void* stream) {
+    if (gguf_weights == nullptr || packed == nullptr || n_in <= 0 || n_in % 32 != 0 || n_out <= 0)
+        throw std::invalid_argument("native_q8_0_pack_device: bad shape or null pointer");
+    const long count = long(n_out) * (n_in / 32);
+    int8_t* qs = static_cast<int8_t*>(packed);
+    half* dpl = reinterpret_cast<half*>(qs + std::size_t(n_in) * n_out);
+    const int block = 256;
+    long grid = (count + block - 1) / block;
+    if (grid > 65535L) grid = 65535L;    // grid-stride covers the rest
+    native_q8_0_pack_kernel<<<unsigned(grid), block, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q80Block*>(gguf_weights), qs, dpl, count);
 }
 
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out) {

@@ -2087,6 +2087,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
+        // S27 (the head-vocab plan, extending S26's QFUSE): when a multi head read runs AND the native
+        // head consumes it, every token gets its q8_1 destination (`xq_`'s column t) and the window
+        // hands the shared group counters (`qcnt_`, zeroed at init, self-resetting per launch — the
+        // mid-layer HC reads at `a.q8_cnt` already share them this way).  The read then writes the
+        // image itself and the standalone `native_quantize_q8_1` below is skipped; `fused_gr_read_multi`
+        // says honestly whether the tail ran (the read ran either way, so a false costs the extra
+        // launch, never a wrong byte).
+        bool head_q8_img = false;
+        const bool head_wants_q8 = head_ != nullptr && head_->loaded() && xq_ != nullptr && qcnt_ != nullptr;
         if (mix_q8) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -2097,8 +2106,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.mixed = head_mixed_ + t * N;
+                if (head_wants_q8) { a.q8_mixed = xq_ + (size_t) t * (N / 32) * 36; a.q8_cnt = qcnt_; }
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            head_q8_img = fused_gr_read_multi(fa, T, xn_, cs);
         }
         else if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -2146,7 +2156,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (head_ != nullptr && head_->loaded()) {
             try {
-                native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
+                // S27: when the head mix's multi read ran WITH the q8_1 destinations wired, the image is
+                // already in `xq_` (the QFUSE tail wrote it); quantizing again would be a wasted launch
+                // over bytes that are already final.
+                if (!head_q8_img) native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
                 if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) T, (int) n_vocab_)) {
                     if (T >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) T, cs);
                     strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, head_logits_, (int) N,

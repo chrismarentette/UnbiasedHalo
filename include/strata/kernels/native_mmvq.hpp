@@ -120,6 +120,12 @@ void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_o
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
 void native_q8_0_packed_unregister(const void* gguf_weights);
 
+/// Repacks a DEVICE-side Q8_0 matrix into the packed planar layout ON the device — the twin of
+/// `native_q8_0_pack_host` for matrices the runtime builds itself (the row-gathered head subset),
+/// where host-staging hundreds of MB to repack what the GPU just wrote is silly.  `packed` follows
+/// the same one-buffer contract as the register call; caller-owned, must outlive every GEMV.
+void native_q8_0_pack_device(const void* gguf_weights, void* packed, int n_in, int n_out, void* stream);
+
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
 /// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is
 /// owned here: native_q6_k_pack builds it from the device matrix (false: not eligible or failed; nothing changes),

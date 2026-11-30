@@ -97,6 +97,24 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
     return logit;
 }
 
+// THE COMPACT-VOCAB MAPPING (the head-vocab plan, S27): kernels index logits by COLUMN and speak
+// CANONICAL ids everywhere else (histories, `out`, `logit_bias`, the Gumbel key).  `sample_tokens`
+// refuses a half-set, so `p.sub_to_id` non-null means both tables are live and `id_vocab` is set.
+// An identity inline over the null test: the full-vocab path keeps the exact code (and SASS shape)
+// it had before this mapping existed.  HISTORY ENTRIES ARE NEVER VALIDATED HOST-SIDE (the engine
+// memsets its buffer, a caller's is anything), so the mapping applies ONLY when a table is live and
+// an unmapped id is only returned inside [0, id_vocab): an out-of-range id is never a candidate and
+// never indexes `logit_bias` - the same discipline the old `hrow[i] >= 0 && hrow[i] < n_vocab` guard
+// enforced before tables existed.
+__device__ __forceinline__ int col_to_id(const SamplerParams& p, int col) {
+    return p.sub_to_id != nullptr ? (int) p.sub_to_id[col] : col;
+}
+__device__ __forceinline__ int id_to_col(const SamplerParams& p, int id) {
+    if (p.sub_to_id == nullptr) return id;              // full vocab: the caller's own range check follows
+    if (id < 0 || id >= p.id_vocab) return -1;          // outside the canonical vocab: never a candidate
+    return (int) p.id_to_sub[id];                        // -1: a token the compact head does not compute
+}
+
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 ///
 /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  `sampler_kernel` is launched as a grid over TOKENS
@@ -143,14 +161,17 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     if (use_bits) {
         for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
         __syncthreads();
-        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
-            if (hrow[i] >= 0 && hrow[i] < n_vocab)   // an id outside the vocabulary is never a candidate
-                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
+            // an id outside the vocabulary (full head) or outside the subset (compact head) is never a candidate
+            const int col = id_to_col(p, hrow[i]);
+            if (col >= 0 && col < n_vocab)
+                atomicOr(&penal_bits[col >> 5], 1u << (col & 31));
+        }
         __syncthreads();
     }
     auto hit_count = [&](int v) -> int {
         if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
+        return history_count(hrow, hlen, col_to_id(p, v));   // the history holds CANONICAL ids
     };
 
     // `n_vocab` is the "no candidate" index: it loses every comparison to a real one, so a thread with no
@@ -158,7 +179,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
     for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[col_to_id(p, v)] : l[v], hit_count(v), p);
         if (s > bv) { bv = s; best = v; }
     }
     for (int off = 16; off > 0; off >>= 1) {
@@ -181,7 +202,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
         // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
-        if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
+        if (lane == 0) out[t] = col_to_id(p, (wi < n_vocab) ? wi : 0);   // the engine speaks canonical ids
     }
 }
 
@@ -323,14 +344,16 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     if (use_bits) {
         for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
         __syncthreads();
-        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
-            if (hrow[i] >= 0 && hrow[i] < n_vocab)   // an id outside the vocabulary is never a candidate
-                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
+            const int col = id_to_col(p, hrow[i]);   // outside the vocab / the subset: never a candidate
+            if (col >= 0 && col < n_vocab)
+                atomicOr(&penal_bits[col >> 5], 1u << (col & 31));
+        }
         __syncthreads();
     }
     auto hit_count = [&](int v) -> int {
         if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
+        return history_count(hrow, hlen, col_to_id(p, v));
     };
 
     // top_k in 1..64 is taken as given; 0 ("off") and anything wider mean the widest shortlist the kernel
@@ -355,7 +378,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
             bool taken = false;
             for (int j = 0; j < i; ++j) if (sel_ids[j] == v) { taken = true; break; }
             if (taken) continue;
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[col_to_id(p, v)] : l[v], hit_count(v), p);
             if (s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -420,7 +443,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
         double best = -1.0;
         for (int i = 0; i < n_keep; ++i) {
             const double r = exp((double) scaled(i) - (double) smx) / sum /
-                             gumbel_exp(p.seed, p.counter + (uint64_t) t, (uint32_t) sel_ids[i]);
+                             gumbel_exp(p.seed, p.counter + (uint64_t) t, (uint32_t) col_to_id(p, sel_ids[i]));
             if (r > best) { best = r; pick = sel_ids[i]; }
         }
     } else {
@@ -431,7 +454,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
             if ((double) u < cum) { pick = sel_ids[i]; break; }
         }
     }
-    if (threadIdx.x == 0) out[t] = pick;
+    if (threadIdx.x == 0) out[t] = col_to_id(p, pick);
 }
 
 // ---- the same list, in the same order, without the `taken` sweep ----
@@ -481,7 +504,7 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 template <bool kProb = false>
 __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& p, int t,
                                   int* __restrict__ out, double* ex, float* prob_out = nullptr,
-                                  const int32_t* __restrict__ sub_to_id = nullptr) {
+                                  const int32_t* __restrict__ sub_to_id = nullptr, bool map_out = false) {
     const int lane = (int) (threadIdx.x & 31);
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
     int n_keep = k;
@@ -546,7 +569,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
                 if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
             }
         }
-        out[t] = pick;
+        out[t] = map_out && sub_to_id != nullptr ? sub_to_id[pick] : pick;   // the caller's id space
         if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
     }
 }
@@ -578,14 +601,16 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
     if (use_bits) {
         for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
         __syncthreads();
-        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
-            if (hrow[i] >= 0 && hrow[i] < n_vocab)   // an id outside the vocabulary is never a candidate
-                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
+            const int col = id_to_col(p, hrow[i]);   // outside the vocab / the subset: never a candidate
+            if (col >= 0 && col < n_vocab)
+                atomicOr(&penal_bits[col >> 5], 1u << (col & 31));
+        }
         __syncthreads();
     }
     auto hit_count = [&](int v) -> int {
         if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
+        return history_count(hrow, hlen, col_to_id(p, v));
     };
 
     const int k = sampled_k(p.top_k, n_vocab);
@@ -601,7 +626,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         float bv = __int_as_float(0xff800000);   // -inf
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[col_to_id(p, v)] : l[v], hit_count(v), p);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -628,7 +653,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         prev_i = sel_ids[i];
     }
     if (warp != 0) return;
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, p.sub_to_id, /*map_out=*/true);
 }
 
 // ---- THE SPLIT top_k.  `sampler_kernel` and the one-block kernel keep a row on ONE SM of 170 (5090) and walk its
@@ -716,7 +741,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
         for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
         __syncthreads();
         for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
-            const int h = hrow[i];
+            const int h = id_to_col(p, hrow[i]);   // column space: outside the vocab / subset -> -1
             if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan)
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
         }
@@ -730,14 +755,14 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
     for (int j = 0; j < kSplitPerLane; ++j) {
         const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[col_to_id(p, v)] : l[v]) : __int_as_float(0xff800000);
     }
     if (use_bits) {
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
             if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
-                s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
+                s[j] = apply_penalties(s[j], history_count(hrow, hlen, col_to_id(p, v)), p);
         }
     }
 
@@ -792,7 +817,7 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, p.sub_to_id, /*map_out=*/true);
 }
 
 // ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp): the MTP draft layer samples its draft with the
@@ -1036,11 +1061,11 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
     if (lane == 0 && d >= 0) {
         double pd = 0.0;
         for (int i = 0; i < n_keep; ++i)
-            if (sel_ids[i] == d) { pd = ex[i]; break; }
+            if (col_to_id(p, sel_ids[i]) == d) { pd = ex[i]; break; }   // `d` is a CANONICAL draft id
         double qd = -1.0;
         if (has_q)
             for (int i = 0; i < strata::core::kSpecQEntries && qid[i] >= 0; ++i)
-                if (qid[i] == d) { qd = (double) qpr[i]; break; }
+                if (qid[i] == d) { qd = (double) qpr[i]; break; }       // q-list ids are canonical too
         point = qd > 0.0 ? 0 : 1;
         const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept);
         dec = (pd > 0.0 && (point ? (double) u < pd : (double) u * qd < pd)) ? 1 : 2;
@@ -1051,11 +1076,11 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         for (int i = lane; i < n_keep; i += 32) {
             double wi;
             if (point) {
-                wi = sel_ids[i] == d ? 0.0 : ex[i];
+                wi = col_to_id(p, sel_ids[i]) == d ? 0.0 : ex[i];
             } else {
                 double qi = 0.0;
                 for (int j = 0; j < strata::core::kSpecQEntries && qid[j] >= 0; ++j)
-                    if (qid[j] == sel_ids[i]) { qi = (double) qpr[j]; break; }
+                    if (qid[j] == col_to_id(p, sel_ids[i])) { qi = (double) qpr[j]; break; }
                 wi = ex[i] - qi;
                 if (wi < 0.0) wi = 0.0;
             }
@@ -1068,10 +1093,10 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         if (dec == 0) {   // no draft on this row: the plain sample, the exact-match sampler's own draw
             const float u = philox_uniform(p.seed, pos);
             double cum = 0.0;
-            tok = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
+            tok = col_to_id(p, sel_ids[n_keep > 0 ? n_keep - 1 : 0]);
             for (int i = 0; i < n_keep; ++i) {
                 cum += ex[i];
-                if ((double) u < cum) { tok = sel_ids[i]; break; }
+                if ((double) u < cum) { tok = col_to_id(p, sel_ids[i]); break; }
             }
         } else if (dec == 1) {
             tok = d;
@@ -1084,15 +1109,15 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
                 const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrResid);
                 double cum = 0.0;
                 int last = -1;
-                tok = sel_ids[0];
+                tok = col_to_id(p, sel_ids[0]);
                 bool done = false;
                 for (int i = 0; i < n_keep; ++i) {
                     if (!(rw[i] > 0.0)) continue;
                     last = i;
                     cum += rw[i] / sum;
-                    if ((double) u < cum) { tok = sel_ids[i]; done = true; break; }
+                    if ((double) u < cum) { tok = col_to_id(p, sel_ids[i]); done = true; break; }
                 }
-                if (!done && last >= 0) tok = sel_ids[last];
+                if (!done && last >= 0) tok = col_to_id(p, sel_ids[last]);
             }
         }
         out[t] = tok;
@@ -1246,19 +1271,29 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                      p.penalty_last_n, (const void*) history, history_len);
         std::exit(1);
     }
+    // A half-set subset mapping is a bug, not a mode (see SamplerParams): every kernel that maps
+    // reads both tables, and the canonical-vocab size makes `id_to_sub` indexable at all.
+    if ((p.sub_to_id == nullptr) != (p.id_to_sub == nullptr) || (p.sub_to_id != nullptr && p.id_vocab <= 0)) {
+        std::fprintf(stderr, "sample_tokens: the subset mapping needs sub_to_id AND id_to_sub with id_vocab > 0 "
+                             "(got %p / %p, id_vocab %d)\n",
+                     (const void*) p.sub_to_id, (const void*) p.id_to_sub, p.id_vocab);
+        std::exit(1);
+    }
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
                                : 0;
     if (p.greedy || p.temperature <= 0.0f) {
         // Without penalties (shmem == 0: no window) on sm_90+, a cluster of CTAs per token - the same token; see
-        // `sampler_greedy_cluster_kernel`.  STRATA_ARGMAX_MULTI=0: always the one-block kernel.
+        // `sampler_greedy_cluster_kernel`.  STRATA_ARGMAX_MULTI=0: always the one-block kernel.  The cluster kernel
+        // takes no SamplerParams, so it cannot map: a subset (or a bias) request stays on the parametric kernel.
         static const bool multi = [] {
             const char* v = std::getenv("STRATA_ARGMAX_MULTI");
             return !v || std::atoi(v) != 0;
         }();
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        if (!(multi && shmem == 0 && !p.logit_bias && !p.sub_to_id &&
+              sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else if (sampled_path() == SampledPath::Old) {
@@ -1295,6 +1330,23 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
+}
+
+// The verify window's greedy path takes its tokens from `argmax_rows` (verify_kernels), which knows
+// nothing about vocabularies - it answers "which column is largest".  This turns those columns into
+// the canonical ids the engine speaks, the same table `sample_tokens` applies inside its kernels.
+// Grid-stride because n is the window's token count and nothing here says it stays small; no-op on a
+// null table (full head) so the caller can pass `p.sub_to_id` unconditionally.
+__global__ void remap_token_ids_kernel(int32_t* __restrict__ ids, const int32_t* __restrict__ sub_to_id, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        ids[i] = sub_to_id[ids[i]];
+}
+
+void remap_token_ids(int32_t* ids, int n, const int32_t* sub_to_id, void* stream) {
+    if (sub_to_id == nullptr || ids == nullptr || n <= 0) return;
+    const int block = 128;
+    const int grid = (n + block - 1) / block;
+    remap_token_ids_kernel<<<grid > 0 ? (unsigned) grid : 1u, block, 0, (cudaStream_t) stream>>>(ids, sub_to_id, n);
 }
 
 namespace {
@@ -1349,6 +1401,10 @@ bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const in
                         void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || p.temperature <= 0.0f) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
+    // half-set subset mapping: refuse here and let the caller's `sample_tokens` fallback deliver the
+    // loud error (that function's contract already covers this shape of bug)
+    if ((p.sub_to_id == nullptr) != (p.id_to_sub == nullptr) || (p.sub_to_id != nullptr && p.id_vocab <= 0))
+        return false;
     const int k = sampled_k(p.top_k, n_vocab);
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
     if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||

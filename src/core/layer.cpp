@@ -1317,6 +1317,53 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
     return true;
 }
 
+// S27 (the head-vocab plan): the DECODE head mix and the native head's q8_1 quantization are one
+// consumer chain — `mixed` exists only to be quantized and fed to the head GEMV — and the fused GR
+// multi-read already knows how to write that image (`FusedGrArgs::q8_mixed/q8_cnt`, S26 QFUSE):
+// the same bytes `native_quantize_q8_1` would write, in the same launch that produces `mixed`
+// (fused_gr.hpp's bit-for-bit evidence; the verify window has consumed mid-layer images this way
+// since S26).  When the fusion cannot run (geometry, or a read variant without the q8 tail —
+// `fused_gr_read_multi` answers honestly and its READ still ran, so the fallback only quantizes),
+// this reproduces `lm_head_mix` + `native_quantize_q8_1` exactly.  `xq_out` must hold
+// native_q8_1_bytes(n_embd, 1) bytes and `q8_cnt` n_embd / 32 zeroed words (the q8 tail
+// SELF-RESETS its counters, so a buffer zeroed once at allocation serves every later call).
+bool lm_head_mix_q8_1(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
+                      void* xq_out, unsigned* q8_cnt, void* stream, std::string& err) {
+    const WeightRef* wn = tables.find("output_hc_norm.weight");
+    const WeightRef* wd = tables.find("output_hc_down.weight");
+    const WeightRef* wu = tables.find("output_hc_up.weight");
+    if (!wn || !wd || !wu) {
+        err = "lm_head: an output_hc_* weight is missing";
+        return false;
+    }
+    if (wn->kind != WeightKind::F32 || wd->kind != WeightKind::Bf16InF32 ||
+        wu->kind != WeightKind::Bf16InF32) {
+        err = "lm_head: the output_hc_* weights have the wrong engine forms";
+        return false;
+    }
+    // Same bf16 weight FORMS as `lm_head_mix` on purpose: `STRATA_HC_Q8`'s projections change what
+    // the verify window's head mix reads, and letting decode switch forms silently would be a
+    // numerics change smuggled in through a fusion.  Fusion only, never form.
+    if (xq_out != nullptr && q8_cnt != nullptr &&
+        strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr)) {
+        strata::kernels::FusedGrArgs fa;
+        fa.R = bb.R; fa.R_out = bb.R; fa.apply = false;    // the head reads; the ladder stopped at the last layer
+        fa.w_norm = (const float*) wn->data; fa.w_down = (const uint16_t*) wd->data;
+        fa.w_up = (const uint16_t*) wu->data; fa.w_inject = nullptr;
+        fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs;
+        fa.mixed = bb.mixed; fa.inject_out = nullptr;
+        fa.q8_mixed = (uint8_t*) xq_out; fa.q8_cnt = q8_cnt;
+        if (strata::kernels::fused_gr_read_multi(&fa, 1, bb.gr.xn, stream)) return true;
+    }
+    const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    strata::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
+                            (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
+                            bb.mixed, bb.inject, stream);
+    if (xq_out != nullptr)
+        strata::kernels::native_quantize_q8_1(bb.mixed, xq_out, g.n_embd, 1, stream);
+    return true;
+}
+
 bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
              float* logits, void* stream, std::string& err) {
     const WeightRef* wo = tables.find("output.weight");

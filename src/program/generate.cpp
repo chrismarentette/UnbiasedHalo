@@ -5240,6 +5240,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: experimental native Q5_K head, %llu bytes, in %.1f s\n",
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+        // S27: the fused head mix's q8_1 group counters, allocated HERE rather than lazily in
+        // `run_head` — the first head run happens inside a graph capture, where `cudaMalloc` is illegal.
+        // Failure is not fatal: `run_head` sees a null counter and takes the unfused pair.
+        {
+            std::string qerr;
+            if (!native_head.ensure_q8_counter(qerr))
+                std::fprintf(stderr, "strata generate: %s (head mix stays unfused)\n", qerr.c_str());
+        }
     }
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
@@ -6594,6 +6602,15 @@ int main(int argc, char** argv) {
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
             return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
+        // S27 (Task 2.2b): the mixer and the head quantizer as ONE read — the QFUSE tail of the fused
+        // GR writes the q8_1 image the head GEMV consumes, into the head's own scratch (bit-for-bit
+        // the bytes `native_quantize_q8_1` used to write; `lm_head_mix_q8_1` says so itself by
+        // returning true, and silently runs the old pair when the fusion does not apply).  Needs the
+        // full rows and the counters both resident; otherwise the proven pair below.
+        if (native_head.has_full() && native_head.q8_counter() != nullptr &&
+            strata::core::lm_head_mix_q8_1(wt, g, ss.block, native_head.scratch(), native_head.q8_counter(),
+                                           stream, err))
+            return native_head.run_prequant(native_head.scratch(), d_logits, stream, err);
         return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
                native_head.run(ss.block.mixed, d_logits, stream, err);
     };

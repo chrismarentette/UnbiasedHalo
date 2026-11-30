@@ -527,6 +527,15 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
 bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
                  void* stream, std::string& err);
 
+/// S27 (the head-vocab plan): `lm_head_mix` and the native head's q8_1 quantization in one fused
+/// step when the fused GR read can produce the image (S26 QFUSE's `q8_mixed/q8_cnt`), with an
+/// exactly-unfused fallback (`lm_head_mix` + `native_quantize_q8_1`).  `xq_out` holds
+/// native_q8_1_bytes(n_embd, 1) bytes; `q8_cnt` n_embd / 32 words zeroed ONCE (the q8 tail
+/// self-resets).  Pass xq_out=nullptr to get plain `lm_head_mix` behaviour with no quantization.
+/// `mixed` is written in BOTH paths, so non-native-head callers keep working.
+bool lm_head_mix_q8_1(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
+                      void* xq_out, unsigned* q8_cnt, void* stream, std::string& err);
+
 /// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ă„â€šĂ˘â‚¬ĹľÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ‹ÂÄ‚ËĂ˘â‚¬ĹˇĂ‚Â¬Ă„Ä…Ă‹â€ˇÄ‚â€žĂ˘â‚¬ĹˇÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ˘â‚¬ĹˇÄ‚â€šĂ‚Â§6.1, for ONE layer:
 ///
 ///     gr_read (attn)  ->  mixer  ->  gr_write (attn)
