@@ -20,6 +20,8 @@ j() { python3 -c 'import json,sys; d=json.load(sys.stdin); r=eval(sys.argv[1]); 
 # tokens the fake engine emits: FAKE_TOKENS so the reply does not depend on the template's special tokens
 export FAKE_TOKENS="${FAKE_TOKENS:-9707,11,1879,0}"   # "Hello, world!" in the Qwen vocabulary
 export FAKE_DELAY_MS=${FAKE_DELAY_MS:-0}
+export FAKE_INFO="${FAKE_INFO:-head_vocab=4 head_vocab_fallback=1}"   # fake engine INFO carries the geometry
+export FAKE_GEN_LOG="${FAKE_GEN_LOG:-${TMPDIR:-/tmp}/us2-headvocab.log}"  # fake engine logs every GEN header
 
 "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$PORT" --alias fake -- --max-context 4096 > "$LOG" 2>&1 &
 PID=$!
@@ -185,6 +187,21 @@ assert [tok for event in events for tok in event.get("tokens", [])] == [9707, 22
 assert "".join(event.get("content", "") for event in events) == "Hello 𐍈 world"
 PYTEST
 check $? "stream preserves split UTF-8 token IDs and assembled text"
+
+# head_vocab pass-through: the per-request field reaches the GEN line; a bad value is a 400; /metrics exposes the geometry
+rm -f "$FAKE_GEN_LOG"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}]}')
+check $([ "$code" = 200 ] && echo 0 || echo 1) "plain request -> $code"
+check $([ "$(grep -c 'head_vocab=' "$FAKE_GEN_LOG" 2>/dev/null | wc -w)" = 0 ] && echo 0 || echo 1) "no head_vocab without a request field"
+for mode in auto subset full; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d "{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"head_vocab":"$mode"}")
+  check $([ "$code" = 200 ] && echo 0 || echo 1) "head_vocab=$mode -> $code"
+  check $(grep -q "head_vocab=$mode " "$FAKE_GEN_LOG" && echo 0 || echo 1) "GEN line carries head_vocab=$mode"
+done
+code=$(curl -s -o "$BIG" -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"head_vocab":"bogus"}')
+check $([ "$code" = 400 ] && echo 0 || echo 1) "head_vocab=bogus -> $code"
+metrics_hv=$(curl -s "$URL/metrics" | grep -E '^head_vocab')
+check $([ "$(echo "$metrics_hv" | grep -c '^head_vocab_tokens 4$')" = 1 ] && [ "$(echo "$metrics_hv" | grep -c '^head_vocab_fallback_total 1$')" = 1 ] && echo 0 || echo 1) "/metrics exposes head_vocab_tokens/head_vocab_fallback_total"
 
 # tokenize / detokenize round trip
 t=$(curl -s "$URL/tokenize" -H 'content-type: application/json' -d '{"content":"Hello, world!"}' | j 'd["tokens"]')

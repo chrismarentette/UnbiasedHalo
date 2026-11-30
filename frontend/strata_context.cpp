@@ -496,6 +496,14 @@ struct strata_context_impl {
             }
             h += lb;
         }
+        if (!t.params.head_vocab.empty()) {
+            h += " head_vocab=" + t.params.head_vocab;
+        }
+
+        if (!t.params.head_vocab.empty()) {
+            h += " head_vocab=" + t.params.head_vocab;
+        }
+
         if (!images_path.empty()) {
             // GENI <max_new> [key=value ...] image_pad=<id> <file> <ids>: the engine reads strata-vision records from the
             // file and places them at the runs of image_pad (src/poly/main.cpp take_pictures, generate.cpp for strata)
@@ -1358,6 +1366,18 @@ struct strata_context_impl {
             task.id     = rd.get_new_id();
             task.tokens = std::move(inputs[0]);
             task.params = server_schema::eval_llama_cmpl_schema(vocab, params, logit_bias_eog, data);
+            // Frontend-only request field: auto|subset|full; anything else is a 400.
+            if (data.contains("head_vocab")) {
+                auto hv_it = data.at("head_vocab");
+                if (!hv_it.is_string()) {
+                    throw std::invalid_argument("head_vocab: expected auto, subset or full");
+                }
+                const std::string hv_mode = hv_it.get<std::string>();
+                if (hv_mode != "auto" && hv_mode != "subset" && hv_mode != "full") {
+                    throw std::invalid_argument("head_vocab: expected auto, subset or full");
+                }
+                task.params.head_vocab = hv_mode;
+            }
             if (engine_is_hy4 && (!task.params.sampling.logit_bias.empty() || data.value("ignore_eos", false))) {
                 throw std::invalid_argument("Hy4 does not implement logit_bias or ignore_eos");
             }
@@ -1794,6 +1814,14 @@ void strata_context::init_routes(server_http_context & http) {
         res->content_type = "text/plain; version=0.0.4";
         res->status       = 200;
         res->data         = tmp.to_metrics();
+        // /metrics: expose the resident head geometry straight from the engine's INFO line
+        const auto info = I->engine.info();
+        if (info.count("head_vocab")) {
+            res->data += "\n# HELP head_vocab_tokens number of resident head rows\n# TYPE head_vocab_tokens gauge\nhead_vocab_tokens " + info.at("head_vocab") + "\n";
+        }
+        if (info.count("head_vocab_fallback")) {
+            res->data += "\n# HELP head_vocab_fallback_total 1 if the full head stays resident\n# TYPE head_vocab_fallback_total gauge\nhead_vocab_fallback_total " + info.at("head_vocab_fallback") + "\n";
+        }
         return res;
     };
 
@@ -1848,6 +1876,8 @@ void strata_context::init_routes(server_http_context & http) {
         const bool no_thinking = I->inkling_chat &&
             strata_frontend::prepare_inkling_chat(body, I->params.default_template_kwargs);
         json data = oaicompat_chat_params_parse(body, I->chat_params, files);
+        // Frontend-only request field: the OpenAI parsers rebuild their json and would drop it.
+        if (body.contains("head_vocab")) { data["head_vocab"] = body.at("head_vocab"); }
         if (I->inkling_chat && !I->params.force_pure_content_parser) {
             auto tools = body.value("tools", json::array());
             if (body.value("tool_choice", json("auto")) == "none") tools.clear();

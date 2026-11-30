@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <fstream>
 
 using strata_frontend::Engine;
 using strata_frontend::EngineLine;
@@ -156,7 +157,30 @@ int main(int argc, char ** argv) {
         e.quit();
     }
 
+    // 8: the INFO line carries the head_vocab geometry
+    {
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_INFO", "head_vocab=4 head_vocab_fallback=1"}}));
+        CHECK(e.info().at("head_vocab") == "4");
+        CHECK(e.info().at("head_vocab_fallback") == "1");
+        e.quit();
+    }
+    // 9: a GEN header carrying head_vocab is logged verbatim
+    {
+        const std::string logfile = "/tmp/head_vocab_engine_test.log";
+        ::unlink(logfile.c_str());
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_GEN_LOG", logfile}}));
+        CHECK(e.send_request("GEN 2 head_vocab=subset", {1, 2}));
+        Run r = run(e);
+        CHECK(r.got_done);
+        std::ifstream in(logfile);
+        std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(contents.find("head_vocab=subset") != std::string::npos);
+        ::unlink(logfile.c_str());
+        e.quit();
+    }
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    std::printf("engine_test: 7 cases passed\n");
+    std::printf("engine_test: 9 cases passed\n");
     return 0;
 }

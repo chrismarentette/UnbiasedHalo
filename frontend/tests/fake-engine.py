@@ -15,6 +15,8 @@ Environment variables choose the answers, so one script covers the cases:
   FAKE_DIE_AFTER  if set, exit 3 after emitting this many tokens of the first request
   FAKE_NO_STOP    if set, READY without "stop": STOP is ignored and the request runs to its end
   FAKE_PROMPT_N   if set, lie about the prompt size in DONE (mismatch test)
+  FAKE_INFO       extra INFO fields appended to the INFO line (e.g. head_vocab=4 head_vocab_fallback=1)
+  FAKE_GEN_LOG    if set, append every GEN header line to this file (frontend tests inspect the forwarding)
 """
 import os
 import select
@@ -30,7 +32,7 @@ def say(s):
 
 
 env = os.environ.get
-say("INFO engine=fake batch_slots=0")
+say("INFO engine=fake batch_slots=0" + (" " + env("FAKE_INFO") if env("FAKE_INFO") else ""))
 say("READY %s%s" % (env("FAKE_CONTEXT", "4096"), "" if env("FAKE_NO_STOP") else " stop"))
 
 first = True
@@ -72,7 +74,13 @@ while True:
     parts = line.split()
     if parts[0] not in ("GEN", "GENI") or len(parts) < 3:
         say("ERR expected: GEN <max_new> <id,id,...>")
-        continue
+
+    if env("FAKE_GEN_LOG"):
+        try:
+            with open(env("FAKE_GEN_LOG"), "a") as gf:
+                gf.write(" ".join(parts) + "\n")
+        except Exception:
+            pass
     max_new = int(parts[1])
     prompt = [int(x) for x in parts[-1].split(",") if x]
     prompt_n = len(prompt)
