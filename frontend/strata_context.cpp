@@ -1376,21 +1376,6 @@ struct strata_context_impl {
             task.id     = rd.get_new_id();
             task.tokens = std::move(inputs[0]);
             task.params = server_schema::eval_llama_cmpl_schema(vocab, params, logit_bias_eog, data);
-            // Frontend-only request field: auto|subset|full; anything else is a 400.
-            if (data.contains("head_vocab")) {
-                auto hv_it = data.at("head_vocab");
-                if (!hv_it.is_string()) {
-                    throw std::invalid_argument("head_vocab: expected auto, subset or full");
-                }
-                const std::string hv_mode = hv_it.get<std::string>();
-                if (hv_mode != "auto" && hv_mode != "subset" && hv_mode != "full") {
-                    throw std::invalid_argument("head_vocab: expected auto, subset or full");
-                }
-                {
-                    std::lock_guard<std::mutex> lk(head_vocab_mtx);
-                    head_vocab_by_id[task.id] = hv_mode;
-                }
-            }
             if (engine_is_hy4 && (!task.params.sampling.logit_bias.empty() || data.value("ignore_eos", false))) {
                 throw std::invalid_argument("Hy4 does not implement logit_bias or ignore_eos");
             }
@@ -1410,6 +1395,22 @@ struct strata_context_impl {
             }
             if (task.params.n_cmpl > 1) {
                 throw std::invalid_argument("n > 1 is not supported by this server");
+            }
+            // after the last throw: launch() at dequeue is the only erase, so inserting before a refusal would leak
+            // Frontend-only request field: auto|subset|full; anything else is a 400.
+            if (data.contains("head_vocab")) {
+                auto hv_it = data.at("head_vocab");
+                if (!hv_it.is_string()) {
+                    throw std::invalid_argument("head_vocab: expected auto, subset or full");
+                }
+                const std::string hv_mode = hv_it.get<std::string>();
+                if (hv_mode != "auto" && hv_mode != "subset" && hv_mode != "full") {
+                    throw std::invalid_argument("head_vocab: expected auto, subset or full");
+                }
+                {
+                    std::lock_guard<std::mutex> lk(head_vocab_mtx);
+                    head_vocab_by_id[task.id] = hv_mode;
+                }
             }
             sse_ping_interval = task.params.sse_ping_interval;
 
