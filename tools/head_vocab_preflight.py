@@ -30,7 +30,9 @@ Exit codes: 0 pass, 1 structural/content failure, 2 pin mismatch, 3 usage.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import struct
 import sys
 import tempfile
@@ -123,7 +125,15 @@ def preflight(args: argparse.Namespace) -> int:
 
 
 def self_test() -> int:
-    """Build good and corrupt fixtures in a temp dir; every bad one must be caught."""
+    """Build good and corrupt fixtures in a temp dir; every bad one must be caught.
+
+    Test wiring: every case carries its EXPECTED exit code as static table data —
+    `expected_rc` 0 (accepted), 1 (structural reject) or 2 (pin mismatch) — read
+    from that table only, never from the invocation under test.  Every case runs
+    through preflight(), so what is compared is the tool's real exit code and the
+    message fragment is checked on the tool's own stderr.  Break any check in
+    check_subset()/preflight() and the matching case must FAIL.
+    """
     failures = 0
     with tempfile.TemporaryDirectory(prefix="hv-preflight-") as td:
         td_path = Path(td)
@@ -138,6 +148,27 @@ def self_test() -> int:
 
         good = fixture("good.bin", pack([0, 1, 7, 4096]))
         good_shas = sha256_file(good)
+        absent = str(td_path / "absent.bin")  # deliberately never written
+        empty = fixture("empty.bin", b"")
+        odd = fixture("odd.bin", b"\x01\x00\x00\x00\x02")
+        oor = fixture("oor.bin", pack([0, 1, 2147483647]))
+        neg = fixture("neg.bin", pack([0, -1, 2]))
+        dup = fixture("dup.bin", pack([0, 1, 1, 2]))
+        desc = fixture("desc.bin", pack([5, 3]))
+
+        def run(subset: str, expect_size: int | None = None,
+                expect_ids: int | None = None,
+                expect_sha256: str | None = None) -> tuple[int, str]:
+            """Return (exit code, stderr text) for one preflight call (stdout muted)."""
+            ns = argparse.Namespace(
+                subset=subset, vocab=4097, expect_size=expect_size,
+                expect_ids=expect_ids, expect_sha256=expect_sha256, row_bytes=0,
+            )
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err_buf):
+                rc = preflight(ns)
+            return rc, err_buf.getvalue()
 
         def expect(name: str, want_rc: int, rc: int, err: str, needle: str) -> None:
             nonlocal failures
@@ -146,45 +177,40 @@ def self_test() -> int:
             if not ok:
                 failures += 1
 
-        ids, err = check_subset(good, 4097)
-        expect("valid subset passes", 0 if ids is not None else 1, 0 if ids is not None else 1, err, "")
-        ids, err = check_subset(str(td_path / "absent.bin"), 4097)
-        expect("missing path", 1, 1 if ids is None else 0, err, "cannot open")
-        empty = fixture("empty.bin", b"")
-        ids, err = check_subset(empty, 4097)
-        expect("empty file", 1, 1 if ids is None else 0, err, "not a positive multiple of 4")
-        odd = fixture("odd.bin", b"\x01\x00\x00\x00\x02")
-        ids, err = check_subset(odd, 4097)
-        expect("size not a multiple of 4", 1, 1 if ids is None else 0, err, "not a positive multiple of 4")
-        oor = fixture("oor.bin", pack([0, 1, 2147483647]))
-        ids, err = check_subset(oor, 4097)
-        expect("out-of-range id", 1, 1 if ids is None else 0, err, "out of range [0, 4097)")
-        neg = fixture("neg.bin", pack([0, -1, 2]))
-        ids, err = check_subset(neg, 4097)
-        expect("negative id", 1, 1 if ids is None else 0, err, "out of range")
-        dup = fixture("dup.bin", pack([0, 1, 1, 2]))
-        ids, err = check_subset(dup, 4097)
-        expect("duplicate id", 1, 1 if ids is None else 0, err, "duplicate id 1 at position 2")
-        desc = fixture("desc.bin", pack([5, 3]))
-        ids, err = check_subset(desc, 4097)
-        expect("not ascending", 1, 1 if ids is None else 0, err, "not strictly ascending")
-        ns = argparse.Namespace(
-            subset=good, vocab=4097, expect_size=len(good_shas) + 19,
-            expect_ids=None, expect_sha256=None, row_bytes=0,
-        )
-        ns.expect_size = None
-        rc = preflight(ns)
-        expect("pins-off exit", 0, rc, "", "")
-        ns.expect_size, ns.expect_ids, ns.expect_sha256 = 16, 4, good_shas
-        rc = preflight(ns)
-        expect("good pins pass", 0, rc, "", "")
-        ns.expect_sha256 = "0" * 64
-        rc = preflight(ns)
-        expect("sha pin mismatch", 2, rc, "", "")
-        ns.expect_sha256 = good_shas
-        ns.expect_ids = 3
-        rc = preflight(ns)
-        expect("id-count pin mismatch", 2, rc, "", "")
+        # Case table: (name, fixture, expected_rc, expected message fragment,
+        # expect_size, expect_ids, expect_sha256).  expected_rc is fixed test data
+        # written here by hand — 0 accepted, 1 structural reject, 2 pin mismatch —
+        # and it is the sole source of the expectation, so a check that stops
+        # rejecting its own bad fixture cannot pass by redefining its expectation.
+        cases = [
+            ("valid subset passes",      good,   0, "",
+             None, None, None),
+            ("missing path",             absent, 1, "cannot open",
+             None, None, None),
+            ("empty file",               empty,  1, "not a positive multiple of 4",
+             None, None, None),
+            ("size not a multiple of 4", odd,    1, "not a positive multiple of 4",
+             None, None, None),
+            ("out-of-range id",          oor,    1, "out of range [0, 4097)",
+             None, None, None),
+            ("negative id",              neg,    1, "out of range",
+             None, None, None),
+            ("duplicate id",             dup,    1, "duplicate id 1 at position 2",
+             None, None, None),
+            ("not ascending",            desc,   1, "not strictly ascending",
+             None, None, None),
+            ("pins-off exit",            good,   0, "",
+             None, None, None),
+            ("good pins pass",           good,   0, "",
+             16, 4, good_shas),
+            ("sha pin mismatch",         good,   2, "",
+             16, 4, "0" * 64),
+            ("id-count pin mismatch",    good,   2, "",
+             16, 3, good_shas),
+        ]
+        for name, subset, expected_rc, needle, pin_size, pin_ids, pin_sha in cases:
+            rc, err = run(subset, pin_size, pin_ids, pin_sha)
+            expect(name, expected_rc, rc, err, needle)
     print("head_vocab_preflight self-test: %d failure(s)" % failures)
     return 1 if failures else 0
 
