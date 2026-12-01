@@ -246,10 +246,15 @@ contradiction as exit 4, below).
 Three things hold it in place: the unit test evaluates both gates with a released
 head (`tests/ik2_head_vocab_test.cu`, "path gate …" lines), the arm runner
 refuses an arm whose `INFO path=` contradicts the engine's own plan verdict
-(`bench/correctness/ik2_head_vocab_arm.py`, exit 4 = "not a parity result"), and
-the analyzer refuses to compare a single id across arms whose identity
+(`bench/correctness/ik2_head_vocab_arm.py`, exit 4 = "not a parity result") — and
+that refusal is itself checked without a GPU by
+`bench/correctness/head-vocab-arm-check/`, whose negative control is a protocol
+stub speaking exactly this failure shape — and the analyzer refuses to compare a
+single id across arms whose identity
 (`path, dspark, lookup, kv, ctx, gpus, parallel`) differs
 (`bench/correctness/ik2_head_vocab_parity.py --analyze`). An arm that lost the
 resident path can therefore fail loudly at three points instead of printing a
-plausible-looking divergence.
+plausible-looking divergence. The prompt set the differential runs on is pinned in
+`bench/correctness/head-vocab-prompts/`, including `p3`, the prompt whose reference
+stream leaves the policy closure — kept so the policy gap stays visible.
 
