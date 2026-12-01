@@ -24,6 +24,7 @@
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
+#include "ik2_head_vocab.hpp"   // (the path gates' head term, and the guard that a head mode may not move it)
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -307,6 +308,9 @@ struct HeadVocab {
     bool on = false;         // a subset is gathered: head_view may answer with it
     bool keep_full = false;  // --head-vocab-fallback: M.out_w stays resident, and requests may pick it
     bool full_free = false;  // the full head's rows were released (compact-only: the memory-saving mode)
+    bool full_blocks = false;   // the layout out_w had WHEN LOADED (blocks: raw or planar Q8).  The release
+                                // below nulls out_w's pointers, so this is what the startup path gates check
+                                // the head's live layout against (ik2_head_vocab.hpp).
     strata::core::HeadSubset set;
     Mat mat;                 // [set.size()][C], gathered from out_w
 };
@@ -734,6 +738,7 @@ void gather_head(Model& M, const std::string& path) {
     if (!g_hv.set.load_file(path.c_str(), M.c.n_vocab, err)) die("--head-vocab: " + err);
     if (!g_hv.set.upload(err)) die("--head-vocab: " + err);
     const Mat& s = M.out_w;
+    g_hv.full_blocks = ik2::hv::blocks_layout(s);   // (before anything frees these rows: see ik2_head_vocab.hpp)
     const int n = g_hv.set.size();
     const int32_t* ids = g_hv.set.dev_sub_to_id();   // (device [n]: the canonical rows, ascending)
     g_hv.mat.type = s.type;
@@ -762,6 +767,18 @@ void gather_head(Model& M, const std::string& path) {
                  head_mib(g_hv.mat, n), head_mib(s, s.N), s.q8 ? "Q8 planar" : s.f16 ? "FP16" : "blocks",
                  g_hv.keep_full ? "full head kept for fallback" : "full head to be released");
 }
+/// Whether the head the launches read is kept as blocks - the term the resident and offload path gates need
+/// for it.  Ask this and NOT blocks(M.out_w): compact-only frees the full head's rows right after the
+/// drafter's fold has read them, so past that point out_w's pointers are null BY CONSTRUCTION and reading
+/// them makes "the head is kept as blocks" false for the one mode that saves memory.  That was the B1
+/// defect: the resident gate then printed "a dense matrix is not kept as blocks", never set g_fast, and the
+/// run lost the resident path plus DSpark (INFO path=cache dspark=0) with a smaller head as its only hint -
+/// moving the emitted bits and voiding a full-vs-subset differential.  g_hv.mat is gathered in out_w's own
+/// layout, so through the compact rows the gate answers what the full head answered.
+bool head_launch_blocks(const Model& M) {
+    return ik2::hv::blocks_layout(g_hv.on && !g_hv.keep_full ? g_hv.mat : M.out_w);
+}
+
 /// Compact-only: the full head's rows go after the drafter's fold has read them.  A head view taken
 /// before this stays valid only through g_hv.mat; nothing reads M.out_w after the point of release.
 void release_full_head(Model& M) {
@@ -772,6 +789,11 @@ void release_full_head(Model& M) {
     if (s.f16) cudaFree(s.f16);
     s.q8 = nullptr, s.q8d = nullptr, s.raw = nullptr, s.f16 = nullptr;
     g_hv.full_free = true;
+    // Nothing may ask the released matrix a layout question afterwards: the startup path gates read the
+    // head through head_launch_blocks(), whose answer comes from the rows the launches take.
+    if (g_hv.on && ik2::hv::head_mode_moved_gate(head_launch_blocks(M), g_hv.full_blocks))
+        die("--head-vocab: releasing the full head moved a startup path gate (the compact rows are not in "
+            "the full head's layout) - path= and dspark= would depend on the head mode");
 }
 
 std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect) {
@@ -7147,10 +7169,15 @@ int main(int argc, char** argv) {
             g_offs.host[l] = (const uint8_t*) dp;
         }
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };
-        bool raw = blocks(M.out_w);
+        const bool head_blocks = head_launch_blocks(M);   // (NOT blocks(M.out_w): compact-only has released it)
+        if (g_hv.on && ik2::hv::head_mode_moved_gate(head_blocks, g_hv.full_blocks))
+            die("the offload path: --head-vocab moved the head's layout term, so path= would depend on the head "
+                "mode (ik2_head_vocab.hpp)");
+        bool layers = true;
         for (const auto& Ly : M.L)
-            raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
-        if (!raw) die("the offload path: a dense matrix is not kept as blocks");
+            layers = layers && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
+        if (!ik2::hv::offload_gate(head_blocks, layers))
+            die("the offload path: a dense matrix is not kept as blocks");
         for (int l = 0; l < c.n_layer; ++l) {
             Layer& Ly = M.L[l];
             Ly.tab_blob = dalloc<const uint8_t*>(c.E);
@@ -7212,11 +7239,17 @@ int main(int argc, char** argv) {
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
-        bool all = !EC.pools.empty(), raw = blocks(M.out_w);
+        // (NOT blocks(M.out_w): compact-only released those rows, which used to read "not kept as blocks" and
+        //  quietly took the resident path - and DSpark with it - away from the mode that saves the memory)
+        const bool head_blocks = head_launch_blocks(M);
+        if (g_hv.on && ik2::hv::head_mode_moved_gate(head_blocks, g_hv.full_blocks))
+            die("--head-vocab moved the resident path's layout term, so path= and dspark= would depend on the "
+                "head mode (ik2_head_vocab.hpp)");
+        bool all = !EC.pools.empty(), layers = true;
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
         for (const auto& Ly : M.L)
-            raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
-        if (all && raw) {
+            layers = layers && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
+        if (ik2::hv::resident_gate(all, head_blocks, layers)) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;
             int n = 0;

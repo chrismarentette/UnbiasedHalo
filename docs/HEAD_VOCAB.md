@@ -217,3 +217,39 @@ strata-ik2 --model FIRST-SHARD.gguf --serve --head-vocab head.bin [--head-vocab-
   without `--head-vocab`, `--dump` / `IK2_LOGITS_OUT` (full-width logits dumps)
   without `--head-vocab-fallback`, and an `--eos` whose row the subset dropped.
 
+### Compact-only mode keeps the resident path
+
+Compact-only (`--head-vocab` without `--head-vocab-fallback`) is the mode that
+actually saves the memory, and it is also the mode that frees the full head's
+rows — so it is the mode a layout question can be asked *too late*. The resident
+and offload path gates ask whether every dense matrix is kept as blocks, and the
+LM head is one of them. When that question read `M.out_w` after the release, the
+answer was "not kept as blocks" by construction: the resident gate never fired,
+`INFO path=` printed `cache`, and `dspark=0 lookup=0` — a compact-only engine
+had silently lost the resident path and speculative decoding, which moves the
+emitted bits (so a full-vs-subset parity run measures nothing) and costs the
+decode speed the mode exists to buy.
+
+The rule now, in `src/ik2/ik2_head_vocab.hpp`: **the head term a path gate uses
+is the layout the full head had at load, whatever head mode the run chose** — the
+gates ask the head the launches take (`g_hv.mat` in compact-only), and both gates
+and the release check that answer against the captured load-time layout and die
+if a head mode moved it:
+
+```
+maya-ik2: --head-vocab moved the resident path's layout term, so path= and dspark= would depend on the head mode (ik2_head_vocab.hpp)
+```
+
+(that line is on stderr, exit 1 — the arm runner's own check reports the same
+contradiction as exit 4, below).
+
+Three things hold it in place: the unit test evaluates both gates with a released
+head (`tests/ik2_head_vocab_test.cu`, "path gate …" lines), the arm runner
+refuses an arm whose `INFO path=` contradicts the engine's own plan verdict
+(`bench/correctness/ik2_head_vocab_arm.py`, exit 4 = "not a parity result"), and
+the analyzer refuses to compare a single id across arms whose identity
+(`path, dspark, lookup, kv, ctx, gpus, parallel`) differs
+(`bench/correctness/ik2_head_vocab_parity.py --analyze`). An arm that lost the
+resident path can therefore fail loudly at three points instead of printing a
+plausible-looking divergence.
+

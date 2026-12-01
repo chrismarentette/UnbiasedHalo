@@ -1,7 +1,17 @@
-// tests/ik2_head_vocab_test.cu -- the --head-vocab gathers: ik2::k::gather_rows (byte and word
-// paths), gather_cols_f16 (the drafter's column-major fold) and remap_ids (compact -> canonical).
-// Every case carries a negative control: the same comparison against a deliberately corrupted
-// copy MUST report the mismatch, so a PASS cannot come from a comparison that never fires.
+// tests/ik2_head_vocab_test.cu -- the --head-vocab machinery that has no engine to hide in: the gathers
+// (ik2::k::gather_rows byte/word paths, gather_cols_f16 for the drafter's column-major fold, the planar
+// Q8_0 value+scale pair), the compact -> canonical remap production actually calls, and the startup path
+// gates that must not care which head a run holds (ik2_head_vocab.hpp).
+//
+// HOW THE ORACLES AND THE CONTROLS DIFFER (each line says which it printed):
+//   * ORACLE  - a host reimplementation of the same operation (ref_rows / the fold index arithmetic / the
+//     table lookup). A kernel that computes the wrong thing fails here; this is what actually proves a case.
+//   * CONTROL - comparison liveness: the kernel's OWN output is tampered with and re-compared against the
+//     oracle. It proves the comparison fires (a `pass` that can never be false is worthless); on its own it
+//     says nothing about the kernel, so it is never called a correctness check.
+//   * DIRECTION - one case (remap) additionally runs the kernel with the REVERSE table and requires the
+//     oracle to reject it, which pins the production direction rather than just the arithmetic.
+#include "ik2_head_vocab.hpp"
 #include "ik2_kernels.cuh"
 
 #include <cstdio>
@@ -46,15 +56,14 @@ int check_gather_rows(cudaStream_t s, int rows, size_t row_bytes) {
     std::vector<uint8_t> got(want.size());
     cuda_check(cudaMemcpy(got.data(), d_dst, got.size(), cudaMemcpyDeviceToHost));
 
-    // (the negative control: one byte off in a gathered row must be seen)
+    // (the liveness control: one byte off in a gathered row must be seen by this very comparison)
     std::vector<uint8_t> bad = got;
     bad[bad.size() / 2] ^= 0x01;
-    const bool pass = got == want, neg_caught = !(bad == want);
-    std::printf("gather_rows rows=%d row_bytes=%zu (%s path): %s, negative control %s\n", rows, row_bytes,
-                row_bytes % 8 ? "byte" : "word", pass ? "match" : "MISMATCH",
-                neg_caught ? "caught" : "MISSED");
+    const bool pass = got == want, live = !(bad == want);
+    std::printf("gather_rows rows=%d row_bytes=%zu (%s path): oracle %s, liveness control %s\n", rows, row_bytes,
+                row_bytes % 8 ? "byte" : "word", pass ? "match" : "MISMATCH", live ? "fires" : "NEVER FIRES");
     cudaFree(d_src); cudaFree(d_ids); cudaFree(d_dst);
-    return (pass && neg_caught) ? 0 : 1;
+    return (pass && live) ? 0 : 1;
 }
 
 /// the head gather as gather_head does it: a planar Q8_0 row is K value bytes beside K/32 F16
@@ -93,19 +102,19 @@ int check_planar_pair(cudaStream_t s) {
         for (int v = 0; v < K; ++v)
             if (got_q8[j * K + v] != q8[(size_t) ids[j] * K + v]) { pass = false; break; }
     for (size_t j = 0; j < ids.size() && pass; ++j)
-        for (size_t v = 0; v < sb / 2; ++v)
+        for (int v = 0; v < sb / 2; ++v)
             if (got_q8d[j * (sb / 2) + v] != q8d[(size_t) ids[j] * (K / 32) + v]) { pass = false; break; }
-    // (the negative control: swap two gathered value rows - the comparison must reject it)
+    // (the liveness control: swap two gathered value rows - the oracle comparison must reject it)
     std::vector<int8_t> swapped = got_q8;
     for (int v = 0; v < K; ++v) std::swap(swapped[v], swapped[K + v]);
-    bool neg_caught = false;
-    for (size_t j = 0; j < ids.size() && !neg_caught; ++j)
+    bool live = false;
+    for (size_t j = 0; j < ids.size() && !live; ++j)
         for (int v = 0; v < K; ++v)
-            if (swapped[j * K + v] != q8[(size_t) ids[j] * K + v]) { neg_caught = true; break; }
-    std::printf("planar Q8 pair (values + scales, same ids): %s, negative control %s\n",
-                pass ? "row-paired" : "BROKEN PAIR", neg_caught ? "caught" : "MISSED");
+            if (swapped[j * K + v] != q8[(size_t) ids[j] * K + v]) { live = true; break; }
+    std::printf("planar Q8 pair (values + scales, same ids): oracle %s, liveness control %s\n",
+                pass ? "row-paired" : "BROKEN PAIR", live ? "fires" : "NEVER FIRES");
     cudaFree(d_q8); cudaFree(d_q8s); cudaFree(d_ids); cudaFree(o_q8); cudaFree(o_q8d);
-    return (pass && neg_caught) ? 0 : 1;
+    return (pass && live) ? 0 : 1;
 }
 
 int check_gather_cols(cudaStream_t s) {
@@ -132,57 +141,126 @@ int check_gather_cols(cudaStream_t s) {
             if (got[(size_t) r * n + j] != src[(size_t) r * ld + ids[j]]) { pass = false; break; }
     std::vector<uint16_t> bad = got;
     ++bad[10];
-    const bool neg_caught = !(bad == [&] {   // (the same reference recomputed: the tamper is caught)
+    const bool live = !(bad == [&] {   // (the same oracle recomputed: the tamper is caught)
         std::vector<uint16_t> w((size_t) R * n);
         for (int r = 0; r < R; ++r)
             for (int j = 0; j < n; ++j) w[(size_t) r * n + j] = src[(size_t) r * ld + ids[j]];
         return w;
     }());
-    std::printf("gather_cols_f16 R=%d ld=%d n=%d: %s, negative control %s\n", R, ld, n,
-                pass ? "match" : "MISMATCH", neg_caught ? "caught" : "MISSED");
+    std::printf("gather_cols_f16 R=%d ld=%d n=%d: oracle %s, liveness control %s\n", R, ld, n,
+                pass ? "match" : "MISMATCH", live ? "fires" : "NEVER FIRES");
     cudaFree(d_src); cudaFree(d_ids); cudaFree(d_dst);
-    return (pass && neg_caught) ? 0 : 1;
+    return (pass && live) ? 0 : 1;
 }
 
+/// The remap as production runs it: remap_ids(idx, n, map) with map = g_hv.set.sub_to_id(), a [n_sub]
+/// table holding the canonical token id of each compact row (HeadView::map, ik2_main.cu:327; the drafter
+/// gets the same table through ik2::draft::set_subset_map). Compact -> canonical is the ONLY direction that
+/// keeps a stream decodable, so it is pinned here - not just the arithmetic: the same kernel run with the
+/// reverse table must be rejected by the oracle, and it is, below.
 int check_remap(cudaStream_t s) {
-    const int V = 100;
-    const std::vector<int32_t> ids = {4, 9, 40, 41};
-    std::vector<int32_t> map(V, -1);
-    for (size_t j = 0; j < ids.size(); ++j) map[ids[j]] = (int32_t) j;
-    const std::vector<int32_t> in = {4, 41, 9, 40};
+    const std::vector<int32_t> sub_to_id = {4, 9, 40, 41};   // (ascending canonical ids, one per compact row)
+    const int n_sub = (int) sub_to_id.size();
+    const std::vector<int32_t> in = {0, 3, 1, 2};            // (compact rows a sample/verify step produced)
     std::vector<int32_t> want(in.size());
-    for (size_t j = 0; j < in.size(); ++j) want[j] = map[in[j]];   // ({0, 3, 1, 2}: map applied, not identity)
-    int32_t *d_map = nullptr, *d_idx = nullptr;
-    cuda_check(cudaMalloc(&d_map, V * 4));
+    for (size_t j = 0; j < in.size(); ++j) want[j] = sub_to_id[in[j]];   // {4, 41, 9, 40}
+    // HeadSubset's OTHER table: the [n_vocab]-wide canonical -> compact one a covered-prompt check reads.
+    // (Wide enough for the ids above; the kernel indexes it with the values it is handed, so size 100.)
+    std::vector<int32_t> canon_to_compact(100, -1);
+    for (int j = 0; j < n_sub; ++j) canon_to_compact[sub_to_id[j]] = j;
+
+    int32_t *d_map = nullptr, *d_rev = nullptr, *d_idx = nullptr;
+    cuda_check(cudaMalloc(&d_map, (size_t) n_sub * 4));
+    cuda_check(cudaMalloc(&d_rev, canon_to_compact.size() * 4));
     cuda_check(cudaMalloc(&d_idx, in.size() * 4));
-    cuda_check(cudaMemcpy(d_map, map.data(), V * 4, cudaMemcpyHostToDevice));
+    cuda_check(cudaMemcpy(d_map, sub_to_id.data(), (size_t) n_sub * 4, cudaMemcpyHostToDevice));
+    cuda_check(cudaMemcpy(d_rev, canon_to_compact.data(), canon_to_compact.size() * 4, cudaMemcpyHostToDevice));
+
+    // (a) oracle: the production table applied to the compact rows, not identity
     cuda_check(cudaMemcpy(d_idx, in.data(), in.size() * 4, cudaMemcpyHostToDevice));
     ik2::k::remap_ids(d_idx, (int) in.size(), d_map, s);
     cuda_check(cudaStreamSynchronize(s));
     std::vector<int32_t> got(in.size());
     cuda_check(cudaMemcpy(got.data(), d_idx, got.size() * 4, cudaMemcpyDeviceToHost));
-    const bool pass = got == want, neg_caught = [&] {
-        std::vector<int32_t> bad = got;
-        ++bad[0];
-        return !(bad == want);
-    }();
-    std::printf("remap_ids (canonical -> compact): %s, negative control %s\n", pass ? "match" : "MISMATCH",
-                neg_caught ? "caught" : "MISSED");
-    cudaFree(d_map); cudaFree(d_idx);
-    return (pass && neg_caught) ? 0 : 1;
+    const bool pass = got == want;
+
+    // (b) liveness control: one id off must be seen by this very comparison
+    std::vector<int32_t> tampered = got;
+    ++tampered[0];
+    const bool live = !(tampered == want);
+
+    // (c) direction control: the REVERSE table on the same input must NOT satisfy the oracle. It answers -1
+    // for every entry here (no canonical id below 4 is in the subset) - the undecodable stream a
+    // wrong-direction remap really produces - so the direction is pinned, not inferred from acceptance rate.
+    cuda_check(cudaMemcpy(d_idx, in.data(), in.size() * 4, cudaMemcpyHostToDevice));
+    ik2::k::remap_ids(d_idx, (int) in.size(), d_rev, s);
+    cuda_check(cudaStreamSynchronize(s));
+    std::vector<int32_t> got_rev(in.size());
+    cuda_check(cudaMemcpy(got_rev.data(), d_idx, got_rev.size() * 4, cudaMemcpyDeviceToHost));
+    const bool directed = got_rev != want;
+
+    std::printf("remap_ids (production: sub_to_id, compact -> canonical): oracle %s, liveness control %s, "
+                "direction control %s\n", pass ? "match" : "MISMATCH", live ? "fires" : "NEVER FIRES",
+                directed ? "reverse table rejected" : "REVERSE TABLE ACCEPTED");
+    cudaFree(d_map); cudaFree(d_rev); cudaFree(d_idx);
+    return (pass && live && directed) ? 0 : 1;
+}
+
+/// The startup path gates, with and without a released full head. ik2_main.cu reads a Mat's layout through
+/// ik2::hv::blocks_layout() (a template over exactly these members), so the test carries a stand-in rather
+/// than reaching into main()'s Model. This is the guard for the B1 defect: compact-only frees the full
+/// head's rows, and a gate that then reads M.out_w answers "not kept as blocks" and loses the resident path
+/// and DSpark. The engine checks the same predicate and dies; here it is checked without a model.
+int check_path_gate() {
+    struct FakeMat { const void* q8, *q8d, *raw, *f16; };
+    const FakeMat full_q8{(const void*) 1, (const void*) 2, nullptr, nullptr};   // the head as loaded (planar Q8)
+    const FakeMat released{nullptr, nullptr, nullptr, nullptr};                  // after release_full_head()
+    const FakeMat sub_q8{(const void*) 3, (const void*) 4, nullptr, nullptr};    // the gathered rows, same layout
+    const FakeMat full_fp16{nullptr, nullptr, nullptr, (const void*) 5};         // an FP16 head: never resident
+    int bad = 0;
+    auto check = [&](const char* what, bool got, bool want) {
+        std::printf("path gate %-52s %s\n", what, got == want ? "ok"
+                                                              : "WRONG (wanted the other verdict)");
+        if (got != want) ++bad;
+    };
+    // the layout answer itself
+    check("full head as planar Q8 -> blocks", ik2::hv::blocks_layout(full_q8), true);
+    check("released head (what B1 read) -> not blocks", ik2::hv::blocks_layout(released), false);
+    check("FP16 head -> not blocks", ik2::hv::blocks_layout(full_fp16), false);
+    // the guard the engine runs at both gates and right after the release
+    check("B1 caught: released head moved the head term",
+          ik2::hv::head_mode_moved_gate(ik2::hv::blocks_layout(released), ik2::hv::blocks_layout(full_q8)), true);
+    check("fixed: the compact rows keep the head term",
+          ik2::hv::head_mode_moved_gate(ik2::hv::blocks_layout(sub_q8), ik2::hv::blocks_layout(full_q8)), false);
+    check("FP16 head in either mode: guard quiet",
+          ik2::hv::head_mode_moved_gate(ik2::hv::blocks_layout(full_fp16), ik2::hv::blocks_layout(full_fp16)),
+          false);
+    // the verdicts: head-mode invariant once the term comes from the launches, and NOT invariant on B1's
+    const bool resident_full = ik2::hv::resident_gate(true, ik2::hv::blocks_layout(full_q8), true);
+    check("resident: full head -> on", resident_full, true);
+    check("resident: compact rows -> same verdict",
+          resident_full == ik2::hv::resident_gate(true, ik2::hv::blocks_layout(sub_q8), true), true);
+    check("resident: released-head verdict differs (the regression)",
+          resident_full == ik2::hv::resident_gate(true, ik2::hv::blocks_layout(released), true), false);
+    check("resident: an expert missing keeps it off (guard stays quiet)",
+          ik2::hv::resident_gate(false, true, true), false);
+    check("resident: a layer kept as FP16 keeps it off", ik2::hv::resident_gate(true, true, false), false);
+    check("offload: blocks -> on", ik2::hv::offload_gate(true, true), true);
+    check("offload: FP16 head -> off (with or without a subset)", ik2::hv::offload_gate(false, true), false);
+    return bad;
 }
 
 }   // namespace
 
 int main() {
+    int bad = check_path_gate();   // (host logic: no device, so it fails the same way everywhere)
     cudaStream_t s;
     cuda_check(cudaStreamCreate(&s));
-    int bad = 0;
     bad += check_gather_rows(s, 50, 34);      // (the Q8_0 block row of K = 32: the byte path)
     bad += check_gather_rows(s, 50, 64);      // (the word path)
     bad += check_planar_pair(s);              // (gather_head's planar Q8: values + scales, one id list)
     bad += check_gather_cols(s);              // (ik2::draft::apply_subset's column-major fold_w)
-    bad += check_remap(s);                    // (the drafter's per-step compact -> canonical remap)
+    bad += check_remap(s);                    // (the per-step compact -> canonical remap, direction pinned)
     cudaStreamDestroy(s);
     std::printf(bad ? "ik2_head_vocab_test: %d FAILED\n" : "ik2_head_vocab_test: PASS\n", bad);
     return bad ? 1 : 0;
