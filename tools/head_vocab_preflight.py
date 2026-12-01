@@ -193,7 +193,7 @@ def self_test() -> int:
              None, None, None),
             ("out-of-range id",          oor,    1, "out of range [0, 4097)",
              None, None, None),
-            ("negative id",              neg,    1, "out of range",
+            ("negative id",              neg,    1, "id -1 at position 1 is out of range [0, 4097)",
              None, None, None),
             ("duplicate id",             dup,    1, "duplicate id 1 at position 2",
              None, None, None),
@@ -207,6 +207,8 @@ def self_test() -> int:
              16, 4, "0" * 64),
             ("id-count pin mismatch",    good,   2, "",
              16, 3, good_shas),
+            ("size pin mismatch",        good,   2, "size 16 != pinned",
+             17, 4, good_shas),
         ]
         for name, subset, expected_rc, needle, pin_size, pin_ids, pin_sha in cases:
             rc, err = run(subset, pin_size, pin_ids, pin_sha)
