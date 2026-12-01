@@ -7,16 +7,23 @@
 
 WHY THIS EXISTS (the run it was written against, 2026-12-01). Three arms ran serially on one model:
 full head, `--head-vocab`, `--head-vocab --head-vocab-fallback`. The `--head-vocab` arm's INFO line
-read `path=cache ... dspark=0`: the plan could not hold every expert, and drafting is then
-force-disabled - "drafting off - it runs on one GPU with every expert in VRAM, not here"
-(src/ik2/ik2_main.cu:6173-6175). That arm differed from the reference on 4 of 5 greedy prompts while
-the fallback arm (same subset, resident experts, drafting on) matched byte for byte. The reason is
-already recorded in this repository: bench/correctness/strata-run.py notes that expert PLACEMENT
-changes the emitted bits ("two processes with different [slot] counts differ ... with all of them on
-the card no decode miss happens and [the arms are] bitwise"). So an arm whose INFO identity (path,
-dspark, lookup, kv, ctx, gpus, parallel) differs from the reference arm's is a DIFFERENT ENGINE, and
-its token stream says nothing about `--head-vocab`. The analyzer refuses to compare ids until the
-identities agree - which is exactly what the ad-hoc comparison of that run failed to do.
+read `path=cache ... dspark=0` and its stream diverged from the reference on 4 of 5 greedy prompts,
+while the fallback arm (same subset, resident experts, drafting on) matched byte for byte. The cause was
+an ENGINE DEFECT in the compact-only mode, not memory and not the subset: the full head's release ran
+before the startup path gates that ask the head's layout, so the released matrix answered "not kept as
+blocks", the resident gate never fired, and a compact-only run silently lost the resident path AND
+DSpark (drafting is force-disabled off it). Fixed at the source, with the gates reading the head the
+launches take and dying loudly if a head mode moves a gate (src/ik2/ik2_head_vocab.hpp); the arm's own
+`guard` field had already shown it had the largest free-memory margin of the three, which is how the
+memory theory was falsified.
+The lesson the analyzer enforces stands regardless: expert PLACEMENT changes the emitted bits
+(bench/correctness/strata-run.py: "two processes with different [slot] counts differ ... with all of
+them on the card no decode miss happens and [the arms are] bitwise"), so an arm whose INFO identity
+(path, dspark, lookup, kv, ctx, gpus, parallel) differs from the reference arm's is a DIFFERENT ENGINE
+and its token stream says nothing about `--head-vocab`. The analyzer refuses to compare ids until the
+identities agree - which is exactly what the ad-hoc comparison of that run failed to do. It also refuses
+an artifact dir whose subset.bin does not have the row count the engine reported, because a foreign
+subset silently turns an ENGINE-DIVERGENCE into a POLICY-GAP.
 
 VERDICT per request - greedy only (a temp>0 request samples a distribution renormalised over the rows
 the head holds, so its ids are not comparable across head modes: reported, never judged):
@@ -112,7 +119,13 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
     arms = []
     for p in sorted(d.glob("arm-*.json")):
         a = json.loads(p.read_text())
-        a["_file"], a["_info"] = p.name, parse_info(a.get("info", ""))
+        a["_file"] = p.name
+        # The runner records the startup banner as a dict (info_final) and every INFO of the session as one
+        # string (info). Identity comes from the banner: parsing the joined string instead would let the last
+        # per-promote INFO line stand in for engine identity - the mistake that made an identity check compare
+        # a counter against itself.
+        a["_info"] = dict(a["info_final"]) if isinstance(a.get("info_final"), dict) \
+            else parse_info(a.get("info", ""))
         arms.append(a)
     if not arms:
         raise SystemExit(f"{d}: no arm-*.json artifacts")
@@ -132,6 +145,14 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
         why = [f"{k}: {a['_info'].get(k, '?')} != reference {r}" for k, r in
                zip(IDENTITY, (reference["_info"].get(k, "?") for k in IDENTITY))
                if a["_info"].get(k, "?") != r]
+        # The subset in this dir must be the one the engine loaded: judge a foreign subset and every
+        # ENGINE-DIVERGENCE quietly becomes a POLICY-GAP (a reference id that IS in the real subset reads as
+        # "outside" here). Not an engine-identity question, so --allow-invalid does not wave it through.
+        hv_rows = a["_info"].get("head_vocab", "0")
+        hard = hv_rows not in ("0", "", None) and hv_rows != str(len(subset))
+        if hard:
+            why.append(f"INFO head_vocab={hv_rows} != subset.bin's {len(subset)} rows - this artifact dir's "
+                       "subset is not the one the engine loaded, so no id here can be judged")
         rec = {"arm": tag, "identity": dict(zip(IDENTITY, (a["_info"].get(k, "?") for k in IDENTITY))),
                "requests": []}
         if why:
@@ -141,7 +162,7 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
                 print(f"    {w}")
             rec["status"], rec["why"] = "INVALID", why
             report["arms"].append(rec)
-            if not allow_invalid:
+            if not allow_invalid or hard:
                 fails.append(f"{tag}: invalid arm ({'; '.join(why)})")
             continue
         census = [l for l in a.get("census", []) if "head:" in l]
@@ -150,7 +171,13 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
               f"{a['_info'].get('head_vocab')} fallback={a['_info'].get('head_vocab_fallback')}); "
               f"which head answered: {len(census) - n_full} compact, {n_full} full")
         kept = offered = rkept = roffered = 0
+        # The gate's acceptance slice is the MATCH requests (a request that left the subset is not a parity
+        # measurement). Its complement is printed too, un-hidden: excluding a request moves a ratio, and a
+        # reader has to be able to see by how much (B3).
+        akept = aoffered = arkept = aroffered = 0
         n_match = n_pol = n_eng = 0
+        n_ids = 0   # the ids actually JUDGED: greedy requests only (B3 - a headline must not count the
+                    # temperature>0 control the analyzer declines, or the numbers stop naming their counter)
         for r in a.get("requests", []):
             sampling = bool(r.get("temp"))
             b = next((x for x in reference["requests"] if x["prompt"] == r["prompt"]
@@ -167,6 +194,7 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
                 rec["requests"].append({"prompt": name, "verdict": "SAMPLING"})
                 continue
             v, i, rid, sid, ins = classify(b["tokens"], r["tokens"], subset)
+            n_ids += min(len(b["tokens"]), len(r["tokens"]))
             one = {"prompt": name, "verdict": v, "first_diff": i, "ref_id": rid, "arm_id": sid,
                    "ref_id_in_subset": ins,
                    "drafts_kept": num(r.get("done", ""), "drafts_kept"),
@@ -174,6 +202,10 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
                    "picks_in_vram": num(r.get("done", ""), "picks_in_vram"),
                    "picks_all": num(r.get("done", ""), "picks_all")}
             rec["requests"].append(one)
+            akept += one["drafts_kept"]
+            aoffered += one["drafts_offered"]
+            arkept += num(b.get("done", ""), "drafts_kept")
+            aroffered += num(b.get("done", ""), "drafts_offered")
             if v == "MATCH":
                 n_match += 1
                 kept += one["drafts_kept"]
@@ -194,6 +226,12 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
         rrate = rkept / roffered if roffered else None
         rec["acceptance"] = {"arm": f"{kept}/{offered}", "reference": f"{rkept}/{roffered}",
                             "arm_rate": rate, "ref_rate": rrate, "n_judged": n_match}
+        # The acceptance gate needs counters, not a silent zero: a malformed DONE line leaves `offered` at
+        # 0, `rate` becomes None and the check below never runs - the arm would PASS with no evidence at all.
+        if n_match and (not offered or not roffered):
+            fails.append(f"{tag}: no acceptance evidence - the {n_match} MATCH request(s) report "
+                         f"drafts_offered {offered} (arm) / {roffered} (reference): the DONE counters are "
+                         "missing or malformed, so DSpark acceptance was never compared")
         if rate is not None and rrate is not None:
             delta = abs(rate - rrate)
             rec["acceptance"]["abs_delta"] = delta
@@ -202,8 +240,21 @@ def analyze(d: Path, allow_invalid: bool, tol: float, json_out: Path | None) -> 
                   f"tol {tol})")
             if delta > tol:
                 fails.append(f"{tag}: DSpark acceptance moved {delta:.4f} > --accept-tol {tol}")
+        if aoffered and aroffered and aoffered != offered:
+            adelta = abs(akept / aoffered - arkept / aroffered)
+            rec["acceptance"]["all_judged_requests"] = {"arm": f"{akept}/{aoffered}",
+                                                       "reference": f"{arkept}/{aroffered}",
+                                                       "abs_delta": adelta}
+            print(f"    the same counter over ALL {n_match + n_pol + n_eng} judged greedy requests (the "
+                  f"excluded ones included): arm {akept}/{aoffered} = {akept / aoffered:.4f}, reference "
+                  f"{arkept}/{aroffered} = {arkept / aroffered:.4f} (|delta| {adelta:.4f}) - the "
+                  f"gated figure is the MATCH-only one above")
         print(f"    greedy requests judged: {n_match} MATCH, {n_pol} POLICY-GAP, {n_eng} "
-              "ENGINE-DIVERGENCE")
+              f"ENGINE-DIVERGENCE ({n_ids} compared ids; the temp>0 control is reported, never judged)")
+        rec["judged"] = {"match": n_match, "policy_gap": n_pol, "engine_divergence": n_eng,
+                         "compared_ids": n_ids,
+                         "note": "greedy requests only; a temperature>0 request samples a head renormalised "
+                                 "over fewer rows and is never judged"}
         rec["status"] = "FAIL" if n_eng else "PASS"
         if n_match == 0:
             fails.append(f"{tag}: no MATCH request - the parity gate has no evidence")
@@ -290,6 +341,42 @@ def self_test() -> int:
         cases.append(("reference id outside the subset -> POLICY-GAP, exit 0",
                       rc == 0 and "POLICY-GAP at token 1" in out))
 
+        # M4's teeth: the "no MATCH request" guard, which is what stops a 106k subset that is useless
+        # against the prompt (every reference id outside it => every verdict POLICY-GAP => a PASS with no
+        # parity evidence at all). Without that guard this case exits 0, so the guard is what is tested.
+        empty = root / "allpolicygap"
+        fixture(empty, corrupt=False)
+        r = json.loads((empty / "arm-B_full.json").read_text())
+        r["requests"][0]["tokens"] = [300, 301, 302]      # (none of these is in the 4-row subset)
+        (empty / "arm-B_full.json").write_text(json.dumps(r))
+        a = json.loads((empty / "arm-A_subset.json").read_text())
+        a["requests"][0]["tokens"] = [7, 9, 11]           # (the compact head's own answer: no engine fault)
+        (empty / "arm-A_subset.json").write_text(json.dumps(a))
+        rc, out = run(empty)
+        cases.append(("every reference id outside the subset -> POLICY-GAP but exit 1 (no MATCH evidence)",
+                      rc == 1 and "POLICY-GAP at token 0" in out and "no MATCH request" in out))
+
+        # the subset.bin must be the file the engine loaded, or an ENGINE-DIVERGENCE reclassifies itself
+        foreign_rows = root / "foreignrows"
+        fixture(foreign_rows, corrupt=False)
+        (foreign_rows / "subset.bin").write_bytes(struct.pack("<5i", 7, 9, 11, 4242, 9000))   # INFO says 4
+        rc, out = run(foreign_rows)
+        cases.append(("subset.bin rows != INFO head_vocab -> refused, exit 1",
+                      rc == 1 and "not the one the engine loaded" in out))
+        rc, out = run(foreign_rows, "--allow-invalid")
+        cases.append(("--allow-invalid cannot wave a mismatched subset through",
+                      rc == 1 and "not the one the engine loaded" in out))
+
+        # and the acceptance gate needs counters: offered == 0 would skip the comparison silently
+        nodone = root / "nodone"
+        fixture(nodone, corrupt=False)
+        a = json.loads((nodone / "arm-A_subset.json").read_text())
+        a["requests"][0]["done"] = "DONE 3 5 1.0 2.0 length 2 0 0 384 384"   # (drafts_offered: 0)
+        (nodone / "arm-A_subset.json").write_text(json.dumps(a))
+        rc, out = run(nodone)
+        cases.append(("identical ids but no drafts_offered -> 'no acceptance evidence', exit 1",
+                      rc == 1 and "no acceptance evidence" in out))
+
         off = root / "offpath"
         fixture(off, corrupt=False)
         a = json.loads((off / "arm-A_subset.json").read_text())
@@ -326,6 +413,29 @@ def self_test() -> int:
         cases.append(("identical ids but acceptance moved 0.5 -> 0.0025 -> exit 1",
                       rc == 1 and "acceptance moved" in out))
 
+        # The artifact shape the committed arm runner writes: identity comes from the startup banner dict,
+        # never from the joined INFO string (whose last line is a per-promote counter).
+        newshape = root / "newshape"
+        fixture(newshape, corrupt=False)
+        for f in ("arm-B_full.json", "arm-A_subset.json"):
+            a = json.loads((newshape / f).read_text())
+            a["info_final"] = parse_info(a["info"])
+            del a["info"]
+            (newshape / f).write_text(json.dumps(a))
+        rc, out = run(newshape)
+        cases.append(("arm-runner artifact (info_final banner dict, no info string) -> exit 0",
+                      rc == 0 and "MATCH (3 ids)" in out))
+
+        poison = root / "promote-poison"
+        fixture(poison, corrupt=False)
+        a = json.loads((poison / "arm-A_subset.json").read_text())
+        a["info"] = a["info"] + " INFO head_vocab_full_head_requests=1"     # a promote line, last wins
+        a["info_final"] = dict(parse_info(a["info"]), path="cache")         # the banner refused resident
+        (poison / "arm-A_subset.json").write_text(json.dumps(a))
+        rc, out = run(poison)
+        cases.append(("banner path=cache hidden behind a promote INFO line -> identity fails, exit 1",
+                      rc == 1 and "path: cache != reference resident" in out))
+
     broken = [n for n, ok in cases if not ok]
     for n, ok in cases:
         print(f"  {'ok  ' if ok else 'BROKEN'} {n}")
@@ -336,6 +446,62 @@ def self_test() -> int:
     return 0
 
 
+def mutant_test() -> int:
+    """MUTANTS: the checks THIS file is supposed to have, with the guard that catches the mutant removed.
+
+    A self-test that passes on a weakened analyzer proves nothing, which is exactly how the "no MATCH
+    request" guard shipped untested (a mutant deleting it survived the 14 cases: nothing fed the analyzer an
+    arm whose every request is a POLICY-GAP). So each guard gets a case AND this battery: every mutant must
+    make --self-test FAIL. A mutant that survives is a check with no test. Anchor text is matched literally:
+    if a check moves, the battery reports MISSED rather than passing quietly.
+    """
+    import subprocess
+    import tempfile
+
+    src = Path(__file__).resolve().read_text()
+    mutants = {
+        "classification labels swapped": (
+            'return ("POLICY-GAP" if rid not in subset else "ENGINE-DIVERGENCE")',
+            'return ("ENGINE-DIVERGENCE" if rid not in subset else "POLICY-GAP")'),
+        "parity comparison made vacuous": (
+            "def classify(ref: list, sub: list, subset: set):\n    i = first_diff(ref, sub)",
+            'def classify(ref: list, sub: list, subset: set):\n    return "MATCH", None, None, None, None\n'
+            "    i = first_diff(ref, sub)"),
+        "acceptance tolerance disabled": ("if delta > tol:", "if delta > tol * 1000:"),
+        "'no MATCH request' guard deleted": (
+            '        if n_match == 0:\n'
+            '            fails.append(f"{tag}: no MATCH request - the parity gate has no evidence")\n', ""),
+        "'no acceptance evidence' guard deleted": (
+            '        if n_match and (not offered or not roffered):\n'
+            '            fails.append(f"{tag}: no acceptance evidence - the {n_match} MATCH request(s) report "\n'
+            '                         f"drafts_offered {offered} (arm) / {roffered} (reference): the DONE '
+            'counters are "\n'
+            '                         "missing or malformed, so DSpark acceptance was never compared")\n', ""),
+        "subset-rows-vs-INFO check disabled": ("hard = hv_rows not in", "hard = False and hv_rows not in"),
+        "mismatched subset waived by --allow-invalid": ("if not allow_invalid or hard:",
+                                                        "if not allow_invalid:"),
+    }
+    bad = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, (old, new) in mutants.items():
+            if old not in src:
+                print(f"  MISSED  {name}: anchor not found (the check moved or was deleted)")
+                bad.append(name)
+                continue
+            p = Path(tmp) / f"mut_{abs(hash(name))}.py"
+            p.write_text(src.replace(old, new, 1))
+            r = subprocess.run([sys.executable, str(p), "--self-test"], capture_output=True, text=True)
+            print(f"  {'killed  ' if r.returncode == 1 else 'SURVIVED'} {name} (self-test exit "
+                  f"{r.returncode})")
+            if r.returncode != 1:
+                bad.append(name)
+    if bad:
+        print(f"MUTANT TEST FAILED: untested or missing checks: {bad}")
+        return 1
+    print(f"MUTANT TEST PASS ({len(mutants)} mutants of this analyzer, every one killed by --self-test)")
+    return 0
+
+
 def main(argv: list) -> int:
     args = argv[1:]
     if not args:
@@ -343,6 +509,8 @@ def main(argv: list) -> int:
         return 2
     if args[0] == "--self-test":
         return self_test()
+    if args[0] == "--mutant-test":
+        return mutant_test()
     if args[0] == "--make-fixtures":
         fixture(Path(args[1]), "--corrupt" in args)
         print(f"wrote fixtures to {args[1]}")
