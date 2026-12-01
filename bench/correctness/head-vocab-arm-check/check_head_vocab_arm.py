@@ -2,9 +2,11 @@
 """Verifier: does bench/correctness/ik2_head_vocab_arm.py keep the engine's WHOLE transcript, and refuse an
 arm whose reported path contradicts the engine's own plan (the B1 shape)?
 
-    check_head_vocab_harness.py <stub-engine>
+    check_head_vocab_arm.py <stub-engine>
 
-<stub-engine> speaks strata-ik2's --serve protocol. PASS (exit 0) means the runner accepted it as a clean
+<stub-engine> is required, must be a file, and may not be this check or the runner: a harness that execs
+itself is a spawn chain, not a differential. Anything else exits 2 having chmod'ed and exec'ed nothing.
+PASS (exit 0) means the runner accepted it as a clean
 resident compact-only arm AND the artifact carries every line the engine wrote, the plan verdicts, the
 session's promote INFO, and no path conflict. stub_engine_b1.py (planned resident, gate refused,
 path=cache/dspark=0, no NOTE) must therefore FAIL: a runner that judged it would be the bug this card hit.
@@ -13,12 +15,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+USAGE = "usage: check_head_vocab_arm.py <stub-engine>"
 
 
 def runner_path() -> Path:
@@ -35,12 +39,34 @@ def runner_path() -> Path:
 RUNNER = runner_path()
 
 
+def usage_error(why: str) -> int:
+    """Reject before touching anything: no chmod, no subprocess, no exec of ourselves."""
+    print(USAGE)
+    print(f"error: {why}")
+    return 2
+
+
 def main() -> int:
-    stub = Path(sys.argv[-1]).resolve()
-    os.chmod(stub, 0o755)
+    args = sys.argv[1:]
+    if len(args) != 1:
+        return usage_error(f"expected exactly one <stub-engine> argument, got {len(args)}")
+    stub = Path(args[0]).resolve()
+    me = Path(__file__).resolve()
+    if stub == me:
+        return usage_error("the stub engine may not be this check itself (the runner would exec it, "
+                           "which invokes the runner again)")
+    if stub == RUNNER.resolve():
+        return usage_error("the stub engine may not be the runner under test")
+    if not stub.is_file():
+        return usage_error(f"stub engine not found: {stub}")
     fails = []
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        # The runner execs --engine, so it needs the exec bit. Make an executable COPY in the temp dir
+        # instead of chmod'ing the caller's file: this check must never write to the tree it verifies.
+        stub_exe = root / f"stub-engine{stub.suffix}"
+        shutil.copyfile(stub, stub_exe)
+        os.chmod(stub_exe, 0o755)
         ids = root / "ids"
         ids.mkdir()
         for n in ("p0", "p1", "p2", "p3", "p4", "cjk"):
@@ -49,7 +75,7 @@ def main() -> int:
         subset.write_bytes(b"".join(int(i).to_bytes(4, "little") for i in (7, 9, 11, 4242)))
         out = root / "art"
         r = subprocess.run([sys.executable, str(RUNNER), "STUB",
-                            "--engine", str(stub), "--model", str(root / "model.gguf"),
+                            "--engine", str(stub_exe), "--model", str(root / "model.gguf"),
                             "--draft", str(root / "mtp.safetensors"), "--ids", str(ids),
                             "--out", str(out), "--subset", str(subset), "--head-vocab", str(subset),
                             "--head-vocab-fallback", "--model-gib", "16.4", "--max-context", "32768",
