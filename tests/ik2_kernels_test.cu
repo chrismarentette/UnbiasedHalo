@@ -615,8 +615,8 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
 }
 
 // ggml's dequantize_row_iq3_xxs / dequantize_row_iq4_xs, transcribed (ksigns_iq2xs[i] = i | parity(i) << 7)
-static const uint32_t g_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
-static const int8_t g_iq4nl[16] = {IK2_IQ4NL_VALUES};
+// the tables ggml's iq3/iq4 kernels read live in ik2_iq::host (the host copy
+// of third_party/ggml/ggml-common.h's tables - the same tables src/ik2 uses).
 void ggml_iq3_xxs(const uint8_t* x, float* y, size_t k) {
     for (size_t i = 0; i < k / 256; ++i) {
         const uint8_t* blk = x + i * 98;
@@ -633,8 +633,8 @@ void ggml_iq3_xxs(const uint8_t* x, float* y, size_t k) {
                 par ^= par >> 2;
                 par ^= par >> 1;
                 const uint8_t signs = (uint8_t) (s7 | (par & 1) << 7);
-                const uint8_t* grid1 = (const uint8_t*) (g_iq3xxs_grid + qs[2 * l + 0]);
-                const uint8_t* grid2 = (const uint8_t*) (g_iq3xxs_grid + qs[2 * l + 1]);
+                const uint8_t* grid1 = (const uint8_t*) (ik2_iq::host::iq3xxs_grid + qs[2 * l + 0]);
+                const uint8_t* grid2 = (const uint8_t*) (ik2_iq::host::iq3xxs_grid + qs[2 * l + 1]);
                 for (int j = 0; j < 4; ++j) {
                     y[j + 0] = db * grid1[j] * (signs & (1 << j) ? -1.f : 1.f);
                     y[j + 4] = db * grid2[j] * (signs & (1 << (j + 4)) ? -1.f : 1.f);
@@ -656,8 +656,8 @@ void ggml_iq4_xs(const uint8_t* x, float* y, size_t k) {
             const int ls = ((scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((scales_h >> 2 * ib) & 3) << 4);
             const float dl = d * (ls - 32);
             for (int j = 0; j < 16; ++j) {
-                y[j + 0] = dl * g_iq4nl[qs[j] & 0xf];
-                y[j + 16] = dl * g_iq4nl[qs[j] >> 4];
+                y[j + 0] = dl * ik2_iq::host::kvalues_iq4nl[qs[j] & 0xf];
+                y[j + 16] = dl * ik2_iq::host::kvalues_iq4nl[qs[j] >> 4];
             }
             y += 32;
             qs += 16;
@@ -2507,105 +2507,72 @@ void test_round6() {
 
 }  // namespace
 
-// One decode token has one input shared by its selected experts. Include zero
-// groups and signed activations whose low limb changes the dot product.
+// One decode token has one input shared by its selected experts; the input
+// carries two FP16 limbs - the low limb changes the dot product.
+//
+// (expert_limb_mv was removed by the HIP port (cfbfd93). The NVFP4 limb path now
+//  lives on as experts_gate_up_swiglu_mma / experts_down_mma (covered by test_experts_mma,
+//  comparing against the same scalar chain); the Q8_0 limb path now lives on as
+//  experts_block_gu_q8 / experts_block_down_q8 through the group-window kernels, which is
+//  what is tested here: one token in the launch's window, one group, one member.)
 void test_expert_limbs() {
     constexpr int C = 256, F = 128, S = 3;
-    for (bool q8 : {false, true}) {
-        const int ty = q8 ? k::kQ8_0 : k::kNVFP4;
-        const int block = k::block_values(ty), bytes = k::block_bytes(ty);
-        const size_t matrix_bytes = (size_t)C * F / block * bytes;
-        auto pool = rand_blocks(ty, (size_t)S * 3 * C * F);
-        for (size_t off = 0; off < pool.size(); off += bytes) {
-            if (q8) {
-                const uint16_t scale = f2h_host(1.0f / 256);
-                std::memcpy(pool.data() + off, &scale, sizeof(scale));
-            } else {
-                std::fill_n(pool.data() + off, 4, uint8_t(0x20));
-            }
-        }
-        auto* device_pool = dev(pool);
-        std::vector<const uint8_t*> ptrs;
-        for (int j = 0; j < S; ++j)
-            ptrs.push_back(device_pool + 3 * j * matrix_bytes);
-        auto** blobs = dev(ptrs);
-        auto x = fvec(C);
-        std::fill_n(x.begin(), 16, 0.0f);
-        auto* input = dev(x);
-        auto* tokens = dev(std::vector<int>(S, 0));
-        auto* output = dev_n<float>(S * C);
-        auto* ref = dev_n<uint16_t>(S * F);
-        auto* got = dev_n<uint16_t>(S * F);
-        // Each group of sixteen activations has two signed-byte limbs and one FP32 scale.
-        auto* scratch = dev_n<float>(9 * std::max(C, S * F) / 16);
-        k::experts_gate_up_swiglu(blobs, tokens, S, ty, ty, matrix_bytes, input, C, F, nullptr, nullptr, 20, 20, ref,
-                                  0);
-        k::expert_limb_mv(true, blobs, matrix_bytes, C, F, S, input, got, output, nullptr, nullptr, 20, 20, scratch, 0,
-                          q8);
-        const auto h_ref = host(ref, S * F), h_got = host(got, S * F);
-        std::vector<double> expected(h_ref.size());
-        std::vector<float> actual(h_ref.size());
-        for (size_t i = 0; i < expected.size(); ++i) {
-            expected[i] = h2f_host(h_ref[i]);
-            actual[i] = h2f_host(h_got[i]);
-        }
-        expect(q8 ? "Q8 limb SwiGLU" : "NVFP4 limb SwiGLU", actual, expected, 2e-3, 5e-3);
-        k::experts_down(blobs, S, ty, 2 * matrix_bytes, ref, C, F, output, 0);
-        const auto reference_down = host(output, S * C);
-        k::expert_limb_mv(false, blobs, 2 * matrix_bytes, C, F, S, input, ref, output, nullptr, nullptr, 20, 20,
-                          scratch, 0, q8);
-        expect(q8 ? "Q8 limb down" : "NVFP4 limb down", host(output, S * C),
-               std::vector<double>(reference_down.begin(), reference_down.end()), 1e-3, 1e-2);
-        // Resident short-prefill callers have an FP16 mirror of each normalized input.
-        // Give the reference the very same rounded activations and test indirect output rows.
-        std::vector<uint16_t> half_inputs(S * C);
-        std::vector<float> rounded(S * C);
-        for (size_t j = 0; j < rounded.size(); ++j) {
-            half_inputs[j] = f2h_host(frand());
-            rounded[j] = h2f_host(half_inputs[j]);
-        }
-        auto* x16 = dev(half_inputs);
-        auto* x32 = dev(rounded);
-        auto* counts = dev(std::vector<int>{2, 1});
-        std::vector<int> grouped_tokens(2 * k::kGroupMax), grouped_rows(2 * k::kGroupMax);
-        grouped_tokens[0] = 0;
-        grouped_tokens[1] = 2;
-        grouped_tokens[k::kGroupMax] = 1;
-        grouped_rows[0] = 2;
-        grouped_rows[1] = 0;
-        grouped_rows[k::kGroupMax] = 1;
-        auto* gt = dev(grouped_tokens);
-        auto* gr = dev(grouped_rows);
-        auto* per_token = dev(std::vector<int>{2, 1, 0});
-        auto** per_blob = dev(std::vector<const uint8_t*>{ptrs[0], ptrs[1], ptrs[0]});
-        k::experts_gate_up_swiglu(per_blob, per_token, S, ty, ty, matrix_bytes, x32, C, F, nullptr, nullptr, 20, 20,
-                                  ref, 0);
-        k::experts_gate_up_swiglu_g(blobs, counts, gt, gr, 2, ty, ty, matrix_bytes, x32, C, F, nullptr, nullptr, 20, 20,
-                                    got, 0, x16);
-        const auto gh = host(got, S * F), rh = host(ref, S * F);
-        for (size_t j = 0; j < gh.size(); ++j) {
-            actual[j] = h2f_host(gh[j]);
-            expected[j] = h2f_host(rh[j]);
-        }
-        expect(q8 ? "Q8 grouped FP16 input" : "NVFP4 grouped FP16 input", actual, expected, 2e-3, 5e-3);
-        cudaFree(x16);
-        cudaFree(x32);
-        cudaFree(counts);
-        cudaFree(gt);
-        cudaFree(gr);
-        cudaFree(per_token);
-        cudaFree(per_blob);
-        cudaFree(scratch);
-        cudaFree(got);
-        cudaFree(ref);
-        cudaFree(output);
-        cudaFree(tokens);
-        cudaFree(input);
-        cudaFree(blobs);
-        cudaFree(device_pool);
+    const int ty = k::kQ8_0;
+    const int block = k::block_values(ty), bytes = k::block_bytes(ty);
+    const size_t matrix_bytes = (size_t) C * F / block * bytes;
+    auto pool = rand_blocks(ty, (size_t) S * 3 * C * F);
+    for (size_t off = 0; off < pool.size(); off += bytes) {
+        const uint16_t scale = f2h_host(1.0f / 256);
+        std::memcpy(pool.data() + off, &scale, sizeof(scale));
     }
+    auto* device_pool = dev(pool);
+    std::vector<const uint8_t*> ptrs;
+    for (int j = 0; j < S; ++j)
+        ptrs.push_back(device_pool + 3 * j * matrix_bytes);
+    auto** blobs = dev(ptrs);
+    auto x = fvec(C);
+    std::fill_n(x.begin(), 16, 0.0f);
+    auto* input = dev(x);
+    auto* tokens = dev(std::vector<int>(S, 0));
+    auto* ref = dev_n<uint16_t>(S * F);
+    auto* got = dev_n<uint16_t>(S * F);
+    auto* output = dev_n<float>(S * C);
+    auto* ref_out = dev_n<float>(S * C);
+    auto* limbs = dev_n<uint16_t>(2 * C);
+    auto* n = dev(std::vector<int>{1});
+    auto* tok = dev(std::vector<int>{0});
+    auto* row = dev(std::vector<int>{0});
+    auto* blob1 = dev(std::vector<const uint8_t*>{ptrs[0]});
+    k::to_f16_limbs(input, C, limbs, 0);
+    k::experts_gate_up_swiglu(blobs, tokens, S, ty, ty, matrix_bytes, input, C, F, nullptr, nullptr, 20, 20, ref, 0);
+    // gate/up through the two FP16 limbs of the shared input (slot 0)
+    k::experts_block_gu_q8(blob1, n, tok, row, 1, 1, matrix_bytes, C, F, limbs, nullptr, nullptr, 20, 20, got, 0);
+    const auto h_ref = host(ref, S * F), h_got = host(got, S * F);
+    std::vector<float> expected(F), actual(F);
+    for (size_t i = 0; i < F; ++i) {
+        expected[i] = h2f_host(h_ref[i]);
+        actual[i] = h2f_host(h_got[i]);
+    }
+    expect("Q8 limb window SwiGLU", actual, std::vector<double>(expected.begin(), expected.end()), 2e-3, 5e-3);
+    // down: the scalar reference over slot 0's h vs the limb window path
+    k::experts_down(blobs, S, ty, 2 * matrix_bytes, ref, C, F, ref_out, 0);
+    k::experts_block_down_q8(blob1, n, row, 1, 2 * matrix_bytes, C, F, ref, output, 0);
+    auto hov = host(output, C), hoff = host(ref_out, C);
+    expect("Q8 limb window down", hov, std::vector<double>(hoff.begin(), hoff.end()), 1e-3, 1e-2);
+    cudaFree(input);
+    cudaFree(tokens);
+    cudaFree(limbs);
+    cudaFree(n);
+    cudaFree(tok);
+    cudaFree(row);
+    cudaFree(blob1);
+    cudaFree(got);
+    cudaFree(ref);
+    cudaFree(output);
+    cudaFree(ref_out);
+    cudaFree(blobs);
+    cudaFree(device_pool);
 }
-
 // One token's NVFP4 experts through the tensor cores against the scalar kernels over the same blocks (every scale
 // byte, the subnormal ones and 0x7F with them): gate | up with the input as two FP16 limbs, down over the FP16 h.
 void test_experts_mma() {

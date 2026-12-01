@@ -192,6 +192,14 @@ __device__ __forceinline__ uint32_t h2_sub(uint32_t a, uint32_t b) {
     return r;
 }
 #endif
+__device__ __forceinline__ uint16_t f2h_keep0(float v) {
+    uint16_t h = f2h(v);
+    if (h == 0x0000 && (float_to_bits(v) >> 31)) h = 0x8000;
+    return h;
+}
+__device__ __forceinline__ uint32_t f2_to_u32_keep0(float a, float b) {
+    return (uint32_t) f2h_keep0(a) | ((uint32_t) f2h_keep0(b) << 16);
+}
 __device__ __forceinline__ uint32_t f2_to_u32(float a, float b) {
     const __half2 h2 = __float22half2_rn(make_float2(a, b));
     return (uint32_t) __half_as_ushort(__low2half(h2)) | ((uint32_t) __half_as_ushort(__high2half(h2)) << 16);
@@ -4464,15 +4472,15 @@ __global__ void unpack_kv_fp8_to_f16_vec4_kernel(const uint8_t* kc, const uint8_
             const uint32_t k4 = __ldg((const uint32_t*) (kc + src_off) + d4);
             const float2 f0 = e4m3fnx2_to_f2((uint16_t) (k4 & 0xFFFFu));
             const float2 f1 = e4m3fnx2_to_f2((uint16_t) (k4 >> 16));
-            ((uint2*) (k_out16 + dst_off))[d4] = make_uint2(f2_to_u32(f0.x * k_inv_scale, f0.y * k_inv_scale),
-                                                            f2_to_u32(f1.x * k_inv_scale, f1.y * k_inv_scale));
+            ((uint2*) (k_out16 + dst_off))[d4] = make_uint2(f2_to_u32_keep0(f0.x * k_inv_scale, f0.y * k_inv_scale),
+                                                            f2_to_u32_keep0(f1.x * k_inv_scale, f1.y * k_inv_scale));
         }
         if (v_out16) {
             const uint32_t v4 = __ldg((const uint32_t*) (vc + src_off) + d4);
             const float2 f0 = e4m3fnx2_to_f2((uint16_t) (v4 & 0xFFFFu));
             const float2 f1 = e4m3fnx2_to_f2((uint16_t) (v4 >> 16));
-            ((uint2*) (v_out16 + dst_off))[d4] = make_uint2(f2_to_u32(f0.x * v_inv_scale, f0.y * v_inv_scale),
-                                                            f2_to_u32(f1.x * v_inv_scale, f1.y * v_inv_scale));
+            ((uint2*) (v_out16 + dst_off))[d4] = make_uint2(f2_to_u32_keep0(f0.x * v_inv_scale, f0.y * v_inv_scale),
+                                                            f2_to_u32_keep0(f1.x * v_inv_scale, f1.y * v_inv_scale));
         }
     }
 }
@@ -4487,8 +4495,8 @@ __global__ void unpack_kv_fp8_to_f16_kernel(const uint8_t* kc, const uint8_t* vc
         const int d = (int) (idx % (size_t) KD);
         const int slot = kv_cap > 0 ? (k0 + j) % kv_cap : (k0 + j);
         const size_t src = (size_t) slot * KD + d;
-        if (k_out16) k_out16[idx] = f2h(e4m3fn_to_f32(kc[src]) * k_inv_scale);
-        if (v_out16) v_out16[idx] = f2h(e4m3fn_to_f32(vc[src]) * v_inv_scale);
+        if (k_out16) k_out16[idx] = f2h_keep0(e4m3fn_to_f32(kc[src]) * k_inv_scale);
+        if (v_out16) v_out16[idx] = f2h_keep0(e4m3fn_to_f32(vc[src]) * v_inv_scale);
     }
 }
 
