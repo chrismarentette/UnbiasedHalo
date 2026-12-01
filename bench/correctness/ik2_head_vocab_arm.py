@@ -32,6 +32,15 @@ Why this file exists (both halves are bugs this card actually hit):
     dies at startup (src/ik2/ik2_head_vocab.hpp). Exit 4 means "arm ran on the wrong path" - not a parity
     result, and never feedable to ik2_head_vocab_parity.py as one.
 
+4. THE ENGINE ARGUMENT. This runner execs `--engine`, so handing it one of its own harnesses is a spawn
+   chain rather than an arm: the check invokes the runner, the runner execs the check, the check invokes the
+   runner again. `--engine` is therefore refused (usage line + named reason, exit 2) when it does not exist,
+   is not a regular file, or resolves - after Path.resolve(), so symlinks count - to this runner,
+   head-vocab-arm-check/check_head_vocab_arm.py, head-vocab-arm-check/check_no_arg_guard.py or
+   ik2_head_vocab_parity.py. The refusal is evaluated before the memory guard and before any fork, so it
+   allocates nothing and spawns nothing. A COPY of a harness placed elsewhere cannot be caught by a path
+   comparison and is not claimed to be: that class needs the caller's discipline.
+
 Requests: five greedy prompts, then the CJK prompt (the fallback probe), then one temperature>0 control.
 Greedy = no `temperature=` key at all (frontend/strata_context.cpp forwards the key only for temp > 0, and
 ik2_main's serve parser defaults it to 0). A `temp>0` stream is a control, never a parity measurement.
@@ -48,11 +57,18 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 GIB = 1024 ** 3
 GREEDY = ("p0", "p1", "p2", "p3", "p4")
 INFO_KEYS = ("path", "dspark", "lookup", "kv", "ctx", "gpus", "parallel", "head_vocab",
              "head_vocab_fallback", "head_vocab_full_head_requests", "drafting")
+HERE = Path(__file__).resolve().parent
+# Harnesses of this runner (paths relative to this file). They are refused as --engine: see docstring 4.
+HARNESS_NAMES = ("ik2_head_vocab_arm.py",
+                 "head-vocab-arm-check/check_head_vocab_arm.py",
+                 "head-vocab-arm-check/check_no_arg_guard.py",
+                 "ik2_head_vocab_parity.py")
 
 
 def room_gib(mem_total_kib: int, mem_avail_kib: int, hip_free_gib: float) -> float:
@@ -87,6 +103,19 @@ def parse_info(line: str) -> dict:
     return dict(t.partition("=")[::2] for t in line.split() if "=" in t)
 
 
+def engine_refusal(engine: str) -> str | None:
+    """The named reason this --engine must be refused, or None when it is a legitimate engine to exec."""
+    p = Path(engine)
+    r = p.resolve()
+    if not p.is_file():
+        return f"{r} is not a regular file" if p.exists() else f"{r} does not exist"
+    for name in HARNESS_NAMES:
+        if r == (HERE / name).resolve():
+            return (f"{r} is a harness of this runner ({name}): the runner execs --engine and that harness "
+                    f"invokes the runner, so this is a spawn chain and not an arm")
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=True, description=__doc__.splitlines()[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -111,6 +140,12 @@ def main() -> int:
     ap.add_argument("--request", action="append", default=None,
                     help="name[@temp] (default: the card's five greedy + cjk + one sampling control)")
     a = ap.parse_args()
+    # BEGIN ENGINE GUARD (refuse a self-referential / missing --engine before the memory guard and any fork;
+    # make_mutant.py runner-engine-guard strips this block to prove the refusal has a verifier behind it)
+    bad_engine = engine_refusal(a.engine)
+    if bad_engine is not None:
+        ap.error(bad_engine)          # usage line + named reason on stderr, exit 2: no fork, no allocation
+    # END ENGINE GUARD
     if not a.model_gib:
         print("--model-gib is required (measured experts + dense GiB of this GGUF, or IK2HV_MODEL_GIB): the "
               "guard is only as good as that census", flush=True)
