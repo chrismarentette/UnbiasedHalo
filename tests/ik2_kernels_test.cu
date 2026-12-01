@@ -1891,6 +1891,37 @@ void test_fp8_kv() {
         cudaFree(db), cudaFree(dk16), cudaFree(dv16);
     }
 
+    // 1b. Scalar-path bit-exact full-byte sweep (KD not a multiple of 4): exercises the scalar
+    // fallback kernel, which the KD=256 vec4 sweep above cannot reach. Row index == byte value;
+    // 256 rows so 0xFE and 0xFF are in range.
+    for (int which = 0; which < 2; ++which) {
+        const int KDd = which == 0 ? 10 : 255;
+        for (float inv : {1.0f, 0.5f}) {
+            const int nk = 256;
+            std::vector<uint8_t> bytes((size_t) nk * KDd);
+            for (int r = 0; r < nk; ++r)
+                for (int d = 0; d < KDd; ++d) bytes[(size_t) r * KDd + d] = (uint8_t) r;
+            uint8_t* db = dev(bytes);
+            uint16_t *dk16 = dev_n<uint16_t>((size_t) nk * KDd), *dv16 = dev_n<uint16_t>((size_t) nk * KDd);
+            k::unpack_kv_fp8_to_f16(db, db, 0, 0, nk, KDd, inv, inv, dk16, dv16, 0);
+            const auto hk = host(dk16, (size_t) nk * KDd), hv = host(dv16, (size_t) nk * KDd);
+            bool exact = true;
+            for (int b = 0; b < 256; ++b) {
+                const size_t off = (size_t) b * KDd;
+                if ((b & 0x7F) == 0x7F) {
+                    exact &= ((hk[off] & 0x7FFF) > 0x7C00) && ((hv[off] & 0x7FFF) > 0x7C00);
+                } else {
+                    const uint16_t want = f2h_host(e4m3fn_to_f32_host((uint8_t) b) * inv);
+                    exact &= (hk[off] == want) && (hv[off] == want);
+                }
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "e4m3fn_to_f16 scalar KD=%d inv=%.1f bit-exact", KDd, (double) inv);
+            expect_true(lbl, exact);
+            cudaFree(db), cudaFree(dk16), cudaFree(dv16);
+        }
+    }
+
     // 2. prep_qkv_r_fp8 + unpack_kv_fp8_to_f16 (ring wraparound, linear, and scalar KD=10 tail)
     {
         const int T = 5, H = 48, KV = 8, D = 128, d_rel = 16, kv_cap = 1056;
