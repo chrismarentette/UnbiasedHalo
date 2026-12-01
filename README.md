@@ -19,6 +19,7 @@ All model families are preserved and served through one pure-C++ front end (`unb
 
 - **Strix Halo (`gfx1151`) & RDNA 3 / 3.5 / 4 HIP stack:** wave32 WMMA kernels (`include/strata/kernels/rdna_wmma.hpp`, `src/ik2/ik2_rdna.inc`), HIP compatibility shim (`include/strata/hip_compat/`), RPATH-baked binaries, and zero network fetches at configure/build/startup.
 - **Telemetry & observability:** `llama.cpp`-compatible `/slots`, `/metrics`, and `/health` (`GET /`) with live non-blocking sub-chunk prefill progress callbacks (`hipLaunchHostFunc` throttled ~350 ms) and `prompt eval time` / `eval time` logs.
+- **Runtime `lm_head` vocabulary subsetting (`v0.3.0`):** `--head-vocab FILE` and `--head-vocab-fallback` across both `strata` and `strata-ik2`, with zero GGUF modification. Generates sorted little-endian `int32` token-ID subsets (`tools/head_vocab.py`, verified by `tools/head_vocab_preflight.py`), gathers only active rows at load time (`HeadSubset` / planar Q8), intersects MTP draft vocabularies automatically, supports per-request `head_vocab=auto|subset|full` auto-promotion for non-subset prompts (e.g., CJK), and pairs with `STRATA_HEAD_Q8_PACKED=1` (MALL-bypass planar Q8 head + fused `lm_head_mix_q8_1`).
 - **Tool-call parser hardening:** `third_party/llama.cpp` (`chrismarentette/llama.cpp`) heals unconstrained Qwen3-Coder XML tool calls (Python literals `True`/`False`/`None`, undeclared parameter aliases, malformed non-string values) while keeping strict GBNF grammar generation unchanged.
 
 ## Build on Linux AMD ROCm / TheRock
@@ -82,6 +83,24 @@ build-hip/bin/unbiased-strata --engine build-hip/bin/strata-poly \
      --expert-profile /models/expert-profile-q3km.txt --tail-skip 6
 ```
 
+### Runtime `lm_head` subsetting (zero GGUF mutation)
+
+Skip unused foreign-script rows of `output.weight` at startup without touching your GGUF files ([docs/HEAD_VOCAB.md](docs/HEAD_VOCAB.md)):
+
+```bash
+# 1. Generate a P1G ASCII/Latin/code subset from shard 1 (offline, read-only)
+python3 tools/head_vocab.py --gguf /models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
+  --policy P1G --stats --out /models/head_vocab_qfn_p1g.bin
+
+# 2. Pre-flight check before launch
+python3 tools/head_vocab_preflight.py --vocab 248320 /models/head_vocab_qfn_p1g.bin
+
+# 3. Pass to strata (with --mtp-draft-vocab data/draft_vocab_en.bin) or strata-ik2:
+#    --head-vocab /models/head_vocab_qfn_p1g.bin                        (compact-only: frees ~220-305 MiB)
+#    --head-vocab /models/head_vocab_qfn_p1g.bin --head-vocab-fallback  (auto-promotes non-subset prompts)
+#    STRATA_HEAD_Q8_PACKED=1                                            (strata: packed Q8 head + fused mix)
+```
+
 ### Preparing a Flash-Next pack (offline tools)
 
 `strata-poly` and `strata-ik2` read GGUF files directly. `strata` uses an offline pack and MTP runtime directory:
@@ -95,6 +114,7 @@ cp data/draft_vocab.bin <mtp>/rt/draft_vocab.bin
 
 ## Documentation
 
+- [docs/HEAD_VOCAB.md](docs/HEAD_VOCAB.md) & [docs/HEAD_VOCAB_STAGING.md](docs/HEAD_VOCAB_STAGING.md) — runtime `lm_head` subsetting, fallback protocol, `/metrics`, and staging pre-flight
 - [docs/STRIX_HALO.md](docs/STRIX_HALO.md) — Strix Halo (`gfx1151`) architecture, kernel/UMA notes
 - [docs/AMD_HIP.md](docs/AMD_HIP.md) & [docs/AMD_HIP_PERFORMANCE.md](docs/AMD_HIP_PERFORMANCE.md) — ROCm/HIP backend details & tuning
 - [docs/BACKENDS.md](docs/BACKENDS.md) — engine line protocol & multi-model routing
