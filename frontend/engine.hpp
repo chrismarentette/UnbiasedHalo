@@ -143,6 +143,12 @@ public:
             }
             if (line.rfind("INFO ", 0) == 0) {
                 parse_info(line.substr(5));
+                // A live counter can already be published here: seed it so /metrics reports 0 rather than
+                // nothing at all before the first promote (docs/HEAD_VOCAB.md).
+                const auto hv = info_.find("head_vocab_full_head_requests");
+                if (hv != info_.end()) {
+                    hv_full_head_requests_.store(std::atoll(hv->second.c_str()));
+                }
                 continue;
             }
             if (line.rfind("ERR", 0) == 0) {
@@ -193,6 +199,9 @@ public:
             return true;
         }
         classify(line, out);
+        if (out.kind == EngineLine::INFO) {
+            merge_live_info(line);   // an INFO line after READY carries a live counter, not the start-up geometry
+        }
         if (out.kind == EngineLine::DONE || out.kind == EngineLine::ERR) {
             busy_ = false;
         }
@@ -213,6 +222,7 @@ public:
             if (rc == 0) { continue; }
             if (got.rfind(reply_prefix, 0) == 0) { reply = got; return true; }
             if (got.rfind("ERR", 0) == 0) { err = got.size() > 4 ? got.substr(4) : "the engine reported an error"; return false; }
+            if (got.rfind("INFO ", 0) == 0) { merge_live_info(got); continue; }   // a live counter, not this reply
         }
     }
 
@@ -253,6 +263,11 @@ public:
     bool can_stop() const { return can_stop_; }
     long long max_context() const { return max_context_; }
     const std::map<std::string, std::string> & info() const { return info_; }
+    // The engine's own count of requests it answered from the FULL head while the compact subset was resident
+    // (docs/HEAD_VOCAB.md: the head_vocab=full / auto promote). -1: this engine never reported it, so /metrics
+    // leaves the metric out instead of inventing a zero. Deliberately not part of info(): that map has no
+    // synchronisation, the thread reading the engine writes it and the /metrics thread reads it.
+    long long head_vocab_full_head_requests() const { return hv_full_head_requests_.load(); }
     pid_t pid() const { return pid_; }
 
     static int64_t now_ms() {
@@ -344,6 +359,28 @@ private:
         }
     }
 
+    // An INFO line AFTER READY is a live counter, not the start-up geometry: today the engines publish exactly one
+    // (head_vocab_full_head_requests, docs/HEAD_VOCAB.md), the requests they answered from the full head while
+    // the compact subset was resident. Each key lands in its own atomic: info_ is read unsynchronised by the
+    // /metrics thread, so a growing map here would be a data race, and an unknown key is nobody's business.
+    void merge_live_info(const std::string & line) {
+        if (line.rfind("INFO ", 0) != 0) {
+            return;   // classify() calls a WARN an INFO too; a WARN is nobody's counter
+        }
+        size_t i = 5;   // past the "INFO " prefix
+        while (i < line.size()) {
+            while (i < line.size() && line[i] == ' ') ++i;
+            const size_t j = line.find(' ', i);
+            const std::string tok = line.substr(i, j == std::string::npos ? std::string::npos : j - i);
+            const size_t eq = tok.find('=');
+            if (eq != std::string::npos && tok.compare(0, eq, "head_vocab_full_head_requests") == 0) {
+                hv_full_head_requests_.store(std::atoll(tok.c_str() + eq + 1));
+            }
+            if (j == std::string::npos) break;
+            i = j + 1;
+        }
+    }
+
     static void classify(const std::string & line, EngineLine & out) {
         if (line.size() > 2 && line[0] == 'T' && line[1] == ' ') {
             out.kind  = EngineLine::TOKEN;
@@ -382,6 +419,7 @@ private:
     int out_fd_  = -1;
     std::string buf_;
     std::atomic<bool> alive_{false};
+    std::atomic<long long> hv_full_head_requests_{-1};   // the engine's promote count; -1: never reported
     bool busy_      = false;
     bool ready_     = false;
     bool can_stop_  = false;

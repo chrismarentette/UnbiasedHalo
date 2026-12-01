@@ -1834,7 +1834,19 @@ void strata_context::init_routes(server_http_context & http) {
             res->data += "\n# HELP head_vocab_tokens number of resident head rows\n# TYPE head_vocab_tokens gauge\nhead_vocab_tokens " + info.at("head_vocab") + "\n";
         }
         if (info.count("head_vocab_fallback")) {
-            res->data += "\n# HELP head_vocab_fallback_total 1 if the full head stays resident\n# TYPE head_vocab_fallback_total gauge\nhead_vocab_fallback_total " + info.at("head_vocab_fallback") + "\n";
+            // a start-up CAPABILITY, so a gauge: 1 = the full head stayed resident beside the compact subset
+            // (--head-vocab-fallback) and a request may be served by it. It never moves at run time - what moves
+            // is the counter below. It used to be called head_vocab_fallback_total, which every Prometheus reader
+            // reads as a counter (docs/HEAD_VOCAB.md).
+            res->data += "\n# HELP head_vocab_fallback_resident 1 if the full head stays resident beside the compact subset\n# TYPE head_vocab_fallback_resident gauge\nhead_vocab_fallback_resident " + info.at("head_vocab_fallback") + "\n";
+        }
+        // The per-request observable the gauge never was: how many requests the engine answered from the full
+        // head while the compact subset was resident. The engine owns the number (docs/HEAD_VOCAB.md) and the
+        // adapter keeps it current from the engine's INFO lines; -1 means this engine never reported one, so the
+        // metric stays out of the exposition instead of claiming a zero the engine never promised.
+        const long long hv_full = I->engine.head_vocab_full_head_requests();
+        if (hv_full >= 0) {
+            res->data += "\n# HELP head_vocab_full_head_requests_total requests this engine answered from the full LM head while the compact subset stayed resident (--head-vocab-fallback)\n# TYPE head_vocab_full_head_requests_total counter\nhead_vocab_full_head_requests_total " + std::to_string(hv_full) + "\n";
         }
         return res;
     };

@@ -17,6 +17,9 @@ Environment variables choose the answers, so one script covers the cases:
   FAKE_PROMPT_N   if set, lie about the prompt size in DONE (mismatch test)
   FAKE_INFO       extra INFO fields appended to the INFO line (e.g. head_vocab=4 head_vocab_fallback=1)
   FAKE_GEN_LOG    if set, append every valid GEN header line to this file (frontend tests inspect the forwarding)
+  FAKE_HEAD_SUBSET  comma-separated ids this fake's COMPACT head holds. With it set the fake answers a request
+                    the subset cannot cover (or one that asks head_vocab=full) from the full head, and publishes
+                    its promote count on an INFO line: head_vocab_full_head_requests=<n> (docs/HEAD_VOCAB.md).
 """
 import os
 import select
@@ -24,6 +27,14 @@ import sys
 import time
 
 out = sys.stdout
+env = os.environ.get
+
+# the compact head (--head-vocab), when the test gives the fake one: the ids it holds and how many requests it
+# could NOT answer (the promote the engine's --head-vocab-fallback exists for)
+hv_subset = None
+if env("FAKE_HEAD_SUBSET"):
+    hv_subset = {int(x) for x in env("FAKE_HEAD_SUBSET").split(",") if x}
+hv_full = 0
 
 
 def say(s):
@@ -31,8 +42,12 @@ def say(s):
     out.flush()
 
 
-env = os.environ.get
-say("INFO engine=fake batch_slots=0" + (" " + env("FAKE_INFO") if env("FAKE_INFO") else ""))
+info = "INFO engine=fake batch_slots=0"
+if env("FAKE_INFO"):
+    info += " " + env("FAKE_INFO")
+if hv_subset is not None:   # an engine with a compact head reports the promote counter from the start (0)
+    info += " head_vocab_full_head_requests=%d" % hv_full
+say(info)
 say("READY %s%s" % (env("FAKE_CONTEXT", "4096"), "" if env("FAKE_NO_STOP") else " stop"))
 
 first = True
@@ -88,6 +103,14 @@ while True:
     if env("FAKE_ERR"):
         say("ERR " + env("FAKE_ERR"))
         continue
+    # WHICH head answers (docs/HEAD_VOCAB.md, the same rule as Verifier::request_head_vocab): the compact rows
+    # when they cover the request, the full head when they do not. `full` asks for the full head, `subset` forces
+    # the compact one, `auto`/absent reads the prompt. A promote is published on an INFO line the moment it is
+    # decided, before any token: the frontend's /metrics counter is the operator's observable for it.
+    hv_mode = next((w.split("=", 1)[1] for w in parts[2:] if w.startswith("head_vocab=")), None)
+    if hv_subset is not None and (hv_mode == "full" or (hv_mode != "subset" and any(t not in hv_subset for t in prompt))):
+        hv_full += 1
+        say("INFO head_vocab_full_head_requests=%d" % hv_full)
     say("RESUME 0")
     say("PP %d %d 1 1000" % (prompt_n, prompt_n))
     if env("FAKE_N_TOKENS"):

@@ -311,6 +311,11 @@ struct HeadVocab {
     Mat mat;                 // [set.size()][C], gathered from out_w
 };
 HeadVocab g_hv;
+// How many requests --serve answered from the FULL head while the subset was gathered (the promote). The frontend
+// reads it off this engine's INFO lines and its /metrics publishes it as head_vocab_full_head_requests_total, so
+// the operator counts the fallback instead of grepping the "maya-ik2: head: full head" census (docs/HEAD_VOCAB.md).
+// Atomic: --parallel runs its conversations on their own threads.
+std::atomic<long long> g_hv_full_head_requests{0};
 int g_head = 0;   // whose head the launches take now: 0 M.out_w, 1 g_hv.mat (a per-request switch, --serve)
 bool g_pin_full = false;   // (--dump / IK2_LOGITS_OUT with --head-vocab-fallback: every request on the full head -
                            //  the logit files are n_vocab wide, the compact head cannot answer them)
@@ -7464,11 +7469,13 @@ int main(int argc, char** argv) {
             const char* wd = getenv("IK2_WATCHDOG_S");
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
                         "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s head_vocab=%d "
-                        "head_vocab_fallback=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx,
+                        "head_vocab_fallback=%d head_vocab_full_head_requests=%lld\n", g_kv_fp8 ? "fp8" : "f16", ctx,
                         g_two.on ? 2 : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
-                        g_fast ? "resident" : g_off ? "offload" : "cache", g_hv.on ? g_hv.set.size() : 0,
-                        g_hv.keep_full ? 1 : 0);
+                        g_fast ? "resident" : g_off ? "offload" : "cache",
+                        g_hv.on ? g_hv.set.size() : 0,
+                        // 0 here: seeded so /metrics reads the counter rather than nothing before the first promote
+                        g_hv.keep_full ? 1 : 0, (long long) g_hv_full_head_requests.load());
             // what fills each GPU (the Monitor's map): the dense weights, the experts' pool, the K / V cache
             // (two GPUs, the split: GPU 1 holds only its experts - g_two's own bytes)
             for (int d = 0; d < (g_two.on ? 2 : n_gpu); ++d) {
@@ -7789,9 +7796,16 @@ int main(int argc, char** argv) {
                                 r.rid, r.ids.size());
                     return;
                 }
-                if (g_hv.on)   // (the census line, as the single-request path's: --parallel keeps its startup head)
+                if (g_hv.on) {   // (the census line, as the single-request path's: --parallel keeps its startup head)
+                    const bool full_head = !g_head || g_pin_full;   // the census's own expression
                     std::fprintf(stderr, "maya-ik2: head: %s head (--parallel: one head for every conversation)\n",
-                                g_head && !g_pin_full ? "compact" : "full");
+                                full_head ? "full" : "compact");
+                    if (full_head) {   // ... and the same count: --parallel answers the whole world from one head
+                        std::printf("INFO head_vocab_full_head_requests=%lld\n",
+                                    (long long) ++g_hv_full_head_requests);
+                        std::fflush(stdout);   // (ik2's stdout is buffered: a protocol line leaves when it is told)
+                    }
+                }
                 r.sig.assign(r.ids.size(), 0);
                 if (!emb_path.empty()) {
                     const std::string err = load_pictures(emb_path, r.ids, image_token, c.C, r.img, r.sig);
@@ -8033,6 +8047,8 @@ int main(int argc, char** argv) {
                     full_head = !covered, why = covered ? "prompt in the subset" : "prompt outside the subset";
                 g_head = full_head ? 0 : 1;
                 std::fprintf(stderr, "maya-ik2: head: %s head (%s)\n", full_head ? "full" : "compact", why);
+                if (full_head)   // the same choice, on stdout, as a number: the frontend's /metrics counter
+                    std::printf("INFO head_vocab_full_head_requests=%lld\n", (long long) ++g_hv_full_head_requests);
                 std::fflush(stdout);
             }
             g_img.clear();

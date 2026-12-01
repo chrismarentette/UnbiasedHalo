@@ -2187,6 +2187,13 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     return el > 0 ? (double) done / el : -1.0;
 }
 
+// S27 (/metrics): how many requests this engine answered from the FULL head while its COMPACT subset stayed
+// resident -- the promote --head-vocab-fallback exists for, counted instead of logged. The engine owns this
+// number because the engine makes the choice: a request says `head_vocab=auto` and the prompt decides. The
+// adapter reads it off the engine's INFO lines and /metrics publishes it as head_vocab_full_head_requests_total
+// (docs/HEAD_VOCAB.md). Atomic: --batch answers slots on their own threads, and a torn count is a wrong graph.
+std::atomic<long long> g_head_vocab_full_head_requests{0};
+
 int main(int argc, char** argv) {
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
@@ -10614,6 +10621,7 @@ int main(int argc, char** argv) {
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d head_vocab=%lld head_vocab_fallback=%d "
+                        "head_vocab_full_head_requests=%lld "
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -10632,6 +10640,9 @@ int main(int argc, char** argv) {
                         // (1: a request may answer with `head_vocab=full`).
                         (long long) (head_sub.loaded() ? (int64_t) head_sub.size() : (int64_t) n_vocab),
                         head_sub.loaded() && o.head_vocab_fallback ? 1 : 0,
+                        // and the promote counter, seeded so /metrics reads 0 instead of nothing before the first
+                        // request that needs the full head (it only ever grows from here)
+                        (long long) g_head_vocab_full_head_requests.load(),
                         // the prompt path: its chunk cap (the VRAM command's relend can lower it later), the stages a
                         // prompt flows through, the chunk size from which a chunk streams every expert, --prefill-pipe
                         (long long) o.prefill_chunk, sp.stage_count(),
@@ -13458,6 +13469,17 @@ int main(int argc, char** argv) {
                                                       hv_writes_full_logits, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     continue;
+                }
+                // S27 (/metrics): the promote, counted. It is the request the COMPACT head could not answer while
+                // the full one was there to: `head_vocab_fallback()` and `head_vocab_rows()` both read through to
+                // the stage that holds the head, so a layer split counts too, and a compact-only engine - which
+                // has no full head to promote TO - never counts at all. One INFO line per promote, on stdout,
+                // because it is protocol the frontend reads; the engine's own census of the same choice stays on
+                // stderr ("strata verify: capturing the N-token window, full head"). A refused request never gets
+                // here: the ERR paths above continue, and a request that changed nothing promoted nothing.
+                if (head_sub_p != nullptr && ver.head_vocab_fallback() && ver.head_vocab_rows() == (int64_t) n_vocab) {
+                    std::printf("INFO head_vocab_full_head_requests=%lld\n",
+                                (long long) ++g_head_vocab_full_head_requests);
                 }
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)

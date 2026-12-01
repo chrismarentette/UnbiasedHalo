@@ -76,19 +76,80 @@ subset. A request's full-row consumer under a compact-only engine is refused too
 
 ## INFO and /metrics
 
-The engine's `INFO` line carries `head_vocab=<N> head_vocab_fallback=<0|1>`
-where N is the number of rows resident. The frontend's `/metrics`
-(`text/plain; version=0.0.4`) exposes the same geometry as:
+The engine's `INFO` line carries `head_vocab=<N> head_vocab_fallback=<0|1>
+head_vocab_full_head_requests=<N>` where the first N is the number of rows
+resident and the last is the engine's own count of requests it answered from
+the full head (0 at start-up). The frontend's `/metrics`
+(`text/plain; version=0.0.4`) exposes:
 
 ```text
 # HELP head_vocab_tokens number of resident head rows
 # TYPE head_vocab_tokens gauge
 head_vocab_tokens 4
 
-# HELP head_vocab_fallback_total 1 if the full head stays resident
-# TYPE head_vocab_fallback_total gauge
-head_vocab_fallback_total 1
+# HELP head_vocab_fallback_resident 1 if the full head stays resident beside the compact subset
+# TYPE head_vocab_fallback_resident gauge
+head_vocab_fallback_resident 1
+
+# HELP head_vocab_full_head_requests_total requests this engine answered from the full LM head while the compact subset stayed resident (--head-vocab-fallback)
+# TYPE head_vocab_full_head_requests_total counter
+head_vocab_full_head_requests_total 0
 ```
+
+Two series, two meanings — which is the whole point of the names:
+
+- `head_vocab_fallback_resident` is a **start-up capability gauge**: 1 when
+  `--head-vocab-fallback` kept both copies (the memory cost of the mode; see the
+  staging note). It never moves at run time, so a snapshot before and after a
+  CJK request reads the same — that is correct, not a missed increment.
+- `head_vocab_full_head_requests_total` is a **counter**: +1 per request the
+  engine answered from the full head while the subset was resident, whether
+  `head_vocab=full` asked for it or `auto` promoted to it (a prompt token the
+  policy dropped, a positive `logit_bias` on a dropped row, a full-logits
+  consumer). Rate it: `rate(head_vocab_full_head_requests_total[5m])` is the
+  promote rate; `head_vocab_fallback_resident` says whether that rate can be
+  nonzero at all.
+
+The engine owns the counter (only it makes the `auto` decision) and publishes
+one `INFO head_vocab_full_head_requests=<n>` line per promote on stdout; the
+adapter keeps the number current for `/metrics`. The start-up line carries the
+field whatever the head setup is: `strata` and `strata-poly` print
+`head_vocab_full_head_requests=%lld` unconditionally, `strata-ik2` on every
+`--serve` start, and `--head-vocab` gates only the *value* of the neighbouring
+`head_vocab=` field, never the presence of this one. So
+`/metrics` **always** exposes the series — flat `0` on an engine that has
+nothing to promote to (started without `--head-vocab`, or a compact-only subset,
+where the number can never leave zero). A series that exists and stays at `0` is
+what `rate()` needs to be valid from t0.
+
+The series is missing only where the engine never reports the field: a build
+predating this counter, or `strata-ik2`'s `--serve-ik2` `@`-line mode, which
+prints no `INFO` line at all (the front end does not drive that protocol). The
+adapter tracks that as `-1`, and
+`-1` keeps the metric out of the exposition instead of inventing a zero.
+`engine_test` cases 11/12 pin the seeded `0` and the absent field, and
+`frontend/tests/e2e.sh` checks both in the real HTTP exposition.
+
+> **Renamed (breaking, pre-production).** `head_vocab_fallback_total` was a
+> gauge wearing a counter name: anything that ran `rate()` over it got
+> nonsense, and the Phase 4a report cites that old name. It is
+> `head_vocab_fallback_resident` now, with no `_total` alias kept — nothing
+> scraped it in production yet, so the clean break is cheaper than a second
+> series that lies.
+
+### Reading one promote without the metric
+
+The engine's own per-request census, on stderr:
+
+```text
+strata verify: capturing the <T>-token window, full head (… MiB of VRAM free)   # strata / strata-poly
+maya-ik2: head: full head (prompt outside the subset)                           # strata-ik2
+```
+
+The `strata verify:` line is printed when a window graph of that head is
+*captured*, so it names each head once per window width, not once per request;
+the `maya-ik2: head:` line is once per request. For per-request counts use
+`head_vocab_full_head_requests_total` — that is what it exists for.
 
 ## MTP intersection
 
@@ -118,7 +179,9 @@ the draft's mapping into the subset is a host-side concern, not a protocol one.
 - gfx1151 (Strix Halo) notes: the full head matrix lives on the device or
   system-memory pool; a compact-only head keeps fewer rows resident per token.
   On a gfx1151 workload, check `/metrics` for `head_vocab_tokens` and
-  `head_vocab_fallback_total` before and after a `head_vocab=full` request.
+  `head_vocab_fallback_resident` before a `head_vocab=full` request and for
+  `head_vocab_full_head_requests_total` after it: the gauge is the geometry,
+  the counter is the behaviour.
 
 ## strata-ik2 (the Inkling 2 native engine)
 

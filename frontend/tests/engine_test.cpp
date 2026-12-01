@@ -10,6 +10,7 @@
 //   5. ERR: a refused request leaves the adapter usable
 //   6. the engine dies mid-request: EOF is reported, reap_exit names the exit code
 //   7. a DONE whose prompt size does not match is visible to the caller (the context refuses such a reply)
+//   8/9/10. the head_vocab surface: the INFO geometry, the GEN line's head_vocab=, the full-head promote counter
 #include "engine.hpp"
 
 #include <cstdio>
@@ -181,7 +182,65 @@ int main(int argc, char ** argv) {
         ::unlink(logfile.c_str());
         e.quit();
     }
+    // 10: the full-head promote counter (docs/HEAD_VOCAB.md). The engine owns it, the adapter keeps it current
+    //     from the engine's INFO lines, and what it counts is the promote: a request the compact head could not
+    //     answer. Zero at start-up, one for the uncovered prompt, and NOT one for the requests the compact head
+    //     served - a counter that moved on every request would pass a snapshot test and be useless.
+    {
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_INFO", "head_vocab=2 head_vocab_fallback=1"}, {"FAKE_HEAD_SUBSET", "10,11"}}));
+        CHECK(e.info().at("head_vocab_full_head_requests") == "0");   // the INFO line seeds it
+        CHECK(e.head_vocab_full_head_requests() == 0);
+        CHECK(e.send_request("GEN 2 head_vocab=subset", {10, 11, 12}));   // forced compact, uncovered prompt and all
+        Run r = run(e);
+        CHECK(r.got_done);
+        CHECK(e.head_vocab_full_head_requests() == 0);
+        CHECK(e.send_request("GEN 2", {10, 11}));   // auto, every token in the subset: the compact head answers
+        r = run(e);
+        CHECK(r.got_done);
+        CHECK(e.head_vocab_full_head_requests() == 0);
+        CHECK(e.send_request("GEN 2", {10, 99}));   // auto, token 99 has no compact row: promoted to the full head
+        r = run(e);
+        CHECK(r.got_done);
+        CHECK(e.head_vocab_full_head_requests() == 1);
+        CHECK(e.send_request("GEN 2 head_vocab=full", {10}));   // an explicit ask is a full-head request too
+        r = run(e);
+        CHECK(r.got_done);
+        CHECK(e.head_vocab_full_head_requests() == 2);
+        e.quit();
+    }
+    // 11: the seeded zero, which is what every engine in this repo does on its start-up INFO line whether or not
+    //     --head-vocab was passed (one unconditional printf in generate.cpp, the same field in ik2). An engine with
+    //     nothing to promote to therefore exposes the series at 0 rather than leaving a hole in /metrics, and a
+    //     request it answers from its own (full) head does not move it: docs/HEAD_VOCAB.md promises a flat 0 here,
+    //     and rate() needs a series that exists from t0.
+    {
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_INFO",
+                                 "head_vocab=248320 head_vocab_fallback=0 head_vocab_full_head_requests=0"}}));
+        CHECK(e.info().count("head_vocab_full_head_requests") == 1);
+        CHECK(e.head_vocab_full_head_requests() == 0);
+        CHECK(e.send_request("GEN 2", {1, 2}));   // a full head answering its own request is not a promote
+        Run r = run(e);
+        CHECK(r.got_done);
+        CHECK(e.head_vocab_full_head_requests() == 0);
+        e.quit();
+    }
+    // 12: and the other end: an engine that never reports the field (a build from before it existed) gets NO
+    //     number invented for it. -1 is the adapter's "never reported", and /metrics turns that into an absent
+    //     series (frontend/strata_context.cpp), never a zero the engine never promised.
+    {
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_INFO", "head_vocab=248320 head_vocab_fallback=0"}}));
+        CHECK(e.info().count("head_vocab_full_head_requests") == 0);
+        CHECK(e.head_vocab_full_head_requests() == -1);
+        CHECK(e.send_request("GEN 2 head_vocab=full", {1, 2}));   // even an explicit ask invents no count
+        Run r = run(e);
+        CHECK(r.got_done);
+        CHECK(e.head_vocab_full_head_requests() == -1);
+        e.quit();
+    }
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    std::printf("engine_test: 9 cases passed\n");
+    std::printf("engine_test: 12 cases passed\n");
     return 0;
 }

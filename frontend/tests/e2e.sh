@@ -22,6 +22,10 @@ export FAKE_TOKENS="${FAKE_TOKENS:-9707,11,1879,0}"   # "Hello, world!" in the Q
 export FAKE_DELAY_MS=${FAKE_DELAY_MS:-0}
 export FAKE_INFO="${FAKE_INFO:-head_vocab=4 head_vocab_fallback=1}"   # fake engine INFO carries the geometry
 export FAKE_GEN_LOG="${FAKE_GEN_LOG:-${TMPDIR:-/tmp}/us2-headvocab.log}"  # fake engine logs every GEN header
+# the fake engine's COMPACT head: a request whose prompt leaves it is answered by the full head, and the fake
+# publishes that promote as head_vocab_full_head_requests on its INFO line (docs/HEAD_VOCAB.md). The ids are the
+# ones this script tokenizes and emits, so a request stays comparable to the ones above.
+export FAKE_HEAD_SUBSET="${FAKE_HEAD_SUBSET:-9707,11,1879,0,220,126190,230}"
 
 "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$PORT" --alias fake -- --max-context 4096 > "$LOG" 2>&1 &
 PID=$!
@@ -200,8 +204,46 @@ for mode in auto subset full; do
 done
 code=$(curl -s -o "$BIG" -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"head_vocab":"bogus"}')
 check $([ "$code" = 400 ] && echo 0 || echo 1) "head_vocab=bogus -> $code"
-metrics_hv=$(curl -s "$URL/metrics" | grep -E '^head_vocab')
-check $([ "$(echo "$metrics_hv" | grep -c '^head_vocab_tokens 4$')" = 1 ] && [ "$(echo "$metrics_hv" | grep -c '^head_vocab_fallback_total 1$')" = 1 ] && echo 0 || echo 1) "/metrics exposes head_vocab_tokens/head_vocab_fallback_total"
+# /metrics: the residency capability is a GAUGE and the per-request promote is a COUNTER. The gauge used to be
+# head_vocab_fallback_total, and any scraper that ran rate() over it believed it: the old name must stay gone.
+metrics_all=$(curl -s "$URL/metrics")
+metrics_hv=$(echo "$metrics_all" | grep -E '^head_vocab')
+check $([ "$(echo "$metrics_hv" | grep -c '^head_vocab_tokens 4$')" = 1 ] && [ "$(echo "$metrics_hv" | grep -c '^head_vocab_fallback_resident 1$')" = 1 ] && [ "$(echo "$metrics_hv" | grep -c 'head_vocab_fallback_total')" = 0 ] && echo 0 || echo 1) "/metrics exposes head_vocab_tokens + head_vocab_fallback_resident, and no _total gauge"
+check $([ "$(echo "$metrics_all" | grep -c '^# TYPE head_vocab_fallback_resident gauge$')" = 1 ] && [ "$(echo "$metrics_all" | grep -c '^# TYPE head_vocab_full_head_requests_total counter$')" = 1 ] && echo 0 || echo 1) "/metrics TYPEs: the residency gauge is a gauge, the promote counter is a counter"
+hv_n=$(echo "$metrics_hv" | sed -n 's/^head_vocab_full_head_requests_total //p')
+check $([ -n "$hv_n" ] && [ "$hv_n" -ge 0 ] && echo 0 || echo 1) "/metrics exposes head_vocab_full_head_requests_total ($hv_n)"
+# and it counts the promote, not the requests: the compact head's own request leaves it alone, a full-head one
+# moves it by exactly one (a counter that moved on every request would pass a snapshot and be useless)
+code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"head_vocab":"subset"}')
+hv_subset=$(curl -s "$URL/metrics" | sed -n 's/^head_vocab_full_head_requests_total //p')
+check $([ "$code" = 200 ] && [ "$hv_subset" = "$hv_n" ] && echo 0 || echo 1) "a head_vocab=subset request leaves the counter at $hv_n (got $hv_subset)"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"head_vocab":"full"}')
+hv_full=$(curl -s "$URL/metrics" | sed -n 's/^head_vocab_full_head_requests_total //p')
+check $([ "$code" = 200 ] && [ "$hv_full" = "$(( hv_n + 1 ))" ] && echo 0 || echo 1) "a head_vocab=full request promotes: counter $hv_n -> $hv_full"
+# The other half of the transport, over real HTTP: the counter is seeded 0 by every engine shipping here (the fake
+# above seeds it exactly as generate.cpp and ik2 do, and the checks above read it before any request), while an
+# engine that emits no such INFO field is tracked as -1 and gets NO series at all - never an invented zero
+# (docs/HEAD_VOCAB.md). This server exists only to hold that second shape: no FAKE_HEAD_SUBSET, no counter field.
+HVN_PORT=$((PORT + 3)); HVN_URL=http://127.0.0.1:$HVN_PORT; HVN_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-hvn-XXXXXX")
+FAKE_HEAD_SUBSET= FAKE_INFO="head_vocab=4 head_vocab_fallback=1" FAKE_GEN_LOG= FAKE_TOKENS=9707 \
+    "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$HVN_PORT" --alias fake -- --max-context 4096 > "$HVN_LOG" 2>&1 &
+HVN_PID=$!
+trap 'kill $PID $SLOW_PID $TPL_PID $HVN_PID 2>/dev/null; wait $PID $SLOW_PID $TPL_PID $HVN_PID 2>/dev/null; rm -f "$LOG" "$SLOW_LOG" "$TPL_LOG" "$HVN_LOG" "$BIG"' EXIT
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$HVN_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $HVN_PID 2>/dev/null; then echo "FAIL no-counter server exited early"; cat "$HVN_LOG"; exit 1; fi
+    sleep 0.2
+done
+hvn=$(curl -s "$HVN_URL/metrics")
+check $([ "$(echo "$hvn" | grep -c '^head_vocab_tokens 4$')" = 1 ] \
+        && [ "$(echo "$hvn" | grep -c '^head_vocab_fallback_resident 1$')" = 1 ] \
+        && [ "$(echo "$hvn" | grep -c 'head_vocab_full_head_requests')" = 0 ] && echo 0 || echo 1) \
+    "an engine with no head_vocab_full_head_requests INFO field: both gauges there, the counter series absent"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$HVN_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":1,"messages":[{"role":"user","content":"hi"}],"head_vocab":"full"}')
+hvn=$(curl -s "$HVN_URL/metrics")
+check $([ "$code" = 200 ] && [ "$(echo "$hvn" | grep -c 'head_vocab_full_head_requests')" = 0 ] && echo 0 || echo 1) \
+    "a full-head request on such an engine still invents no counter ($code)"
+kill $HVN_PID 2>/dev/null; wait $HVN_PID 2>/dev/null
 
 # tokenize / detokenize round trip
 t=$(curl -s "$URL/tokenize" -H 'content-type: application/json' -d '{"content":"Hello, world!"}' | j 'd["tokens"]')
