@@ -154,6 +154,7 @@ struct Drafter {
     int n_rows = 0;
     const int8_t* head_q8 = nullptr;      // the target's head as planar Q8_0 (set_head_q8): the base logits through it
     const uint16_t* head_q8d = nullptr;
+    const int32_t* sub_map = nullptr;     // (--head-vocab: compact row -> canonical id; propose remaps through it)
     bool head_tiles = true;               // its product on the tensor cores (q8_tile: sm_80 on), else mv_q8p_cols
     int* shortlist = nullptr;
     float* shortlist_scores = nullptr;
@@ -533,6 +534,9 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
             k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
                            d->toks + t + 1, d->s);
         }
+        // (the compact head: the row this iteration's argmax named becomes a canonical id right here - the next
+        //  rnn_inputs' w1 gather and the copy out both consume canonical ids)
+        if (d->sub_map) k::remap_ids(d->toks + t + 1, 1, d->sub_map, d->s);
     }
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
     cu(cudaStreamSynchronize(d->s), "propose");
@@ -551,5 +555,47 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
     d->head_tiles = major >= 8;   // (no mma.sync m16n8k16 before Ampere)
 #endif
 }
+
+void apply_subset(Drafter* d, const int32_t* ids, int n_sub) {
+    if (d->shortlist) {   // (fold_w as [n_rows][R] rows: the gather is a row gather)
+        uint16_t* fw = nullptr;
+        cu(cudaMalloc(&fw, (size_t) n_sub * d->R * sizeof(uint16_t)), "fold w");
+        k::gather_rows((const uint8_t*) d->fold_w, (size_t) d->R * sizeof(uint16_t), ids, n_sub, (uint8_t*) fw, d->s);
+        cudaFree(d->fold_w);
+        d->fold_w = fw;
+    } else {   // (fold_w as [R][n_rows] columns, ld = the full head's rows)
+        uint16_t* fw = nullptr;
+        cu(cudaMalloc(&fw, (size_t) d->R * n_sub * sizeof(uint16_t)), "fold w");
+        k::gather_cols_f16(d->fold_w, d->R, d->n_rows, ids, n_sub, fw, d->s);
+        cudaFree(d->fold_w);
+        d->fold_w = fw;
+    }
+    uint16_t* fb = nullptr;
+    cu(cudaMalloc(&fb, (size_t) n_sub * sizeof(uint16_t)), "fold b");
+    k::gather_rows((const uint8_t*) d->fold_b, sizeof(uint16_t), ids, n_sub, (uint8_t*) fb, d->s);
+    cudaFree(d->fold_b);
+    d->fold_b = fb;
+    float* base = nullptr;
+    cu(cudaMalloc(&base, (size_t) (kBlock - 1) * n_sub * sizeof(float)), "base");
+    cudaFree(d->base);
+    d->base = base;
+    if (d->shortlist) {   // (the shortlist's words per row follow the width; fold() sized scores one row's worth)
+        const int words = (n_sub + 31) / 32;
+        int* sl = nullptr;
+        float* ss = nullptr;
+        cu(cudaMalloc(&sl, (size_t) (kBlock - 1) * words * sizeof(int)), "shortlist");
+        cu(cudaMalloc(&ss, (size_t) words * sizeof(float)), "shortlist scores");
+        cudaFree(d->shortlist);
+        cudaFree(d->shortlist_scores);
+        d->shortlist = sl;
+        d->shortlist_scores = ss;
+    }
+    cu(cudaStreamSynchronize(d->s), "fold subset");
+    d->vram -= ((size_t) d->R + 1) * d->n_rows * 2 + (size_t) (kBlock - 1) * d->n_rows * 4;
+    d->n_rows = n_sub;
+    d->vram += ((size_t) d->R + 1) * n_sub * 2 + (size_t) (kBlock - 1) * n_sub * 4;
+}
+
+void set_subset_map(Drafter* d, const int32_t* sub_to_id) { d->sub_map = sub_to_id; }
 
 }  // namespace ik2::draft

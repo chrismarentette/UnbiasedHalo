@@ -553,4 +553,17 @@ void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, 
 /// splits the same: IK2_EXPERT_MMA_SPLIT 8, _DOWN 4, the defaults).
 bool experts_block_exact();
 
+// ---- the compact head (--head-vocab): row gathers over a sorted id list, and the subset -> canonical remap
+
+/// dst [n][row_bytes] = the rows of src the ids pick: dst[i] = src[ids[i]].  ids device [n] canonical
+/// rows.  Any row_bytes (words when it's a multiple of 8, bytes otherwise) - it gathers planar Q8_0
+/// value rows (K), their scale rows (K/32 * 2), raw-block rows, FP16 rows, and a drafter fold's rows.
+void gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* ids, int n, uint8_t* dst, cudaStream_t s);
+/// the columns the ids pick of an [R][ld_src] FP16 matrix, packed: dst[r][i] = src[r][ids[i]], [R][n]
+/// (a drafter's fold_w, whose rows are the latent's R=256 dimensions and whose columns are the head's).
+void gather_cols_f16(const uint16_t* src, int R, int ld_src, const int32_t* ids, int n, uint16_t* dst,
+                     cudaStream_t s);
+/// idx[i] = map[idx[i]] - compact head rows back to canonical token ids (map device [n_map]).
+void remap_ids(int* idx, int n, const int32_t* map, cudaStream_t s);
+
 }  // namespace ik2::k

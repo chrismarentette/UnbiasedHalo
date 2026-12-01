@@ -7353,4 +7353,49 @@ void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, 
 }
 bool experts_block_exact() { return experts_mma_split(true) == 8 && experts_mma_split(false) == 4; }
 
+// ---- the compact head (--head-vocab): the gathers of a subset's rows, and the remap of compact ids
+
+__global__ void gather_rows_kernel(const uint8_t* __restrict__ src, size_t row_bytes,
+                                   const int32_t* __restrict__ ids, uint8_t* __restrict__ dst) {
+    const uint8_t* s = src + (size_t) ids[blockIdx.x] * row_bytes;
+    uint8_t* d = dst + (size_t) blockIdx.x * row_bytes;
+    if ((row_bytes & 7) == 0) {   // (the cudaMalloc'd src / dst keep their 8-byte alignment row by row)
+        const size_t n8 = row_bytes >> 3;
+        const uint64_t* s8 = (const uint64_t*) s;
+        uint64_t* d8 = (uint64_t*) d;
+        for (size_t i = threadIdx.x; i < n8; i += blockDim.x) d8[i] = __ldg(s8 + i);
+    } else
+        for (size_t i = threadIdx.x; i < row_bytes; i += blockDim.x) d[i] = __ldg(s + i);
+}
+void gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* ids, int n, uint8_t* dst, cudaStream_t s) {
+    if (n <= 0 || !row_bytes) return;
+    gather_rows_kernel<<<(unsigned) n, 256, 0, s>>>(src, row_bytes, ids, dst);
+    check("gather_rows");
+}
+
+__global__ void gather_cols_f16_kernel(const uint16_t* __restrict__ src, int R, int ld_src,
+                                       const int32_t* __restrict__ ids, int n, uint16_t* __restrict__ dst) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) R * n) return;
+    const size_t r = i / (size_t) n;
+    dst[i] = __ldg(src + r * ld_src + ids[i - r * (size_t) n]);
+}
+void gather_cols_f16(const uint16_t* src, int R, int ld_src, const int32_t* ids, int n, uint16_t* dst,
+                     cudaStream_t s) {
+    if (n <= 0 || R <= 0) return;
+    const size_t total = (size_t) R * n;
+    gather_cols_f16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, s>>>(src, R, ld_src, ids, n, dst);
+    check("gather_cols_f16");
+}
+
+__global__ void remap_ids_kernel(int* idx, int n, const int32_t* map) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) idx[i] = map[idx[i]];
+}
+void remap_ids(int* idx, int n, const int32_t* map, cudaStream_t s) {
+    if (n <= 0) return;
+    remap_ids_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(idx, n, map);
+    check("remap_ids");
+}
+
 }  // namespace ik2::k

@@ -46,7 +46,8 @@ set(_ik2_lane_sources
   compat/ds4/ds4_gguf_cpu.cpp)
 set_source_files_properties(ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
-add_executable(strata-ik2 ik2_main.cu ik2_draft.cu ik2_cpu.cpp ${_ik2_lane_sources})
+add_executable(strata-ik2 ik2_main.cu ik2_draft.cu ik2_cpu.cpp ${_ik2_lane_sources}
+  ${PROJECT_SOURCE_DIR}/src/core/head_subset.cpp)
 target_include_directories(strata-ik2 PRIVATE
   ${_strata_gpu_include_directories}
   ${PROJECT_SOURCE_DIR}/include
@@ -87,4 +88,11 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
   add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
   set_tests_properties(ik2_kernels_test PROPERTIES TIMEOUT 300)
+  if(STRATA_ENABLE_HIP)
+    set_source_files_properties(../../tests/ik2_head_vocab_test.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  add_executable(ik2_head_vocab_test ../../tests/ik2_head_vocab_test.cu)
+  target_link_libraries(ik2_head_vocab_test PRIVATE ik2_kernels)
+  add_test(NAME ik2_head_vocab_test COMMAND ik2_head_vocab_test)
+  set_tests_properties(ik2_head_vocab_test PROPERTIES TIMEOUT 120)
 endif()

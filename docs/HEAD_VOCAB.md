@@ -119,3 +119,34 @@ the draft's mapping into the subset is a host-side concern, not a protocol one.
   system-memory pool; a compact-only head keeps fewer rows resident per token.
   On a gfx1151 workload, check `/metrics` for `head_vocab_tokens` and
   `head_vocab_fallback_total` before and after a `head_vocab=full` request.
+
+## strata-ik2 (the Inkling 2 native engine)
+
+`strata-ik2` takes the same flags and the same subset file — there is no
+ik2-specific format:
+
+```bash
+strata-ik2 --model FIRST-SHARD.gguf --serve --head-vocab head.bin [--head-vocab-fallback] ...
+```
+
+- The gather runs over `output.weight` in whichever layout it was uploaded:
+  planar Q8_0 (the `IK2_DENSE=q8` decode, value rows and scale rows), FP16, or
+  the GGUF's raw blocks. Startup logs both figures: `head subset: N of M rows
+  gathered (X MiB resident of Y, ...)`.
+- DSpark/MTP stays exact: the drafter's fold of the head runs against the FULL
+  head before any release, and the folded tables are gathered to the subset
+  afterwards — the fold's values are bit-identical to the unfolded path either
+  way. Proposals come back as canonical ids (the drafter's per-step argmax runs
+  over compact rows and remaps through `sub_to_id` before the token is embedded
+  or emitted).
+- The CUDA/HIP graphs are captured per head mode: a full-head and a
+  compact-head request on one process never replay each other's capture.
+- `--serve` honours `head_vocab=auto|subset|full` on the `GEN` line exactly as
+  the strata engine does, and answers the choice on stderr: `maya-ik2: head:
+  <full|compact> head (<why>)`. `head_vocab=full` on a compact-only engine is
+  refused per request (`ERR` + `DONE`), as is a request that asks the full head
+  of an engine that released it.
+- Startup refuses the combinations that cannot hold: `--head-vocab-fallback`
+  without `--head-vocab`, `--dump` / `IK2_LOGITS_OUT` (full-width logits dumps)
+  without `--head-vocab-fallback`, and an `--eos` whose row the subset dropped.
+

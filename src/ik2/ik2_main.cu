@@ -29,6 +29,7 @@
 #include "ik2_off.cuh"
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/head_subset.hpp"   // (--head-vocab: the compact head's id tables, shared with strata)
 #include "strata/spec/suffix_drafter.hpp"
 #include "compat/ds4/ds4_watchdog.hpp"   // (--serve's heartbeat rule, maya-ds4's)
 #ifdef STRATA_USE_HIP
@@ -208,6 +209,9 @@ struct Mat {
     uint8_t* raw = nullptr;     // IK2_DENSE=q8: the blocks, one token's products straight over them
     uint16_t* f16 = nullptr;    // else (the default): an FP16 copy, every product a cuBLAS GEMM - measured faster on an
     int type = 0, N = 0, K = 0; // RTX PRO 6000 (16 against 21 ms a token), for 4 GiB more VRAM
+    size_t gemm_gate = 0;       // (0: N * K) matmul's block-loop-or-decode size test: the compact head sets the FULL
+                                //  head's size, so which path a head's products take stays a property of the model's
+                                //  head, not of the subset in use (greedy answers bit-identical across head modes)
 };
 
 struct Layer {
@@ -288,6 +292,49 @@ inline Layer& bind_visit(Model& M, int v) {
     Ly.h_k = Vi.h_k, Ly.h_v = Vi.h_v, Ly.h_attn = Vi.h_attn, Ly.h_mlp = Vi.h_mlp;
     for (int i = 0; i < 4; ++i) Ly.rec_old[i] = Vi.rec_old[i], Ly.rec_x[i] = Vi.rec_x[i];
     return Ly;
+}
+
+// ---- the compact LM head (--head-vocab; docs/HEAD_VOCAB.md)
+//
+// M.out_w holds the whole head; g_hv.mat holds the subset's rows gathered contiguously, in out_w's own
+// layout - planar Q8_0 (IK2_DENSE=q8), the GGUF's raw blocks, or FP16.  A head launch and the sampling
+// that reads its logits take a HeadView: the matrix, the rows it writes (the logits' stride), the ids a
+// sample scans, and the table turning a compact row back into a canonical token id (null for the full
+// head, whose scan is n_vocab: the padding rows of output.weight are never read).  The kernels index
+// rows off the matrix's base pointer and clamp to its row count (mv_q8p, q8_tile, mv_q8p_cols,
+// argmax_rows all do), so a gathered matrix needs no other change.
+struct HeadVocab {
+    bool on = false;         // a subset is gathered: head_view may answer with it
+    bool keep_full = false;  // --head-vocab-fallback: M.out_w stays resident, and requests may pick it
+    bool full_free = false;  // the full head's rows were released (compact-only: the memory-saving mode)
+    strata::core::HeadSubset set;
+    Mat mat;                 // [set.size()][C], gathered from out_w
+};
+HeadVocab g_hv;
+int g_head = 0;   // whose head the launches take now: 0 M.out_w, 1 g_hv.mat (a per-request switch, --serve)
+bool g_pin_full = false;   // (--dump / IK2_LOGITS_OUT with --head-vocab-fallback: every request on the full head -
+                           //  the logit files are n_vocab wide, the compact head cannot answer them)
+
+struct HeadView {
+    const Mat* mat;
+    int rows;            // the matrix's rows: the logits' stride
+    int scan;            // the ids a sample reads: n_vocab full (its padding rows after), n_sub compact
+    const int32_t* map;  // compact row -> canonical id (sub_to_id), or null for the full head
+};
+inline HeadView head_view(const Model& M) {
+    if (g_hv.on && g_head && !g_pin_full) return {&g_hv.mat, g_hv.mat.N, g_hv.mat.N, g_hv.set.sub_to_id()};
+    return {&M.out_w, M.c.n_rows, M.c.n_vocab, nullptr};
+}
+// The head a drafter reads: apply_subset() left it gathered once a head subset is on, and it stays there
+// whatever a request's own head is - a full-head request verifies compact proposals, never the reverse,
+// so --head-vocab-fallback runs only lose acceptance rate on promoted requests, never correctness.
+inline void draft_head_dims(const Model& M, int& rows, int& scan) {
+    if (g_hv.on)
+        rows = scan = g_hv.set.size();
+    else {
+        rows = M.c.n_rows;
+        scan = M.c.n_vocab;
+    }
 }
 
 // ---- the device helpers
@@ -654,13 +701,72 @@ void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y
         gemm16(m.f16, m.N, m.K, x16, T, Y, ldy);
         return;
     }
-    if (m.K <= 8192 && (T == 1 || (size_t) m.N * m.K > g_w16_n)) {
+    if (m.K <= 8192 && (T == 1 || (m.gemm_gate ? m.gemm_gate : (size_t) m.N * m.K) > g_w16_n)) {
         for (int t = 0; t < T; ++t) mv1(m, x32 + (size_t) t * m.K, Y + (size_t) t * ldy);
         return;
     }
     if (m.q8) k::decode_q8p_f16(m.q8, m.q8d, (size_t) m.N * m.K, g_w16, g_s);
     else k::decode_f16(m.type, m.raw, (size_t) m.N * m.K, g_w16, g_s);
     gemm16(g_w16, m.N, m.K, x16, T, Y, ldy);
+}
+
+// ---- the compact head's rows (--head-vocab): the gather out_w -> g_hv.mat, and the full head's release
+
+/// The MiB a head of `rows` rows costs, whichever layout it lives in (startup logs the pair "X of Y").
+double head_mib(const Mat& m, int rows) {
+    const size_t rb = m.q8 ? (size_t) m.K
+                    : m.f16 ? (size_t) m.K * 2
+                            : (size_t) m.K / k::block_values(m.type) * k::block_bytes(m.type);
+    return (double) rows * (rb + (m.q8 ? (size_t) m.K / 32 * 2 : 0)) / (1024.0 * 1024.0);
+}
+/// Load the subset file (the same format and validation as strata: tools/head_vocab.py's headerless
+/// ascending int32 ids), upload its id tables beside the head, and gather out_w's rows for them into
+/// g_hv.mat, in out_w's own layout.  --draft's fold runs on the FULL head BEFORE any release: fold's
+/// per-row SGEMM chunks split the vocab by rows, so its values are the full head's row fold's values,
+/// and the drafter's fold is gathered afterwards (ik2::draft::apply_subset).
+void gather_head(Model& M, const std::string& path) {
+    std::string err;
+    if (!g_hv.set.load_file(path.c_str(), M.c.n_vocab, err)) die("--head-vocab: " + err);
+    if (!g_hv.set.upload(err)) die("--head-vocab: " + err);
+    const Mat& s = M.out_w;
+    const int n = g_hv.set.size();
+    const int32_t* ids = g_hv.set.dev_sub_to_id();   // (device [n]: the canonical rows, ascending)
+    g_hv.mat.type = s.type;
+    g_hv.mat.N = n;
+    g_hv.mat.K = s.K;
+    g_hv.mat.gemm_gate = (size_t) s.N * s.K;
+    if (s.q8) {   // (planar Q8_0: the value rows and the scale rows, gathered by the same ids)
+        g_hv.mat.q8 = dalloc<int8_t>((size_t) n * s.K);
+        g_hv.mat.q8d = dalloc<uint16_t>((size_t) n * (s.K >> 5));
+        k::gather_rows((const uint8_t*) s.q8, s.K, ids, n, (uint8_t*) g_hv.mat.q8, g_s);
+        k::gather_rows((const uint8_t*) s.q8d, (size_t) (s.K >> 5) * 2, ids, n, (uint8_t*) g_hv.mat.q8d, g_s);
+    } else if (s.f16) {
+        g_hv.mat.f16 = dalloc<uint16_t>((size_t) n * s.K);
+        k::gather_rows((const uint8_t*) s.f16, (size_t) s.K * 2, ids, n, (uint8_t*) g_hv.mat.f16, g_s);
+    } else {   // (the GGUF's blocks: a row is K / block_values * block_bytes of them, gathered whole)
+        const size_t rb = (size_t) s.K / k::block_values(s.type) * k::block_bytes(s.type);
+        g_hv.mat.raw = dalloc<uint8_t>((size_t) n * rb);
+        k::gather_rows(s.raw, rb, ids, n, g_hv.mat.raw, g_s);
+    }
+    CU(cudaStreamSynchronize(g_s));
+    g_hv.on = true;
+    g_head = 1;   // (until a request asks otherwise: --serve picks per request; docs/HEAD_VOCAB.md)
+    if (g_hv.keep_full)
+        g_head = 0;   // (fallback mode: the full head answers until a request is proven covered)
+    std::fprintf(stderr, "head subset: %d of %d rows gathered (%.1f MiB of %.1f, layout %s), %s\n", n, s.N,
+                 head_mib(g_hv.mat, n), head_mib(s, s.N), s.q8 ? "Q8 planar" : s.f16 ? "FP16" : "blocks",
+                 g_hv.keep_full ? "full head kept for fallback" : "full head to be released");
+}
+/// Compact-only: the full head's rows go after the drafter's fold has read them.  A head view taken
+/// before this stays valid only through g_hv.mat; nothing reads M.out_w after the point of release.
+void release_full_head(Model& M) {
+    Mat& s = M.out_w;
+    if (s.q8) cudaFree(s.q8);
+    if (s.q8d) cudaFree(s.q8d);
+    if (s.raw) cudaFree(s.raw);
+    if (s.f16) cudaFree(s.f16);
+    s.q8 = nullptr, s.q8d = nullptr, s.raw = nullptr, s.f16 = nullptr;
+    g_hv.full_free = true;
 }
 
 std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect) {
@@ -2285,6 +2391,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
 void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, const float* h_in, Work& W,
               std::vector<float>& logits_out, std::vector<int>* argmax_out) {
     const Config& c = M.c;
+    const HeadView hv = head_view(M);   // (--head-vocab: the compact head when the request runs on one)
     const int C = c.C;
     const size_t TC = (size_t) T * C;
     g_pf.start();
@@ -2313,22 +2420,22 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
                 argmax_out->resize(nt);
                 for (int i = 0; i < nt; i += 16) {
                     const int n = std::min(16, nt - i);
-                    matmul(M.out_w, W.xq + (size_t) (t0 + i) * C, W.x16 + (size_t) i * C, n, W.logits, c.n_rows);
-                    if (n == 1) k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d + i, g_s);
-                    else k::argmax_rows(W.logits, c.n_rows, n, c.n_vocab, W.argmax_d + i, g_s);
+                    matmul(*hv.mat, W.xq + (size_t) (t0 + i) * C, W.x16 + (size_t) i * C, n, W.logits, hv.rows);
+                    if (n == 1) k::argmax_sum(W.logits, nullptr, nullptr, hv.scan, W.argmax_d + i, g_s);
+                    else k::argmax_rows(W.logits, hv.rows, n, hv.scan, W.argmax_d + i, g_s);
                 }
                 CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) nt * 4, cudaMemcpyDeviceToHost, g_s));
                 CU(cudaStreamSynchronize(g_s));
-                for (int i = 0; i < nt; ++i) (*argmax_out)[i] = W.argmax_h[i];
+                for (int i = 0; i < nt; ++i) (*argmax_out)[i] = hv.map ? hv.map[W.argmax_h[i]] : W.argmax_h[i];
             } else {
                 for (int i = 0; i < nt; i += 16) {   // (W.logits holds 16 rows)
                     const int n = std::min(16, nt - i);
-                    matmul(M.out_w, W.xq + (size_t) (t0 + i) * C, W.x16 + (size_t) i * C, n, W.logits, c.n_rows);
-                    k::softcap(W.logits, (size_t) n * c.n_rows, c.logit_cap, g_s);
+                    matmul(*hv.mat, W.xq + (size_t) (t0 + i) * C, W.x16 + (size_t) i * C, n, W.logits, hv.rows);
+                    k::softcap(W.logits, (size_t) n * hv.rows, c.logit_cap, g_s);
                     const size_t at = logits_out.size();
-                    logits_out.resize(at + (size_t) n * c.n_vocab);
-                    CU(cudaMemcpy2DAsync(logits_out.data() + at, (size_t) c.n_vocab * 4, W.logits,
-                                         (size_t) c.n_rows * 4, (size_t) c.n_vocab * 4, n, cudaMemcpyDeviceToHost,
+                    logits_out.resize(at + (size_t) n * hv.scan);
+                    CU(cudaMemcpy2DAsync(logits_out.data() + at, (size_t) hv.scan * 4, W.logits,
+                                         (size_t) hv.rows * 4, (size_t) hv.scan * 4, n, cudaMemcpyDeviceToHost,
                                          g_s));
                 }
                 CU(cudaStreamSynchronize(g_s));
@@ -2355,7 +2462,8 @@ struct FastGraph {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
 };
-FastGraph g_fgraph[4];      // by OutMode
+FastGraph g_fgraph[2][4];    // by head (--head-vocab: 0 the full head, 1 the compact) and OutMode - a capture is
+                             // the launches of the head set when it was recorded, so the two never mix
 int g_slot_cur = 0, g_fgraph_slot = 0;   // (--parallel: the conversation bound to the visits, the one g_fgraph holds)
 
 // ---- two GPUs (--gpus 2, the split): GPU 0 runs the offload path (the dense weights, the K / V cache, every prompt,
@@ -2728,7 +2836,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, g_s);
     }
     if (out_mode == OutMode::kNone) return;
-    {   // the head
+    {   // the head (--head-vocab: the view names the matrix, its rows, the scan, and the id map)
+        const HeadView hv = head_view(M);
         k::ResStates st{};
         for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
         st.st[nb] = W.h;
@@ -2737,17 +2846,17 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
-        mv1(M.out_w, W.xq, W.logits);
+        mv1(*hv.mat, W.xq, W.logits);
         if (out_mode == OutMode::kArgmax) {
-            k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
+            k::argmax_sum(W.logits, nullptr, nullptr, hv.scan, W.argmax_d, g_s);
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
         } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
-            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            k::cand_topk(W.logits, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap, W.cand_part, W.cand_d, g_s);
+            k::softcap(W.logits, (size_t) hv.rows, c.logit_cap, g_s);
+            k::cand_topk(W.logits, hv.scan, -c.logit_cap, c.logit_cap, kCandK, kCandCap, W.cand_part, W.cand_d, g_s);
             CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
         } else {
-            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+            k::softcap(W.logits, (size_t) hv.rows, c.logit_cap, g_s);
+            CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) hv.scan * 4, cudaMemcpyDeviceToHost, g_s));
         }
     }
 }
@@ -3304,14 +3413,15 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     W.pos_h[0] = pos;
     kv_swing(M, false, pos);
     if (g_graph && g_fgraph_slot != g_slot_cur) {   // (--parallel: the graphs hold a conversation's state pointers)
-        for (auto& G : g_fgraph)
-            if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
+        for (auto& Hs : g_fgraph)
+            for (auto& G : Hs)
+                if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
         g_fgraph_slot = g_slot_cur;
     }
     if (!g_graph || g_kv_streaming) {   // (streamed visits: the copies follow the position - launched as they go)
         fast_token_launches(M, W, out_mode);
     } else {
-        FastGraph& G = g_fgraph[(int) out_mode];
+        FastGraph& G = g_fgraph[g_head][(int) out_mode];
         if (!G.exec) {   // the first token of this kind: its launches recorded
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
             fast_token_launches(M, W, out_mode);
@@ -3321,16 +3431,17 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         CU(cudaGraphLaunch(G.exec, g_s));
     }
     CU(cudaStreamSynchronize(g_s));
+    const HeadView hv = head_view(M);   // (the sampling reads the head that answered, in whichever mode it is)
     if (out_mode == OutMode::kArgmax) {
-        argmax_out->assign(1, W.argmax_h[0]);
+        argmax_out->assign(1, hv.map ? hv.map[W.argmax_h[0]] : W.argmax_h[0]);
     } else if (out_mode == OutMode::kLogits) {
-        logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + c.n_vocab);
+        logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + hv.scan);
     } else if (out_mode == OutMode::kCand) {
         if (W.cand_h[0] <= kCandCap) {
             g_cand.n = W.cand_h[0], g_cand.idx = W.cand_h + 2, g_cand.val = (const float*) (W.cand_h + 2 + kCandCap);
         } else {   // (more than the buffer holds - logits flat past belief: the logits themselves, this once)
-            CU(cudaMemcpy(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost));
-            logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + c.n_vocab);
+            CU(cudaMemcpy(W.logits_h, W.logits, (size_t) hv.scan * 4, cudaMemcpyDeviceToHost));
+            logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + hv.scan);
             g_cand.n = -1;
         }
     }
@@ -3357,7 +3468,7 @@ struct BlockBufs {
     int *cand_d = nullptr, *cand_h = nullptr;   // kCand: each row's k::cand_topk out, [kBlockMax][2 + 2 kCandCap]
 };
 BlockBufs g_blk;
-FastGraph g_bgraph[kBlockMax + 1][4];   // by window size and OutMode
+FastGraph g_bgraph[kBlockMax + 1][2][4];   // by window size, head (--head-vocab) and OutMode
 
 void block_init(Model& M) {
     if (g_blk.ready) return;
@@ -3660,7 +3771,8 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                       g_s);
     }
     if (out_mode == OutMode::kNone) return;
-    {   // the head: every token's logits
+    {   // the head: every token's logits (--head-vocab: the view names the matrix, its rows, the scan)
+        const HeadView hv = head_view(M);
         k::ResStates st{};
         for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
         st.st[nb] = W.h;
@@ -3669,23 +3781,23 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
-        if (g_block_exact) exact_rows(M.out_w, 0, c.n_rows, W.xq, C, T, W.logits, c.n_rows);
-        else tile_rows(M.out_w, 0, c.n_rows, W.x16, T, W.logits, c.n_rows);
+        if (g_block_exact) exact_rows(*hv.mat, 0, hv.rows, W.xq, C, T, W.logits, hv.rows);
+        else tile_rows(*hv.mat, 0, hv.rows, W.x16, T, W.logits, hv.rows);
         if (out_mode == OutMode::kArgmax) {
-            k::argmax_rows(W.logits, c.n_rows, T, c.n_vocab, W.argmax_d, g_s);
+            k::argmax_rows(W.logits, hv.rows, T, hv.scan, W.argmax_d, g_s);
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
         } else if (out_mode == OutMode::kCand) {   // (each row's candidates, as the token path's)
             const size_t cs = 2 + 2 * (size_t) kCandCap;
-            k::softcap(W.logits, (size_t) T * c.n_rows, c.logit_cap, g_s);
+            k::softcap(W.logits, (size_t) T * hv.rows, c.logit_cap, g_s);
             for (int t = 0; t < T; ++t)
-                k::cand_topk(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
+                k::cand_topk(W.logits + (size_t) t * hv.rows, hv.scan, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
                              W.cand_part, g_blk.cand_d + t * cs, g_s);
             CU(cudaMemcpyAsync(g_blk.cand_h, g_blk.cand_d, (size_t) T * cs * 4, cudaMemcpyDeviceToHost, g_s));
         } else {
-            k::softcap(W.logits, (size_t) T * c.n_rows, c.logit_cap, g_s);
+            k::softcap(W.logits, (size_t) T * hv.rows, c.logit_cap, g_s);
             for (int t = 0; t < T; ++t)
-                CU(cudaMemcpyAsync(g_blk.logits_h + (size_t) t * c.n_vocab, W.logits + (size_t) t * c.n_rows,
-                                   (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+                CU(cudaMemcpyAsync(g_blk.logits_h + (size_t) t * hv.scan, W.logits + (size_t) t * hv.rows,
+                                   (size_t) hv.scan * 4, cudaMemcpyDeviceToHost, g_s));
         }
     }
 }
@@ -3707,7 +3819,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     if (!g_graph || g_kv_streaming) {   // (the swing visit's rows move between RAM and VRAM: no recorded pointers)
         fast_block_launches(M, W, T, out_mode);
     } else {
-        FastGraph& G = g_bgraph[T][(int) out_mode];
+        FastGraph& G = g_bgraph[T][g_head][(int) out_mode];
         if (!G.exec) {
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
             fast_block_launches(M, W, T, out_mode);
@@ -3717,10 +3829,12 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         CU(cudaGraphLaunch(G.exec, g_s));
     }
     CU(cudaStreamSynchronize(g_s));
+    const HeadView hv = head_view(M);
     if (out_mode == OutMode::kArgmax) {
-        argmax_out->assign(W.argmax_h, W.argmax_h + T);
+        argmax_out->resize(T);
+        for (int t = 0; t < T; ++t) (*argmax_out)[t] = hv.map ? hv.map[W.argmax_h[t]] : W.argmax_h[t];
     } else if (out_mode == OutMode::kLogits) {
-        logits_out.insert(logits_out.end(), g_blk.logits_h, g_blk.logits_h + (size_t) T * c.n_vocab);
+        logits_out.insert(logits_out.end(), g_blk.logits_h, g_blk.logits_h + (size_t) T * hv.scan);
     }
 }
 // row t's candidates of the last kCand window (logit, token); false: more than kept (the row's logits then)
@@ -3729,8 +3843,9 @@ bool block_cands(const Model& M, int t, std::vector<std::pair<float, int>>& cd) 
     if (r[0] > kCandCap) return false;
     const int* idx = r + 2;
     const float* val = (const float*) (r + 2 + kCandCap);
+    const HeadView hv = head_view(M);   // (the head the window ran on: rows come back canonical)
     cd.resize(r[0]);
-    for (int i = 0; i < r[0]; ++i) cd[i] = {val[i], idx[i]};
+    for (int i = 0; i < r[0]; ++i) cd[i] = {val[i], hv.map ? hv.map[idx[i]] : idx[i]};
     return true;
 }
 // every conv's history as after the first n tokens of the last window (fast_block's records)
@@ -4051,20 +4166,22 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         }
     }
     {   // the head: every row's argmax (on the raw logits, as the token path's), and with cand its candidates
+        const HeadView hv = head_view(M);   // (--head-vocab: --parallel runs on ONE head per step - the serve
+                                            //  loop pins the mode; the key below keeps a capture per mode)
         k::ResStates st{};
         for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
         st.st[nb] = W.h;
         k::RmsOuts outs{};
         outs.w[0] = M.out_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
-        exact_rows(M.out_w, 0, c.n_rows, W.xq, C, T, W.logits, c.n_rows);
-        k::argmax_rows(W.logits, c.n_rows, T, c.n_vocab, W.argmax_d, g_s);
+        exact_rows(*hv.mat, 0, hv.rows, W.xq, C, T, W.logits, hv.rows);
+        k::argmax_rows(W.logits, hv.rows, T, hv.scan, W.argmax_d, g_s);
         CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
         if (cand) {
             const size_t cs = 2 + 2 * (size_t) kCandCap;
-            k::softcap(W.logits, (size_t) T * c.n_rows, c.logit_cap, g_s);
+            k::softcap(W.logits, (size_t) T * hv.rows, c.logit_cap, g_s);
             for (int t = 0; t < T; ++t)
-                k::cand_topk(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
+                k::cand_topk(W.logits + (size_t) t * hv.rows, hv.scan, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
                              W.cand_part, g_parb.cand_d + t * cs, g_s);
             CU(cudaMemcpyAsync(g_parb.cand_h, g_parb.cand_d, (size_t) T * cs * 4, cudaMemcpyDeviceToHost, g_s));
         }
@@ -4085,6 +4202,7 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
         g_parb.pos_h[t] = pos[t];
         key |= 2 << sl[t];
     }
+    if (g_head) key |= 1 << 20;   // (--head-vocab: a capture per head mode - slots take bits 1..8, cand bit 0)
     if (!g_graph) {
         par_launches(M, W, T, sl, cand);
     } else {
@@ -4098,23 +4216,25 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
         CU(cudaGraphLaunch(G.exec, g_s));
     }
     CU(cudaStreamSynchronize(g_s));
-    for (int t = 0; t < T; ++t) am[t] = W.argmax_h[t];
+    const HeadView hv = head_view(M);
+    for (int t = 0; t < T; ++t) am[t] = hv.map ? hv.map[W.argmax_h[t]] : W.argmax_h[t];
 }
 // row t's candidates of the last par_step with cand (logit, token); false: more than kept (then its logits)
 bool par_cands(const Model& M, int t, std::vector<std::pair<float, int>>& cd) {
     const int* r = g_parb.cand_h + (size_t) t * (2 + 2 * kCandCap);
+    const HeadView hv = head_view(M);
     if (r[0] > kCandCap) {
-        std::vector<float> row((size_t) M.c.n_vocab);
-        CU(cudaMemcpy(row.data(), dev_work(0).logits + (size_t) t * M.c.n_rows, (size_t) M.c.n_vocab * 4,
+        std::vector<float> row((size_t) hv.scan);
+        CU(cudaMemcpy(row.data(), dev_work(0).logits + (size_t) t * hv.rows, (size_t) hv.scan * 4,
                       cudaMemcpyDeviceToHost));
-        cd.resize(M.c.n_vocab);
-        for (int v = 0; v < M.c.n_vocab; ++v) cd[v] = {row[v], v};
+        cd.resize(hv.scan);
+        for (int v = 0; v < hv.scan; ++v) cd[v] = {row[v], hv.map ? hv.map[v] : v};
         return false;
     }
     const int* idx = r + 2;
     const float* val = (const float*) (r + 2 + kCandCap);
     cd.resize(r[0]);
-    for (int i = 0; i < r[0]; ++i) cd[i] = {val[i], idx[i]};
+    for (int i = 0; i < r[0]; ++i) cd[i] = {val[i], hv.map ? hv.map[idx[i]] : idx[i]};
     return true;
 }
 
@@ -4302,7 +4422,10 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         static float *raw = nullptr, *anchor_h = nullptr;
         if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
         embed_row(M, anchor, raw, anchor_h);
-        ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1);
+        int d_rows, d_scan;   // (the drafter's own head width: compact once apply_subset ran, whatever this
+                              //  request answers from; its proposals come back canonical - sub_map remaps)
+        draft_head_dims(M, d_rows, d_scan);
+        ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, d_rows, d_scan, dr, B - 1);
         if (t_draft) *t_draft += now() - t0;
     }
     int tk[kBlockMax];
@@ -4318,10 +4441,11 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         for (int j = 0; j < B; ++j) fast_token(M, tk[j], P + j, OutMode::kLogits, lt, nullptr);
         int same = 0;
         double mx = 0;
+        const int w = head_view(M).scan;   // (both paths answered from the same head this request)
         for (int j = 0; j < B; ++j) {
-            const float *a = lb.data() + (size_t) j * c.n_vocab, *b = lt.data() + (size_t) j * c.n_vocab;
-            same += !std::memcmp(a, b, (size_t) c.n_vocab * 4);
-            for (int v = 0; v < c.n_vocab; ++v) mx = std::max(mx, (double) std::fabs(a[v] - b[v]));
+            const float *a = lb.data() + (size_t) j * w, *b = lt.data() + (size_t) j * w;
+            same += !std::memcmp(a, b, (size_t) w * 4);
+            for (int v = 0; v < w; ++v) mx = std::max(mx, (double) std::fabs(a[v] - b[v]));
         }
         g_window_rows += B, g_window_same += same;
         std::fprintf(stderr, "window check: %d tokens at %d, %d of %d rows the one-token path's to the bit "
@@ -4339,14 +4463,15 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         // the drafts are the drafter's argmax (a point mass): accept draft d with the target's probability of it,
         // else sample the target's distribution without d - the target's distribution exactly
         fast_block(M, tk, B, P, OutMode::kCand, lo, nullptr);
+        const HeadView hv = head_view(M);
         for (int j = 0; j < B; ++j) {
             std::vector<std::pair<float, int>> cd;
             if (!block_cands(M, j, cd)) {   // (more candidates than kept: the row's logits)
-                std::vector<float> row((size_t) c.n_vocab);
-                CU(cudaMemcpy(row.data(), dev_work(0).logits + (size_t) j * c.n_rows, (size_t) c.n_vocab * 4,
+                std::vector<float> row((size_t) hv.scan);
+                CU(cudaMemcpy(row.data(), dev_work(0).logits + (size_t) j * hv.rows, (size_t) hv.scan * 4,
                               cudaMemcpyDeviceToHost));
-                cd.resize(c.n_vocab);
-                for (int v = 0; v < c.n_vocab; ++v) cd[v] = {row[v], v};
+                cd.resize(hv.scan);
+                for (int v = 0; v < hv.scan; ++v) cd[v] = {row[v], hv.map ? hv.map[v] : v};
             }
             const auto dist = sample_dist(cd, sc);
             if (j == B - 1) {
@@ -5202,18 +5327,19 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         outs.y16[0] = W.x16;
         outs.y32[0] = g_dense_q8 ? W.xq : nullptr;
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
-        matmul(M.out_w, W.xq, W.x16, 1, W.logits, c.n_rows);
+        const HeadView hv = head_view(M);   // (--head-vocab: the request's head, its rows and scan)
+        matmul(*hv.mat, W.xq, W.x16, 1, W.logits, hv.rows);
         if (out_mode == OutMode::kArgmax) {
             argmax_out->resize(1);
-            k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
+            k::argmax_sum(W.logits, nullptr, nullptr, hv.scan, W.argmax_d, g_s);
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
             CU(cudaStreamSynchronize(g_s));
-            (*argmax_out)[0] = W.argmax_h[0];
+            (*argmax_out)[0] = hv.map ? hv.map[W.argmax_h[0]] : W.argmax_h[0];
         } else {
-            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+            k::softcap(W.logits, (size_t) hv.rows, c.logit_cap, g_s);
             const size_t at = logits_out.size();
-            logits_out.resize(at + (size_t) c.n_vocab);
-            CU(cudaMemcpyAsync(logits_out.data() + at, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+            logits_out.resize(at + (size_t) hv.scan);
+            CU(cudaMemcpyAsync(logits_out.data() + at, W.logits, (size_t) hv.scan * 4, cudaMemcpyDeviceToHost, g_s));
             CU(cudaStreamSynchronize(g_s));
         }
         g_pf.lap(g_pf.rest);
@@ -5497,7 +5623,8 @@ void check_preview(int n_gpu, bool serve) {
 }
 
 int main(int argc, char** argv) {
-    std::string model, toks, dump, draft_path, drafting;
+    std::string model, toks, dump, draft_path, drafting, head_vocab_path;
+    bool head_vocab_fallback = false;   // (--head-vocab-fallback: keep the full head beside the compact one)
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
@@ -5526,6 +5653,8 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--draft") draft_path = next();
+        else if (a == "--head-vocab") head_vocab_path = next();   // (docs/HEAD_VOCAB.md: the compact head's rows)
+        else if (a == "--head-vocab-fallback") head_vocab_fallback = true;
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
         else if (a == "--eos") {
@@ -5554,6 +5683,8 @@ int main(int argc, char** argv) {
         else die("unknown argument " + a);
     }
     g_depth = getenv("IK2_DEPTH") ? std::max(0, std::atoi(getenv("IK2_DEPTH"))) : 0;   // (tests: a long context's speed without its prompt)
+    if (head_vocab_fallback && head_vocab_path.empty())
+        die("--head-vocab-fallback keeps the full head beside --head-vocab's subset: give --head-vocab FILE too");
     if (drafting.empty()) drafting = draft_path.empty() ? "off" : "on";   // (--draft alone: as before, drafting on)
     if (drafting == "off") draft_path.clear();
     g_lookup = drafting != "off" && !(getenv("IK2_LOOKUP") && !std::atoi(getenv("IK2_LOOKUP")));
@@ -6312,6 +6443,28 @@ int main(int argc, char** argv) {
     M.embd = S.data("token_embd.weight");
     M.embd_type = (int) S.info("token_embd.weight")->type;
     if (!k::block_values(M.embd_type)) die("token_embd's type");
+    if (!head_vocab_path.empty()) {   // (the compact head: docs/HEAD_VOCAB.md - gather first, release after --draft's fold)
+        g_hv.keep_full = head_vocab_fallback;
+        const bool dump_logits = !dump.empty() || getenv("IK2_LOGITS_OUT");
+        if (dump_logits && !g_hv.keep_full)
+            die("--head-vocab without --head-vocab-fallback releases the full head, and --dump / IK2_LOGITS_OUT "
+                "write logits of every prompt position over the whole vocabulary: use --head-vocab-fallback "
+                "(every request then answers from the full head) or drop one of them");
+        gather_head(M, head_vocab_path);
+        for (int e : eos_ids)
+            if (!g_hv.set.contains(e))
+                die("--head-vocab: the --eos token " + std::to_string(e) + " has no row in the subset - a request "
+                    "could never end on it (tools/head_vocab.py keeps all special tokens for every policy)");
+        if (eos_ids.empty() && !g_hv.set.contains(199999))
+            die("--head-vocab: the default end-of-sequence token 199999 has no row in the subset");
+        if (dump_logits) {
+            g_pin_full = true;
+            std::printf("NOTE maya-ik2: --dump / IK2_LOGITS_OUT: every request answers from the full head\n");
+        }
+        if (g_par > 1)
+            std::printf("NOTE maya-ik2: --parallel %d runs every conversation on the %s head\n", g_par,
+                        g_hv.keep_full ? "FULL (fallback mode: batches stay on it)" : "compact subset");
+    }
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
     {
         size_t kv_bytes = 0;
@@ -6580,15 +6733,23 @@ int main(int argc, char** argv) {
         const double t0 = now();
         try {
             drafter = ik2::draft::load(draft_path, c.C, ctx, g_blas, g_s);
-            ik2::draft::fold(drafter, draft_head, c.n_rows);
+            ik2::draft::fold(drafter, draft_head, c.n_rows);   // (the FULL head: fold's SGEMM chunks split by rows)
+            if (g_hv.on) {   // (--head-vocab: the fold's columns follow the subset's order, base narrows, and
+                             //  propose() turns each picked row back into a canonical id before w1 and the out copy)
+                ik2::draft::apply_subset(drafter, g_hv.set.dev_sub_to_id(), g_hv.set.size());
+                ik2::draft::set_subset_map(drafter, g_hv.set.dev_sub_to_id());
+            }
         } catch (const std::exception& e) {
             die(e.what());
         }
         if (M.out_w.q8 && draft_head != M.out_w.f16) {   // (the FP16 copy was the fold's: the base logits from the blocks)
-            ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
+            if (g_hv.on) ik2::draft::set_head_q8(drafter, g_hv.mat.q8, g_hv.mat.q8d);
+            else ik2::draft::set_head_q8(drafter, M.out_w.q8, M.out_w.q8d);
             CU(cudaStreamSynchronize(g_s));
             CU(cudaFree(draft_head));
             draft_head = nullptr;
+        } else if (g_hv.on) {   // (an FP16 head: the drafter reads the subset's rows from here on)
+            draft_head = g_hv.mat.f16;
         }
         g_taps_ld = std::max(chunk, ik2::draft::kBlock);
         g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
@@ -6603,6 +6764,12 @@ int main(int argc, char** argv) {
                 Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
             }
         }
+    }
+    if (g_hv.on && !g_hv.keep_full) {   // (compact-only: the fold has read the full head; this is the memory win)
+        const double full = head_mib(M.out_w, c.n_rows);
+        release_full_head(M);
+        std::printf("head subset: full head released (%.1f MiB returned; %.1f MiB of compact rows resident)\n", full,
+                    head_mib(g_hv.mat, g_hv.mat.N));
     }
 
     // the work buffers and the expert cache, a set a GPU
@@ -7296,10 +7463,12 @@ int main(int argc, char** argv) {
             const bool sp = (drafter || g_lookup) && g_fast && g_block;
             const char* wd = getenv("IK2_WATCHDOG_S");
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
-                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s\n", g_kv_fp8 ? "fp8" : "f16", ctx,
+                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s head_vocab=%d "
+                        "head_vocab_fallback=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx,
                         g_two.on ? 2 : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
-                        g_fast ? "resident" : g_off ? "offload" : "cache");
+                        g_fast ? "resident" : g_off ? "offload" : "cache", g_hv.on ? g_hv.set.size() : 0,
+                        g_hv.keep_full ? 1 : 0);
             // what fills each GPU (the Monitor's map): the dense weights, the experts' pool, the K / V cache
             // (two GPUs, the split: GPU 1 holds only its experts - g_two's own bytes)
             for (int d = 0; d < (g_two.on ? 2 : n_gpu); ++d) {
@@ -7480,9 +7649,13 @@ int main(int argc, char** argv) {
                 return cd[keep - 1].second;
             };
             auto pick_last = [&](Req& r, const std::vector<float>& lg) -> int {
-                if (r.temp <= 0) return (int) (std::max_element(lg.begin(), lg.begin() + c.n_vocab) - lg.begin());
-                std::vector<std::pair<float, int>> cd(c.n_vocab);
-                for (int v = 0; v < c.n_vocab; ++v) cd[v] = {lg[v], v};
+                const HeadView hv = head_view(M);   // (--head-vocab: scan the width that answered, name canonical ids)
+                if (r.temp <= 0) {
+                    const int v = (int) (std::max_element(lg.begin(), lg.begin() + hv.scan) - lg.begin());
+                    return hv.map ? hv.map[v] : v;
+                }
+                std::vector<std::pair<float, int>> cd(hv.scan);
+                for (int v = 0; v < hv.scan; ++v) cd[v] = {lg[v], hv.map ? hv.map[v] : v};
                 return sample(r, cd);
             };
             auto done_line = [&](Req& r, const char* reason) {
@@ -7579,6 +7752,7 @@ int main(int argc, char** argv) {
                 Req r;
                 std::string w, ids_s, emb_path;
                 long long seed = -1;
+                int hv_req = -1;   // (--head-vocab: -1 auto / 0 subset / 1 full; --parallel pins one head for all)
                 in >> r.max_new;
                 while (in >> w) {
                     const size_t eq = w.find('=');
@@ -7595,6 +7769,8 @@ int main(int argc, char** argv) {
                     else if (k == "top_k") r.top_k = std::atoi(v.c_str());
                     else if (k == "seed") seed = std::atoll(v.c_str());
                     else if (k == "rid") r.rid = std::atoi(v.c_str());
+                    else if (k == "head_vocab")   // (--head-vocab: docs/HEAD_VOCAB.md - only the errors it cannot honor)
+                        hv_req = v == "full" ? 1 : v == "subset" ? 0 : v == "auto" ? -1 : 2;
                 }
                 r.ids = parse_ints(ids_s);
                 r.rng.seed(seed >= 0 ? (uint64_t) seed : rng_g());
@@ -7605,6 +7781,17 @@ int main(int argc, char** argv) {
                                 r.rid, r.ids.size());
                     return;
                 }
+                if (g_hv.on && (hv_req == 2 || (hv_req == 1 && !g_hv.keep_full))) {
+                    std::printf("ERR %d %s\nDONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", r.rid,
+                                hv_req == 2 ? "head_vocab: expected auto, subset or full"
+                                            : "head_vocab=full: the full rows were released for the subset (start "
+                                              "with --head-vocab-fallback to keep them)",
+                                r.rid, r.ids.size());
+                    return;
+                }
+                if (g_hv.on)   // (the census line, as the single-request path's: --parallel keeps its startup head)
+                    std::fprintf(stderr, "maya-ik2: head: %s head (--parallel: one head for every conversation)\n",
+                                g_head && !g_pin_full ? "compact" : "full");
                 r.sig.assign(r.ids.size(), 0);
                 if (!emb_path.empty()) {
                     const std::string err = load_pictures(emb_path, r.ids, image_token, c.C, r.img, r.sig);
@@ -7754,7 +7941,7 @@ int main(int argc, char** argv) {
         while (next_line(line)) {
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
-            int max_new = 0, top_k = 0, spec_key = 0;
+            int max_new = 0, top_k = 0, spec_key = 0, hv_req = -1;   // (hv_req: --head-vocab, -1 auto / 0 subset / 1 full)
             double temp = 0, top_p = 1;
             long long seed = -1;
             in >> cmd;
@@ -7791,6 +7978,8 @@ int main(int argc, char** argv) {
                     else if (k == "top_k") top_k = std::atoi(v.c_str());
                     else if (k == "seed") seed = std::atoll(v.c_str());
                     else if (k == "spec") spec_key = std::atoi(v.c_str());   // (1: no drafting; 2 .. 8: the widest window)
+                    else if (k == "head_vocab")   // (--head-vocab: full / subset / auto — docs/HEAD_VOCAB.md)
+                        hv_req = v == "full" ? 1 : v == "subset" ? 0 : v == "auto" ? -1 : 2;
                 }
                 stops = eos_ids;
             } else {
@@ -7808,6 +7997,43 @@ int main(int argc, char** argv) {
                     std::printf("@END error %s %zu 0 0 0\n", ids.empty() ? "empty_prompt" : "context_length", ids.size());
                 std::fflush(stdout);
                 continue;
+            }
+            if (g_hv.on) {   // (--head-vocab: which head answers - docs/HEAD_VOCAB.md. The line is the census the
+                             //  operator greps: "head: full head" vs "head: compact head")
+                const bool covered = g_hv.set.prompt_covered((const int32_t*) ids.data(), (int) ids.size());
+                const char* why;
+                bool full_head;
+                if (hv_req == 2) {
+                    std::printf("ERR head_vocab: expected auto, subset or full\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                ids.size());
+                    std::fflush(stdout);
+                    continue;
+                } else if (hv_req == 1) {
+                    if (!g_hv.keep_full) {
+                        std::printf("ERR head_vocab=full: the full rows were released for the subset (start with "
+                                    "--head-vocab-fallback to keep them)\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                                    ids.size());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    full_head = true, why = "requested";
+                } else if (hv_req == 0 && g_pin_full) {
+                    std::printf("ERR head_vocab=subset: this engine dumps full-width logits, so every request "
+                                "answers from the full head\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n", ids.size());
+                    std::fflush(stdout);
+                    continue;
+                } else if (hv_req == 0)
+                    full_head = false, why = "requested";
+                else if (g_pin_full)
+                    full_head = true, why = "log dump";
+                else if (!g_hv.keep_full)
+                    full_head = false, why = covered ? "prompt in the subset" : "compact-only: all requests answer "
+                                                                            "from the subset head";
+                else
+                    full_head = !covered, why = covered ? "prompt in the subset" : "prompt outside the subset";
+                g_head = full_head ? 0 : 1;
+                std::fprintf(stderr, "maya-ik2: head: %s head (%s)\n", full_head ? "full" : "compact", why);
+                std::fflush(stdout);
             }
             g_img.clear();
             std::vector<uint64_t> sig(ids.size(), 0);
@@ -7993,15 +8219,20 @@ int main(int argc, char** argv) {
                 }
                 return cd[keep - 1].second;
             };
+            const HeadView hv = head_view(M);   // (--head-vocab: the head this request answers from, set at its GEN)
             auto pick = [&](const float* r) -> int {
-                if (temp <= 0) return (int) (std::max_element(r, r + c.n_vocab) - r);
-                std::vector<std::pair<float, int>> cd(c.n_vocab);
-                for (int v = 0; v < c.n_vocab; ++v) cd[v] = {r[v], v};
+                if (temp <= 0) {
+                    const int v = (int) (std::max_element(r, r + hv.scan) - r);
+                    return hv.map ? hv.map[v] : v;
+                }
+                std::vector<std::pair<float, int>> cd(hv.scan);
+                for (int v = 0; v < hv.scan; ++v) cd[v] = {r[v], hv.map ? hv.map[v] : v};
                 return pick_top(cd);
             };
             auto pick_cand = [&]() -> int {
                 std::vector<std::pair<float, int>> cd(g_cand.n);
-                for (int i = 0; i < g_cand.n; ++i) cd[i] = {g_cand.val[i], g_cand.idx[i]};
+                for (int i = 0; i < g_cand.n; ++i)
+                    cd[i] = {g_cand.val[i], hv.map ? hv.map[g_cand.idx[i]] : g_cand.idx[i]};
                 return pick_top(cd);
             };
             // IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token
@@ -8126,6 +8357,16 @@ int main(int argc, char** argv) {
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT / end of input: out at once, as maya-hy4 - the OS frees the pinned runs and the driver's state)
+    }
+    if (g_hv.on) {   // (--head-vocab: which head answers the CLI's prompt; --dump / IK2_LOGITS_OUT keep the full
+                     //  head (g_pin_full), a compact-only engine always answers from the subset)
+        const bool covered = g_hv.set.prompt_covered((const int32_t*) prompt.data(), (int) prompt.size());
+        g_head = (g_hv.keep_full && !covered) ? 0 : 1;
+        std::fprintf(stderr, "maya-ik2: head: %s head (%s)\n", g_head ? "compact" : "full",
+                    g_pin_full ? "log dump" : !g_hv.keep_full ? "compact-only"
+                                                              : covered ? "prompt in the subset"
+                                                                        : "prompt outside the subset");
+        std::fflush(stdout);
     }
     if (g_depth + (int) prompt.size() + gen > ctx) die("prompt + gen past --ctx");
     if (g_depth > 0 && (serve || drafter || g_lookup || g_dev[0].W.T_sup > 0)) die("IK2_DEPTH: the CLI's plain path only (no drafting)");
@@ -8301,10 +8542,16 @@ int main(int argc, char** argv) {
             anchor = next.back();
         }
         for (size_t j = 0; j < out.size(); ++j) std::printf("%d%s", out[j], j + 1 < out.size() ? "," : "\n");
+    // the drafting CLI loop (--draft): the same windows the serve path runs
     } else if (drafter) {
         // draft 7 after the anchor, verify the 8 in one call, keep the agreeing prefix and the target's next token
         float *raw = dalloc<float>(c.C), *anchor_h = dalloc<float>(c.C);
-        auto argmax_row = [&](const float* r) { return (int) (std::max_element(r, r + c.n_vocab) - r); };
+        const HeadView hv = head_view(M);   // (--head-vocab: the checks scan the head that answered; picks come
+                                            //  back canonical, comparable to the drafter's proposals)
+        auto argmax_row = [&](const float* r) {
+            const int v = (int) (std::max_element(r, r + hv.scan) - r);
+            return hv.map ? hv.map[v] : v;
+        };
         int anchor = first_best, P = (int) prompt.size();
         out.push_back(anchor);
         // IK2_DRAFT_WIDTH: the tokens a step verifies, the anchor and width - 1 drafts (2 .. 8)
@@ -8316,7 +8563,11 @@ int main(int argc, char** argv) {
             const double t0 = now();
             embed_row(M, anchor, raw, anchor_h);
             int dr[ik2::draft::kBlock - 1];
-            if (B > 1) ik2::draft::propose(drafter, anchor, anchor_h, P, draft_head, c.n_rows, c.n_vocab, dr, B - 1);
+            if (B > 1) {
+                int d_rows, d_scan;   // (the drafter's own head width; proposals come back canonical)
+                draft_head_dims(M, d_rows, d_scan);
+                ik2::draft::propose(drafter, anchor, anchor_h, P, draft_head, d_rows, d_scan, dr, B - 1);
+            }
             const double t1 = now();
             int tk[ik2::draft::kBlock];
             tk[0] = anchor;
@@ -8336,12 +8587,12 @@ int main(int argc, char** argv) {
                 double mx = 0, kl = 0;
                 int dis = 0;
                 for (int j = 0; j < B; ++j) {
-                    const float* a = logits.data() + (size_t) j * c.n_vocab;
-                    const float* b = lb.data() + (size_t) j * c.n_vocab;
+                    const float* a = logits.data() + (size_t) j * hv.scan;
+                    const float* b = lb.data() + (size_t) j * hv.scan;
                     double ma = -1e30, mb = -1e30, sa = 0, sb = 0;
-                    for (int v = 0; v < c.n_vocab; ++v) ma = std::max(ma, (double) a[v]), mb = std::max(mb, (double) b[v]);
-                    for (int v = 0; v < c.n_vocab; ++v) sa += std::exp(a[v] - ma), sb += std::exp(b[v] - mb);
-                    for (int v = 0; v < c.n_vocab; ++v) {
+                    for (int v = 0; v < hv.scan; ++v) ma = std::max(ma, (double) a[v]), mb = std::max(mb, (double) b[v]);
+                    for (int v = 0; v < hv.scan; ++v) sa += std::exp(a[v] - ma), sb += std::exp(b[v] - mb);
+                    for (int v = 0; v < hv.scan; ++v) {
                         mx = std::max(mx, (double) std::fabs(a[v] - b[v]));
                         const double pa = std::exp(a[v] - ma) / sa;
                         if (pa > 0) kl += pa * ((a[v] - ma - std::log(sa)) - (b[v] - mb - std::log(sb)));
@@ -8351,7 +8602,7 @@ int main(int argc, char** argv) {
                 std::printf("block check, step %d (%d tokens at %d): max |dlogit| %.4f, KL %.2e a row, argmax differs in %d\n",
                             n_steps, B, P, mx, kl / B, dis);
                 ag.clear();
-                for (int j = 0; j < B; ++j) ag.push_back(argmax_row(logits.data() + (size_t) j * c.n_vocab));
+                for (int j = 0; j < B; ++j) ag.push_back(argmax_row(logits.data() + (size_t) j * hv.scan));
             } else if (use_block)
                 fast_block(M, tk, B, P, OutMode::kArgmax, logits, &ag);
             else
@@ -8371,9 +8622,9 @@ int main(int argc, char** argv) {
                     double mx = 0;
                     int dis = 0;
                     for (int j = 0; j < B; ++j) {
-                        const float* a = logits.data() + (size_t) j * c.n_vocab;
-                        const float* b = lb.data() + (size_t) j * c.n_vocab;
-                        for (int v = 0; v < c.n_vocab; ++v) mx = std::max(mx, (double) std::fabs(a[v] - b[v]));
+                        const float* a = logits.data() + (size_t) j * hv.scan;
+                        const float* b = lb.data() + (size_t) j * hv.scan;
+                        for (int v = 0; v < hv.scan; ++v) mx = std::max(mx, (double) std::fabs(a[v] - b[v]));
                         dis += argmax_row(a) != argmax_row(b);
                     }
                     std::printf("verify check, step %d, grouped vs %s: max |dlogit| %.4f, argmax differs in %d of %d rows\n",
@@ -8387,19 +8638,20 @@ int main(int argc, char** argv) {
             g_rec = false;
             int g[ik2::draft::kBlock];
             if (need_logits) {
-                for (int j = 0; j < B; ++j) g[j] = argmax_row(logits.data() + (size_t) j * c.n_vocab);
+                for (int j = 0; j < B; ++j) g[j] = argmax_row(logits.data() + (size_t) j * hv.scan);
             } else {
                 for (int j = 0; j < B; ++j) g[j] = ag[j];
             }
             if (margin_check) {   // the target's top-2 margin at each verified position (near ties flip)
                 for (int j = 0; j < B; ++j) {
-                    const float* r = logits.data() + (size_t) j * c.n_vocab;
+                    const float* r = logits.data() + (size_t) j * hv.scan;
                     float b1 = -1e30f, b2 = -1e30f;
                     int i1 = -1, i2 = -1;
-                    for (int v = 0; v < c.n_vocab; ++v) {
+                    for (int v = 0; v < hv.scan; ++v) {
                         if (r[v] > b1) b2 = b1, i2 = i1, b1 = r[v], i1 = v;
                         else if (r[v] > b2) b2 = r[v], i2 = v;
                     }
+                    if (hv.map) i1 = i1 >= 0 ? hv.map[i1] : -1, i2 = i2 >= 0 ? hv.map[i2] : -1;
                     if (b1 - b2 < 0.05f)
                         std::printf("near tie at position %d: %d %.4f, %d %.4f\n", P + j, i1, b1, i2, b2);
                 }

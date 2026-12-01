@@ -45,6 +45,16 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
 /// The base logits through the target's head kept as planar Q8_0 (int8 [n_rows][C], FP16 scales [n_rows][C / 32]):
 /// propose's lm_f16 is not read then (the FP16 copy is fold()'s only).
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);
+/// the compact head (--head-vocab): fold against the FULL head first (its per-row SGEMM chunks split the
+/// vocab by rows, so a fold over a gathered head is not bit-exact with the unfolded path), then gather the
+/// fold onto the subset: fold_w / fold_b follow the subset's order, base narrows, and n_rows becomes the
+/// subset's size - propose()'s argmax then names a compact row.  ids = HeadSubset's device sub_to_id table
+/// [n_sub] (the canonical rows, ascending).  VRAM follows the fold it replaced.
+void apply_subset(Drafter* d, const int32_t* ids, int n_sub);
+/// propose() reads the fold's width but not its ids; it takes this sub_to_id table separately, to turn a
+/// picked token back into a canonical id before the Markov loop feeds it to the target's embedding (w1's
+/// gather consumes canonical ids) and before the proposals go out.  The host copy stays with HeadSubset.
+void set_subset_map(Drafter* d, const int32_t* sub_to_id);
 /// VRAM it holds, bytes.
 size_t bytes(const Drafter* d);
 
