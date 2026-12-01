@@ -107,6 +107,26 @@ def estimated_mib_saved(gguf_path, n_vocab, kept) -> float | None:
     return None
 
 
+def le_bytes(ids):
+    """The shared HeadSubset artifact is little-endian int32 (docs/HEAD_VOCAB.md): the bytes ARE the
+    artifact, so they never follow the build host's native order. `array` typecodes carry no byte
+    order, hence the explicit swap on a big-endian host."""
+    a = array("i", ids)
+    assert a.itemsize == 4, f"the int32 artifact needs a 4-byte 'i', this host gives {a.itemsize}"
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a.tobytes()
+
+
+def le_ids(data):
+    a = array("i")
+    a.frombytes(data)
+    assert a.itemsize == 4, f"the int32 artifact needs a 4-byte 'i', this host gives {a.itemsize}"
+    if sys.byteorder != "little":
+        a.byteswap()
+    return list(a)
+
+
 def main(argv=None, tokenizer=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's (first) GGUF shard")
@@ -139,7 +159,9 @@ def main(argv=None, tokenizer=None):
     ids = subset_ids(tok, a.policy, a.keep_chars, a.drop_chars)
 
     if a.out is not None:
-        Path(a.out).write_bytes(array("i", ids).tobytes())
+        # ("<i": the shared HeadSubset format is little-endian, so the artifact means the same thing on a
+        #  big-endian build host instead of silently changing byte order there (see docs/HEAD_VOCAB.md)
+        Path(a.out).write_bytes(le_bytes(ids))
         print(f"wrote {a.out}: {len(ids)} ids")
 
     if a.stats:
@@ -159,7 +181,7 @@ def main(argv=None, tokenizer=None):
             print(f"cannot verify: {path} does not exist", file=sys.stderr)
             return 1
         want = ids
-        have = list(array("i", path.read_bytes()))
+        have = le_ids(path.read_bytes())
         err = None
         if any(x < 0 or x >= n for x in have):
             err = "id out of range"
@@ -181,7 +203,7 @@ def main(argv=None, tokenizer=None):
             print(f"cannot read {path}", file=sys.stderr)
             return 1
         have = set(ids)
-        draft = list(array("i", path.read_bytes()))
+        draft = le_ids(path.read_bytes())
         inside = sum(1 for i in draft if i in have)
         print(f"draft vocab: {inside}/{len(draft)} draft ids inside the head subset ({len(draft) - inside} outside)")
         return 0

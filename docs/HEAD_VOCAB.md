@@ -9,7 +9,11 @@ covers the subset, the flags, and the per-request request mode.
 ## The subset file
 
 `tools/head_vocab.py` generates the subset over a byte-level BPE tokenizer. It
-takes the policy name and writes a headerless file of sorted int32 token ids:
+takes the policy name and writes a headerless file of sorted int32 token ids, **little-endian**
+(`array("<i")` in the generator): the bytes are the artifact, so the byte order is part of the format and
+must not follow the build host's native order. `src/core/head_subset.cpp` copies the file into a
+host `int32_t` array, so a loader on a big-endian host would have to byteswap - the format is defined
+little-endian, not host-order:
 
 ```bash
 python tools/head_vocab.py --gguf <first-shard>.gguf --policy P1G --out head.bin
