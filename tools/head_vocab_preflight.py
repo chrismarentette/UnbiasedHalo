@@ -209,6 +209,8 @@ def self_test() -> int:
              16, 3, good_shas),
             ("size pin mismatch",        good,   2, "size 16 != pinned",
              17, 4, good_shas),
+            ("all pins stale, size message first", good, 2, "size 16 != pinned",
+             17, 3, "0" * 64),
         ]
         for name, subset, expected_rc, needle, pin_size, pin_ids, pin_sha in cases:
             rc, err = run(subset, pin_size, pin_ids, pin_sha)
