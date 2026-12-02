@@ -183,6 +183,23 @@ size_t tensor_bytes(const strata::TensorInfo& t) {
     return (size_t) (t.elements() / e) * b;
 }
 
+float f16_to_f32(uint16_t h) {   // IEEE half -> float (subnormals, inf and nan included)
+    const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 0x3FFu;
+    uint32_t u;
+    if (e == 0) {
+        if (!m) u = s;
+        else {
+            int sh = 0;
+            uint32_t mm = m;
+            while (!(mm & 0x400u)) mm <<= 1, ++sh;
+            u = s | ((uint32_t) (113 - sh) << 23) | ((mm & 0x3FFu) << 13);
+        }
+    } else if (e == 31) u = s | 0x7F800000u | (m << 13);
+    else u = s | ((e + 112) << 23) | (m << 13);
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
 float bf16_to_f32(uint16_t b) {
     const uint32_t u = (uint32_t) b << 16;
     float f;
@@ -523,10 +540,22 @@ bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::
     return true;
 }
 
+// A matrix stored unquantized (F32, F16 or BF16: GSQ-RCO's files keep attn_rel and a few others in BF16): it has no
+// blocks to keep, so it is always held as the FP16 decode, whatever the other dense weights are held as.
+bool plain_type(uint32_t type) { return type == 0 || type == 1 || type == 30; }
+std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect);
+uint16_t* dev_f16(const std::vector<float>& v);
+
 Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
     const auto* t = S.info(n);
     if (!t) die("no tensor " + n);
     if (t->elements() != (uint64_t) N * Kd) die(n + ": " + std::to_string(t->elements()) + " values");
+    if (plain_type((uint32_t) t->type)) {
+        Mat m;
+        m.type = (int) t->type, m.N = N, m.K = Kd;
+        m.f16 = dev_f16(host_f32(S, n, (size_t) N * Kd));
+        return m;
+    }
     if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
         die(n + ": type " + t->type_name() + " not read here");
     Mat m;
@@ -631,6 +660,14 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
             const auto* t = S.info(pt.name);
             if (!t) die("no tensor " + pt.name);
             if (t->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": " + std::to_string(t->elements()) + " values");
+            if (plain_type((uint32_t) t->type)) {
+                const auto v = host_f32(S, pt.name, (size_t) pt.N * Kd);
+                ensure_stage(v.size() * 4);
+                CU(cudaMemcpy(g_stage, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+                k::to_f16((const float*) g_stage, v.size(), m.f16 + (size_t) row * Kd, g_s);
+                row += pt.N;
+                continue;
+            }
             if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
                 die(pt.name + ": type " + t->type_name() + " not read here");
             const size_t nb = tensor_bytes(*t);
@@ -657,6 +694,7 @@ bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int 
         const auto* t = S.info(pt.name);
         if (!t) die("no tensor " + pt.name);
         if (t->elements() != (uint64_t) pt.N * Kd) die(pt.name + ": " + std::to_string(t->elements()) + " values");
+        if (plain_type((uint32_t) t->type)) return false;   // (no blocks to keep: the caller loads the parts apart)
         if (!k::block_values((int) t->type) || Kd % k::block_values((int) t->type))
             die(pt.name + ": type " + t->type_name() + " not read here");
         if (ty < 0) ty = (int) t->type;
@@ -796,6 +834,37 @@ void release_full_head(Model& M) {
             "the full head's layout) - path= and dspark= would depend on the head mode");
 }
 
+// Is every dense layer matrix kept as the GGUF's blocks (whole or planar)?  A file whose fused projections mix types
+// or hold an unquantized part (GSQ-RCO's) does not have it, whatever the VRAM estimate said.
+bool dense_layers_as_blocks(const Model& M) {
+    auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
+    bool raw = true;
+    for (const auto& Ly : M.L)
+        raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
+    return raw;
+}
+// ... and the head with it: the resident path's gate needs both.  The head's term comes from head_launch_blocks() and
+// NOT from blocks(M.out_w): compact-only releases those rows, so reading them here would move the term with
+// --head-vocab (the B1 defect, ik2_head_vocab.hpp).
+bool dense_as_blocks(const Model& M) { return head_launch_blocks(M) && dense_layers_as_blocks(M); }
+
+// A token's embedding row -> out [C]: the file's blocks, or an unquantized table (GSQ-RCO keeps token_embd in BF16).
+void embd_row(const Model& M, int tok, float* out) {
+    const int C = M.c.C, ty = M.embd_type;
+    if (k::block_values(ty)) {
+        const size_t rb = (size_t) C / k::block_values(ty) * k::block_bytes(ty);
+        k::decode_host(ty, M.embd + (size_t) tok * rb, C, out);
+        return;
+    }
+    const uint8_t* p = M.embd + (size_t) tok * C * (ty == 0 ? 4 : 2);
+    if (ty == 0) std::memcpy(out, p, (size_t) C * 4);
+    else
+        for (int i = 0; i < C; ++i) {
+            const uint16_t h = (uint16_t) (p[2 * i] | (p[2 * i + 1] << 8));
+            out[i] = ty == 30 ? bf16_to_f32(h) : f16_to_f32(h);
+        }
+}
+
 std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect) {
     const auto* t = S.info(n);
     if (!t) die("no tensor " + n);
@@ -806,6 +875,8 @@ std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect
         std::memcpy(v.data(), p, expect * 4);
     } else if (t->type == 30) {
         for (size_t i = 0; i < expect; ++i) v[i] = bf16_to_f32((uint16_t) (p[2 * i] | (p[2 * i + 1] << 8)));
+    } else if (t->type == 1) {
+        for (size_t i = 0; i < expect; ++i) v[i] = f16_to_f32((uint16_t) (p[2 * i] | (p[2 * i + 1] << 8)));
     } else if (k::block_values((int) t->type)) {
         k::decode_host((int) t->type, p, expect, v.data());
     } else {
@@ -3228,16 +3299,27 @@ inline void lend_check(Model& M, int end, bool token = false) {
 // The lane-parity mode (IK2_LANE=1, =fetch / =cpu: every miss to one side - tests): the CPU lane started and the
 // split's figures measured here (an expert on the lane, over the bus, on the GPU).  False: the layers' experts are
 // not in formats the exact lane has (NVFP4 / Q8_0, gate and up of one type) - the offload path goes on without it.
-bool lane_init(Model& M, const std::string& want, int threads) {
+bool lane_init(Model& M, const std::string& want, int threads, std::string& why) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
+    // The exact lane has two expert formats.  The ten sub-32-value quants (Q4_K, the IQ1 / IQ2 / IQ3 families, Q2_0,
+    // MXFP4, IQ4_NL) are decoded by the GPU kernels and NOT by the lane - ik2::lane::rows() would read a row of one as
+    // Q8_0 and sum garbage - so a file whose experts are not NVFP4 / Q8_0 does not get the lane at all, and says so.
     auto fmt_ok = [](int t) { return t == k::kNVFP4 || t == k::kQ8_0; };
-    if (F % 32 || C % 64 || K > k::kOffMaxK) return false;
+    if (F % 32 || C % 64 || K > k::kOffMaxK) {
+        why = "the shapes (F " + std::to_string(F) + ", C " + std::to_string(C) + ", top-k " + std::to_string(K) +
+              ") are outside the lane";
+        return false;
+    }
     g_offs.fmt.assign(c.n_layer, 0);
     std::vector<ik2::lane::LayerW> lw(c.n_layer);
     for (int l = 0; l < c.n_layer; ++l) {
         const Layer& Ly = M.L[l];
-        if (!fmt_ok(Ly.ty[0]) || Ly.ty[1] != Ly.ty[0] || !fmt_ok(Ly.ty[2])) return false;
+        if (!fmt_ok(Ly.ty[0]) || Ly.ty[1] != Ly.ty[0] || !fmt_ok(Ly.ty[2])) {
+            why = "layer " + std::to_string(l) + "'s experts are " + strata::ggml_type_name((uint32_t) Ly.ty[0]) +
+                  " / " + strata::ggml_type_name((uint32_t) Ly.ty[2]) + ", the lane has NVFP4 or Q8_0";
+            return false;
+        }
         g_offs.fmt[l] = Ly.ty[0] == k::kNVFP4 ? 0 : 1;
         lw[l] = {Ly.host[0], Ly.slot_bytes, Ly.eb[0], Ly.eb[0] + Ly.eb[1], Ly.ty[0], Ly.ty[2]};
     }
@@ -3435,8 +3517,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         }
         if (moved) CU(cudaMemcpyAsync(g_offs.cost, &g_offs.cost_h, sizeof(k::LaneCost), cudaMemcpyHostToDevice, g_s));
     }
-    const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-    k::decode_host(M.embd_type, M.embd + (size_t) tok * rb, c.C, W.emb_h);
+    embd_row(M, tok, W.emb_h);
     W.pos_h[0] = pos;
     kv_swing(M, false, pos);
     if (g_graph && g_fgraph_slot != g_slot_cur) {   // (--parallel: the graphs hold a conversation's state pointers)
@@ -3838,9 +3919,8 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     lend_check(M, pos0 + T, true);
     if (!g_blk.ready) block_init(M);
     Work& W = dev_work(0);
-    const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
     for (int t = 0; t < T; ++t) {
-        k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_blk.emb_h + (size_t) t * c.C);
+        embd_row(M, tok[t], g_blk.emb_h + (size_t) t * c.C);
         g_blk.pos_h[t] = pos0 + t;
     }
     if (!g_graph || g_kv_streaming) {   // (the swing visit's rows move between RAM and VRAM: no recorded pointers)
@@ -4222,10 +4302,9 @@ void par_step(Model& M, int T, const int* tok, const int* pos, const int* sl, bo
     if (T < 1 || T > kParMax) die("par_step: 1 .. 8 rows");
     if (!g_parb.ready) par_init(M);
     Work& W = dev_work(0);
-    const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
     int key = cand ? 1 : 0;
     for (int t = 0; t < T; ++t) {
-        k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, c.C, g_parb.emb_h + (size_t) t * c.C);
+        embd_row(M, tok[t], g_parb.emb_h + (size_t) t * c.C);
         g_parb.pos_h[t] = pos[t];
         key |= 2 << sl[t];
     }
@@ -4545,9 +4624,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     if (g_off) EC.scan = T > 1 && !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
     // the embedding rows, normed (pinned host staging, no stream sync needed)
     {
-        const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-        for (int t = 0; t < T; ++t)
-            k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, C, W.emb_h + (size_t) t * C);
+        for (int t = 0; t < T; ++t) embd_row(M, tok[t], W.emb_h + (size_t) t * C);
         CU(cudaMemcpyAsync(W.tmp, W.emb_h, (size_t) T * C * 4, cudaMemcpyHostToDevice, g_s));
         k::rms(W.tmp, M.embd_norm, T, C, c.eps, W.h, g_s);
         place_pictures(W.h, T, pos0, C, g_s);
@@ -5263,11 +5340,9 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
 
     // Embed and norm all T tokens in sub-chunks of <= W.Tm
     {
-        const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
         for (int off = 0; off < T; off += W.Tm) {
             const int ts = std::min(W.Tm, T - off);
-            for (int t = 0; t < ts; ++t)
-                k::decode_host(M.embd_type, M.embd + (size_t) tok[off + t] * rb, C, W.emb_h + (size_t) t * C);
+            for (int t = 0; t < ts; ++t) embd_row(M, tok[off + t], W.emb_h + (size_t) t * C);
             CU(cudaMemcpyAsync(W.tmp, W.emb_h, (size_t) ts * C * 4, cudaMemcpyHostToDevice, g_s));
             k::rms(W.tmp, M.embd_norm, ts, C, c.eps, W.h + (size_t) off * C, g_s);
             place_pictures(W.h + (size_t) off * C, ts, pos0 + off, C, g_s);
@@ -5390,8 +5465,7 @@ void rollback(Model& M, int n) {
 void embed_row(Model& M, int t, float* raw, float* out) {
     const int C = M.c.C;
     float* e = dev_work(M.L[0].dev).emb_h;
-    const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-    k::decode_host(M.embd_type, M.embd + (size_t) t * rb, C, e);
+    embd_row(M, t, e);
     CU(cudaMemcpyAsync(raw, e, (size_t) C * 4, cudaMemcpyHostToDevice, g_s));
     k::rms(raw, M.embd_norm, 1, C, M.c.eps, out, g_s);
 }
@@ -5787,7 +5861,11 @@ int main(int argc, char** argv) {
     Shards S(model);
     Model M;
     Config& c = M.c;
-    const std::string a = "inkling2.";
+    // llama.cpp master's own architecture for the looped model, `inkling2_loop` (what its converter writes; unsloth's
+    // Old_Support files say `inkling2`): the keys under that name, block_count the layers and not the visits, the loop's
+    // keys and tensors renamed (below).  The tensors' values are the same.
+    const bool loop_arch = S.get("inkling2_loop.block_count") != nullptr;
+    const std::string a = loop_arch ? "inkling2_loop." : "inkling2.";
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
     // values) read as one
     auto key = [&](const char* k1, const char* k2 = nullptr) -> double {
@@ -5796,7 +5874,7 @@ int main(int argc, char** argv) {
         if (!v) die(std::string("no key ") + a + k1);
         return v->items.empty() ? v->num() : v->items[0].num();
     };
-    c.n_visit = (int) key("block_count");
+    const int n_blocks = (int) key("block_count");
     c.C = (int) key("embedding_length");
     c.H = (int) key("attention.head_count");
     c.KV = (int) key("attention.head_count_kv");
@@ -5819,20 +5897,25 @@ int main(int argc, char** argv) {
     c.gate_cap = (float) key("mlp_gate_softcap", "activation.situ_beta");
     c.up_cap = (float) key("mlp_up_softcap", "activation.situ_linear_beta");
     c.logit_cap = (float) key("final_logit_softcapping");
-    // the loop (Inkling-2-Mini): block_count counts the layer visits, the core's layers once a pass
-    if (S.get(a + "num_loops")) c.n_pass = (int) key("num_loops");
+    // the loop (Inkling-2-Mini): `inkling2`'s block_count counts the layer visits, `inkling2_loop`'s the layers, and
+    // the core's layers run once a pass
+    if (S.get(a + "num_loops") || S.get(a + "loop.count")) c.n_pass = (int) key("num_loops", "loop.count");
+    if (const auto* v = S.get(a + "loop.varying"); v && v->num() != 0)
+        die("a loop whose passes have weights of their own: not read here");
     if (c.n_pass > 1) {
-        c.core0 = (int) key("loop.core_start"), c.core1 = (int) key("loop.core_end"), c.rank = (int) key("loop.gate_rank");
+        c.core0 = (int) key("loop.core_start", "loop.start"), c.core1 = (int) key("loop.core_end", "loop.end");
+        c.rank = (int) key("loop.gate_rank");
         if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)
             die("the looped core must start after the first block and span whole blocks");
     }
     const int n_core = c.core1 - c.core0;
-    c.n_layer = c.n_visit - (c.n_pass - 1) * n_core;
-    {   // the pattern is a visit's; a layer's is its first visit's (the same in every pass)
+    if (loop_arch) c.n_layer = n_blocks, c.n_visit = n_blocks + (c.n_pass - 1) * n_core;
+    else c.n_visit = n_blocks, c.n_layer = n_blocks - (c.n_pass - 1) * n_core;
+    {   // the pattern is a visit's (inkling2_loop: a layer's); a layer's is its first visit's (the same in every pass)
         const auto* sp = S.get(a + "attention.sliding_window_pattern");
-        if (!sp || (int) sp->items.size() != c.n_visit) die("sliding_window_pattern");
+        if (!sp || (int) sp->items.size() != n_blocks) die("sliding_window_pattern");
         for (int l = 0; l < c.n_layer; ++l)
-            c.sliding.push_back(sp->items[l < c.core1 ? l : l + (c.n_pass - 1) * n_core].u != 0);
+            c.sliding.push_back(sp->items[loop_arch || l < c.core1 ? l : l + (c.n_pass - 1) * n_core].u != 0);
     }
     // (a row of an expert is whole blocks of its type: checked per tensor below; 64 covers NVFP4 and Q8_0)
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
@@ -6236,6 +6319,7 @@ int main(int argc, char** argv) {
             for (auto& x : w) x *= 1.0f / std::sqrt(9.0f);
         return w;
     };
+    if (loop_arch) std::printf("architecture: inkling2_loop (llama.cpp master's keys and loop tensors)\n");
     std::printf("layout: %s\n", rw ? "unsloth's GGUF_shard_rewrite (llama.cpp master)" : "llama.cpp PR #32187");
     struct ExpJob {
         int l;
@@ -6247,7 +6331,7 @@ int main(int argc, char** argv) {
     M.embd_norm = load_f32(S, "token_embd_norm.weight", C);   // (on GPU 0, where the embedding rows go)
     std::vector<float> lp_q, lp_kv;   // a looped core's message queries, [2 n_core][C] each
     std::vector<float> lp_all;
-    if (c.n_pass > 1) {
+    if (c.n_pass > 1 && !loop_arch) {   // (inkling2_loop: every core layer's own loop_msg_query, below)
         lp_q = host_f32(S, "loop_res_query.weight", (size_t) 2 * n_core * C);
         lp_kv = host_f32(S, "loop_kv_res_query.weight", (size_t) 2 * n_core * C);
     }
@@ -6355,7 +6439,9 @@ int main(int argc, char** argv) {
             const int nr = (int) pr.second.size();
             if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
             if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
-            if (C % k::block_values((int) ti->type) || c.F % k::block_values((int) ti->type))
+            // (gate's and up's rows are C values, down's F: unsloth's low quants keep down in 64- or 32-value blocks
+            //  where F is not whole 256-value ones - Mini's 1152)
+            if ((pr.second[0] == 2 ? c.F : (int) C) % k::block_values((int) ti->type))
                 die(n + ": a row is not whole " + ti->type_name() + " blocks");
             const size_t per = tensor_bytes(*ti) / c.E;
             std::vector<float> sc;
@@ -6374,8 +6460,9 @@ int main(int argc, char** argv) {
         }
         if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the core: its later passes' message gates and queries
             static const char* mod[4] = {"attn", "k", "v", "mlp"};
+            static const char* mod_loop[4] = {"q_ctrl", "k_ctrl", "v_ctrl", "ffn_ctrl"};   // (inkling2_loop's names)
             for (int m = 0; m < 4; ++m) {
-                const std::string p = b + "loop_" + mod[m] + "_";
+                const std::string p = b + "loop_" + (loop_arch ? mod_loop : mod)[m] + "_";
                 {
                     const auto dw = host_f32(S, p + "down.weight", (size_t) c.rank * 2 * C);
                     Ly.lp_down[m] = dev_f32(dw);
@@ -6392,11 +6479,16 @@ int main(int argc, char** argv) {
             }
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
             const size_t i = (size_t) (l - c.core0);
+            // inkling2_loop: the layer's own loop_msg_query, its four rows in this order (q, k, v, the MoE)
             std::vector<float> q(4 * C);
-            std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
-            std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            if (loop_arch) {
+                q = host_f32(S, b + "loop_msg_query.weight", 4 * C);
+            } else {
+                std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
+                std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            }
             Ly.lp_query = dev_f32(q);
             lp_all.insert(lp_all.end(), q.begin(), q.end());
             if (l == c.core1 - 1) M.lp_query_all = dev_f32(lp_all);
@@ -6469,7 +6561,7 @@ int main(int argc, char** argv) {
     M.out_res_score = load_f32(S, rw ? "output_res_query.weight" : "output_res_score.weight", C);
     M.embd = S.data("token_embd.weight");
     M.embd_type = (int) S.info("token_embd.weight")->type;
-    if (!k::block_values(M.embd_type)) die("token_embd's type");
+    if (!k::block_values(M.embd_type) && !plain_type((uint32_t) M.embd_type)) die("token_embd's type");
     if (!head_vocab_path.empty()) {   // (the compact head: docs/HEAD_VOCAB.md - gather first, release after --draft's fold)
         g_hv.keep_full = head_vocab_fallback;
         const bool dump_logits = !dump.empty() || getenv("IK2_LOGITS_OUT");
@@ -6518,7 +6610,11 @@ int main(int argc, char** argv) {
     // (the resident path keeps every expert in VRAM, so no pinned host copy is needed: the experts go from where the
     //  files are mapped straight to their slots, and stay in the page cache for the next load - IK2_HOST=pinned: as
     //  for the other models)
-    const bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want;
+    // (not when the resident path is already ruled out by the dense weights: the expert cache then takes its misses
+    //  from host memory for the whole run, and a miss read from a cold file is a disk seek - 0.6 tok/s on a
+    //  hard-disk volume against 100+ from pinned memory)
+    const bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap"
+                                              : g_fast_want && dense_as_blocks(M);
     // The offload path pins only the experts the VRAM tier does not hold (owner, v1.1.73): the layers' blocks only
     // reserved here (no RAM), the tier planned on the real free VRAM (EC.init), copied in from where the files are
     // mapped, then the rest read and pinned (below the warm) - an 8 GB card's tier is RAM a 16 GB PC does not need.
@@ -7168,15 +7264,11 @@ int main(int argc, char** argv) {
                     "failed - IK2_OFF=0 runs the cache path)");
             g_offs.host[l] = (const uint8_t*) dp;
         }
-        auto blocks = [](const Mat& m) { return m.raw || m.q8; };
         const bool head_blocks = head_launch_blocks(M);   // (NOT blocks(M.out_w): compact-only has released it)
         if (g_hv.on && ik2::hv::head_mode_moved_gate(head_blocks, g_hv.full_blocks))
             die("the offload path: --head-vocab moved the head's layout term, so path= would depend on the head "
                 "mode (ik2_head_vocab.hpp)");
-        bool layers = true;
-        for (const auto& Ly : M.L)
-            layers = layers && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
-        if (!ik2::hv::offload_gate(head_blocks, layers))
+        if (!ik2::hv::offload_gate(head_blocks, dense_layers_as_blocks(M)))
             die("the offload path: a dense matrix is not kept as blocks");
         for (int l = 0; l < c.n_layer; ++l) {
             Layer& Ly = M.L[l];
@@ -7197,8 +7289,9 @@ int main(int argc, char** argv) {
             std::printf("NOTE IK2_LANE=%s not taken: the CPU lane is off while the KV cache streams (mode A)\n", le);
         const std::string lw = g_two.want || g_kv_streaming ? "0" : le && *le ? le : "auto";
         if (lw != "0") {
-            g_lane = lane_init(M, lw, getenv("IK2_LANE_THREADS") ? std::atoi(getenv("IK2_LANE_THREADS")) : -1);
-            if (!g_lane) std::printf("lane parity: off - an expert format the exact lane does not have\n");
+            std::string lane_why;
+            g_lane = lane_init(M, lw, getenv("IK2_LANE_THREADS") ? std::atoi(getenv("IK2_LANE_THREADS")) : -1, lane_why);
+            if (!g_lane) std::printf("lane parity: off - %s\n", lane_why.c_str());
         }
         if (g_lane && lw == "auto") {
             // a visit's expected misses from the tier's share of the profile's picks (all picks' share of the bytes
@@ -7238,18 +7331,15 @@ int main(int argc, char** argv) {
                     g_graph ? ", a CUDA graph each" : "");
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
-        auto blocks = [](const Mat& m) { return m.raw || m.q8; };   // (kept as the GGUF's blocks, whole or planar)
         // (NOT blocks(M.out_w): compact-only released those rows, which used to read "not kept as blocks" and
         //  quietly took the resident path - and DSpark with it - away from the mode that saves the memory)
         const bool head_blocks = head_launch_blocks(M);
         if (g_hv.on && ik2::hv::head_mode_moved_gate(head_blocks, g_hv.full_blocks))
             die("--head-vocab moved the resident path's layout term, so path= and dspark= would depend on the "
                 "head mode (ik2_head_vocab.hpp)");
-        bool all = !EC.pools.empty(), layers = true;
+        bool all = !EC.pools.empty();
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
-        for (const auto& Ly : M.L)
-            layers = layers && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
-        if (ik2::hv::resident_gate(all, head_blocks, layers)) {
+        if (ik2::hv::resident_gate(all, head_blocks, dense_layers_as_blocks(M))) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;
             int n = 0;

@@ -608,8 +608,22 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
         };
         if (type == k::kQ8_0) fix(0);
         if (type == k::kQ5_K) fix(0), fix(2);
+        if (type == k::kQ4_K) fix(0), fix(2);   // (d and dmin, as Q5_K)
         if (type == k::kQ6_K) fix(208);
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
+        if (type == k::kIQ1_S || type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S ||
+            type == k::kIQ3_S || type == k::kIQ4_NL || type == k::kQ2_0)
+            fix(0);   // (their one FP16 d, at the block's front)
+        if (type == k::kMXFP4) {   // (an E8M0 scale byte: 2^127 at 255, and inf products with it)
+            uint8_t* p = raw.data() + b * bb;
+            p[0] = (uint8_t) (120 + p[0] % 15);
+        }
+        if (type == k::kIQ1_M) {   // (its FP16 d in the four nibbles decode_sub32 assembles from the u16 at 48:
+                                   //  the exponent forced to 8, the mantissa left random, so d is +-1 .. 2)
+            uint8_t* p = raw.data() + b * bb;
+            p[53] &= 0x03;
+            p[55] = (uint8_t) ((p[55] & 0x0F) | (p[55] & 0x80 ? 0xC0 : 0x40));
+        }
     }
     return raw;
 }
@@ -686,7 +700,14 @@ void test_experts_mv() {
                           {k::kQ5_K, k::kQ5_K, k::kQ6_K, "Q5_K / Q6_K"},
                           {k::kQ8_0, k::kNVFP4, k::kQ6_K, "mixed"},
                           {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4, "IQ3_XXS / NVFP4"},
-                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"}};
+                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"},
+                          // (the ten sub-32-value quants: the loader lets an expert carry any of them, so every one of
+                          //  them goes through a row of gate, up AND down here - row_dot_2's and row_dot's sub32
+                          //  branches, against decode_host and a double sum)
+                          {k::kQ4_K, k::kQ4_K, k::kQ4_K, "Q4_K"},
+                          {k::kIQ1_S, k::kIQ2_XXS, k::kQ2_0, "IQ1_S / IQ2_XXS / Q2_0"},
+                          {k::kIQ1_M, k::kIQ2_XS, k::kIQ2_S, "IQ1_M / IQ2_XS / IQ2_S"},
+                          {k::kIQ3_S, k::kIQ4_NL, k::kMXFP4, "IQ3_S / IQ4_NL / MXFP4"}};
     for (const Case& cs : cases) {
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
@@ -765,9 +786,12 @@ void test_experts_grouped() {
                             {k::kQ8_0, k::kQ8_0, k::kQ8_0},
                             {k::kQ8_0, k::kNVFP4, k::kQ6_K},
                             {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4},
-                            {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K}};
-    const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K"};
-    for (int ti = 0; ti < 6; ++ti) {
+                            {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K},
+                            {k::kQ4_K, k::kQ4_K, k::kIQ3_S},
+                            {k::kIQ1_M, k::kMXFP4, k::kQ2_0}};
+    const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K",
+                            "Q4_K/IQ3_S", "IQ1_M/MXFP4/Q2_0"};
+    for (int ti = 0; ti < (int) (sizeof types / sizeof types[0]); ++ti) {
         const auto& ty = types[ti];
         auto g = rand_blocks(ty[0], (size_t) E * F * C), u = rand_blocks(ty[1], (size_t) E * F * C),
              d = rand_blocks(ty[2], (size_t) E * C * F);
@@ -886,6 +910,16 @@ void test_mv_blocks() {
         {k::kQ5_K, 513, 4608, "Q5_K N=513"},
         {k::kIQ3_XXS, 1031, 4608, "IQ3_XXS N=1031"},
         {k::kIQ4_XS, 513, 4608, "IQ4_XS N=513"},
+        {k::kQ4_K, 513, 1280, "Q4_K N=513"},
+        {k::kIQ1_S, 33, 1280, "IQ1_S odd nb"},
+        {k::kIQ1_M, 513, 1280, "IQ1_M N=513"},
+        {k::kIQ2_XXS, 129, 1280, "IQ2_XXS N=129"},
+        {k::kIQ2_XS, 33, 1280, "IQ2_XS odd nb"},
+        {k::kIQ2_S, 129, 1280, "IQ2_S N=129"},
+        {k::kIQ3_S, 33, 1280, "IQ3_S odd nb"},
+        {k::kQ2_0, 513, 1152, "Q2_0 N=513, K=1152"},
+        {k::kMXFP4, 129, 1152, "MXFP4 N=129, K=1152"},
+        {k::kIQ4_NL, 33, 1152, "IQ4_NL odd nb, K=1152"},
     };
     for (const Case& cs : cases) {
         const int N = cs.N, K = cs.K;

@@ -206,6 +206,73 @@ int check_remap(cudaStream_t s) {
     return (pass && live && directed) ? 0 : 1;
 }
 
+/// A head kept as the GGUF's blocks rather than planar Q8 or FP16: --head-vocab on a Q6_K output.weight (and on a
+/// Q8_0 one the planar upload refused).  gather_head() gathers WHOLE BLOCK ROWS of K/block_values * block_bytes bytes
+/// by the same ids and the launch decodes the gathered rows where they lie, so two things must hold: the gather is
+/// exactly a whole-row copy of the source (the host memcpy oracle), and a gathered row decodes to the same logits, bit
+/// for bit, as the source row does.  The row size is what makes a block layout different from a vector of values:
+/// Q6_K's 210 bytes per 256 values is not a multiple of 8, so this is gather_rows' byte path, where a wrong stride is
+/// a row silently read at an offset - which is what the stride control below asks for.
+int check_block_head_gather(cudaStream_t s, int type, const char* name) {
+    const int K = 2304;   // (a head row: whole 256-value blocks, as load_mat requires of a quantized matrix)
+    const size_t rb = (size_t) K / ik2::k::block_values(type) * ik2::k::block_bytes(type);   // (gather_head's row size)
+    const std::vector<int32_t> ids = {5, 42, 43, 96};
+    const int rows = 97;
+    std::vector<uint8_t> src((size_t) rows * rb);
+    unsigned int rs = 12345u;
+    for (auto& b : src) rs = rs * 1103515245u + 12345u, b = (uint8_t) ((rs >> 16) & 0xFF);
+    for (int r = 0; r < rows; ++r) {   // (the block's FP16 d finite and moderate: Q6_K's at 208, Q8_0's at 0)
+        uint8_t* p = src.data() + (size_t) r * rb + (type == ik2::k::kQ6_K ? 208 : 0);
+        uint16_t h = (uint16_t) (p[0] | (p[1] << 8));
+        h = (uint16_t) ((h & 0x83FF) | ((uint16_t) (8 + (h >> 10) % 8) << 10));
+        p[0] = (uint8_t) h, p[1] = (uint8_t) (h >> 8);
+    }
+    const std::vector<uint8_t> want_rows = ref_rows(src, rb, ids);   // (the oracle: a whole-row copy)
+
+    uint8_t* d_src = nullptr;
+    int32_t* d_ids = nullptr;
+    uint8_t* d_dst = nullptr;
+    cuda_check(cudaMalloc(&d_src, src.size() + 4096));   // (slack: the stride control reads past the last row)
+    cuda_check(cudaMalloc(&d_ids, ids.size() * 4));
+    cuda_check(cudaMalloc(&d_dst, want_rows.size()));
+    cuda_check(cudaMemcpy(d_src, src.data(), src.size(), cudaMemcpyHostToDevice));
+    cuda_check(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    ik2::k::gather_rows(d_src, rb, d_ids, (int) ids.size(), d_dst, s);
+    cuda_check(cudaStreamSynchronize(s));
+    std::vector<uint8_t> got(want_rows.size());
+    cuda_check(cudaMemcpy(got.data(), d_dst, got.size(), cudaMemcpyDeviceToHost));
+
+    // the logits: the gathered blocks and the source blocks, decoded by the launch's own host decode
+    std::vector<float> a(K), b(K);
+    bool same_bits = true;
+    for (size_t j = 0; j < ids.size() && same_bits; ++j) {
+        ik2::k::decode_host(type, &got[j * rb], K, a.data());
+        ik2::k::decode_host(type, &src[(size_t) ids[j] * rb], K, b.data());
+        for (int v = 0; v < K; ++v)
+            if (std::memcmp(&a[v], &b[v], 4) != 0) { same_bits = false; break; }
+    }
+    // the controls: the comparison must fire on a byte flipped in a gathered row, and on a gather of the WRONG stride
+    // (a row of rb + 8 bytes is a row read at an offset - the failure a block layout makes easy)
+    std::vector<uint8_t> bad = got;
+    bad[got.size() / 2] ^= 0x40;
+    const bool live = !(bad == want_rows);
+    uint8_t* d_wide = nullptr;
+    cuda_check(cudaMalloc(&d_wide, want_rows.size()));
+    ik2::k::gather_rows(d_src, rb + 8, d_ids, (int) ids.size(), d_wide, s);
+    cuda_check(cudaStreamSynchronize(s));
+    std::vector<uint8_t> wide(want_rows.size());
+    cuda_check(cudaMemcpy(wide.data(), d_wide, wide.size(), cudaMemcpyDeviceToHost));
+    const bool stride_live = !(wide == want_rows);
+
+    std::printf("compact head gather %s (row_bytes=%zu, %s path): rows %s, decoded logits %s, "
+                "liveness control %s, stride control %s\n",
+                name, rb, rb % 8 ? "byte" : "word", got == want_rows ? "match" : "MISMATCH",
+                same_bits ? "identical" : "DIFFER", live ? "fires" : "NEVER FIRES",
+                stride_live ? "rejects a wrong stride" : "WRONG STRIDE ACCEPTED");
+    cudaFree(d_src); cudaFree(d_ids); cudaFree(d_dst); cudaFree(d_wide);
+    return (got == want_rows && same_bits && live && stride_live) ? 0 : 1;
+}
+
 /// The startup path gates, with and without a released full head. ik2_main.cu reads a Mat's layout through
 /// ik2::hv::blocks_layout() (a template over exactly these members), so the test carries a stand-in rather
 /// than reaching into main()'s Model. This is the guard for the B1 defect: compact-only frees the full
@@ -259,6 +326,8 @@ int main() {
     bad += check_gather_rows(s, 50, 34);      // (the Q8_0 block row of K = 32: the byte path)
     bad += check_gather_rows(s, 50, 64);      // (the word path)
     bad += check_planar_pair(s);              // (gather_head's planar Q8: values + scales, one id list)
+    bad += check_block_head_gather(s, ik2::k::kQ6_K, "Q6_K");   // (a head kept as its GGUF blocks: the byte path)
+    bad += check_block_head_gather(s, ik2::k::kQ8_0, "Q8_0");   // (the same, non-planar Q8_0 rows: the word path)
     bad += check_gather_cols(s);              // (ik2::draft::apply_subset's column-major fold_w)
     bad += check_remap(s);                    // (the per-step compact -> canonical remap, direction pinned)
     cudaStreamDestroy(s);

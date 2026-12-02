@@ -205,6 +205,13 @@ void rows_scalar(int ty, const uint8_t* W, int K, int r0, int r1, const float* x
 }  // namespace
 
 void rows(int ty, const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
+    // The exact lane knows two formats; any other type would be read as Q8_0 below and sum garbage.  ik2_main's
+    // lane_init() keeps the lane off a file whose experts are not these (and names the type when it declines), so this
+    // is the guard that keeps that promise: the ten sub-32-value quants decode on the GPU, never on the lane.
+    if (ty != x::kNVFP4 && ty != x::kQ8_0) {
+        std::fprintf(stderr, "ik2::lane::rows: expert type %d is not NVFP4 or Q8_0\n", ty);
+        std::abort();
+    }
     const int f = form();
     if (f == kAvx512) return ty == x::kNVFP4 ? nvfp4_512(W, K, r0, r1, x, out) : q8_512(W, K, r0, r1, x, out);
     if (f == kAvx2) return ty == x::kNVFP4 ? nvfp4_256(W, K, r0, r1, x, out) : q8_256(W, K, r0, r1, x, out);
