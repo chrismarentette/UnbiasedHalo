@@ -17,6 +17,10 @@ An optional, calibrated hipBLASLt path accelerates dense projections (per-archit
 This does not claim bit-identical model answers across backends. See
 [performance settings and evidence](AMD_HIP_PERFORMANCE.md).
 
+What `src/poly` was taken from upstream `poly.9`, what was refused and why, and how an engine-vs-engine measurement
+on this hardware is meant to be read: [POLY-POLY9-SYNC.md](POLY-POLY9-SYNC.md) and
+[`bench/ab/README.md`](../bench/ab/README.md).
+
 ## Install with setup (recommended)
 
 On Linux with an RX 7900 XT / XTX, RX 7800 XT / 7700 XT, RX 9060 XT, RX 9070 / 9070 XT or Radeon AI PRO R9700 and

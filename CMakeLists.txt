@@ -328,6 +328,19 @@ if(STRATA_BUILD_TESTS)
     # hipBLASLt tuning tables it ships
     add_test(NAME poly_hip_family_test COMMAND ${Python3_EXECUTABLE} -m unittest tools.hip.test_poly_hip_family)
     set_tests_properties(poly_hip_family_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 300)
+    # The room guard (bench/ab/uma_room.py) has to be right in BOTH directions: always-refuses measures nothing,
+    # always-fits takes the resident engine down. Two recorded memory snapshots, two expected verdicts; the verifier
+    # re-derives the floor, the GTT clamp and the sum of the ask on its own and requires three agreements.
+    add_test(NAME uma_room_guard_fits
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/ab/check_uma_room.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/bench/ab/fixtures/fits-small-model.json
+                     --expect FITS --model-mib 8192 --kv-mib 4096)
+    set_tests_properties(uma_room_guard_fits PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+    add_test(NAME uma_room_guard_refuses
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/ab/check_uma_room.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/bench/ab/fixtures/refuse-gtt-aperture-clamped.json
+                     --expect REFUSES --model-mib 12288 --kv-mib 4096)
+    set_tests_properties(uma_room_guard_refuses PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
   endif()
   # how --batch cuts a prompt read into pieces (a layer split with no slot decoding must still reach a BYIELD)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
