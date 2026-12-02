@@ -165,7 +165,7 @@ reading `/proc/meminfo` and `rocm-smi`.
 | `tools/check_stpk_parity.py` | PASS — the C++ writer and `tools/kld_bench.py` emit **the same 232 bytes**; each reads the other's file |
 | `tools/check_win_shim_guard.py` | PASS — every shim header that reaches a HIP header includes the shim after it; the fixture compiles with the shim and fails without it, errors naming `far`/`near`/`IN`/`OUT` |
 | `bench/ab/check_uma_room.py` | PASS in both directions (a small model fits; a model that fits `MemAvailable` but not the GTT aperture is refused) |
-| `bench/ab/uma_room.py --live` on the box serving the production engine | `REFUSES: needs 1793 MiB (model 1 + KV 0 + beside 1536 + reserve 256), room 265 MiB (GTT free 25006, MemAvailable 12676 minus a 12411 MiB floor)` — 2026-12-02, on a 121 GiB `gfx1151` host with the engine resident. The same command against raw `rocm-smi --showmeminfo gtt` (`GTT Total 123480309760 B`, `GTT Total Used 97259466752 B`) gives the 25006 MiB the guard printed, so the ` Used ` regex is reading the real output and not a stub's |
+| `bench/ab/uma_room.py --live --model-mib 1 --kv-mib 0` on the box serving the production engine — the two sizes belong in the command: a bare `--live` passes no model and `--model-mib` defaults to 0, so it sizes nothing and exits 2 with `REFUSES: cannot tell whether it fits (nothing to size: pass --model (one or more GGUFs) or --model-mib)` instead of answering | `REFUSES: needs 1793 MiB (model 1 + KV 0 + beside 1536 + reserve 256), room 265 MiB (GTT free 25006, MemAvailable 12676 minus a 12411 MiB floor)` — 2026-12-02, on a 121 GiB `gfx1151` host with the engine resident. The same command against raw `rocm-smi --showmeminfo gtt` (`GTT Total 123480309760 B`, `GTT Total Used 97259466752 B`) gives the 25006 MiB the guard printed, so the ` Used ` regex is reading the real output and not a stub's |
 | `python -m unittest tools.test_kld_bench` | pass, including the cross-language arm that compiles `sparse_logits.hpp`'s `SparseReader` against a trace written by Python |
 | `python -m unittest bench.ab.test_ab_run` | pass — parsers, config refusal, the GTT clamp, the watchdog's blame rule, that `stop_all()` kills its own children while an unrelated `sleep` it did not start survives, and an end-to-end run of the pipeline itself: two stub arms that print the `top id:p` shape, substituted commands, spawned children, two STPK traces, one scored against the other (`count=5`, `mean_kld` > 0), provenance and `ROOM-OVERRIDE` written, and a second family refused into the same output directory at exit 2 |
 | `python -m unittest tools.test_hip_windows_legacy_macros tools.hip.test_poly_hip_family` | pass |
@@ -181,7 +181,9 @@ a silently-vacuous control:
 ```bash
 set -uo pipefail
 REPO="${REPO:?}"; JIG="${JIG:-$HOME/.hermes/skills-curated/falsifiable-verification/scripts/run_jig.py}"
-W="${W:-$(mktemp -d)}"
+export W="${W:-$(mktemp -d)}"   # exported, not just set - mask() below reads os.environ["W"], and an un-exported
+                                # W once killed every receipt line while the fence still exited 0
+: > "$W/pass.log"               # receipts land here, one line per mutant; the fence is judged by what this holds
 mirror() { local d="$W/$1"; rm -rf "$d"; mkdir -p "$d"; git -C "$REPO" archive HEAD | tar -x -C "$d"; echo "$d"; }
 mutate() { python3 -c '
 import pathlib, sys
@@ -216,9 +218,9 @@ run() {  # label, verifier, target, mirrored negative control, then --extra-arg=
   local label="$1" v="$2" tgt="$3" neg="$4"; shift 4; local direct=() a
   for a in "$@"; do direct+=("${a#--extra-arg=}"); done
   echo "=== $label"
-  python3 "$JIG" --verifier "$REPO/$v" --target "$tgt" --neg-control "$neg" "$@" 2>&1 | receipt
+  python3 "$JIG" --verifier "$REPO/$v" --target "$tgt" --neg-control "$neg" "$@" 2>&1 | receipt | tee -a "$W/pass.log"
   python3 "$REPO/$v" "${direct[@]}" "$neg" 2>&1 | reason
-  return 0    # the hand run exits 1 by design (that is the kill); the receipts above are the result
+  return 0    # the hand run exits 1 by design (that is the kill); the receipt counter is the verdict
 }
 
 d=$(mirror stpk-pos64);   mutate "$d/tools/kld_bench.py" \
@@ -293,14 +295,34 @@ d=$(mirror cite-rebase);  prepend "$d/src/poly/conversations_test.cpp" '// rebas
 // two lines on top
 '
 run citations-rebase-shift-in-another-file tools/check_doc_citations.py "$REPO" "$d"
+
+# the fence's own invariant: eleven controls, eleven PASS receipts. run() cannot fail the script - its hand run
+# exits 1 by design - so without this count a dead battery (missing receipts, dead JIG, a KeyError in mask)
+# would exit green. That is the ctest-over-an-empty-suite failure mode, applied to the battery itself.
+pass_receipts=$(grep -c '"status":"PASS"' "$W/pass.log" 2>/dev/null || true)
+if [ "${pass_receipts:-0}" -ne 11 ]; then
+  echo "SETUP ERROR: only ${pass_receipts:-0} of 11 controls produced a PASS receipt"
+  exit 4
+fi
 ```
 
 Extract and run it the way the instrument is run, with the fence tag of *this* block (`bash`, not `sh`, so the two
-recipes cannot be confused): `sed -n '/^```bash$/,/^```$/p' docs/POLY-POLY9-SYNC.md | sed '1d;$d'`. It prints one
-`run_jig.py` receipt per mutant, plus the first line the guard itself printed when it was handed that mutant — which
-is how a kill gets told apart from a fixture falling over. Captured at `a6dd3e9`, the commit whose tree differs from
-this one only by the paste below (every control is `git archive HEAD`, so the paste cannot move a verdict; re-running
-the battery at this commit reproduces every line except `timestamp_utc`). Four rewrites happen
+recipes cannot be confused) — from the repository root, nothing written outside `W`:
+
+~~~
+# REPO is a clean checkout of this branch; W is scratch and optional (the fence defaults it and exports it, so
+# `REPO=$PWD` alone runs the battery too). Exit 0 means every control came back with a PASS receipt.
+REPO=$PWD W=$(mktemp -d) bash <(sed -n '/^```bash$/,/^```$/p' docs/POLY-POLY9-SYNC.md | sed '1d;$d')
+~~~
+
+It prints one `run_jig.py` receipt per mutant, plus the first line the guard itself printed when it was handed that
+mutant — which is how a kill gets told apart from a fixture falling over. When fewer than eleven controls produce a
+PASS receipt it exits 4 with `SETUP ERROR: only N of 11 controls produced a PASS receipt` — a battery that ran
+nothing must not exit green, the same rule the `ctest` row of the Evidence table refuses to break. Captured at
+`a6dd3e9` and pasted at `eaaa005`; between that capture and this commit the tree gained only the paste below, the
+sentences naming it, and the receipt-count guard in the block above — every control is `git archive HEAD`, so none
+of the three can move a verdict, and re-running the battery at this commit reproduces every line except
+`timestamp_utc`. Four rewrites happen
 inside `mask` above, visibly and mechanically, so the paste below can live in a tracked file: the repository path
 becomes `<repo>`, the scratch mirror root `<scratch>`, a temporary directory one of the guards built `<tmp>`, and any
 other home-anchored path `~`; and a `file.ext:123` in that output prints `file.ext line 123`, because this document is
@@ -309,8 +331,10 @@ other byte of each receipt is `run_jig.py`'s own JSON — `verifier_sha256` incl
 verifier file exactly as this commit ships it. One control was vacuous the first time this battery ran, and the story
 is worth keeping: the shim-include mutant searched for upstream's include spelling, matched nothing, and left a
 negative control byte-identical to its target — which `run_jig.py` reported as `Vacuous verifier` rather than as a
-kill. `mutate` now aborts the whole battery when a mutation site does not match. The paste below is the battery's
-output after that fix:
+kill. `mutate` now aborts the whole battery when a mutation site does not match, and the fence exits 4 unless all
+eleven PASS receipts arrive — that second guard was written after this battery was itself found exiting 0 with zero
+receipts, the silent-green shape the `ctest` row rails against. The paste below is the battery's
+output after those fixes:
 
 ```
 === stpk-pos-written-64bit
