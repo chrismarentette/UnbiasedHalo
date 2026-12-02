@@ -1,6 +1,7 @@
 #pragma once
 #include <hipblas/hipblas.h>
 #include <hipblas/hipblas-version.h>
+#include "win_legacy_macros.h"   // far/near/OUT/IN that <windows.h> leaves behind with hipBLAS
 
 #if hipblasVersionMajor == 0
 // Ubuntu's hipBLAS 0.54 has no workspace API or compute-type enum. Use its

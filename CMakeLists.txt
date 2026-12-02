@@ -289,6 +289,46 @@ if(STRATA_BUILD_TESTS)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
   add_test(NAME model_family_test COMMAND model_family_test)
+  # strata-poly's STPK v1 sparse logit records: the double-precision logsumexp/tail mass, the Top-K order and the
+  # byte format, against a float64 reference (PolyStrata v0.2.20-poly.9; src/poly/sparse_logits.hpp, no GPU, no model)
+  add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
+  target_include_directories(poly_sparse_logits_test PRIVATE src/poly)
+  add_test(NAME poly_sparse_logits_test COMMAND poly_sparse_logits_test)
+  # the same container read from the other side: tools/kld_bench.py (which scores the A/B arms) writes STPK with its
+  # own struct layout, and this requires the two encoders to produce the SAME BYTES.  A width or order drift between
+  # them parses fine and scores the wrong row, so value equality would not be enough.  Needs python3 + numpy.
+  # The Windows HIP build's empty far/near/OUT/IN macros (upstream 7f19930d, widened to every hip_compat header):
+  # structural check on all shim headers plus a fixture that must compile with the shim and fail without it.
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME hip_windows_macro_shim_guard
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_win_shim_guard.py
+                     ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(hip_windows_macro_shim_guard PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+    add_test(NAME hip_windows_legacy_macros_test
+             COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_hip_windows_legacy_macros)
+    set_tests_properties(hip_windows_legacy_macros_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                                                                  SKIP_RETURN_CODE 3 TIMEOUT 300)
+    execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy" OUTPUT_QUIET ERROR_QUIET
+                    RESULT_VARIABLE _stpk_numpy_probe)
+    if(_stpk_numpy_probe EQUAL 0)
+      add_test(NAME stpk_byte_parity_guard
+               COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_stpk_parity.py
+                       ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(stpk_byte_parity_guard PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+      add_test(NAME kld_bench_test COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_kld_bench)
+      set_tests_properties(kld_bench_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 300)
+      add_test(NAME ab_run_test COMMAND ${Python3_EXECUTABLE} -m unittest bench.ab.test_ab_run)
+      set_tests_properties(ab_run_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 300)
+    else()
+      message(STATUS "STRATA tests: python3 has no numpy - the STPK byte-parity guard and the KLD/A/B python tests "
+                     "are not registered (they are host-only tools; the C++ STPK test above still runs)")
+    endif()
+    # the AMD HIP family table mined from v0.2.20-poly.9, against the architecture list this tree packages and the
+    # hipBLASLt tuning tables it ships
+    add_test(NAME poly_hip_family_test COMMAND ${Python3_EXECUTABLE} -m unittest tools.hip.test_poly_hip_family)
+    set_tests_properties(poly_hip_family_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 300)
+  endif()
   # how --batch cuts a prompt read into pieces (a layer split with no slot decoding must still reach a BYIELD)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)

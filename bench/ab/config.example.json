@@ -1,0 +1,67 @@
+{
+  "_comment": [
+    "Template for bench/ab/ab_run.py. Copy it somewhere outside the repository and fill in the paths: absolute",
+    "paths, model names and host addresses belong to the machine, and this tree carries no lab strings.",
+    "",
+    "arms.<name>.kind  'server' -> the driver starts it, waits for /health on {port}, then walks positions with",
+    "                          POST /completion {prompt: [ids], n_probs: K, max_tokens: 1, cache_prompt: true}.",
+    "                  'cli'    -> the command runs to completion and its stderr is parsed (strata-poly's",
+    "                          '--top-probs K' prints 'top id:p ...' per step).",
+    "Substitutions in every command: {model} {name} {cfgdir} {cells} {salt} {port} {extra}.",
+    "",
+    "Per model: 'gguf' the file both arms load; 'ids' prompt token ids (whitespace-separated); 'answer' the",
+    "reference continuation ids (whitespace-separated) - seq = ids + answer is what both arms teacher-force, so",
+    "position i means the same token in both; 'n_vocab' from the GGUF's tokenizer metadata; 'kv_mib' what the",
+    "run will need for context; 'eval_start_pos' where scoring starts (skip the prompt's own tokens);",
+    "'speed_cells'/'tg' feed llama-bench-style '-p'/'-n' lists, or are unused if the arm's command hard-codes them.",
+    "",
+    "'salt' goes into every command line: re-running with a new salt proves the numbers are not a cached artifact,",
+    "and a salt the operators do not share with the model's authors is what keeps a tuned build from looking like a",
+    "general one. Put the corpus build command in 'corpus_build' so the run's provenance carries it.",
+    "",
+    "Never point an arm at a port another service owns. The driver only ever stops PIDs it started, but a port",
+    "collision still makes the numbers meaningless - 'port' here must be free on this machine."
+  ],
+  "salt": "fill-me-random-16-chars",
+  "port": 8090,
+  "timeout_s": 7200,
+  "health_timeout_s": 900,
+  "reference_arm": "vulkan",
+  "kld_buckets": [["0-1k", 0, 1024], ["1k-4k", 1024, 4096], ["4k-16k", 4096, 16384], ["16k-32k", 16384, 32768]],
+  "arms": {
+    "hip": {
+      "kind": "cli",
+      "speed": [
+        ["{cfgdir}/strata-poly", "--model", "{model}", "--max-context", "32768", "--tokens", "{cells}",
+         "--max-new", "256", "--temp", "0"],
+        ["{cfgdir}/strata-poly", "--model", "{model}", "--mtp", "{cfgdir}/mtp.gguf", "--max-context", "32768",
+         "--tokens", "{cells}", "--max-new", "256", "--temp", "0"]
+      ],
+      "trace": ["{cfgdir}/strata-poly", "--model", "{model}", "--max-context", "32768",
+                "--tokens", "@PROMPT_IDS", "--follow", "@ANSWER_IDS", "--top-probs", "32"],
+      "extra": ""
+    },
+    "vulkan": {
+      "kind": "server",
+      "host": "127.0.0.1",
+      "speed": [
+        ["{cfgdir}/llama-bench", "-m", "{model}", "-ngl", "99", "-p", "512,4096,16384", "-n", "128,256",
+         "-r", "3", "-o", "json"]
+      ],
+      "trace": ["{cfgdir}/llama-server", "-m", "{model}", "-ngl", "99", "--port", "{port}", "--ctx-size", "32768",
+                "-fa", "on", "--log-disable"],
+      "extra": ""
+    }
+  },
+  "models": [
+    {
+      "name": "model-a",
+      "gguf": "/absolute/path/to/model-a.gguf",
+      "ids": "/absolute/path/to/corpus/salted/model-a/prompt.ids",
+      "answer": "/absolute/path/to/corpus/salted/model-a/answer.ids",
+      "n_vocab": 151936,
+      "kv_mib": 8192,
+      "eval_start_pos": 2048
+    }
+  ]
+}
