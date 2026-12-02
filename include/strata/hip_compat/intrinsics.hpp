@@ -101,6 +101,14 @@ __device__ __forceinline__ void require_full_wave_mask(uint32_t mask) {
     if (mask != 0xffffffffu) __builtin_trap();
 }
 
+// A butterfly width above 32 is the wave64 layout (the gfx906 target gets the platform shim for that; this
+// side is wave32): on a wave32 HIP a width of 64 wraps inside the 32 lanes and silently sums every value
+// twice (upstream AMD-AUDIT row 28). Stop instead of computing that. Call-site widths are always
+// compile-time constants, so no check survives into a real kernel.
+__device__ __forceinline__ void require_wave32_width(int width) {
+    if (width > 32) __builtin_trap();
+}
+
 // Older HIP has no __syncwarp. A wave barrier alone does not order memory.
 // Release/acquire fences cover the shared-memory exchange used by attention.
 #if HIP_VERSION_MAJOR < 7
@@ -115,18 +123,21 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+    require_wave32_width(width);
     return __shfl_xor(value, lane_mask, width);
 }
 
 template <typename T>
 __device__ __forceinline__ T shfl_down_sync(uint32_t mask, T value, unsigned delta, int width = 32) {
     require_full_wave_mask(mask);
+    require_wave32_width(width);
     return __shfl_down(value, delta, width);
 }
 
 template <typename T>
 __device__ __forceinline__ T shfl_up_sync(uint32_t mask, T value, unsigned delta, int width = 32) {
     require_full_wave_mask(mask);
+    require_wave32_width(width);
     return __shfl_up(value, delta, width);
 }
 

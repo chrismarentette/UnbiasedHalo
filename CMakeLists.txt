@@ -793,6 +793,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(hip_mapped_alias PROPERTIES SKIP_RETURN_CODE 77)
       list(APPEND _strata_hip_tests hip_mapped_alias)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/hipblas_legacy_branch.cpp")
+      # The cuBLAS shim's hipBLAS 0.x branch compiles nowhere in this fleet (every node is 1.x), yet 0.54-era
+      # boxes remain supported. Host-only contract test: the fake headers in tests/hip/fake_hipblas0 pin that
+      # era's rocBLAS and the test asserts the branch carries every name the sources use with cuBLAS's argument
+      # list (upstream AMD-AUDIT row 21). No device, no BLAS at runtime - it also runs on CPU-only nodes.
+      add_executable(hip_hipblas_legacy_branch tests/hip/hipblas_legacy_branch.cpp)
+      target_include_directories(hip_hipblas_legacy_branch BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/fake_hipblas0" "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
+      add_test(NAME hip_hipblas_legacy_branch COMMAND hip_hipblas_legacy_branch)
+      list(APPEND _strata_hip_tests hip_hipblas_legacy_branch)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/native_qsa_score.cpp")
       add_executable(hip_native_qsa_score tests/hip/native_qsa_score.cpp)
       target_link_libraries(hip_native_qsa_score PRIVATE strata_kernels strata_hip_runtime)

@@ -67,6 +67,13 @@
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphUpload hipGraphUpload
 #define cudaGraph_t hipGraph_t
+// Mapped host memory (cudaHostAllocMapped -> hipHostMallocMapped) is the spin-wait medium: the verify windows
+// poll token/flag/seq words the GPU wrote and the expert ring reads a payload it wrote (upstream AMD-AUDIT
+// row 8 asked whether hipHostMallocCoherent must be forced). It is not forced here, deliberately: this SoC is
+// cache-coherent (rocminfo: the CPU agent's default pool is FINE GRAINED), the ring payload carries its
+// checksum so a GPU whose ring could arrive before its payload is detected rather than consumed, and the
+// hip_handoff test covers the path. The gfx906 platform shim does force the coherent flag - the MI50's
+// coarse-grained host mapping stalls its spin - and that fix must not be lifted onto this target.
 #define cudaHostAlloc hipHostMalloc
 #if HIP_VERSION_MAJOR < 7
 #define cudaHostAllocDefault hipHostMallocDefault

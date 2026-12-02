@@ -8,18 +8,30 @@
 // so the engine's explicit workspace contract is preserved.
 #include <rocblas/rocblas.h>
 #define CUBLAS_COMPUTE_32F rocblas_datatype_f32_r
+#define CUBLAS_COMPUTE_32F_FAST_TF32 rocblas_datatype_f32_r    // no TF32 on AMD; the 1.x branch maps it the same way
+#define CUBLAS_COMPUTE_32F_PEDANTIC rocblas_datatype_f32_r   // the 0.x-era GEMM only accumulates FP32, which is
+                                                             // what PEDANTIC asks for (IK2's extent GEMM)
+#define CUBLAS_PEDANTIC_MATH CUBLAS_DEFAULT_MATH               // no math modes in this era (the 1.x branch maps
+                                                               // PEDANTIC to DEFAULT_MATH too)
+#define cublasComputeType_t rocblas_datatype
+typedef rocblas_gemm_algo cublasGemmAlgo_t;
 #define CUBLAS_DEFAULT_MATH 0
 #define CUBLAS_GEMM_DEFAULT rocblas_gemm_algo_standard
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP rocblas_gemm_algo_standard
+#define CUBLAS_GEMM_ALGO2 rocblas_gemm_algo_standard   // one algorithm in this era (the FP16 narrow-shape retry)
 #define CUBLAS_OP_N rocblas_operation_none
 #define CUBLAS_OP_T rocblas_operation_transpose
 #define CUBLAS_STATUS_SUCCESS rocblas_status_success
+#define CUBLAS_STATUS_INTERNAL_ERROR rocblas_status_internal_error    // read by the same retry (prefill/gemm.cu)
+#define CUBLAS_TENSOR_OP_MATH CUBLAS_DEFAULT_MATH     // no math modes in this era; the NVIDIA-only caller never
+                                                      // selects it on an AMD device
 #define CUDA_R_16BF rocblas_datatype_bf16_r
 #define CUDA_R_16F rocblas_datatype_f16_r
 #define CUDA_R_32F rocblas_datatype_f32_r
 #define cublasCreate rocblas_create_handle
 #define cublasDestroy rocblas_destroy_handle
 #define cublasSgemm rocblas_sgemm
+#define cublasSgemv rocblas_sgemv   // the drafter's FP32 fold b (src/ik2/ik2_draft.cu); the argument lists are identical
 #define cublasSgemmStridedBatched rocblas_sgemm_strided_batched
 #define cublasHandle_t rocblas_handle
 #define cublasGetStream rocblas_get_stream
@@ -74,12 +86,10 @@ inline rocblas_status cublasGemmStridedBatchedEx(rocblas_handle h, rocblas_opera
 #define cublasDestroy hipblasDestroy
 #define cublasGemmEx hipblasGemmEx
 #define cublasSgemm hipblasSgemm
-#define cublasSgemv hipblasSgemv                              // the Qwen3.6 engine's FP32 prompt products
+#define cublasSgemv hipblasSgemv           // the FP32 products: the Qwen3.6 engine's and the IK2 drafter's fold b
 #define cublasSgemmStridedBatched hipblasSgemmStridedBatched
 #define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx    // (the Qwen3.6 prompt attention, FP16)
 #define cublasHandle_t hipblasHandle_t
-#define cublasSgemm hipblasSgemm
-#define cublasSgemmStridedBatched hipblasSgemmStridedBatched
 #define cublasSetMathMode hipblasSetMathMode
 #define cublasGetStream hipblasGetStream
 #define cublasSetStream hipblasSetStream
