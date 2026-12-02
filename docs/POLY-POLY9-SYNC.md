@@ -298,7 +298,9 @@ run citations-rebase-shift-in-another-file tools/check_doc_citations.py "$REPO" 
 Extract and run it the way the instrument is run, with the fence tag of *this* block (`bash`, not `sh`, so the two
 recipes cannot be confused): `sed -n '/^```bash$/,/^```$/p' docs/POLY-POLY9-SYNC.md | sed '1d;$d'`. It prints one
 `run_jig.py` receipt per mutant, plus the first line the guard itself printed when it was handed that mutant — which
-is how a kill gets told apart from a fixture falling over. Captured at the head of this branch. Four rewrites happen
+is how a kill gets told apart from a fixture falling over. Captured at `a6dd3e9`, the commit whose tree differs from
+this one only by the paste below (every control is `git archive HEAD`, so the paste cannot move a verdict; re-running
+the battery at this commit reproduces every line except `timestamp_utc`). Four rewrites happen
 inside `mask` above, visibly and mechanically, so the paste below can live in a tracked file: the repository path
 becomes `<repo>`, the scratch mirror root `<scratch>`, a temporary directory one of the guards built `<tmp>`, and any
 other home-anchored path `~`; and a `file.ext:123` in that output prints `file.ext line 123`, because this document is
@@ -311,7 +313,39 @@ kill. `mutate` now aborts the whole battery when a mutation site does not match.
 output after that fix:
 
 ```
-(receipts re-captured below in the commit that follows: every mirrored control is `git archive HEAD`, so a capture taken before this fence was final would not describe the tree it claims to)
+=== stpk-pos-written-64bit
+{"status":"PASS","verifier":"<repo>/tools/check_stpk_parity.py","verifier_sha256":"ef48fabe759dff761f3bdc31bd5c31cfb16c7b8faabcfab092983eb51104880e","neg_control":"<scratch>/stpk-pos64","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:35+00:00"}
+#      killed by: FAIL: the C++ and Python STPK encodings are not the same bytes: they first differ at offset 68 of 232 vs 244 (0700000046000000 vs 0700000000000000); cpp n=3 top_k=4 header_bytes=64 record_bytes=56
+=== stpk-header-fields-swapped
+{"status":"PASS","verifier":"<repo>/tools/check_stpk_parity.py","verifier_sha256":"ef48fabe759dff761f3bdc31bd5c31cfb16c7b8faabcfab092983eb51104880e","neg_control":"<scratch>/stpk-hdrswap","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:37+00:00"}
+#      killed by: FAIL: the C++ and Python STPK encodings are not the same bytes: they first differ at offset 24 of 232 vs 232 (0300000003000000 vs 0300000038000000); cpp n=3 top_k=4 header_bytes=64 record_bytes=56
+=== win-shim-include-removed
+{"status":"PASS","verifier":"<repo>/tools/check_win_shim_guard.py","verifier_sha256":"44e0e730b5e06ae1b599b74179058d34a85357fcaeaed1e3691b807015f0331c","neg_control":"<scratch>/shim-noinclude","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:38+00:00"}
+#      killed by: FAIL: a HIP-compat header reaches a HIP system header without neutralising the Windows legacy macros: include/strata/hip_compat/cuda_bf16.h includes a HIP header (line 5) and no win_legacy_macros.h
+=== win-shim-one-undef-neutered
+{"status":"PASS","verifier":"<repo>/tools/check_win_shim_guard.py","verifier_sha256":"44e0e730b5e06ae1b599b74179058d34a85357fcaeaed1e3691b807015f0331c","neg_control":"<scratch>/shim-inert","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:38+00:00"}
+#      killed by: FAIL: the fixture does not compile WITH the shim, so the shim does not do its job: <tmp> In function ‘int far_near_sum(bool, bool)’:
+=== room-gtt-clamp-dropped
+{"status":"PASS","verifier":"<repo>/bench/ab/check_uma_room.py","verifier_sha256":"5965746f24b904e0b89be0e5daf6e0d7cd642b05f34191f62710f9844c712dc4","neg_control":"<scratch>/room-noclamp/bench/ab/fixtures/refuse-gtt-aperture-clamped.json","neg_control_exit":1,"target":"<repo>/bench/ab/fixtures/refuse-gtt-aperture-clamped.json","target_exit":0,"timestamp_utc":"2026-12-02T22:44:38+00:00"}
+#      killed by: FAIL: room/need arithmetic disagrees with an independent recomputation: guard says room=10240 need=7936, recomputed room=4096 (GTT free 4096 clamped against MemAvailable 18432 minus a 8192 MiB floor), need=7936
+=== room-fits-forced-false
+{"status":"PASS","verifier":"<repo>/bench/ab/check_uma_room.py","verifier_sha256":"5965746f24b904e0b89be0e5daf6e0d7cd642b05f34191f62710f9844c712dc4","neg_control":"<scratch>/room-alwaysno/bench/ab/fixtures/fits-small-model.json","neg_control_exit":1,"target":"<repo>/bench/ab/fixtures/fits-small-model.json","target_exit":0,"timestamp_utc":"2026-12-02T22:44:39+00:00"}
+#      killed by: FAIL: the guard's verdict does not follow from its own numbers: room=49152 need=14080 answered REFUSES
+=== citations-kbeside-cite-moved-to-317
+{"status":"PASS","verifier":"<repo>/tools/check_doc_citations.py","verifier_sha256":"2b90dd873f40afa9ecef80236b2c156c727d0dba80f1b9de81ad3dc584edb145","neg_control":"<scratch>/cite-317","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:39+00:00"}
+#      killed by: FAIL: bench/ab/uma_room.py cites src/poly/engine.cpp line 317 with no expectation in tools/check_doc_citations.py - add the row that says what is on that line, or drop the cite
+=== citations-code-shifted-under-a-correct-cite
+{"status":"PASS","verifier":"<repo>/tools/check_doc_citations.py","verifier_sha256":"2b90dd873f40afa9ecef80236b2c156c727d0dba80f1b9de81ad3dc584edb145","neg_control":"<scratch>/cite-codeshift","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:39+00:00"}
+#      killed by: FAIL: the docs point at src/poly/engine.cpp line 297 for 'kBeside'; that range reads 'for (int il = 0; il < n_layer; ++il) before[(size_t) il + 1] += before[(size_t) il];'
+=== citations-new-cite-no-row
+{"status":"PASS","verifier":"<repo>/tools/check_doc_citations.py","verifier_sha256":"2b90dd873f40afa9ecef80236b2c156c727d0dba80f1b9de81ad3dc584edb145","neg_control":"<scratch>/cite-norow","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:40+00:00"}
+#      killed by: FAIL: docs/POLY-POLY9-SYNC.md cites src/poly/engine.cpp line 4000 with no expectation in tools/check_doc_citations.py - add the row that says what is on that line, or drop the cite
+=== citations-dropped-cites-orphan-their-row
+{"status":"PASS","verifier":"<repo>/tools/check_doc_citations.py","verifier_sha256":"2b90dd873f40afa9ecef80236b2c156c727d0dba80f1b9de81ad3dc584edb145","neg_control":"<scratch>/cite-orphan","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:40+00:00"}
+#      killed by: FAIL: EXPECT row src/poly/main.cpp line 1205-1208 (--help) is cited by none of docs/POLY-POLY9-SYNC.md, docs/TEST_REQUESTS.md, UPSTREAM.md, bench/ab/README.md, bench/ab/uma_room.py, bench/ab/check_uma_room.py, bench/ab/ab_run.py, tools/check_win_shim_guard.py - either the doc dropped a claim it should still make or the row is dead
+=== citations-rebase-shift-in-another-file
+{"status":"PASS","verifier":"<repo>/tools/check_doc_citations.py","verifier_sha256":"2b90dd873f40afa9ecef80236b2c156c727d0dba80f1b9de81ad3dc584edb145","neg_control":"<scratch>/cite-rebase","neg_control_exit":1,"target":"<repo>","target_exit":0,"timestamp_utc":"2026-12-02T22:44:40+00:00"}
+#      killed by: FAIL: the docs point at src/poly/conversations_test.cpp line 66 for 'int64_t far'; that range reads '// Above zero: the prompts are read this many tokens at a time, past the checkpoints ins'
 ```
 
 Two of those reasons are worth reading closely, because both are the *other* direction from the obvious one.
