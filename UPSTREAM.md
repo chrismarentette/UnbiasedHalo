@@ -253,7 +253,10 @@ Imported by mining, not merging: 7373 upstream commits since `d0cd84dc` put 1797
 files this fork carries — against 263 of ours and 16 conflict hunks — and 126 of those added lines carry an AMD
 marker. Every one of those figures comes from a script printed at the end of
 [`docs/POLY-POLY9-SYNC.md`](docs/POLY-POLY9-SYNC.md), which also holds the pattern and conflict-style choices behind
-the two that depend on them, the negative controls, and the refused pieces.
+the two that depend on them, the negative controls, and the refused pieces. That sentence covers the mining
+accounting only: the bullets below mix in figures from elsewhere, and where a bullet quotes tool output — the
+`far`/`near`/`OUT`/`IN` identifier sites, which `[7]` of the same script prints — the quote is command output held to
+its line by `doc_citation_guard`; the rest is prose, not a transcript.
 
 - **`src/poly/sparse_logits.hpp` + `sparse_logits_test.cpp`:** upstream's STPK v1 sparse logit container, verbatim
   (64-byte header, `24 + 8 * top_k` record, double logsumexp and tail mass). Zero engine dependencies; it is what

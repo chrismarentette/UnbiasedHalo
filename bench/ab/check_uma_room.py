@@ -1,10 +1,25 @@
 #!/usr/bin/env python3
 """Jig verifier for bench/ab/uma_room.py: does the room guard bound the ask in BOTH directions?
 
+    # the shipped guard on the REFUSES snapshot; the mirrored control tree drops one line, the GTT clamp
+    # in <mirrored bench/ab>/uma_room.py's room_mib()
     run_jig.py --verifier bench/ab/check_uma_room.py \
-               --extra-arg=--expect=REFUSES --extra-arg=--model-mib=20480 --extra-arg=--kv-mib=8192 \
-               --target bench/ab/fixtures/refuse-model-too-big.json \
-               --neg-control <mirrored bench/ab>/fixtures/refuse-model-too-big.json     # one mutated line
+               --extra-arg=--expect=REFUSES --extra-arg=--model-mib=6144 \
+               --target bench/ab/fixtures/refuse-gtt-aperture-clamped.json \
+               --neg-control <mirrored bench/ab>/fixtures/refuse-gtt-aperture-clamped.json
+
+    # and the other direction: forcing `fits` False in a mirrored tree must kill a green-looking run
+    run_jig.py --verifier bench/ab/check_uma_room.py \
+               --extra-arg=--expect=FITS --extra-arg=--model-mib=8192 --extra-arg=--kv-mib=4096 \
+               --target bench/ab/fixtures/fits-small-model.json \
+               --neg-control <mirrored bench/ab>/fixtures/fits-small-model.json
+
+6144 is not an arbitrary size: the ask it sizes is 7936 MiB, which clears the unclamped room (10240 MiB) and not the
+clamped one (4096 MiB), so a clamped-out mutant really does answer FITS.  Keep a REFUSES arm inside the guard's
+*normal* reserve band: this verifier hardcodes the 256 MiB reserve below, while `default_reserve_mib` widens to 512
+once `model + 4096 MiB` exceeds `MemAvailable` - a RAM-tight `--model-mib` (above 14336 MiB for this snapshot) makes
+the arithmetic check disagree and fail closed, which is the guard being told about a regime the snapshot does not
+describe, not a fixture bug.
 
 The guard is worthless if it always refuses (nothing ever gets measured) and dangerous if it ever says FITS to a
 load that will not fit (the resident engine pays for it).  So the check has to be able to kill both failure modes,

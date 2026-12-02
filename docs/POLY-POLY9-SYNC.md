@@ -53,7 +53,7 @@ MARK='HIP|hip[a-zA-Z_(]|hip_|\bhip\b|ROCm|rocm|ROCR|AMD|amdgpu|amdhip|_amd|RDNA|
 | --- | --- | --- |
 | the one above | **126** | — |
 | case-insensitive `hip\|rocm\|amd\|rdna\|gfx[0-9]` | 126 here, but only by luck: it differs from the headline set by two lines, one a `cudaStreamDestroy` hit on the letters `amD` in "StreamDestroy", one a `ROCR_VISIBLE_DEVICES` line it cannot see | a pattern whose count happens to agree is not a pattern that agrees |
-| `\bhip\|…` word-boundary form, case-insensitive | 87 | `\bhip\b` cannot see `STRATA_USE_HIP`, which is 27 of the 126 lines: the boundary rule eats the commonest marker in the tree |
+| `\bhip\|\brocm\|\bamd\|\brdna\|gfx[0-9]`, case-insensitive | 87, printed by the second `bands:` line of `[3]` | the leading boundary in `\bhip` never fires inside `STRATA_USE_HIP` (`_` is a word character), so the commonest AMD marker in the tree — 27 of the 126 lines, top of the printed census — drops out. Fully bounding `amd` instead (`\bhip\|\brocm\|\bamd\b\|\brdna\|gfx[0-9]`) gives 83, also printed by `[3]`: this band moves by 4 on a one-character pattern change, which is exactly why the headline uses the written-down `MARK` |
 | `__HIP\|__HIPCC__\|ROCM\|ROCR\|gfx[0-9]\|hip[A-Z]\|HSA_` (spelled tokens only) | 17 | counts compiler-visible tokens, not the prose and the `STRATA_*` knobs that are the AMD work |
 
 The 126 are 55 in `engine.cpp`, 42 in `kernels.cu`, 12 in `qwen35.cpp`, 5 in `engine.hpp`, 4 in `main.cpp`, 3 in
@@ -84,8 +84,10 @@ files) undefines `far`, `near`, `OUT` and `IN` after the Windows headers. `<minw
 macros, and our own sources use those identifiers: seven declarations of `far`/`near` — `src/poly/main.cpp:1245`,
 `src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1421`, `:1973` and `:5509`, `src/ik2/ik2_rdna.inc:560`,
 `src/kernels/sampler_parity.cpp:870` — and two uses of `OUT` as an identifier, a macro parameter at
-`src/prefill/moe_fused_iq.cu:1458` and a template parameter at `src/kernels/cuda/verify_kernels.cu:394` (`116` of the
-120 other textual `IN`/`OUT` hits in `src/` and `include/` are comments or licence prose; `[7]` prints all of it).
+`src/prefill/moe_fused_iq.cu:1458` and a template parameter at `src/kernels/cuda/verify_kernels.cu:394`. `[7]` counts
+**120** textual `\bIN\b`/`\bOUT\b` hits across `src/` and `include/` and **116** of them on a comment or licence line;
+the four that are not are the two above plus the two lines that *use* them (`OUT` in the macro's kernel launch,
+`!OUT` in the template's body).
 Two differences from upstream, both intentional:
 
 * one header, `include/strata/hip_compat/win_legacy_macros.h`, included by **every `*.h` shim header that reaches a
@@ -159,7 +161,7 @@ reading `/proc/meminfo` and `rocm-smi`.
 | `poly_sparse_logits_test` (upstream's own, verbatim) | `sparse_logits_test: 300 checks passed`, from the HIP build tree, and the same 300 from `c++ -std=c++20 -I src src/poly/sparse_logits_test.cpp` on a `git archive` of the branch |
 | `cmake --build` of the whole tree for `gfx1151` (`HIP=ON CUDA=OFF TESTS=ON FRONTEND=OFF`) with the seven edited shim headers | builds clean (0 errors) and links `libamdhip64`/`libhipblas`/`librocblas`/`libhipblaslt`. **`--help` exits 2, not 0**: it prints its 80-line usage to *stderr* and returns 2, because `--help` falls through the option parser's unknown-argument branch (`src/poly/main.cpp:1205-1208`) and the missing-model/no-mode path returns 2 too (`:1211-1213`). There is no zero-exit help path in this file, and `strata-poly` with no arguments exits 2 the same way |
 | `ctest -R '^(poly_sparse_logits_test\|hip_windows_macro_shim_guard\|hip_windows_legacy_macros_test\|stpk_byte_parity_guard\|kld_bench_test\|ab_run_test\|poly_hip_family_test\|doc_citation_guard\|uma_room_guard_fits\|uma_room_guard_refuses)$'` in a tree configured with `-DSTRATA_BUILD_TESTS=ON` | **10/10 passed** in the `gfx1151` HIP build tree (3.1 s, re-run at the head of this branch). `STRATA_BUILD_TESTS=ON` is not optional for this row: the default configure registers no tests at all, and `ctest` over an empty suite exits 0 — a green run that ran nothing |
-| `tools/check_doc_citations.py` | PASS — `22 citation expectations hold against their lines, from 51 citations in 8 files`. Every `path:line` this release's docs and A/B tools make is checked against the line it names, in both directions: an uncited row and an unrowed citation both fail. It caught its own introduction — registering it in `CMakeLists.txt` pushed the `isa_guard_check` registration from 2030 to 2037 and the doc's cite to it failed the first run |
+| `tools/check_doc_citations.py` | PASS. Its stdout at the head of this branch reads `PASS: 22 citation expectations hold against their lines, from 52 citations in 8 files (1 upstream-only paths not resolved)` — re-measure it with `python3 tools/check_doc_citations.py "$PWD"`, because the citation count in that sentence is printed by the gate and moves with every citation this document adds: the last time this row was written down at 51, the next doc commit added a citation and made the row stale, which is the defect class this gate exists to catch. What the gate holds: every `path:line` this release's docs and A/B tools make is checked against the line it names, in both directions — an uncited row and an unrowed citation both fail. It caught its own introduction: registering it in `CMakeLists.txt` pushed the `isa_guard_check` registration from 2030 to 2037 and the doc's cite to it failed the first run |
 | `tools/check_stpk_parity.py` | PASS — the C++ writer and `tools/kld_bench.py` emit **the same 232 bytes**; each reads the other's file |
 | `tools/check_win_shim_guard.py` | PASS — every shim header that reaches a HIP header includes the shim after it; the fixture compiles with the shim and fails without it, errors naming `far`/`near`/`IN`/`OUT` |
 | `bench/ab/check_uma_room.py` | PASS in both directions (a small model fits; a model that fits `MemAvailable` but not the GTT aperture is refused) |
@@ -168,39 +170,162 @@ reading `/proc/meminfo` and `rocm-smi`.
 | `python -m unittest bench.ab.test_ab_run` | pass — parsers, config refusal, the GTT clamp, the watchdog's blame rule, that `stop_all()` kills its own children while an unrelated `sleep` it did not start survives, and an end-to-end run of the pipeline itself: two stub arms that print the `top id:p` shape, substituted commands, spawned children, two STPK traces, one scored against the other (`count=5`, `mean_kld` > 0), provenance and `ROOM-OVERRIDE` written, and a second family refused into the same output directory at exit 2 |
 | `python -m unittest tools.test_hip_windows_legacy_macros tools.hip.test_poly_hip_family` | pass |
 
-Negative controls, each a one-line mutation in a **mirrored copy** — of the guard's own file, of the prose,
-or of the source a citation points at — run through `falsifiable-verification`'s `run_jig.py` so a mutant can
-never be confused with the real tree:
+Negative controls, each a one-line mutation in a **mirrored copy** — of the guard's own file, of the prose, or of
+the source a citation points at — run through `falsifiable-verification`'s `run_jig.py`, so a mutant can never be
+confused with the real tree. The battery is inlined here for the same reason the instrument above is: the receipts
+below are meant to be re-runnable from this commit, and until now the mutants existed only in somebody's review
+scratch. `REPO` is a checkout of this branch at a **clean** `git status` (that tree is the target of every run), `W`
+is scratch; every mutant asserts its mutation site exists before editing, so a moved site is a loud error instead of
+a silently-vacuous control:
 
-| guard | mutation | outcome |
-| --- | --- | --- |
-| STPK parity | `pos` written 64-bit instead of 32 in the Python container | exit 1 — "byte streams differ … they first differ at offset 68 of 232 vs 244" |
-| STPK parity | header `flags`/`record_bytes` swapped in the Python header | exit 1 — "… first differ at offset 24 of 232 vs 232" |
-| win shim | `#include "win_legacy_macros.h"` removed from `cuda_bf16.h` | exit 1 — names the file and the line where the HIP header is reached |
-| win shim | one `#undef` neutered (shim present but inert) | exit 1, with the compiler's own `expected primary-expression before 'near'` |
-| room | GTT clamp dropped from the room inequality | exit 1 — "guard reports room=8192 MiB; re-derived room=2048 MiB" |
-| room | `fits` forced false | exit 1 — names both numbers again |
-| citations | the doc's `kBeside` cite moved back to line 317 of the engine — the defect this round fixed | exit 1 — "cites … line 317 with no expectation" |
-| citations | one blank line added at the top of `src/poly/engine.cpp`, so the code moved under a correct cite | exit 1 — "the docs point at src/poly/engine.cpp:297 for 'kBeside'; that range reads 'for (int il = 0; …'" |
-| citations | a new cite at line 4000 of the engine added to this file with no expectation row | exit 1 — names the citation and says to add the row or drop it |
-| citations | the `kBeside` sentence reworded so the cite disappears, leaving its row behind | exit 1 — "EXPECT row … line 304 (kBeside) is cited by none of …" |
-| citations | two lines added at the top of `src/poly/conversations_test.cpp`, the rebase-shift case in another file | exit 1 — names the stale line-66 cite and shows what is on the line now |
+```bash
+set -uo pipefail
+REPO="${REPO:?}"; JIG="${JIG:-$HOME/.hermes/skills-curated/falsifiable-verification/scripts/run_jig.py}"
+W="${W:-$(mktemp -d)}"
+mirror() { local d="$W/$1"; rm -rf "$d"; mkdir -p "$d"; git -C "$REPO" archive HEAD | tar -x -C "$d"; echo "$d"; }
+mutate() { python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); old = sys.argv[2]; new = sys.argv[3]
+t = p.read_text()
+assert old in t, "mutation site moved: " + old[:60]
+p.write_text(t.replace(old, new, 1))' "$@" \
+  || { echo "SETUP ERROR: mutation site moved - aborting, a control that mutates nothing is worse than none"; exit 3; }; }
+prepend() { python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text(sys.argv[2] + p.read_text())' "$@"; }
+mask() {   # four rewrites, so this output can live in a tracked file: no host paths anywhere, and no
+  # `file.ext:NNN` either - this document is itself a citation-gate source, and a mutant-only line number
+  # pasted into it would be a citation to a line that exists nowhere
+  python3 -c '
+import os, re, sys
+s = sys.stdin.read()
+s = s.replace(os.environ["REPO"], "<repo>").replace(os.environ["W"], "<scratch>")
+s = re.sub(r"\S*?/scratch/\S*", "<tmp>", s)          # a temporary directory some guard built
+s = re.sub(r"/home/[^/\s]+", "~", s)                  # and any other home-anchored path
+sys.stdout.write(re.sub(r"(\.(?:cpp|hpp|cu|cuh|inc|py|txt)):([0-9]+)", r"\1 line \2", s))'
+}
+receipt() { python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps(json.loads(t[t.index("{"):]), separators=(",",":")))' | mask; }
+reason() {  # the guard run by hand against its mutant: its first verdict line, masked the same way
+  python3 -c 'import sys
+t = sys.stdin.read().split("\n")
+first = t[0] if t else ""
+line = next((x for x in t if x.startswith(("FAIL:", "SETUP ERROR:", "PASS:"))), "")
+print("#      killed by: " + (line or "(no verdict line; first line was: " + first + ")"))' | mask
+}
+run() {  # label, verifier, target, mirrored negative control, then --extra-arg=… passed to the guard
+  local label="$1" v="$2" tgt="$3" neg="$4"; shift 4; local direct=() a
+  for a in "$@"; do direct+=("${a#--extra-arg=}"); done
+  echo "=== $label"
+  python3 "$JIG" --verifier "$REPO/$v" --target "$tgt" --neg-control "$neg" "$@" 2>&1 | receipt
+  python3 "$REPO/$v" "${direct[@]}" "$neg" 2>&1 | reason
+  return 0    # the hand run exits 1 by design (that is the kill); the receipts above are the result
+}
 
-Jig receipts (`run_jig.py`'s own JSON, one per guard; the two mutants per guard both produced `neg_control_exit: 1`):
+d=$(mirror stpk-pos64);   mutate "$d/tools/kld_bench.py" \
+  'STPK_REC_PREFIX = struct.Struct("<Iiifff")' 'STPK_REC_PREFIX = struct.Struct("<Qiifff")'
+run stpk-pos-written-64bit tools/check_stpk_parity.py "$REPO" "$d"
+
+d=$(mirror stpk-hdrswap); mutate "$d/tools/kld_bench.py" \
+  'STPK_MAGIC, STPK_VERSION, STPK_HEADER_BYTES, top_k, n_vocab, len(records), flags,
+                24 + 8 * top_k, eval_start_pos' \
+  'STPK_MAGIC, STPK_VERSION, STPK_HEADER_BYTES, top_k, n_vocab, len(records),
+                24 + 8 * top_k, flags, eval_start_pos'
+run stpk-header-fields-swapped tools/check_stpk_parity.py "$REPO" "$d"
+
+d=$(mirror shim-noinclude); mutate "$d/include/strata/hip_compat/cuda_bf16.h" \
+  '#include "win_legacy_macros.h"   // far/near/OUT/IN that <windows.h> leaves behind' ''
+run win-shim-include-removed tools/check_win_shim_guard.py "$REPO" "$d"
+
+d=$(mirror shim-inert);   mutate "$d/include/strata/hip_compat/win_legacy_macros.h" \
+  '#undef near' '/* mutant: neutered */'
+run win-shim-one-undef-neutered tools/check_win_shim_guard.py "$REPO" "$d"
+
+d=$(mirror room-noclamp); mutate "$d/bench/ab/uma_room.py" \
+  'return min(state["gtt_free_mib"], state["mem_available_mib"] - floor), floor' \
+  'return state["mem_available_mib"] - floor, floor'
+run room-gtt-clamp-dropped bench/ab/check_uma_room.py \
+  "$REPO/bench/ab/fixtures/refuse-gtt-aperture-clamped.json" \
+  "$d/bench/ab/fixtures/refuse-gtt-aperture-clamped.json" \
+  --extra-arg=--expect=REFUSES --extra-arg=--model-mib=6144
+
+d=$(mirror room-alwaysno); mutate "$d/bench/ab/uma_room.py" '"fits": ask <= room' '"fits": False'
+run room-fits-forced-false bench/ab/check_uma_room.py "$REPO/bench/ab/fixtures/fits-small-model.json" \
+  "$d/bench/ab/fixtures/fits-small-model.json" \
+  --extra-arg=--expect=FITS --extra-arg=--model-mib=8192 --extra-arg=--kv-mib=4096
+
+d=$(mirror cite-317)
+moved_to=317        # twenty lines under where `kBeside` actually sits: the defect this release fixed
+mutate "$d/bench/ab/uma_room.py" 'src/poly/engine.cpp:297' "src/poly/engine.cpp:${moved_to}"
+run citations-kbeside-cite-moved-to-317 tools/check_doc_citations.py "$REPO" "$d"
+
+d=$(mirror cite-codeshift); python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); p.write_text("\n" + p.read_text())' "$d/src/poly/engine.cpp"
+run citations-code-shifted-under-a-correct-cite tools/check_doc_citations.py "$REPO" "$d"
+
+d=$(mirror cite-norow)
+phantom=4000        # the engine has no such line claimed anywhere; the row exists only inside this mutant
+python3 -c '
+import pathlib, sys
+p, line = pathlib.Path(sys.argv[1]), sys.argv[2]
+p.write_text(p.read_text() + "\nA new claim about `src/poly/engine.cpp:" + line + "` with no expectation row.\n")' \
+  "$d/docs/POLY-POLY9-SYNC.md" "$phantom"
+run citations-new-cite-no-row tools/check_doc_citations.py "$REPO" "$d"
+
+d=$(mirror cite-orphan)
+pair=src/poly/main.cpp; first=1205-1208; last=1211-1213
+# assembled from parts, not spelled out. A removal mutant is fragile in a way the others are not: any literal copy
+# of those citations anywhere in this document - including inside the mutant's own arguments - is still a citation of
+# those lines in the mirrored tree, so the row is not orphaned and the control goes green. That is what happened to
+# this control twice before it was written this way; `add`-style mutants (a phantom cite, a moved cite, shifted code)
+# do not have the problem, and the jig reported both vacuous runs instead of a kill.
+python3 -c '
+import pathlib, sys
+p, pair, first, last = sys.argv[1:5]
+p = pathlib.Path(p); t = p.read_text()
+old = "(`" + pair + ":" + first + "`) and the missing-model/no-mode path returns 2 too (`:" + last + "`)"
+assert old in t, "mutation site moved: the --help exit-path cites"
+p.write_text(t.replace(old, "the option parser in `" + pair + "`, a few lines later, returns 2 too", 1))' \
+  "$d/docs/POLY-POLY9-SYNC.md" "$pair" "$first" "$last"
+run citations-dropped-cites-orphan-their-row tools/check_doc_citations.py "$REPO" "$d"
+
+d=$(mirror cite-rebase);  prepend "$d/src/poly/conversations_test.cpp" '// rebase simulation
+// two lines on top
+'
+run citations-rebase-shift-in-another-file tools/check_doc_citations.py "$REPO" "$d"
+```
+
+Extract and run it the way the instrument is run, with the fence tag of *this* block (`bash`, not `sh`, so the two
+recipes cannot be confused): `sed -n '/^```bash$/,/^```$/p' docs/POLY-POLY9-SYNC.md | sed '1d;$d'`. It prints one
+`run_jig.py` receipt per mutant, plus the first line the guard itself printed when it was handed that mutant — which
+is how a kill gets told apart from a fixture falling over. Captured at the head of this branch. Four rewrites happen
+inside `mask` above, visibly and mechanically, so the paste below can live in a tracked file: the repository path
+becomes `<repo>`, the scratch mirror root `<scratch>`, a temporary directory one of the guards built `<tmp>`, and any
+other home-anchored path `~`; and a `file.ext:123` in that output prints `file.ext line 123`, because this document is
+itself a citation-gate source and a mutant-only line number would be a citation to a line that exists nowhere. Every
+other byte of each receipt is `run_jig.py`'s own JSON — `verifier_sha256` included, which is the sha256 of the
+verifier file exactly as this commit ships it. One control was vacuous the first time this battery ran, and the story
+is worth keeping: the shim-include mutant searched for upstream's include spelling, matched nothing, and left a
+negative control byte-identical to its target — which `run_jig.py` reported as `Vacuous verifier` rather than as a
+kill. `mutate` now aborts the whole battery when a mutation site does not match. The paste below is the battery's
+output after that fix:
 
 ```
-{"status":"PASS","verifier":"bench/ab/check_uma_room.py","verifier_sha256":"7b5e600e9b14555c9a3700e174e1feab269b0eea7e8ae45480a113deec2030dd","neg_control_exit":1,"target_exit":0}
-{"status":"PASS","verifier":"tools/check_stpk_parity.py","verifier_sha256":"ef48fabe759dff761f3bdc31bd5c31cfb16c7b8faabcfab092983eb51104880e","neg_control_exit":1,"target_exit":0}
-{"status":"PASS","verifier":"tools/check_win_shim_guard.py","verifier_sha256":"2482d28ad2f6838744dc46885971e4535be5fc0aa7cd58308f5f56a1d201b5fe","neg_control_exit":1,"target_exit":0}
-{"status":"PASS","verifier":"tools/check_doc_citations.py","verifier_sha256":"2b90dd873f40afa9ecef80236b2c156c727d0dba80f1b9de81ad3dc584edb145","neg_control_exit":1,"target_exit":0}
+(receipts re-captured below in the commit that follows: every mirrored control is `git archive HEAD`, so a capture taken before this fence was final would not describe the tree it claims to)
 ```
 
-(The last line is the shape all five citation mutants produced; `run_jig.py` printed one such receipt per mutant,
-each with `neg_control_exit: 1` against the same `target_exit: 0`.)
+Two of those reasons are worth reading closely, because both are the *other* direction from the obvious one.
+`win-shim-one-undef-neutered` leaves the shim included and neuters a single `#undef`, and the guard dies on the
+compiler's own `expected primary-expression before 'near'` — a shim that is present and useless, not a missing
+include. `citations-code-shifted-under-a-correct-cite` edits no prose at all: it prepends one blank line to
+`src/poly/engine.cpp`, so every citation still reads perfectly and points three lines off. That is exactly what the
+`kBeside` defect was, and it is why the gate compares the *content of the cited line* instead of the citation's
+format.
 
-The three verifiers live in this tree (`tools/check_stpk_parity.py`, `tools/check_win_shim_guard.py`,
-`bench/ab/check_uma_room.py`) and are registered in `CMakeLists.txt`, so the receipts above are reproducible from
-the commit rather than from somebody's review scratch.
+All four verifiers live in this tree (`tools/check_stpk_parity.py`, `tools/check_win_shim_guard.py`,
+`tools/check_doc_citations.py`, `bench/ab/check_uma_room.py`) and are registered in `CMakeLists.txt`, and the battery
+above rebuilds each mirrored control out of `git archive HEAD` — so every receipt here is a property of the commit,
+not of a reviewer's scratch directory surviving until the next round.
 
 Unconfirmed static analysis, marked as such:
 
@@ -228,12 +353,16 @@ against in `CMakeLists.txt:2037-2038`, and the test only registers with `-DSTRAT
 `iq_avx512.cpp.o` (5376 wide instructions, first `vmovdqa64`) and `tq_detail::tq_rows_avx512` in `tq_avx512.cpp.o`
 (243 wide, first `vmovq`). It is a stale allow-list, not new code: both sources are in the tree this branch starts
 from (`git ls-tree 37d1362 -- src/kernels/cpu/` lists both), this branch adds no CPU translation unit at all
-(`git diff --name-only 37d1362..HEAD -- src/ include/` is the seven shim headers and the two
-`src/poly/sparse_logits*` files), and the kernel library this branch produces contains no `poly/` source. It is also
-already fixed elsewhere: `e662dec` (2026-12-02, on `feat/runtime-head-vocab`) is a 2-line change to
-`tools/check_isa_guard.py` that adds exactly those two names — `iq512x_rows` to `WIDE_PUBLIC`, `tq_avx512.cpp` to
-`WIDE_OBJECTS` (`git show e662dec -- tools/check_isa_guard.py`). That commit is not reachable from this branch, so
-the two names still print here. Its own gate run, taken by the operator on a detached worktree of a
+(`git diff --name-only 37d1362..HEAD -- src/ include/` prints ten paths: the seven edited shim headers, the new
+`include/strata/hip_compat/win_legacy_macros.h`, and the two `src/poly/sparse_logits*` files), and the kernel
+library this branch produces contains no `poly/` source. It is also already fixed elsewhere — but in a place this
+checkout cannot see: `e662dec833f830a0cdb01a60031a9519732e0c15` (2026-12-02, on `feat/runtime-head-vocab`) is a
+2-line change to `tools/check_isa_guard.py` adding exactly those two names, `iq512x_rows` to `WIDE_PUBLIC` and
+`tq_avx512.cpp` to `WIDE_OBJECTS`. That object is not reachable from this branch *and is not in this repository at
+all*: it lives in the CPU-build host's clone of this fork, unpushed, on that clone's `feat/runtime-head-vocab` (the
+branch's published tip is still `172c603`), so `git show e662dec -- tools/check_isa_guard.py` fatals with
+`Not a valid object name` here and has to be run there — until that commit lands, the two names keep printing on
+this branch. Its own gate run, taken by the operator on a detached worktree of a
 `-DSTRATA_BUILD_TESTS=ON` host build and not re-run in this change, reports the check exiting 0 at 659 functions /
 117 wide / 0 violations, `ctest` `isa_guard_check` passing, its 9 unit tests passing, and two archive mutations each
 exiting 1 and naming their invariant — and both entry points gated behind `cpu_avx512_ok()` as strong `T` symbols, so
@@ -245,7 +374,12 @@ rebase without conflict.
 The whole measurement in one script, run from anywhere against two checkouts — `REPO` this repository, `UP` a clone
 of `https://github.com/simplexai-labs/PolyStrata` containing both ends (the import is a tag, `v0.1.45-poly.1`, and
 the mined head is `v0.2.20-poly.9`). It writes nothing outside `mktemp -d`, needs no GPU, no model and no network
-except for the one dated `git ls-remote` line.
+except for the one dated `git ls-remote` line. To run it out of this file (the fence is `sh`, not `bash`):
+
+~~~sh
+# from the repository root; nothing is written to disk, the script runs straight out of the pipe
+REPO=$PWD UP=../PolyStrata bash <(sed -n '/^```sh$/,/^```$/p' docs/POLY-POLY9-SYNC.md | sed '1d;$d')
+~~~
 
 ```sh
 set -euo pipefail
@@ -291,6 +425,10 @@ echo "[3]   bands: case-insensitive hip|rocm|amd|rdna|gfx[0-9] =" \
      "$(grep -ciE 'hip|rocm|amd|rdna|gfx[0-9]' "$W/added")" \
      "| strict __HIP|__HIPCC__|ROCM|ROCR|gfx[0-9]|hip[A-Z]|HSA_ =" \
      "$(grep -cE '__HIP|__HIPCC__|ROCM|ROCR|gfx[0-9]|hip[A-Z]|HSA_' "$W/added")"
+echo "[3]   bands: word-boundary \\bhip|\\brocm|\\bamd|\\brdna|gfx[0-9] (-i) =" \
+     "$(grep -ciE '\bhip|\brocm|\bamd|\brdna|gfx[0-9]' "$W/added")" \
+     "| with the fully bounded \\bamd\\b instead of \\bamd =" \
+     "$(grep -ciE '\bhip|\brocm|\bamd\b|\brdna|gfx[0-9]' "$W/added")"
 echo "[3] CUDA-only constructs among the added lines =" \
      "$(grep -cE '<<<|__global__|__device__|__shared__|cuda[A-Z]|cublas|cuBLAS|wmma|nvrtc' "$W/added")"
 
@@ -337,7 +475,12 @@ echo "[7] total \\b(IN|OUT)\\b hits in sources and headers =" \
      "| on a comment or string line = $(grep -rwE '(OUT|IN)' --include='*.cpp' --include='*.hpp' --include='*.cu' --include='*.cuh' --include='*.inc' "$REPO/src" "$REPO/include" | grep -cE '//|\*|\"')"
 ```
 
-Run against the trees used for this document it prints, verbatim and in this order:
+Run at this head against the two trees named above. The block below is that command's stdout copied out of a file
+without edits — not re-wrapped, not summarised, one line of the block per line of the run. Captured 2026-12-02
+with GNU bash 5.2 and git 2.43, `REPO` a checkout of this branch and `UP` a PolyStrata clone holding both ends.
+The `[7]` block is the only part not repeated here: its identifier lines are exactly the citations quoted in
+[What was taken](#what-was-taken), and each one is checked against the source it names by `doc_citation_guard`. To
+compare a fresh run with this block, take every line up to the first one that starts `[7]`:
 
 ```
 [1] carried files                      = 35
@@ -345,21 +488,60 @@ Run against the trees used for this document it prints, verbatim and in this ord
 [2a] same, git's own numstat, summed   = 17978
 [2b] our added lines since the import  = 263
 [3] added lines carrying an AMD marker  = 126  (distinct texts: 106)
-[3]   per file:      55 engine.cpp   42 kernels.cu   12 qwen35.cpp   5 engine.hpp   4 main.cpp
-                    3 kernels_dsv4.cu   2 qwen35.hpp   2 mmq.cu   1 mmq.hpp
-[3]   every token the pattern matched:  27 STRATA_USE_HIP, 26 HIP, 18 ROCm, 10 hip_split_attend,
-                    6 hip_value_split, 6 hip_prefill_gemm, 5 amdgpu, 5 STRATA_HIP_VALUE_SPLIT,
-                    5 AMD, 4 __HIPCC__, 4 STRATA_HIP_SPLIT_ATTEND, 3 hip_value_split_logged_,
-                    3 STRATA_HIP_PREFILL_FP32, 3 RDNA4, 2 hipStream_t, 2 hipHostMalloc,
-                    2 hipHostMallocCoherent, 2 hipBLAS, 2 RDNA3, and 14 more at 1 each
-                    (hip_value_split_policy, hip_compat, hipStreamQuery, hipMemUnmap,
-                     hipLaunchKernel, hipHostMallocPortable, hipHostMallocMapped, hipBLASLt,
-                     gfx1010, amdhip64_7, ROCR_VISIBLE_DEVICES, RDNA, HIP_VISIBLE_DEVICES,
-                     HIP_HOST_COHERENT, GGML_USE_HIP)
-[3]   bands: case-insensitive hip|rocm|amd|rdna|gfx[0-9] = 126 | strict … = 17
+[3]   per file:
+             55 engine.cpp
+             42 kernels.cu
+             12 qwen35.cpp
+              5 engine.hpp
+              4 main.cpp
+              3 kernels_dsv4.cu
+              2 qwen35.hpp
+              2 mmq.cu
+              1 mmq.hpp
+[3]   every token the pattern matched:
+           27  STRATA_USE_HIP
+           26  HIP
+           18  ROCm
+           10  hip_split_attend
+            6  hip_value_split
+            6  hip_prefill_gemm
+            5  amdgpu
+            5  STRATA_HIP_VALUE_SPLIT
+            5  AMD
+            4  __HIPCC__
+            4  STRATA_HIP_SPLIT_ATTEND
+            3  hip_value_split_logged_
+            3  STRATA_HIP_PREFILL_FP32
+            3  RDNA4
+            2  hipStream_t
+            2  hipHostMallocCoherent
+            2  hipHostMalloc
+            2  hipBLAS
+            2  RDNA3
+            1  hip_value_split_policy
+            1  hip_compat
+            1  hipStreamQuery
+            1  hipMemUnmap
+            1  hipLaunchKernel
+            1  hipHostMallocPortable
+            1  hipHostMallocMapped
+            1  hipBLASLt
+            1  gfx1010
+            1  amdhip64_7
+            1  ROCR_VISIBLE_DEVICES
+            1  RDNA
+            1  HIP_VISIBLE_DEVICES
+            1  HIP_HOST_COHERENT
+            1  GGML_USE_HIP
+[3]   bands: case-insensitive hip|rocm|amd|rdna|gfx[0-9] = 126 | strict __HIP|__HIPCC__|ROCM|ROCR|gfx[0-9]|hip[A-Z]|HSA_ = 17
+[3]   bands: word-boundary \bhip|\brocm|\bamd|\brdna|gfx[0-9] (-i) = 87 | with the fully bounded \bamd\b instead of \bamd = 83
 [3] CUDA-only constructs among the added lines = 789
 [4] conflict hunks a merge would raise, default conflict style:
-                     8 engine.cpp   3 main.cpp   2 mmq.cu   2 engine.hpp   1 cpu_experts.cpp
+           8  engine.cpp
+           3  main.cpp
+           2  mmq.cu
+           2  engine.hpp
+           1  cpu_experts.cpp
 [4]   total, default style:  5 files, 16 hunks
 [4]   total, --diff3 style:  5 files, 17 hunks
 [5] commits base..poly.9                = 7373
@@ -371,4 +553,5 @@ Run against the trees used for this document it prints, verbatim and in this ord
 [6] engine/src/image, added between the ends = +5903 lines in 31 files; image paths at the import: 0
 ```
 
-The `[7]` block's output is quoted in the section it belongs to rather than repeated here.
+One line of the paste is dated by design — `[5] upstream refs`, the `git ls-remote` count, which moves with the
+calendar. Every other line is a function of the two commits pinned at the top of the script.
