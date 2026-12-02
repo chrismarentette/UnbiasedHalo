@@ -328,6 +328,13 @@ if(STRATA_BUILD_TESTS)
     # hipBLASLt tuning tables it ships
     add_test(NAME poly_hip_family_test COMMAND ${Python3_EXECUTABLE} -m unittest tools.hip.test_poly_hip_family)
     set_tests_properties(poly_hip_family_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TIMEOUT 300)
+    # every `path:line` the release docs and the A/B tools cite has to say what the prose claims is there.  v0.3.4
+    # shipped with kBeside cited three lines off and a 32-token cap blamed on a parser that has no such thing, and
+    # neither was visible until a reader went and looked: this makes looking automatic.  Docs-only, runs anywhere.
+    add_test(NAME doc_citation_guard
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_doc_citations.py
+                     ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(doc_citation_guard PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
     # The room guard (bench/ab/uma_room.py) has to be right in BOTH directions: always-refuses measures nothing,
     # always-fits takes the resident engine down. Two recorded memory snapshots, two expected verdicts; the verifier
     # re-derives the floor, the GTT clamp and the sum of the ask on its own and requires three agreements.
