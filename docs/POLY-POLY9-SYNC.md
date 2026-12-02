@@ -121,7 +121,7 @@ no GPU work requested):
 | `tools/check_win_shim_guard.py` | PASS — every shim header that reaches a HIP header includes the shim after it; the fixture compiles with the shim and fails without it, errors naming `far`/`near`/`IN`/`OUT` |
 | `bench/ab/check_uma_room.py` | PASS in both directions (a small model fits; a model that fits `MemAvailable` but not the GTT aperture is refused) |
 | `python -m unittest tools.test_kld_bench` | pass, including the cross-language arm that compiles `sparse_logits.hpp`'s `SparseReader` against a trace written by Python |
-| `python -m unittest bench.ab.test_ab_run` | pass — parsers, config refusal, the GTT clamp, the watchdog's blame rule, and that `stop_all()` kills its own children while an unrelated `sleep` it did not start survives |
+| `python -m unittest bench.ab.test_ab_run` | pass — parsers, config refusal, the GTT clamp, the watchdog's blame rule, that `stop_all()` kills its own children while an unrelated `sleep` it did not start survives, and an end-to-end run of the pipeline itself: two stub arms that print the `top id:p` shape, substituted commands, spawned children, two STPK traces, one scored against the other (`count=5`, `mean_kld` > 0), provenance and `ROOM-OVERRIDE` written, and a second family refused into the same output directory at exit 2 |
 | `python -m unittest tools.test_hip_windows_legacy_macros tools.hip.test_poly_hip_family` | pass |
 
 Negative controls, each a one-line mutation in the **mirrored copy** of the file under test, run through
@@ -158,6 +158,13 @@ Unconfirmed static analysis, marked as such:
   classification does *not* cover is the APU's memory system, which is why the A/B harness guards memory separately
   instead of trusting the family stamp.
 * **the A/B numbers themselves.** Not measured: on the host serving the production engine, `MemAvailable` was about
-  a tenth of the 121 GiB while this landed, which is the room check refusing a second engine — working as intended,
-  and the reason `bench/ab/README.md` asks for an operator window rather than loosening the guard. Row added to
+  a tenth of the 121 GiB while this landed, which is the room check refusing a second engine — working as intended.
+  `--allow-tight-room` exists for the operator who is emptying a box on purpose and records itself in
+  `ROOM-OVERRIDE`; it was not used here, because the box in question was the one serving traffic. Row added to
   [TEST_REQUESTS.md](TEST_REQUESTS.md).
+
+One pre-existing failure was found while running the wider host subset and is **not** from this change:
+`isa_guard_check` reports two AVX-512 CPU kernels (`iq_avx512.cpp.o`, `tq_avx512.cpp.o`) as wide-ISA code outside
+the allow-list. It reports exactly the same two on the landed `v0.3.3` tree with the same tool (529 functions, 61
+wide, 2 not allowed — the outputs differ only in the path it printed), so it is a toolchain-or-allow-list drift in
+this configuration, filed here rather than papered over.

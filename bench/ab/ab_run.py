@@ -48,11 +48,61 @@ import urllib.request
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "tools"))
+sys.path.insert(0, str(HERE.parents[1] / "tools" / "hip"))
 import uma_room                                     # noqa: E402
 import kld_bench as K                               # noqa: E402  # pyright: ignore[reportMissingImports]
+import poly_hip_family                              # noqa: E402  # pyright: ignore[reportMissingImports]
 
 FLOOR_MIN_MIB = uma_room.FLOOR_MIN_MIB
 FLOOR_TOTAL_PCT = uma_room.FLOOR_TOTAL_PCT
+
+
+# ---------------------------------------------------------------- provenance
+
+def host_family(probe: list[list[str]] | None = None) -> str:
+    """This machine's POLY_HIP family, or 'unknown'.  A KLD between two families is not a comparison - `gfx1151`
+    rides with `rdna3` for ISA and hipBLASLt tuning, but an iGPU of another family has a different memory system -
+    so every run says which family produced it.  Deliberately the family and nothing more identifying than that."""
+    try:
+        archs = poly_hip_family.host_archs(probe) if probe is not None else poly_hip_family.host_archs()
+        fam = poly_hip_family.poly_hip_family(archs) if archs else None
+    except (ValueError, OSError):
+        fam = None
+    return fam or "unknown"
+
+
+def provenance(allow_tight: bool, family: str) -> dict:
+    return {"hip_family": family, "room_override": allow_tight, "watchdog": "armed"}
+
+
+def open_run_dir(out_dir: pathlib.Path, prov: dict) -> str | None:
+    """Stamp the output directory with its family, and refuse to add a run of a different family to it.  The refusal
+    is the point: two families' numbers pasted into one directory read like one comparison."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = out_dir / "provenance.json"
+    if stamp.exists():
+        try:
+            prev = json.loads(stamp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "the provenance.json in this output directory cannot be read"
+        if prev.get("hip_family") != prov["hip_family"]:
+            return (f"this directory holds runs from family {prev.get('hip_family')!r} and this host is "
+                    f"{prov['hip_family']!r} - a KLD across HIP families is not a comparison")
+        return None
+    stamp.write_text(json.dumps(prov, indent=1) + "\n", encoding="utf-8")
+    return None
+
+
+def note_override(out_dir: pathlib.Path, room_said: str, family: str) -> bool:
+    """`--allow-tight-room` is an operator statement, not a silent bypass: what the room check said is written next
+    to the numbers it produced, so a run taken on a busy box can never be read as a normal one."""
+    try:
+        with (out_dir / "ROOM-OVERRIDE").open("a", encoding="utf-8") as f:
+            f.write(f"at={time.strftime('%Y-%m-%dT%H:%M:%S%z')} family={family} watchdog=armed "
+                    f"room_said={room_said}\n")
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------- config
@@ -328,17 +378,31 @@ def check_room(model: dict, kv_mib: int, quiet=False) -> tuple[bool, str]:
     return d["fits"], msg
 
 
-def run_speed(cfg: dict, only: str | None, out_dir: pathlib.Path, dry: bool) -> int:
+def run_speed(cfg: dict, only: str | None, out_dir: pathlib.Path, dry: bool, allow_tight: bool = False) -> int:
     rc = 0
+    prov = provenance(allow_tight, host_family())
+    if not dry:
+        conflict = open_run_dir(out_dir, prov)
+        if conflict:
+            print(f"REFUSES: {conflict}", file=sys.stderr)
+            return 2
     for model in cfg["models"]:
         if only and model["name"] != only:
             continue
         print(f"\n=== {model['name']} ===")
-        fits, _ = check_room(model, int(model.get("kv_mib", 0)))
+        fits, msg = check_room(model, int(model.get("kv_mib", 0)))
         if not fits:
-            print("  refused before exec: no room for a second engine (see bench/ab/README.md)")
-            rc = 1
-            continue
+            if not allow_tight:
+                print("  refused before exec: no room for a second engine (see bench/ab/README.md)")
+                rc = 1
+                continue
+            if not note_override(out_dir, msg, prov["hip_family"]):
+                print("  refused: the override marker could not be written (a run nobody can identify is not "
+                      "evidence)")
+                rc = 1
+                continue
+            print(f"  OVERRIDE: the room check refused and the operator overrode it; recorded in "
+                  f"{(out_dir / 'ROOM-OVERRIDE').name}, watchdog armed")
         for arm_name, arm in cfg["arms"].items():
             spec = arm.get("speed")
             if not spec:
@@ -370,7 +434,7 @@ def run_speed(cfg: dict, only: str | None, out_dir: pathlib.Path, dry: bool) -> 
                     kids.stop_all()
                 assert p is not None
                 rec = {"tag": tag, "model": model["name"], "arm": arm_name, "exit": p.returncode,
-                       "seconds": round(time.time() - t0, 1), "cmd": cmd}
+                       "seconds": round(time.time() - t0, 1), "cmd": cmd, **prov}
                 rec.update(parse_poly_run(se))
                 (out_dir / f"{tag}.log").write_text(so + "\n[--stderr--]\n" + se, encoding="utf-8")
                 if "llama-bench" in " ".join(cmd):
@@ -389,11 +453,17 @@ def run_speed(cfg: dict, only: str | None, out_dir: pathlib.Path, dry: bool) -> 
 
 
 def run_quality(cfg: dict, only: str | None, out_dir: pathlib.Path, top_k: int, max_positions: int,
-                dry: bool) -> int:
+                dry: bool, allow_tight: bool = False) -> int:
     """Produce one STPK per arm per model over the same salted id sequence, then score every arm against the
     reference arm - the engine whose distribution this comparison treats as ground truth (llama.cpp's Vulkan arm by
     default, because it is the reference implementation both quant readers are validated against)."""
     rc = 0
+    prov = provenance(allow_tight, host_family())
+    if not dry:
+        conflict = open_run_dir(out_dir, prov)
+        if conflict:
+            print(f"REFUSES: {conflict}", file=sys.stderr)
+            return 2
     ref_arm = cfg.get("reference_arm") or next(iter(cfg["arms"]))
     out_dir.mkdir(parents=True, exist_ok=True)
     for model in cfg["models"]:
@@ -413,11 +483,19 @@ def run_quality(cfg: dict, only: str | None, out_dir: pathlib.Path, top_k: int, 
             print("  refused: nothing to score after eval_start_pos")
             rc = 1
             continue
-        fits, _ = check_room(model, int(model.get("kv_mib", 0)))
+        fits, msg = check_room(model, int(model.get("kv_mib", 0)))
         if not fits:
-            print("  refused before exec: no room for a second engine")
-            rc = 1
-            continue
+            if not allow_tight:
+                print("  refused before exec: no room for a second engine")
+                rc = 1
+                continue
+            if not note_override(out_dir, msg, prov["hip_family"]):
+                print("  refused: the override marker could not be written (a run nobody can identify is not "
+                      "evidence)")
+                rc = 1
+                continue
+            print(f"  OVERRIDE: the room check refused and the operator overrode it; recorded in "
+                  f"{(out_dir / 'ROOM-OVERRIDE').name}, watchdog armed")
         traces = {}
         for arm_name, arm in cfg["arms"].items():
             template = arm.get("trace")
@@ -432,6 +510,9 @@ def run_quality(cfg: dict, only: str | None, out_dir: pathlib.Path, top_k: int, 
             if dry:
                 print("  DRY " + " ".join(cmd))
                 continue
+            # what was actually run, next to what it produced: the config is out of tree, so this is the only place
+            # the substitution and the salt survive into the result
+            (out_dir / f"{tag}.cmd").write_text(" ".join(cmd) + "\n", encoding="utf-8")
             kids = Children()
             w = start_watchdog(kids, out_dir)
             try:
@@ -467,6 +548,7 @@ def run_quality(cfg: dict, only: str | None, out_dir: pathlib.Path, top_k: int, 
                     print(f"  KLD[{arm_name}] FAILED: {e}")
                     rc = 1
                     continue
+                scored["provenance"] = prov
                 (out_dir / f"kld-{model['name']}-{arm_name}.json").write_text(
                     json.dumps(scored, indent=1) + "\n", encoding="utf-8")
                 o = scored["buckets"]["overall"]
@@ -491,6 +573,10 @@ def main(argv=None) -> int:
     ap.add_argument("--top-k", type=int, default=32, help="Top-K of the traces; strata-poly prints at most 32")
     ap.add_argument("--max-positions", type=int, default=512)
     ap.add_argument("--dry-run", action="store_true", help="print the commands, run nothing")
+    ap.add_argument("--allow-tight-room", action="store_true",
+                    help="the operator states the box is being emptied: run even when the room check refuses. The "
+                         "refusal text is written to ROOM-OVERRIDE next to the numbers, every record carries "
+                         "room_override=true, and the watchdog stays armed.")
     a = ap.parse_args(argv)
 
     if a.top_k > 32:
@@ -509,13 +595,14 @@ def main(argv=None) -> int:
             if a.model and model["name"] != a.model:
                 continue
             fits, msg = check_room(model, int(model.get("kv_mib", 0)))
-            print(f"{model['name']}: {msg}")
+            print(f"{model['name']}: {msg}"
+                  + ("" if fits else "  (override with --allow-tight-room if you are emptying this box)"))
             rc = rc or (0 if fits else 1)
         return rc
     if a.what in ("speed", "all"):
-        rc = run_speed(cfg, a.model, a.out, a.dry_run)
+        rc = run_speed(cfg, a.model, a.out, a.dry_run, a.allow_tight_room)
     if a.what in ("quality", "all"):
-        rc = run_quality(cfg, a.model, a.out, a.top_k, a.max_positions, a.dry_run) or 0
+        rc = run_quality(cfg, a.model, a.out, a.top_k, a.max_positions, a.dry_run, a.allow_tight_room) or 0
     return rc
 
 

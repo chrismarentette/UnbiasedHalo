@@ -34,6 +34,17 @@ larger when RAM is tight, `src/poly/engine.cpp:1168`). `ab_run.py` calls it befo
 An unparseable `rocm-smi` answer is a refusal, never a large number: a guard whose missing input defaults to
 "infinite" is a guard that only fails in production.
 
+`--allow-tight-room` is the operator's escape hatch for the one case the check cannot see - you are emptying this
+box right now - and it is not silent: the refusal text it overrode is appended to `ROOM-OVERRIDE` in the output
+directory, every record carries `room_override: true`, and the watchdog stays armed. Numbers from an overridden run
+are still numbers; they are just never mistaken for a run taken with room. The test suite uses the override with
+stub arms that allocate nothing; no real engine has ever been started under it on a box that was serving traffic.
+
+**One family per output directory.** Every run writes `provenance.json` with the host's HIP family (the
+`POLY_HIP_FAMILIES` table in `tools/hip/poly_hip_family.py`), and a run of a different family into the same
+directory is refused at exit 2. `gfx1151` rides with `rdna3` for ISA and hipBLASLt tuning, but two families have
+different memory systems, and two families' numbers sitting in one folder read as one comparison.
+
 **Only its own PIDs.** The driver records what it spawned and stops exactly those (`SIGTERM`, grace, `SIGKILL`), on
 every exit path. There is no pattern-based kill in this file: on a machine serving a model, killing everything whose
 command line matches a server's name is an outage, and the tests check the source for it.
@@ -57,6 +68,11 @@ python3 ab_run.py speed   --config ~/ab.json --dry-run    # print the commands, 
 python3 ab_run.py speed   --config ~/ab.json
 python3 ab_run.py quality --config ~/ab.json --top-k 32 --max-positions 512
 ```
+
+The output directory (`--out`, `runs/<timestamp>/` by default - gitignored, because a run's command lines are this
+machine's paths) collects everything a result needs to be re-read later: `provenance.json` (family, override),
+`<model>.<arm>.stpk` and `<model>.<arm>.cmd` per arm, `speed.jsonl`, `kld-<model>-<arm>.json` plus its markdown,
+`ROOM-OVERRIDE` only if the room check was overridden, and `WATCHDOG-BREACH` only if this run broke the floor.
 
 `quality` writes one `.stpk` trace per arm, then scores every arm against `reference_arm` (the Vulkan arm by
 default - llama.cpp is the reference both quant readers are validated against), producing

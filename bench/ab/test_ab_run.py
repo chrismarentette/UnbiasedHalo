@@ -263,5 +263,104 @@ class TracePlumbing(unittest.TestCase):
                 ab_run.server_json = real
 
 
+class EndToEndStubRun(unittest.TestCase):
+    """Every other test here checks one function.  This one runs the pipeline: substitute the command, spawn the
+    arm, parse its printed distributions, write STPK, score the candidate against the reference arm, and record
+    what it had to override to get there.  The arms are stubs that print the `top id:p` shape strata-poly prints
+    (src/poly/main.cpp:927), so no model, no GPU and no engine is involved - what is under test is the plumbing.
+    """
+
+    STUB = '''#!/usr/bin/env python3
+"""A stand-in engine arm: prints `<n>` `top id:p ...` lines on stderr over an 8-token vocabulary."""
+import sys
+mode, n = sys.argv[1], int(sys.argv[2])
+if mode == "sharp":
+    ps = [0.60, 0.15, 0.10, 0.05, 0.03, 0.02, 0.03, 0.02]
+else:
+    ps = [0.30, 0.20, 0.18, 0.12, 0.06, 0.05, 0.05, 0.04]
+for _ in range(n):
+    sys.stderr.write("top " + " ".join(f"{i}:{p:.6f}" for i, p in enumerate(ps)) + "\\n")
+sys.stderr.flush()
+'''
+
+    ANSWER = "3 4 5 6 7"
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ab-e2e-"))
+        (self.tmp / "stub_engine.py").write_text(self.STUB, encoding="utf-8")
+        (self.tmp / "ids.txt").write_text("1 2 3 4 5\n", encoding="utf-8")
+        (self.tmp / "answer.txt").write_text(self.ANSWER + "\n", encoding="utf-8")
+        (self.tmp / "model.gguf").write_bytes(b"GGUF" + bytes(200))
+        self.cfg = {
+            "salt": "salt-for-this-corpus",
+            "port": 8190,
+            "reference_arm": "vulkan",
+            "arms": {
+                "vulkan": {"kind": "cli", "trace": [sys.executable, str(self.tmp / "stub_engine.py"), "sharp", "5"]},
+                "hip": {"kind": "cli", "trace": [sys.executable, str(self.tmp / "stub_engine.py"), "flat", "5"]},
+            },
+            "models": [{"name": "stubmodel", "gguf": str(self.tmp / "model.gguf"),
+                        "ids": str(self.tmp / "ids.txt"), "answer": str(self.tmp / "answer.txt"),
+                        "n_vocab": 8, "kv_mib": 0, "eval_start_pos": 0}],
+        }
+        # the watchdog reads this machine's live memory; its own tests cover its behaviour, here it is only counted
+        self.armed = []
+        real_start = ab_run.start_watchdog
+
+        def counting_start(kids, out_dir, log=print, interval: float = 0.5):
+            w = real_start(kids, out_dir, log=lambda *_a, **_k: None, interval=3600.0)
+            self.armed.append(w)
+            return w
+
+        ab_run.start_watchdog = counting_start
+        self.addCleanup(setattr, ab_run, "start_watchdog", real_start)
+
+    def run_quality(self, out_name: str, allow_tight: bool) -> int:
+        return ab_run.run_quality(self.cfg, None, self.tmp / out_name, top_k=8, max_positions=8,
+                                  dry=False, allow_tight=allow_tight)
+
+    def test_a_busy_machine_refuses_and_leaves_nothing_behind(self):
+        rc = self.run_quality("tight", allow_tight=False)
+        out = self.tmp / "tight"
+        if (out / "kld-stubmodel-hip.json").exists():        # a machine with real room: nothing to check here
+            self.assertEqual(rc, 0)
+            return
+        self.assertEqual(rc, 1)
+        self.assertFalse((out / "ROOM-OVERRIDE").exists())
+        self.assertFalse((out / "kld-stubmodel-hip.json").exists())
+
+    def test_the_override_records_itself_and_still_scores_both_arms(self):
+        out = self.tmp / "override"
+        rc = self.run_quality("override", allow_tight=True)
+        self.assertEqual(rc, 0, "the arms ran and the scoring completed")
+        self.assertTrue(self.armed, "every arm ran under the watchdog, override or not")
+        for arm in ("vulkan", "hip"):
+            stpk = out / f"stubmodel.{arm}.stpk"
+            self.assertTrue(stpk.exists(), arm)
+            header, records = K.iter_stpk(stpk)
+            records = list(records)
+            self.assertEqual(len(records), len(self.ANSWER.split()))
+            self.assertEqual(header.top_k, 8)
+            self.assertEqual(header.n_vocab, 8)
+        scored = json.loads((out / "kld-stubmodel-hip.json").read_text(encoding="utf-8"))
+        overall = scored["buckets"]["overall"]
+        self.assertEqual(overall["count"], 5, "five teacher-forced positions, both arms, same positions")
+        self.assertGreater(overall["mean_kld"], 0.0, "a flatter distribution is not the sharp one")
+        self.assertEqual(scored["provenance"]["room_override"], True)
+        self.assertIn("hip_family", scored["provenance"])
+        note = (out / "ROOM-OVERRIDE").read_text(encoding="utf-8")
+        self.assertIn("room_said=", note)
+        self.assertIn("watchdog=armed", note)
+        self.assertEqual(json.loads((out / "provenance.json").read_text(encoding="utf-8"))["room_override"], True)
+
+    def test_a_second_family_cannot_be_added_to_the_same_run_directory(self):
+        out = self.tmp / "mixed"
+        self.run_quality("mixed", allow_tight=True)
+        stamp = out / "provenance.json"
+        prev = json.loads(stamp.read_text(encoding="utf-8"))
+        stamp.write_text(json.dumps(dict(prev, hip_family="definitely-not-this-host")), encoding="utf-8")
+        self.assertEqual(self.run_quality("mixed", allow_tight=True), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
