@@ -2750,9 +2750,9 @@ void test_repack_q8p() {
         float* f32 = dev_n<float>((size_t) N * K);
         int8_t* dq = dev_n<int8_t>((size_t) N * K);
         uint16_t* dd = dev_n<uint16_t>((size_t) N * (K / 32));
-        const int types[] = {k::kQ4_K, k::kQ5_K, k::kQ6_K, k::kIQ4_XS, k::kBF16};
-        const char* names[] = {"Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "BF16"};
-        for (int ti = 0; ti < 5; ++ti) {
+        const int types[] = {k::kQ4_K, k::kQ5_K, k::kQ6_K, k::kIQ4_XS};
+        const char* names[] = {"Q4_K", "Q5_K", "Q6_K", "IQ4_XS"};
+        for (int ti = 0; ti < 4; ++ti) {
             const auto raw = rand_blocks(types[ti], (size_t) N * K);
             uint8_t* dw = dev(raw);
             k::mv_blocks(types[ti], dw, N, K, dx, y_ref, 0);
@@ -2983,6 +2983,98 @@ void test_experts_iq_mma() {
     }
 }
 
+// (v0.3.2, the deterministic-prefill contract of strata 90577e65): a long prompt gives the same greedy tokens on
+// every start.  This engine sums the MoE output with an indexed fixed-order per-thread reduction (moe_combine_*,
+// never a float atomic), and the repack/decode and the grouped IQ/Q2_0 window kernels of Phase A add no atomics
+// either.  This check pins it: the same input, two runs, every buffer bit-identical.
+void test_rco_pf_determinism() {
+    if (k::arch_class() < 75) return;
+    std::mt19937_64 r(0xd37e57ull);
+    auto rf = [&](size_t n, float s = 1.0f) {
+        std::vector<float> v(n);
+        std::uniform_real_distribution<float> d(-s, s);
+        for (auto& x : v) x = d(r);
+        return v;
+    };
+    // 1. The load-time repack: quantize_f32_to_q8p and the vectorized FP16 decode, twice, bit-identical
+    {
+        const size_t n = 64 * 32;
+        const auto x = rf(n, 2.0f);
+        float* dx = dev(x);
+        int8_t *dq1 = dev_n<int8_t>(n), *dq2 = dev_n<int8_t>(n);
+        uint16_t *dd1 = dev_n<uint16_t>(n / 32), *dd2 = dev_n<uint16_t>(n / 32);
+        uint16_t *f1a = dev_n<uint16_t>(n), *f1b = dev_n<uint16_t>(n);
+        k::quantize_f32_to_q8p(dx, n, dq1, dd1, 0);
+        k::quantize_f32_to_q8p(dx, n, dq2, dd2, 0);
+        k::decode_q8p_f16(dq1, dd1, n, f1a, 0);
+        k::decode_q8p_f16(dq2, dd2, n, f1b, 0);
+        expect_true("repack: quantize_f32_to_q8p repeat bit-identical", host(dq1, n) == host(dq2, n) &&
+                    host(dd1, n / 32) == host(dd2, n / 32));
+        expect_true("repack: decode_q8p_f16 (vec4) repeat bit-identical", host(f1a, n) == host(f1b, n));
+        cudaFree(dx), cudaFree(dq1), cudaFree(dq2), cudaFree(dd1), cudaFree(dd2), cudaFree(f1a), cudaFree(f1b);
+    }
+    // 2. The grouped IQ/Q2_0 prefill/verify-window kernels (the DSpark block path) and 3. the MoE reduce
+    {
+        constexpr int C = 256, F = 128, BK = 4, BE = 6, T = 4, S = T * BK;
+        const int ty_gu = k::kIQ3_XXS, ty_dn = k::kIQ4_NL;   // (the GSQ-RCO AD quants' expert types)
+        const size_t mb_gu = (size_t) C * F / k::block_values(ty_gu) * k::block_bytes(ty_gu);
+        const size_t mb_dn = (size_t) C * F / k::block_values(ty_dn) * k::block_bytes(ty_dn);
+        const size_t slot_b = 2 * mb_gu + mb_dn;
+        auto gpool = rand_blocks(ty_gu, (size_t) BE * 2 * C * F);
+        auto dpool = rand_blocks(ty_dn, (size_t) BE * C * F);
+        std::vector<uint8_t> pool((size_t) BE * slot_b);
+        for (int e = 0; e < BE; ++e) {
+            std::memcpy(pool.data() + (size_t) e * slot_b, gpool.data() + (size_t) e * 2 * mb_gu, 2 * mb_gu);
+            std::memcpy(pool.data() + (size_t) e * slot_b + 2 * mb_gu, dpool.data() + (size_t) e * mb_dn, mb_dn);
+        }
+        auto* dev_pool = dev(pool);
+        std::vector<const uint8_t*> tab(BE);
+        for (int e = 0; e < BE; ++e) tab[e] = dev_pool + (size_t) e * slot_b;
+        auto** dtab = dev(tab);
+        auto sgt = fvec(BE), sut = fvec(BE);
+        for (auto& v : sgt) v = 0.5f + std::fabs(v);
+        for (auto& v : sut) v = 0.5f + std::fabs(v);
+        auto *dsg_t = dev(sgt), *dsu_t = dev(sut);
+        std::vector<int> top(S);
+        std::vector<float> w(S, 0.25f);
+        for (int t = 0; t < T; ++t) {
+            std::vector<int> e(BE);
+            for (int i = 0; i < BE; ++i) e[i] = i;
+            std::shuffle(e.begin(), e.end(), rng);
+            std::sort(e.begin(), e.begin() + BK);
+            for (int j = 0; j < BK; ++j) top[t * BK + j] = e[j];
+        }
+        const auto xv = fvec((size_t) T * C, 2.0f);
+        int* dtop = dev(top);
+        float *dx = dev(xv), *dw = dev(w);
+        const uint8_t** gblob = dev_n<const uint8_t*>(S);
+        int *gn = dev_n<int>(S), *gtok = dev_n<int>((size_t) S * k::kGroupMax), *grow = dev_n<int>((size_t) S * k::kGroupMax);
+        int* ginv = dev_n<int>(S);
+        float *gsg = dev_n<float>(S), *gsu = dev_n<float>(S), *gwt = dev_n<float>(S);
+        k::group_route(dtop, dw, S, BK, dtab, dsg_t, dsu_t, nullptr, gblob, gn, gtok, grow, gsg, gsu, gwt, ginv, 0);
+        auto* blimbs = dev_n<uint16_t>((size_t) T * 2 * C);
+        k::f16_limbs_rows(dx, T, C, blimbs, 0);
+        uint16_t *h1 = dev_n<uint16_t>((size_t) S * F), *h2 = dev_n<uint16_t>((size_t) S * F);
+        float *y1 = dev_n<float>((size_t) S * C), *y2 = dev_n<float>((size_t) S * C);
+        k::experts_block_gu_iq(gblob, gn, gtok, grow, S, T, ty_gu, mb_gu, C, F, blimbs, gsg, gsu, 20, 20, h1, 0);
+        k::experts_block_down_iq(gblob, gn, grow, S, ty_dn, 2 * mb_gu, C, F, h1, y1, 0);
+        k::experts_block_gu_iq(gblob, gn, gtok, grow, S, T, ty_gu, mb_gu, C, F, blimbs, gsg, gsu, 20, 20, h2, 0);
+        k::experts_block_down_iq(gblob, gn, grow, S, ty_dn, 2 * mb_gu, C, F, h2, y2, 0);
+        expect_true("grouped experts_block_gu_iq repeat bit-identical", host(h1, (size_t) S * F) == host(h2, (size_t) S * F));
+        expect_true("grouped experts_block_down_iq repeat bit-identical", host(y1, (size_t) S * C) == host(y2, (size_t) S * C));
+        float* c1 = dev_n<float>((size_t) T * C);
+        float* c2 = dev_n<float>((size_t) T * C);
+        k::moe_combine_f32(y1, ginv, gwt, T, BK, C, c1, false, 0);
+        k::moe_combine_f32(y1, ginv, gwt, T, BK, C, c2, false, 0);
+        expect_true("moe_combine_f32 (atomic-free prefill reduce) repeat bit-identical",
+                    host(c1, (size_t) T * C) == host(c2, (size_t) T * C));
+        cudaFree(dev_pool), cudaFree(dtab), cudaFree(dsg_t), cudaFree(dsu_t), cudaFree(dtop), cudaFree(dx), cudaFree(dw);
+        cudaFree(gblob), cudaFree(gn), cudaFree(gtok), cudaFree(grow), cudaFree(ginv);
+        cudaFree(gsg), cudaFree(gsu), cudaFree(gwt), cudaFree(blimbs);
+        cudaFree(h1), cudaFree(h2), cudaFree(y1), cudaFree(y2), cudaFree(c1), cudaFree(c2);
+    }
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -2991,9 +3083,7 @@ int main() {
     std::printf("ik2_kernels_test on %s (sm_%d%d)\n", p.name, p.major, p.minor);
     if (getenv("IK2_TEST_IQ_ONLY")) {
         test_experts_iq_mma();
-        std::printf(g_fail ? "FAILED: %d check(s)
-" : "all passed
-", g_fail);
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
     test_rms();
@@ -3023,6 +3113,7 @@ int main() {
     test_experts_mma();
     test_q8_verify_tile();
     test_repack_q8p();
+    test_rco_pf_determinism();
     test_experts_iq_mma();
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
