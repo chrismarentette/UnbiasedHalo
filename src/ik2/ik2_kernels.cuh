@@ -456,9 +456,21 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 /// ggml type ids of the blocks these decode.
 constexpr int kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ3_XXS = 18, kIQ4_XS = 23, kNVFP4 = 40;
+/// ... and those of unsloth's lowest quants (UD-IQ1_S .. UD-IQ3_XXS of Inkling-2-Mini): the experts' gate | up in
+/// IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S, their down - rows of F values, not whole 256-value blocks for Mini's
+/// F = 1152 - in Q2_0 (64 values a block), MXFP4 or IQ4_NL (32), and Q4_K among the dense weights.  Decoded a
+/// 32-value sub-block at a time by the generic products (no tensor-core kernels of their own).
+constexpr int kQ4_K = 12, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22,
+              kIQ1_M = 29, kMXFP4 = 39, kQ2_0 = 42;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);
+/// one 32-value sub-block of the low quants (kQ4_K, kIQ2_XXS, kIQ2_XS, kIQ1_S, kIQ4_NL, kIQ3_S, kIQ2_S, kIQ1_M,
+/// kMXFP4, kQ2_0): ggml's dequantize_row_* values of sub-block `sb` of a run of `type` blocks -> y [32], on the
+/// device and on the host (the definitions are in ik2_kernels.cu, next to the generic products that take them).
+__host__ __device__ void decode_sub32(int type, const uint8_t* blocks, size_t sb, float* y);
+/// ... the kernel of the same: one thread a sub-block -> 32 FP16 (out) or, when out32 is given, 32 F32.
+__global__ void decode_sub32_kernel(int type, const uint8_t* blocks, size_t nsub, uint16_t* out, float* out32);
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);

@@ -1,6 +1,7 @@
 // src/ik2/ik2_kernels.cu - maya-ik2's kernels (the interface and the conventions: ik2_kernels.cuh).
 #include "ik2_kernels.cuh"
 #include "ik2_iq_tables.h"
+#include "ik2_iq2_tables.h"
 
 #include <cuda_fp16.h>
 #ifndef STRATA_USE_HIP
@@ -204,6 +205,30 @@ __device__ __forceinline__ uint32_t f2_to_u32(float a, float b) {
     const __half2 h2 = __float22half2_rn(make_float2(a, b));
     return (uint32_t) __half_as_ushort(__low2half(h2)) | ((uint32_t) __half_as_ushort(__high2half(h2)) << 16);
 }
+
+// On gfx1151 the F32 -> F16 conversion of a value read *straight off an arithmetic instruction* is not the
+// conversion of that instruction's rounded F32: it sees the unrounded intermediate, so an exact tie rounds away
+// from zero instead of to even.  From tests/ik2_quants_ggml_test.cu's random q5_K blocks, block 3046 value 80
+// (d=0.212890625, dmin=-0.015670776, sc=63, m=43, val=29, exact 389.6250152587890625): the kernel's F32 is
+// 0x43c2d000 = 389.625, whose F16 is an exact tie between 0x5e16 and 0x5e17 - IEEE, ggml, the host and this
+// kernel's own F32 row all say 0x5e16, the bare conversion says 0x5e17.  A register move in between makes the
+// conversion read the rounded F32 (measured on the card: v_mov_b32 restores RN-even; a * 1.0f is folded away
+// and does not, and the same value reloaded from memory converts correctly).  Quant differences of two exact
+// products land on midpoints about a value in a million, so a test over 1M values sees a handful.
+__device__ __forceinline__ float f32_settled(float v) {
+#ifdef STRATA_USE_HIP
+    float r;
+    asm volatile("v_mov_b32 %0, %1" : "=v"(r) : "v"(v));
+    return r;
+#else
+    return v;   // NVIDIA rounds into the destination register, so the F32 is already what a conversion sees
+#endif
+}
+// Only the weight-decode kernels settle: their FP16 rows are what tests/ik2_quants_ggml_test.cu compares
+// bit-for-bit against ggml's float.  The GEMM/attention/softmax epilogues keep the bare conversion - they have
+// no reference to reproduce and a MOV per value in those epilogues is not free.
+__device__ __forceinline__ uint16_t f2h_dec(float v) { return f2h(f32_settled(v)); }
+__device__ __forceinline__ uint32_t f2_to_u32_dec(float a, float b) { return f2_to_u32(f32_settled(a), f32_settled(b)); }
 
 template <bool WRITE_F16, bool WRITE_F32>
 __global__ void rms_impl_kernel(const float* x, const float* w, int D, float eps, uint16_t* y16, float* y32) {
@@ -2930,7 +2955,62 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
 #endif
 }
 
+// IQ2_XXS / IQ2_XS / IQ2_S / IQ3_S / IQ1_S grids (ik2_iq2_tables.h): 8 values an entry, a byte each - unsigned for
+// the IQ2 grids, int8 (-1 / 0 / 1) for IQ1_S, 4 values in a uint32 for IQ3_S.  The device copy read with __ldg
+// (lanes index it divergently), the host copy on the host.  HIP's device pass defines __HIP_DEVICE_COMPILE__ and not
+// __CUDA_ARCH__, so both are tested (as ik2_rdna.inc does).
+__device__ const uint64_t d_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
+static const uint64_t h_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
+__device__ const uint64_t d_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
+static const uint64_t h_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
+__device__ const uint64_t d_iq2s_grid[1024] = {IK2_IQ2S_GRID};
+static const uint64_t h_iq2s_grid[1024] = {IK2_IQ2S_GRID};
+__device__ const uint32_t d_iq3s_grid[512] = {IK2_IQ3S_GRID};
+static const uint32_t h_iq3s_grid[512] = {IK2_IQ3S_GRID};
+__device__ const uint64_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID};
+static const uint64_t h_iq1s_grid[2048] = {IK2_IQ1S_GRID};
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define IK2_GRID_AT(name, i) __ldg(d_##name + (i))
+#else
+#define IK2_GRID_AT(name, i) h_##name[i]
+#endif
+__host__ __device__ __forceinline__ uint64_t iq2xxs_grid_at(int i) { return IK2_GRID_AT(iq2xxs_grid, i); }
+__host__ __device__ __forceinline__ uint64_t iq2xs_grid_at(int i) { return IK2_GRID_AT(iq2xs_grid, i); }
+__host__ __device__ __forceinline__ uint64_t iq2s_grid_at(int i) { return IK2_GRID_AT(iq2s_grid, i); }
+__host__ __device__ __forceinline__ uint32_t iq3s_grid_at(int i) { return IK2_GRID_AT(iq3s_grid, i); }
+__host__ __device__ __forceinline__ uint64_t iq1s_grid_at(int i) { return IK2_GRID_AT(iq1s_grid, i); }
+#undef IK2_GRID_AT
+// ggml_e8m0_to_fp32_half: MXFP4's block scale, 2^(x - 128) (its values are E2M1 doubled)
+__host__ __device__ __forceinline__ float e8m0_half(uint8_t x) {
+    return bits_to_float(x < 2 ? 0x00200000u << x : (uint32_t) (x - 1) << 23);
+}
+__host__ __device__ __forceinline__ uint32_t le16(const uint8_t* p) { return (uint32_t) p[0] | ((uint32_t) p[1] << 8); }
+__host__ __device__ __forceinline__ uint32_t le32(const uint8_t* p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+
+// The low quants' types (kQ4_K .. kQ2_0, ik2_kernels.cuh): every one of them 32-value sub-blocks with a header of
+// their own or of their block, decoded by decode_sub32 a sub-block at a time (its definition is below the anonymous
+// namespace, where ik2_kernels.cuh promises it to the other translation units).
+__host__ __device__ constexpr bool is_sub32(int type) {
+    return type == kQ4_K || type == kIQ2_XXS || type == kIQ2_XS || type == kIQ1_S || type == kIQ4_NL ||
+           type == kIQ2_S || type == kIQ3_S || type == kIQ1_M || type == kMXFP4 || type == kQ2_0;
+}
+// an IQ2 / IQ1 grid entry (8 values, a byte each) times a sub-block scale, with ggml's 8 sign bits
+__host__ __device__ __forceinline__ void grid8_signed(uint64_t g, uint32_t signs, float db, float* y) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float w = db * (float) (uint32_t) ((g >> (8 * j)) & 0xFFu);
+        y[j] = (signs >> j) & 1u ? -w : w;
+    }
+}
+
 __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, size_t v) {
+    if (is_sub32(type)) {   // (a value at a time: the tests' and the embedding's; the products take decode_sub32)
+        float y[32];
+        decode_sub32(type, blocks, v / 32, y);
+        return y[v % 32];
+    }
     if (type == kNVFP4) {
         const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint8_t* b = blocks + (v / 64) * 36;
@@ -3235,6 +3315,16 @@ __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
             acc += iq3 ? iq3xxs_sub_dot(w + (size_t) (sb >> 3) * 98, sb & 7, xv)
                        : iq4xs_sub_dot(w + (size_t) (sb >> 3) * 136, sb & 7, xv);
         }
+    } else if (is_sub32(type)) {   // a lane a 32-value sub-block (xs: 36 floats a sub-block)
+        for (int sb = lane; sb < K / 32; sb += 32) {
+            float wv[32];
+            decode_sub32(type, w, (size_t) sb, wv);
+            const float* x = xs + sb * 36;
+            float a = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) a += wv[j] * x[j];
+            acc += a;
+        }
     } else {
         for (int i = lane; i < K; i += 32) acc += decode_value(type, w, (size_t) i) * xs[xp(i)];
     }
@@ -3409,6 +3499,22 @@ __device__ void row_dot_2(int type, const uint8_t* wg, const uint8_t* wu, const 
             const size_t off = (size_t) (sb >> 3) * bb;
             ag += iq3 ? iq3xxs_sub_dot(wg + off, sb & 7, xv) : iq4xs_sub_dot(wg + off, sb & 7, xv);
             au += iq3 ? iq3xxs_sub_dot(wu + off, sb & 7, xv) : iq4xs_sub_dot(wu + off, sb & 7, xv);
+        }
+    } else if (is_sub32(type)) {   // a lane a 32-value sub-block of both rows (xs read once for the two)
+        for (int sb = lane; sb < K / 32; sb += 32) {
+            float w0[32], w1[32];
+            decode_sub32(type, wg, (size_t) sb, w0);
+            decode_sub32(type, wu, (size_t) sb, w1);
+            const float* x = xs + sb * 36;
+            float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float xv = x[j];
+                a0 += w0[j] * xv;
+                a1 += w1[j] * xv;
+            }
+            ag += a0;
+            au += a1;
         }
     } else {
         for (int i = lane; i < K; i += 32) {
@@ -3981,6 +4087,19 @@ __device__ void row_dot_multi(int type, const uint8_t* w, const X* const* xs, in
                     if (t >= n) break;
                     acc[t] += w0 * xval(xs[t], xp0) + w1 * xval(xs[t], xp0 + 32);
                 }
+            }
+        }
+    } else if (is_sub32(type)) {   // a lane a 32-value sub-block, decoded once for the group's tokens
+        for (int sb = lane; sb < K / 32; sb += 32) {
+            float wv[32];
+            decode_sub32(type, w, (size_t) sb, wv);
+#pragma unroll
+            for (int t = 0; t < N_CAP; ++t) {
+                if (t >= n) break;
+                float a = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) a += wv[j] * xval(xs[t], sb * 32 + j);
+                acc[t] += a;
             }
         }
     } else {
@@ -5013,10 +5132,10 @@ __global__ void decode_f16_nvfp4_kernel(const uint8_t* blocks, size_t nsub, uint
     const float2 w45 = e2m1_pair_lo(q1), w67 = e2m1_pair_lo(q1 >> 16);
     const float2 w89 = e2m1_pair_hi(q0), wAB = e2m1_pair_hi(q0 >> 16);
     const float2 wCD = e2m1_pair_hi(q1), wEF = e2m1_pair_hi(q1 >> 16);
-    const uint4 o0 = make_uint4(f2_to_u32(w01.x * d, w01.y * d), f2_to_u32(w23.x * d, w23.y * d),
-                                f2_to_u32(w45.x * d, w45.y * d), f2_to_u32(w67.x * d, w67.y * d));
-    const uint4 o1 = make_uint4(f2_to_u32(w89.x * d, w89.y * d), f2_to_u32(wAB.x * d, wAB.y * d),
-                                f2_to_u32(wCD.x * d, wCD.y * d), f2_to_u32(wEF.x * d, wEF.y * d));
+    const uint4 o0 = make_uint4(f2_to_u32_dec(w01.x * d, w01.y * d), f2_to_u32_dec(w23.x * d, w23.y * d),
+                                f2_to_u32_dec(w45.x * d, w45.y * d), f2_to_u32_dec(w67.x * d, w67.y * d));
+    const uint4 o1 = make_uint4(f2_to_u32_dec(w89.x * d, w89.y * d), f2_to_u32_dec(wAB.x * d, wAB.y * d),
+                                f2_to_u32_dec(wCD.x * d, wCD.y * d), f2_to_u32_dec(wEF.x * d, wEF.y * d));
     uint4* o = (uint4*) (out + sb * 16);
     o[0] = o0;
     o[1] = o1;
@@ -5042,15 +5161,18 @@ __global__ void decode_f16_q8_kernel(const uint8_t* blocks, size_t nblk, uint16_
     }
     uint16_t* dst = out + bi * 32 + sub * 4;
     if (((uintptr_t) dst & 7) == 0) {
-        *(uint2*) dst = make_uint2(f2_to_u32(d * (float) q0, d * (float) q1),
-                                   f2_to_u32(d * (float) q2, d * (float) q3));
+        *(uint2*) dst = make_uint2(f2_to_u32_dec(d * (float) q0, d * (float) q1),
+                                   f2_to_u32_dec(d * (float) q2, d * (float) q3));
     } else {
-        dst[0] = f2h(d * (float) q0), dst[1] = f2h(d * (float) q1);
-        dst[2] = f2h(d * (float) q2), dst[3] = f2h(d * (float) q3);
+        dst[0] = f2h_dec(d * (float) q0), dst[1] = f2h_dec(d * (float) q1);
+        dst[2] = f2h_dec(d * (float) q2), dst[3] = f2h_dec(d * (float) q3);
     }
 }
 
+// Four halves at dst.  Row starts are 16-byte aligned for every block_bytes(type), so the aligned branch is
+// the norm; the tail keeps the kernel correct for any layout a caller hands it.
 __device__ __forceinline__ void store_f16x4(uint16_t* dst, float v0, float v1, float v2, float v3) {
+    v0 = f32_settled(v0), v1 = f32_settled(v1), v2 = f32_settled(v2), v3 = f32_settled(v3);
     if (((uintptr_t) dst & 7) == 0) {
         *(uint2*) dst = make_uint2(f2_to_u32(v0, v1), f2_to_u32(v2, v3));
     } else {
@@ -5099,7 +5221,7 @@ __global__ void decode_f16_iq_kernel(int type, const uint8_t* blocks, size_t nsu
     }
     uint32_t* o = (uint32_t*) (out + sb * 32);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) o[j] = (uint32_t) f2h(y[2 * j]) | ((uint32_t) f2h(y[2 * j + 1]) << 16);
+    for (int j = 0; j < 16; ++j) o[j] = (uint32_t) f2h_dec(y[2 * j]) | ((uint32_t) f2h_dec(y[2 * j + 1]) << 16);
 }
 
 __global__ void decode_f16_k_kernel(int type, const uint8_t* blocks, size_t nblk, uint16_t* out) {
@@ -5179,7 +5301,7 @@ __global__ void decode_f16_k_kernel(int type, const uint8_t* blocks, size_t nblk
 
 __global__ void decode_f16_kernel(int type, const uint8_t* blocks, size_t n, uint16_t* out) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = f2h(decode_value(type, blocks, i));
+    if (i < n) out[i] = f2h_dec(decode_value(type, blocks, i));
 }
 __global__ void decode_f32_kernel(int type, const uint8_t* blocks, size_t n, float* out) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -6067,6 +6189,144 @@ experts_block_down_q8_kernel(const uint8_t* const* __restrict__ blob, const int*
 
 }  // namespace
 
+// ---- the low quants' block decode (ik2_kernels.cuh): one 32-value sub-block -> ggml's values
+// The types is_sub32 names (kQ4_K .. kQ2_0) are all sub-blocks of 32 values - their own header (MXFP4, IQ4_NL,
+// Q2_0's two halves) or their 256-value block's (Q4_K, IQ1_S, IQ1_M, IQ2_XXS/XS/S, IQ3_S) - so the generic products
+// and the decodes above take one sub-block per lane/thread.  Every product here is exact in F32: an FP16 or E8M0
+// scale times a few small integers.  Bytes are read one by one: no alignment is asked of the blocks (MXFP4's are 17).
+__host__ __device__ void decode_sub32(int type, const uint8_t* blocks, size_t sb, float* y) {
+    const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    const int ib = (int) (sb & 7);
+    if (type == kIQ1_S) {   // d, qs [32] grid indices' low bytes, qh [8] u16: 4 x 3 high bits, 3 bits of scale, delta's sign
+        const uint8_t* b = blocks + (sb >> 3) * 50;
+        const float d = half_bits_to_float((uint16_t) le16(b));
+        const uint32_t qh = le16(b + 34 + 2 * ib);
+        const float dl = d * (float) (2 * (int) ((qh >> 12) & 7u) + 1);
+        const float delta = qh & 0x8000u ? -0.125f : 0.125f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq1s_grid_at((int) (b[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8)));
+#pragma unroll
+            for (int j = 0; j < 8; ++j) y[8 * l + j] = dl * ((float) (int8_t) (uint8_t) (g >> (8 * j)) + delta);
+        }
+    } else if (type == kIQ1_M) {   // qs [32], qh [16] (per 8 values: 3 high index bits, delta's sign), scales [8]:
+                                   // 4 u16, 4 x 3 bits of scale each, their top nibbles together the block's FP16 d
+        const uint8_t* b = blocks + (sb >> 3) * 56;
+        const uint32_t s0 = le16(b + 48), s1 = le16(b + 50), s2 = le16(b + 52), s3 = le16(b + 54);
+        const float d = half_bits_to_float(
+            (uint16_t) ((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u)));
+        const uint32_t sc = le16(b + 48 + 2 * (ib >> 1)) >> (6 * (ib & 1));
+        const float dl1 = d * (float) (2 * (int) (sc & 7u) + 1), dl2 = d * (float) (2 * (int) ((sc >> 3) & 7u) + 1);
+        const uint8_t* qs = b + 4 * ib;
+        const uint32_t qh = le16(b + 32 + 2 * ib);   // (qh[0] | qh[1] << 8: a nibble a group of 8)
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t nib = (qh >> (4 * l)) & 0xFu;
+            const uint64_t g = iq1s_grid_at((int) (qs[l] | ((nib & 7u) << 8)));
+            const float dl = l < 2 ? dl1 : dl2, delta = nib & 8u ? -0.125f : 0.125f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) y[8 * l + j] = dl * ((float) (int8_t) (uint8_t) (g >> (8 * j)) + delta);
+        }
+    } else if (type == kIQ2_XXS) {   // d, [8] x (4 grid indices, u32: scale in the top 4 bits, 4 x 7 sign bits)
+        const uint8_t* b = blocks + (sb >> 3) * 66;
+        const float d = half_bits_to_float((uint16_t) le16(b));
+        const uint32_t aux = le32(b + 2 + 8 * ib + 4);
+        const float db = d * (0.5f + (float) (aux >> 28)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+            grid8_signed(iq2xxs_grid_at(b[2 + 8 * ib + l]), iq_signs8((aux >> (7 * l)) & 127u), db, y + 8 * l);
+    } else if (type == kIQ2_XS) {   // d, qs [32] u16 (9 bits of grid index, 7 sign bits), scales [8] (two nibbles)
+        const uint8_t* b = blocks + (sb >> 3) * 74;
+        const float d = half_bits_to_float((uint16_t) le16(b));
+        const uint32_t sc = b[66 + ib];
+        const float db0 = d * (0.5f + (float) (sc & 0xFu)) * 0.25f, db1 = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q = le16(b + 2 + 2 * (4 * ib + l));
+            grid8_signed(iq2xs_grid_at((int) (q & 511u)), iq_signs8(q >> 9), l < 2 ? db0 : db1, y + 8 * l);
+        }
+    } else if (type == kIQ2_S) {   // d, qs [32] grid indices' low bytes, [32] signs, qh [8] (4 x 2 high bits), scales [8]
+        const uint8_t* b = blocks + (sb >> 3) * 82;
+        const float d = half_bits_to_float((uint16_t) le16(b));
+        const uint32_t sc = b[74 + ib], qh = b[66 + ib];
+        const float db0 = d * (0.5f + (float) (sc & 0xFu)) * 0.25f, db1 = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = b[2 + 4 * ib + l] | ((qh << (8 - 2 * l)) & 0x300u);
+            grid8_signed(iq2s_grid_at((int) idx), b[34 + 4 * ib + l], l < 2 ? db0 : db1, y + 8 * l);
+        }
+    } else if (type == kIQ3_S) {   // d, qs [64] grid indices' low bytes, qh [8] (a 9th bit an index), [32] signs, scales [4]
+        const uint8_t* b = blocks + (sb >> 3) * 110;
+        const float d = half_bits_to_float((uint16_t) le16(b));
+        const float db = d * (float) (1 + 2 * (int) ((b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu));
+        const uint8_t* qs = b + 2 + 8 * ib;
+        const uint32_t qh = b[66 + ib];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g1 = iq3s_grid_at((int) (qs[2 * l] | ((qh << (8 - 2 * l)) & 256u)));
+            const uint32_t g2 = iq3s_grid_at((int) (qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u)));
+            const uint32_t sg = b[74 + 4 * ib + l];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float w1 = db * (float) ((g1 >> (8 * j)) & 0xFFu), w2 = db * (float) ((g2 >> (8 * j)) & 0xFFu);
+                y[8 * l + j] = (sg >> j) & 1u ? -w1 : w1;
+                y[8 * l + 4 + j] = (sg >> (j + 4)) & 1u ? -w2 : w2;
+            }
+        }
+    } else if (type == kQ2_0) {   // 64 values: d, qs [16], 2 bits a value: 0 .. 3 = -1, 0, 1, 2
+        const uint8_t* b = blocks + (sb >> 1) * 18;
+        const float d = half_bits_to_float((uint16_t) le16(b));
+        const uint8_t* q = b + 2 + 8 * (sb & 1);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) y[j] = (float) ((int) ((q[j >> 2] >> (2 * (j & 3))) & 3) - 1) * d;
+    } else if (type == kMXFP4) {   // 32 values: an E8M0 scale, qs [16] E2M1 nibbles (low: value j, high: j + 16)
+        const uint8_t* b = blocks + sb * 17;
+        const float d = e8m0_half(b[0]);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            y[j] = (float) kv[b[1 + j] & 0xF] * d;
+            y[16 + j] = (float) kv[b[1 + j] >> 4] * d;
+        }
+    } else if (type == kIQ4_NL) {   // 32 values: d, qs [16] nibbles into IQ4_NL's values
+        const uint8_t* b = blocks + sb * 18;
+        const float d = half_bits_to_float((uint16_t) le16(b));
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            y[j] = d * (float) iq4nl_at(b[2 + j] & 0xF);
+            y[16 + j] = d * (float) iq4nl_at(b[2 + j] >> 4);
+        }
+    } else {   // kQ4_K: d, dmin, scales [12] (Q5_K's 6-bit scales and mins), qs [128] nibbles
+        const uint8_t* b = blocks + (sb >> 3) * 144;
+        const float d = half_bits_to_float((uint16_t) le16(b)), mn = half_bits_to_float((uint16_t) le16(b + 2));
+        const uint8_t* q = b + 4;
+        int sc, m;
+        if (ib < 4) {
+            sc = q[ib] & 63, m = q[ib + 4] & 63;
+        } else {
+            sc = (q[ib + 4] & 0xF) | ((q[ib - 4] >> 6) << 4), m = (q[ib + 4] >> 4) | ((q[ib] >> 6) << 4);
+        }
+        const float dl = d * (float) sc, ml = mn * (float) m;
+        const uint8_t* qs = b + 16 + 32 * (ib >> 1);
+#pragma unroll
+        for (int l = 0; l < 32; ++l) y[l] = dl * (float) (ib & 1 ? qs[l] >> 4 : qs[l] & 0xF) - ml;
+    }
+}
+
+// one thread per 32-value sub-block of the low quants -> 32 FP16 (out) or, when out32 is given, 32 F32
+__global__ void decode_sub32_kernel(int type, const uint8_t* blocks, size_t nsub, uint16_t* out, float* out32) {
+    const size_t sb = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (sb >= nsub) return;
+    float y[32];
+    decode_sub32(type, blocks, sb, y);
+    if (out32) {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) out32[sb * 32 + j] = y[j];
+    } else {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) out[sb * 32 + j] = f2h_dec(y[j]);
+    }
+}
+
 int arch_class() {
 #ifdef STRATA_USE_HIP
     return 80;
@@ -6648,12 +6908,34 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 }
 
 int block_values(int type) {
-    return type == kNVFP4 ? 64 : type == kQ8_0 ? 32
-         : type == kQ5_K || type == kQ6_K || type == kIQ3_XXS || type == kIQ4_XS ? 256 : 0;
+    switch (type) {
+        case kNVFP4: case kQ2_0: return 64;
+        case kQ8_0: case kMXFP4: case kIQ4_NL: return 32;
+        case kQ4_K: case kQ5_K: case kQ6_K: case kIQ3_XXS: case kIQ4_XS:
+        case kIQ2_XXS: case kIQ2_XS: case kIQ2_S: case kIQ3_S: case kIQ1_S: case kIQ1_M: return 256;
+        default: return 0;
+    }
 }
 size_t block_bytes(int type) {
-    return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kQ5_K ? 176 : type == kQ6_K ? 210
-         : type == kIQ3_XXS ? 98 : type == kIQ4_XS ? 136 : 0;
+    switch (type) {
+        case kNVFP4: return 36;
+        case kQ8_0: return 34;
+        case kQ5_K: return 176;
+        case kQ6_K: return 210;
+        case kIQ3_XXS: return 98;
+        case kIQ4_XS: return 136;
+        case kQ4_K: return 144;
+        case kIQ1_S: return 50;
+        case kIQ1_M: return 56;
+        case kIQ2_XXS: return 66;
+        case kIQ2_XS: return 74;
+        case kIQ2_S: return 82;
+        case kIQ3_S: return 110;
+        case kIQ4_NL: return 18;
+        case kMXFP4: return 17;
+        case kQ2_0: return 18;
+        default: return 0;
+    }
 }
 
 template <int WARPS, int ROWS>
@@ -7126,15 +7408,29 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
         check("decode_f16_k");
         return;
     }
+    if (is_sub32(type) && n % 32 == 0) {
+        decode_sub32_kernel<<<grid(n / 32), kBlk, 0, s>>>(type, blocks, n / 32, out, nullptr);
+        check("decode_f16_sub32");
+        return;
+    }
     decode_f16_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
     check("decode_f16");
 }
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s) {
     if (!n) return;
+    if (is_sub32(type) && n % 32 == 0) {
+        decode_sub32_kernel<<<grid(n / 32), kBlk, 0, s>>>(type, blocks, n / 32, nullptr, out);
+        check("decode_f32_sub32");
+        return;
+    }
     decode_f32_kernel<<<grid(n), kBlk, 0, s>>>(type, blocks, n, out);
     check("decode_f32");
 }
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
+    if (is_sub32(type) && n % 32 == 0) {
+        for (size_t sb = 0; sb < n / 32; ++sb) decode_sub32(type, blocks, sb, out + sb * 32);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) out[i] = decode_value(type, blocks, i);
 }
 

@@ -95,4 +95,19 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(ik2_head_vocab_test PRIVATE ik2_kernels)
   add_test(NAME ik2_head_vocab_test COMMAND ik2_head_vocab_test)
   set_tests_properties(ik2_head_vocab_test PROPERTIES TIMEOUT 120)
+  # The block decodes against ggml's own dequantize_row_* (tests/ik2_quants_ggml_test.cu).  Deliberately not
+  # `if(TARGET ggml-base)`: ggml is the pinned submodule, so a missing target means this build is misconfigured -
+  # say so, rather than silently dropping the one test that checks the quant tables against ggml.
+  if(NOT TARGET ggml-base)
+    message(FATAL_ERROR
+      "ik2_quants_ggml_test needs the ggml-base target: STRATA_NATIVE_EXPERTS=ON and `git submodule update --init`")
+  endif()
+  if(STRATA_ENABLE_HIP)
+    set_source_files_properties(../../tests/ik2_quants_ggml_test.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  add_executable(ik2_quants_ggml_test ../../tests/ik2_quants_ggml_test.cu)
+  target_include_directories(ik2_quants_ggml_test PRIVATE ${STRATA_GGML_DIR}/ggml/include)
+  target_link_libraries(ik2_quants_ggml_test PRIVATE ik2_kernels ggml-base)
+  add_test(NAME ik2_quants_ggml_test COMMAND ik2_quants_ggml_test)
+  set_tests_properties(ik2_quants_ggml_test PROPERTIES TIMEOUT 300)
 endif()
