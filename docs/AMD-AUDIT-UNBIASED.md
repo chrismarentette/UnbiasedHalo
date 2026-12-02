@@ -119,17 +119,22 @@ name above exists with the exact cuBLAS argument list. It is host-only - it runs
 - Width tripwire: proven at the device-IR level (the width-64 kernel lowers `llvm.trap` into its entry, the
   width-32/width-8 kernels do not), against the *pre-patch* header as negative control, compiled with
   `--cuda-device-only -S -emit-llvm -O2 --offload-arch=gfx1151` - compile-only, no GPU work, so it never
-  touches a resident service. See the jig receipt in the task handoff. Toolchain note: pass `--offload-arch`
-  alone on a ROCm 6.2-era clang (18.0.0git rejects `--offload` together with `--offload-arch`: *"option
+  touches a resident service. The standing guard is vendored at `tools/amd_audit/check_wave32_tripwire.py`
+  with its probe at `tools/amd_audit/wave32_probe/probe.cu`; re-run with
+  `python3 tools/amd_audit/check_wave32_tripwire.py <repo>` (or ctest's `amd_wave32_tripwire`, which
+  skips with exit 3 on a node without a HIP 7.x clang and never reports FAIL). Toolchain note: pass
+  `--offload-arch` alone on a ROCm 6.2-era clang (18.0.0git rejects `--offload` together with `--offload-arch`: *"option
   '--offload-arch' cannot be specified with '--offload'"*); a HIP 7.x clang accepts both. Either way a
   toolchain that cannot compile reports SETUP ERROR and exits 3, so an old clang never reads as a FAIL.
 - Row-33 basis: every citation in that row is asserted against the tree *at the cited line* by
-  `check_row33_basis.py` - the `strata_kernels` source list containing `sampler.cu`, `STRATA_HIP_GFX906`
+  `tools/amd_audit/check_row33_basis.py` - the `strata_kernels` source list containing `sampler.cu`, `STRATA_HIP_GFX906`
   forcing `STRATA_ENABLE_CUDA=ON` and putting `platform/hip_compat` first on the include path, the shim's
   `HIP_DISABLE_WARP_SYNC_BUILTINS` guard and its width-32 `__shfl_*_sync` mapping, the sampler's 28
   widthless shuffle sites and 32-based lane indexing, and ROCm's own gate at
-  `amd_warp_sync_functions.h:14`/`:702`. Two negative controls, each failing with the invariant named:
+  `amd_warp_sync_functions.h:14`/`:702`. Re-run with `python3 tools/amd_audit/check_row33_basis.py <repo>`
+  (or ctest's `amd_row33_basis`). Four negative controls, each failing with the invariant named:
   `sampler.cu` dropped out of the source list (the world where the *old* wording would have been right),
-  and the shim's builtin gate removed. Receipts in the task handoff.
+  the shim's builtin gate removed, a sampler shuffle site given an explicit width, and
+  `STRATA_SHFL_W_DEFAULT(...) 32` flipped to 64. Receipts in the task handoff.
 - Full HIP builds (`strata-hip` + `ik2-hip`, tests ON) and `make test` on the gfx1151 machine: results in
   the task handoff (never stopping the resident engine).

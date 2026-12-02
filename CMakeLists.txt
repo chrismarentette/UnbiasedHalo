@@ -2359,3 +2359,18 @@ if(STRATA_HIP_GFX906)
   add_executable(gfx906_qsa_query_swizzle_probe bench/gfx906_qsa_query_swizzle_probe.cpp)
   target_link_libraries(gfx906_qsa_query_swizzle_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 endif()
+
+# AMD-audit guards (v0.3.3 hardening, host-only): the row-33 citation guard runs on every node (its
+# ROCm-header citation self-skips when ROCM_PATH has no amd_warp_sync_functions.h), and the width-tripwire
+# compile-only probe skips (SKIP_RETURN_CODE 3) on nodes without a HIP 7.x clang.
+if(STRATA_BUILD_TESTS)
+  enable_testing()
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME amd_row33_basis COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amd_audit/check_row33_basis.py
+             ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME amd_wave32_tripwire COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amd_audit/check_wave32_tripwire.py
+             ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(amd_wave32_tripwire PROPERTIES SKIP_RETURN_CODE 3)
+  endif()
+endif()
