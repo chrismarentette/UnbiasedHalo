@@ -20,7 +20,7 @@ class Engine:
     def __init__(self, a, slots):
         cmd = [a.strata, "--model", a.model, "--serve-ik2", "--ctx", a.ctx, "--chunk", "512", "--slots", str(slots)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  text=True, env={**os.environ, "IK2_KV": a.kv})
+                                  text=True, env={**os.environ, "IK2_KV": a.kv, "IK2_FAST": os.environ.get("IK2_FAST", "0")})
         for line in self.p.stdout:
             if line.startswith("@READY"):
                 break

@@ -6993,13 +6993,14 @@ int main(int argc, char** argv) {
                     ik2::draft::bytes(drafter) / 1073741824.0, now() - t0);
     }
     if (drafter || g_lookup) {   // (the verify window's records of every conv: rollback_block)
-        for (auto& Vi : M.V) {
+        for (auto& Vi : M.Vs[0]) {
             const size_t cc[4] = {KD, KD, C, C};
             for (int i = 0; i < 4; ++i) {
                 Vi.rec_old[i] = dalloc<float>(3 * cc[i]);
                 Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
             }
         }
+        use_seq(M, 0);
     }
     if (g_hv.on && !g_hv.keep_full) {   // (compact-only: the fold has read the full head; this is the memory win)
         const double full = head_mib(M.out_w, c.n_rows);
