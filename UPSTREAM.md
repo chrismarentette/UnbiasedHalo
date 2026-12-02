@@ -249,17 +249,20 @@ Built on top of `robertkarl/UnbiasedStrata` commit `9f75192`:
 
 ### `v0.3.4` — `strata-poly` mined from `PolyStrata` `v0.2.20-poly.9` (`b9eced7b`, 2026-12-01)
 
-Imported by mining, not merging: 6304 upstream commits since `d0cd84dc` put 17920 lines into the 35 `src/poly`
-files this fork carries and only 31 of them carry a HIP marker, for 17 conflict hunks — the accounting, the
-negative controls and the refused pieces are in
-[`docs/POLY-POLY9-SYNC.md`](docs/POLY-POLY9-SYNC.md).
+Imported by mining, not merging: 7373 upstream commits since `d0cd84dc` put 17978 lines into the 35 `src/poly`
+files this fork carries — against 263 of ours and 16 conflict hunks — and 126 of those added lines carry an AMD
+marker. Every one of those figures comes from a script printed at the end of
+[`docs/POLY-POLY9-SYNC.md`](docs/POLY-POLY9-SYNC.md), which also holds the pattern and conflict-style choices behind
+the two that depend on them, the negative controls, and the refused pieces.
 
 - **`src/poly/sparse_logits.hpp` + `sparse_logits_test.cpp`:** upstream's STPK v1 sparse logit container, verbatim
   (64-byte header, `24 + 8 * top_k` record, double logsumexp and tail mass). Zero engine dependencies; it is what
   lets two engines be scored by one implementation. Registered as `poly_sparse_logits_test`.
 - **`include/strata/hip_compat/win_legacy_macros.h`** (upstream `7f19930d`): undefines the Windows legacy macros
-  `far`/`near`/`OUT`/`IN` — `<minwindef.h>` defines them empty and our own sources use them as identifiers
-  (`src/poly/main.cpp`, `src/poly/conversations_test.cpp`, `src/ik2/ik2_kernels.cu`). Applied to all seven shim
+  `far`/`near`/`OUT`/`IN` — `<minwindef.h>` defines them empty, and this tree declares `far`/`near` as identifiers in
+  seven places (`src/poly/main.cpp:1245`, `src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1421`,
+  `:1973`, `:5509`, `src/ik2/ik2_rdna.inc:560`, `src/kernels/sampler_parity.cpp:870`) and uses `OUT` as a macro and a
+  template parameter in two more. Applied to all seven shim
   headers that reach a HIP system header rather than upstream's four files, each `#undef` behind its own `#ifdef` so
   the header is inert — and therefore testable — on Linux (`tools/check_win_shim_guard.py`,
   `tests/hip/windows_legacy_macros_fixture.cpp`).

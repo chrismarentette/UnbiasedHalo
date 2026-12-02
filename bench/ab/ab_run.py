@@ -249,9 +249,10 @@ def trace_from_poly_top_probs(cmd: list[str], prompt_path: pathlib.Path, answer_
                               timeout: int = 3600) -> list[K.StpkRecord]:
     """The same walk from strata-poly in one process: --tokens *** --follow @answer --top-probs K.
 
-    print_top() writes the top-32 probabilities of the distribution the sampler just picked from, one `top id:p`
-    line per step, to stderr; those lines are the same Top-K view the server arm returns, minus the exact tail
-    mass (no logsumexp is printed), which tools/kld_bench.py bounds with its coarse tail term.
+    print_top() (src/poly/main.cpp:928) writes the K probabilities of the distribution the sampler just picked
+    from -- whatever K `--top-probs` was given, clamped only by n_vocab -- one `top id:p` line per step, to stderr.
+    Those lines are the same Top-K view the server arm returns, minus the exact tail mass (no logsumexp is printed),
+    which tools/kld_bench.py bounds with its coarse tail term.
     """
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
@@ -312,7 +313,7 @@ def start_watchdog(kids: Children, out_dir: pathlib.Path, log=print, interval: f
 class Watchdog(threading.Thread):
     """Stop this run when *this run* is what pushed MemAvailable under the resident engine's floor.
 
-    The floor is the number the resident engine plans against (src/ik2/ik2_main.cu: max(8 GiB, 10 % MemTotal));
+    The floor is the number the resident engine plans against (src/ik2/ik2_main.cu:6367: max(8 GiB, 10 % MemTotal));
     going under it means the A/B run has taken memory the running engine counted on.  Two conditions, not one:
     availability under the floor, and a drop of at least `slack_mib` from what this run measured when it started.
     A machine that was already under the floor when we began is not our doing (and check_room() should have
@@ -570,7 +571,8 @@ def main(argv=None) -> int:
     ap.add_argument("--config", required=True, type=pathlib.Path)
     ap.add_argument("--model", help="only this model name")
     ap.add_argument("--out", type=pathlib.Path, default=HERE / "runs" / time.strftime("%Y%m%d-%H%M%S"))
-    ap.add_argument("--top-k", type=int, default=32, help="Top-K of the traces; strata-poly prints at most 32")
+    ap.add_argument("--top-k", type=int, default=32,
+                    help="Top-K of both traces; this harness caps it at 32 (trace size), the engine does not")
     ap.add_argument("--max-positions", type=int, default=512)
     ap.add_argument("--dry-run", action="store_true", help="print the commands, run nothing")
     ap.add_argument("--allow-tight-room", action="store_true",
@@ -580,7 +582,9 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     if a.top_k > 32:
-        print("REFUSES: strata-poly --top-probs takes at most 32 (src/poly/main.cpp:1185)", file=sys.stderr)
+        print("REFUSES: --top-k above 32 is this harness's own cap, not the engine's: strata-poly prints whatever "
+              "--top-probs N it is given (src/poly/main.cpp:928). 32 is the trace-size budget here; ask both arms "
+              "for the same K, and raise it in one edit here if a comparison needs more.", file=sys.stderr)
         return 2
     try:
         cfg = load_config(a.config)

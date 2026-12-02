@@ -28,9 +28,9 @@ one whose quantisation kernels answer the question the GGUF asks.
 **Room before exec.** An AMD APU (`gfx1151` and friends) has no VRAM of its own: a GTT page is host RAM, so
 "there is 21 GiB of it" is not a constraint you can load into. `uma_room.py` computes what the engines themselves
 compute - `MemAvailable` minus the resident engine's own floor of `max(8 GiB, 10 % MemTotal)`
-(`src/ik2/ik2_main.cu`), clamped by the free GTT aperture, against the model file plus `kBeside` (1.5 GiB of scratch
-beside the experts, `src/poly/engine.cpp:317`) plus the reserve the engine would pick (`default_reserve_mib`,
-larger when RAM is tight, `src/poly/engine.cpp:1168`). `ab_run.py` calls it before every arm and refuses at exit 1.
+(`src/ik2/ik2_main.cu:6367`), clamped by the free GTT aperture, against the model file plus `kBeside` (1.5 GiB of
+scratch beside the experts, `src/poly/engine.cpp:297`, applied at `:304`) plus the reserve the engine would pick
+(`default_reserve_mib`, larger when RAM is tight, `src/poly/engine.cpp:322`, chosen from `ram_tight_` at `:1168`). `ab_run.py` calls it before every arm and refuses at exit 1.
 An unparseable `rocm-smi` answer is a refusal, never a large number: a guard whose missing input defaults to
 "infinite" is a guard that only fails in production.
 
@@ -76,8 +76,11 @@ machine's paths) collects everything a result needs to be re-read later: `proven
 
 `quality` writes one `.stpk` trace per arm, then scores every arm against `reference_arm` (the Vulkan arm by
 default - llama.cpp is the reference both quant readers are validated against), producing
-`kld-<model>-<arm>.json` plus a markdown table per pair. `--top-k` is capped at 32 because that is all
-`strata-poly --top-probs` prints (`src/poly/main.cpp:1185`).
+`kld-<model>-<arm>.json` plus a markdown table per pair. **`--top-k` is capped at 32 by this harness, not by the
+engine**: `strata-poly --top-probs N` prints whatever `N` it is given (`print_top()` clamps only by `n_vocab`,
+`src/poly/main.cpp:928-941`), and the cap is about trace size here - 32 ids and 32 log-probabilities per scored
+position, for both arms, at every position, on three models - and about both arms having to be asked for the same
+`K`, since a KL between top-K lists of different lengths is not a comparison.
 
 The corpus is two whitespace-separated id files per model (`ids` = the prompt, `answer` = the reference
 continuation); the scored sequence is the concatenation, so position *i* is the same token in both arms.
