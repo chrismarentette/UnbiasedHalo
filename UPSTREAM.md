@@ -266,6 +266,11 @@ the two that depend on them, the negative controls, and the refused pieces.
   headers that reach a HIP system header rather than upstream's four files, each `#undef` behind its own `#ifdef` so
   the header is inert — and therefore testable — on Linux (`tools/check_win_shim_guard.py`,
   `tests/hip/windows_legacy_macros_fixture.cpp`).
+- **`doc_citation_guard`** (`tools/check_doc_citations.py`): reads every `path:line` this release's docs and A/B
+  tools cite and requires the cited line to contain what the prose claims, every cited line to carry an expectation
+  row, and every row to still be cited by something. It exists because the first cut of this release pointed at
+  `kBeside` three lines below where it is defined, and blamed `main.cpp` for a 32-token cap the engine does not
+  have; both were visible only to a reader who went and looked, and now looking is the test.
 - **`tools/hip/poly_hip_family.py`:** upstream's `POLY_HIP_FAMILIES` table (`gfx1151` rides with `rdna3`), kept
   because the A/B harness stamps provenance with it and refuses to compare hosts across families; cross-checked
   against `tools/hip/build_windows.bat` and every `tools/hip/gfx*-hipblaslt-*.txt`.

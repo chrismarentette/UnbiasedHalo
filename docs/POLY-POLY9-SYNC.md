@@ -158,7 +158,8 @@ reading `/proc/meminfo` and `rocm-smi`.
 | --- | --- |
 | `poly_sparse_logits_test` (upstream's own, verbatim) | `sparse_logits_test: 300 checks passed`, from the HIP build tree, and the same 300 from `c++ -std=c++20 -I src src/poly/sparse_logits_test.cpp` on a `git archive` of the branch |
 | `cmake --build` of the whole tree for `gfx1151` (`HIP=ON CUDA=OFF TESTS=ON FRONTEND=OFF`) with the seven edited shim headers | builds clean (0 errors) and links `libamdhip64`/`libhipblas`/`librocblas`/`libhipblaslt`. **`--help` exits 2, not 0**: it prints its 80-line usage to *stderr* and returns 2, because `--help` falls through the option parser's unknown-argument branch (`src/poly/main.cpp:1205-1208`) and the missing-model/no-mode path returns 2 too (`:1211-1213`). There is no zero-exit help path in this file, and `strata-poly` with no arguments exits 2 the same way |
-| `ctest -R '^(poly_sparse_logits_test\|hip_windows_macro_shim_guard\|hip_windows_legacy_macros_test\|stpk_byte_parity_guard\|kld_bench_test\|ab_run_test\|poly_hip_family_test\|uma_room_guard_fits\|uma_room_guard_refuses)$'` in a tree configured with `-DSTRATA_BUILD_TESTS=ON` | **9/9 passed** in the `gfx1151` HIP build tree. `STRATA_BUILD_TESTS=ON` is not optional for this row: the default configure registers no tests at all, and `ctest` over an empty suite exits 0 — a green run that ran nothing |
+| `ctest -R '^(poly_sparse_logits_test\|hip_windows_macro_shim_guard\|hip_windows_legacy_macros_test\|stpk_byte_parity_guard\|kld_bench_test\|ab_run_test\|poly_hip_family_test\|doc_citation_guard\|uma_room_guard_fits\|uma_room_guard_refuses)$'` in a tree configured with `-DSTRATA_BUILD_TESTS=ON` | **10/10 passed** in the `gfx1151` HIP build tree (3.1 s, re-run at the head of this branch). `STRATA_BUILD_TESTS=ON` is not optional for this row: the default configure registers no tests at all, and `ctest` over an empty suite exits 0 — a green run that ran nothing |
+| `tools/check_doc_citations.py` | PASS — `22 citation expectations hold against their lines, from 51 citations in 8 files`. Every `path:line` this release's docs and A/B tools make is checked against the line it names, in both directions: an uncited row and an unrowed citation both fail. It caught its own introduction — registering it in `CMakeLists.txt` pushed the `isa_guard_check` registration from 2030 to 2037 and the doc's cite to it failed the first run |
 | `tools/check_stpk_parity.py` | PASS — the C++ writer and `tools/kld_bench.py` emit **the same 232 bytes**; each reads the other's file |
 | `tools/check_win_shim_guard.py` | PASS — every shim header that reaches a HIP header includes the shim after it; the fixture compiles with the shim and fails without it, errors naming `far`/`near`/`IN`/`OUT` |
 | `bench/ab/check_uma_room.py` | PASS in both directions (a small model fits; a model that fits `MemAvailable` but not the GTT aperture is refused) |
@@ -167,8 +168,9 @@ reading `/proc/meminfo` and `rocm-smi`.
 | `python -m unittest bench.ab.test_ab_run` | pass — parsers, config refusal, the GTT clamp, the watchdog's blame rule, that `stop_all()` kills its own children while an unrelated `sleep` it did not start survives, and an end-to-end run of the pipeline itself: two stub arms that print the `top id:p` shape, substituted commands, spawned children, two STPK traces, one scored against the other (`count=5`, `mean_kld` > 0), provenance and `ROOM-OVERRIDE` written, and a second family refused into the same output directory at exit 2 |
 | `python -m unittest tools.test_hip_windows_legacy_macros tools.hip.test_poly_hip_family` | pass |
 
-Negative controls, each a one-line mutation in the **mirrored copy** of the file under test, run through
-`falsifiable-verification`'s `run_jig.py` so a mutant can never be confused with the real tree:
+Negative controls, each a one-line mutation in a **mirrored copy** — of the guard's own file, of the prose,
+or of the source a citation points at — run through `falsifiable-verification`'s `run_jig.py` so a mutant can
+never be confused with the real tree:
 
 | guard | mutation | outcome |
 | --- | --- | --- |
@@ -178,6 +180,11 @@ Negative controls, each a one-line mutation in the **mirrored copy** of the file
 | win shim | one `#undef` neutered (shim present but inert) | exit 1, with the compiler's own `expected primary-expression before 'near'` |
 | room | GTT clamp dropped from the room inequality | exit 1 — "guard reports room=8192 MiB; re-derived room=2048 MiB" |
 | room | `fits` forced false | exit 1 — names both numbers again |
+| citations | the doc's `kBeside` cite moved back to line 317 of the engine — the defect this round fixed | exit 1 — "cites … line 317 with no expectation" |
+| citations | one blank line added at the top of `src/poly/engine.cpp`, so the code moved under a correct cite | exit 1 — "the docs point at src/poly/engine.cpp:297 for 'kBeside'; that range reads 'for (int il = 0; …'" |
+| citations | a new cite at line 4000 of the engine added to this file with no expectation row | exit 1 — names the citation and says to add the row or drop it |
+| citations | the `kBeside` sentence reworded so the cite disappears, leaving its row behind | exit 1 — "EXPECT row … line 304 (kBeside) is cited by none of …" |
+| citations | two lines added at the top of `src/poly/conversations_test.cpp`, the rebase-shift case in another file | exit 1 — names the stale line-66 cite and shows what is on the line now |
 
 Jig receipts (`run_jig.py`'s own JSON, one per guard; the two mutants per guard both produced `neg_control_exit: 1`):
 
@@ -185,7 +192,11 @@ Jig receipts (`run_jig.py`'s own JSON, one per guard; the two mutants per guard 
 {"status":"PASS","verifier":"bench/ab/check_uma_room.py","verifier_sha256":"7b5e600e9b14555c9a3700e174e1feab269b0eea7e8ae45480a113deec2030dd","neg_control_exit":1,"target_exit":0}
 {"status":"PASS","verifier":"tools/check_stpk_parity.py","verifier_sha256":"ef48fabe759dff761f3bdc31bd5c31cfb16c7b8faabcfab092983eb51104880e","neg_control_exit":1,"target_exit":0}
 {"status":"PASS","verifier":"tools/check_win_shim_guard.py","verifier_sha256":"2482d28ad2f6838744dc46885971e4535be5fc0aa7cd58308f5f56a1d201b5fe","neg_control_exit":1,"target_exit":0}
+{"status":"PASS","verifier":"tools/check_doc_citations.py","verifier_sha256":"2b90dd873f40afa9ecef80236b2c156c727d0dba80f1b9de81ad3dc584edb145","neg_control_exit":1,"target_exit":0}
 ```
+
+(The last line is the shape all five citation mutants produced; `run_jig.py` printed one such receipt per mutant,
+each with `neg_control_exit: 1` against the same `target_exit: 0`.)
 
 The three verifiers live in this tree (`tools/check_stpk_parity.py`, `tools/check_win_shim_guard.py`,
 `bench/ab/check_uma_room.py`) and are registered in `CMakeLists.txt`, so the receipts above are reproducible from
