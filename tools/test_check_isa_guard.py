@@ -52,6 +52,14 @@ class Policy(unittest.TestCase):
     def test_wide_code_in_another_object_is_a_violation(self):
         self.assertIsNotNone(G.judge("?f@@YAXXZ", "strata_kernels_cpu:pool.cpp.obj", "", False, False, False))
 
+    def test_v0_2_4_dsv41_kernels_are_allowed_public_entry_points(self):
+        # both are reached only behind cpu_avx512_ok(): iq512x_rows via src/dsv41/ds4_gg_cpu.cpp
+        # (impl==2 at line 218 under want_512); tq_rows_avx512 via the tq_isa() dispatch
+        self.assertIsNone(G.judge("strata::kernels::cpu::iq512x_rows(int)", None, "", False, False, True))
+        self.assertIsNone(G.judge("strata::kernels::cpu::tq_detail::tq_rows_avx512(int)", None, "", False, False, True))
+        self.assertTrue("tq_avx512.cpp" in G.WIDE_OBJECTS)
+        self.assertTrue("tq_avx512.cpp" in G.INIT_FREE_OBJECTS)
+
     def test_msvc_vectorizer_guard_is_accepted(self):
         self.assertIsNone(G.judge("?bench@@YAHXZ", "iq_avx2_parity.cpp.obj", "", True, False, False))
 

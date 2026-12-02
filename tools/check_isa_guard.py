@@ -30,15 +30,22 @@ import sys
 # Public functions of the wide-ISA files that are wide on purpose: every caller tests the CPU first
 # (cpu_avx512_ok / cpu_avxvnni_ok), or reaches them only after cpu_require_expert_support().
 WIDE_PUBLIC = {
-    "nvfp4_512_gu_rows", "nvfp4_512_rows",   # NVFP4 (native_expert.cpp: both behind cpu_avx512_ok())
+    "nvfp4_512_gu_rows", "nvfp4_512_rows",   # NVFP4 (native_expert.cpp: both behind cpu_avx512_ok())
     "act_quant_q8_1", "q2_0_gguf_rows_multi", "s2_expert_vnni", "s2_expert_vnni_q", "s2_expert_gu_rows",
     "s2_expert_down_rows", "s2_expert_gu_rows_multi", "s2_expert_down_rows_multi", "s2_expert_vnni_multi",
     "s2_expert_scalar", "iq512_gu_rows", "iq512_rows", "iq256_gu_rows", "iq256_rows", "iq256_gu_rows_v",
     "iq256_rows_v", "iq4nl256_down_rows", "iq4nl256_down_rows_v", "q2_0_gguf_rows_multi_avx2",
     "q2_0_gguf_rows_multi_avx2_v", "q2_0_gguf_rows_multi_avx2_legacy", "q2_0_gguf_rows_multi_avx2_bitplane",
     "act_quant_q8_1_avx2", "q8k_quant_avx2", "kq256_gu_rows", "kq256_rows", "bf16_rows_dot_multi",
+    # v0.2.4 dsv41: iq512x_rows gated at src/dsv41/ds4_gg_cpu.cpp:135 (own_ok, want_512 at line 182 via use_iq256 at line 208) and :218 (use_iq256 impl==2, gated by want_512 at :179); also via src/dsv41/ds4_tq_cpu.cpp:56 and src/kernels/cpu/tq_cpu.cpp:193 via tq_isa() (gated at tq_cpu.cpp:113-129 via tq_isa_ok -> cpu_avx512_ok).
+    "iq512x_rows",
+    # v0.2.4 dsv41: tq_rows_avx512 (tq_avx512.cpp) is a namespaced public kernel, reached only via
+    # src/kernels/cpu/tq_cpu.cpp:193 and src/dsv41/ds4_tq_cpu.cpp:56, both behind tq_isa() on cpu_avx512_ok().
+    "tq_rows_avx512",
 }
-WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "nvfp4_avx512.cpp")
+WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "nvfp4_avx512.cpp",
+            "tq_avx512.cpp",   # no wide static initialiser (constexpr size_t bsz at line 53, function-local); gates recorded in WIDE_PUBLIC
+)
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
 # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
