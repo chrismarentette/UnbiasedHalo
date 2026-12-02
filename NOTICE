@@ -10,6 +10,11 @@ projects and contributors (MIT / respective licenses preserved in-tree):
 1. robertkarl/UnbiasedStrata & robertkarl/llama.cpp
    - Pure-C++ `unbiased-strata` HTTP front end (`frontend/`), submodule build
      layout, and unconstrained tool-call parser fixes.
+   - The `strata-ik2` `--slots` conversation slots and the per-request `scorecard`
+     JSON line (v0.3.1), ported from upstream PR #37 (commit b5361c12), together
+     with the `inkling2_loop` schema and the GSQ-RCO low-bit expert quant decode
+     (`Q2_0`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_S`, `IQ4_NL`,
+     `MXFP4`, `Q4_K`) of the same series.
    - https://github.com/robertkarl/UnbiasedStrata
 
 2. alesha-pro/maya-inkling-mini & PR #7 (DeseretSaint/hip-build-amd, Keaton Brumley)

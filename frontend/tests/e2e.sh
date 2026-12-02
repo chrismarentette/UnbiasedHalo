@@ -245,6 +245,41 @@ check $([ "$code" = 200 ] && [ "$(echo "$hvn" | grep -c 'head_vocab_full_head_re
     "a full-head request on such an engine still invents no counter ($code)"
 kill $HVN_PID 2>/dev/null; wait $HVN_PID 2>/dev/null
 
+# --slots: the engine's conversation pick reaches the front end as a SLOT line and lands in /slots; the engine's
+# per-request scorecard JSON rides its stderr (inherited by the server) into the log untouched. The front end's own
+# --slots N is forwarded to the engine (the fake records the argv it got). And the whole v0.3.0 head_vocab surface
+# -- GEN lines, the fallback INFO geometry, the promote counter -- keeps working on the same server beside it.
+SLOT_PORT=$((PORT + 4)); SLOT_URL=http://127.0.0.1:$SLOT_PORT
+SLOT_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-slot-XXXXXX")
+SLOT_ARGV=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-argv-XXXXXX")
+SLOT_GEN="${TMPDIR:-/tmp}/us2-e2e-slot-gen.log"; rm -f "$SLOT_GEN"
+FAKE_SLOTS=2 FAKE_SCORECARD=1 FAKE_ARGV_LOG="$SLOT_ARGV" FAKE_GEN_LOG="$SLOT_GEN" FAKE_TOKENS=9707 \
+    "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$SLOT_PORT" --alias fake \
+    --slots 2 -- --max-context 4096 > "$SLOT_LOG" 2>&1 &
+SLOT_PID=$!
+trap 'kill $PID $SLOW_PID $TPL_PID $HVN_PID $SLOT_PID 2>/dev/null; wait $PID $SLOW_PID $TPL_PID $HVN_PID $SLOT_PID 2>/dev/null; rm -f "$LOG" "$SLOW_LOG" "$TPL_LOG" "$HVN_LOG" "$BIG" "$SLOT_LOG" "$SLOT_ARGV"' EXIT
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$SLOT_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $SLOT_PID 2>/dev/null; then echo "FAIL slots server exited early"; cat "$SLOT_LOG"; exit 1; fi
+    sleep 0.2
+done
+ok=1; python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); sys.exit(0 if "--slots" in a and a[a.index("--slots")+1]=="2" else 1)' "$SLOT_ARGV" && ok=0
+check $ok "the front end forwards --slots 2 to the engine"
+r=$(curl -s "$SLOT_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":1,"messages":[{"role":"user","content":"Say hello"}],"head_vocab":"subset"}')
+check $([ "$(echo "$r" | j 'd["usage"]["completion_tokens"]')" = 1 ] && echo 0 || echo 1) "the slots server answers a request"
+check $([ "$(curl -s "$SLOT_URL/slots" | j 'd[0]["engine_slot"]')" = 0 ] && [ "$(curl -s "$SLOT_URL/slots" | j 'd[0]["engine_slot_n"]')" = 2 ] && echo 0 || echo 1) "/slots reports the engine slot the request ran on"
+r=$(curl -s "$SLOT_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":1,"messages":[{"role":"user","content":"Say hello"}],"head_vocab":"subset"}')
+pt=$(echo "$r" | j 'd["usage"]["prompt_tokens"]')
+held=$(grep -oE 'engine slot [0-9]+ of [0-9]+: [0-9]+ of [0-9]+ prompt tokens held' "$SLOT_LOG" | tail -1 | awk '{print $6}')
+check $([ "$held" = "$pt" ] && echo 0 || echo 1) "the conversation that holds the prompt keeps it: slot held $held of $pt tokens"
+check $(grep -q '^scorecard {' "$SLOT_LOG" && echo 0 || echo 1) "the engine's scorecard JSON line reaches the server log"
+check $(grep '^scorecard {' "$SLOT_LOG" | tail -1 | sed 's/^scorecard //' | python3 -c 'import json,sys; json.loads(sys.stdin.read())' && echo 0 || echo 1) "and it parses as JSON"
+hv_a=$(curl -s "$SLOT_URL/metrics" | sed -n 's/^head_vocab_full_head_requests_total //p')
+code=$(curl -s -o /dev/null -w '%{http_code}' "$SLOT_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":1,"messages":[{"role":"user","content":"hi"}],"head_vocab":"full"}')
+hv_b=$(curl -s "$SLOT_URL/metrics" | sed -n 's/^head_vocab_full_head_requests_total //p')
+check $([ "$code" = 200 ] && [ "$hv_b" = "$(( hv_a + 1 ))" ] && grep -q 'head_vocab=full ' "$SLOT_GEN" && echo 0 || echo 1) "head_vocab=full still promotes and reaches the GEN line beside --slots ($hv_a -> $hv_b)"
+check $([ "$(curl -s "$SLOT_URL/slots" | j 'd[0]["engine_slot"] >= 0')" = true ] && curl -s "$SLOT_URL/metrics" | grep -q '^head_vocab_tokens 4$' && echo 0 || echo 1) "/slots and /metrics keep their v0.3.0 shape beside --slots"
+
 # tokenize / detokenize round trip
 t=$(curl -s "$URL/tokenize" -H 'content-type: application/json' -d '{"content":"Hello, world!"}' | j 'd["tokens"]')
 d=$(curl -s "$URL/detokenize" -H 'content-type: application/json' -d "{\"tokens\":$t}" | j 'd["content"]')
@@ -259,7 +294,7 @@ for i in $(seq 1 50); do
     sleep 0.1
 done
 check $(curl -s "$SLOW_URL/health" | grep -q '"busy":true' && echo 0 || echo 1) "a completion is active during shutdown"
-kill "$PID" "$SLOW_PID" "$TPL_PID"
+kill "$PID" "$SLOW_PID" "$TPL_PID" "$SLOT_PID"
 wait "$pending_client" || true
 for server_pid in "$PID" "$SLOW_PID" "$TPL_PID"; do
     wait "$server_pid"
@@ -267,5 +302,5 @@ for server_pid in "$PID" "$SLOW_PID" "$TPL_PID"; do
 done
 trap 'rm -f "$LOG" "$SLOW_LOG" "$TPL_LOG" "$BIG"' EXIT
 
-if [ $fail = 0 ]; then echo "e2e: all checks passed"; else echo "--- server log"; tail -40 "$LOG"; echo "--- slow server log"; tail -20 "$SLOW_LOG"; echo "--- template server log"; tail -20 "$TPL_LOG"; fi
+if [ $fail = 0 ]; then echo "e2e: all checks passed"; else echo "--- server log"; tail -40 "$LOG"; echo "--- slow server log"; tail -20 "$SLOW_LOG"; echo "--- template server log"; tail -20 "$TPL_LOG"; echo "--- slots server log"; tail -30 "$SLOT_LOG"; fi
 exit $fail

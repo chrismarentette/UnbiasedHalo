@@ -1,7 +1,8 @@
 // UnbiasedStrata: the engine as a child process.
 //
 // The engines (`strata`, `strata-poly`) speak lines over stdin/stdout: `GEN <max_new> key=value... <id,id,...>` in,
-// `T <id>` per token, `PP`, `RESUME`, `DONE ...`, `ERR ...` out, `STOP` to cancel, `QUIT` to end (docs/BACKENDS.md,
+// `T <id>` per token, `PP`, `RESUME`, `SLOT <slot> <of> <held> <prompt>` (the --slots conversation, maya
+// engines), `DONE ...`, `ERR ...` out, `STOP` to cancel, `QUIT` to end (docs/BACKENDS.md,
 // "How a backend works"). This class owns one such child. It never blocks longer than the caller allows: the server
 // loop polls it between tasks so a cancel from a disconnected client is seen within the poll interval.
 #pragma once
@@ -53,13 +54,17 @@ inline bool child_running(std::atomic<pid_t> & pid_slot, std::string & why) {
 
 // One line from the engine, already classified.
 struct EngineLine {
-    enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, OTHER, EOF_ } kind = NONE;
+    enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, SLOT, OTHER, EOF_ } kind = NONE;
     std::string raw;
     int32_t token = -1;
     // PP <done> <total> [<ms> <tok/s>]
     long long pp_done = 0, pp_total = 0;
     // RESUME <n> / REUSED <n>
     long long n = 0;
+    // SLOT <slot> <n_slots> <held> <prompt_tokens>: the conversation this request went on with (--slots;
+    // src/ik2/ik2_main.cu's pick, mirrored to /slots).  A scorecard {...} JSON line rides the engine's stderr,
+    // which is this process's stderr: the front end passes it through by not touching it (docs/BACKENDS.md).
+    long long slot = -1, slot_n = 0, slot_held = 0, slot_prompt_n = 0;
     // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> [<drafts_accepted> <drafts_offered> <reused> ...]
     long long produced = 0, prompt_n = 0, draft_accepted = 0, draft_offered = 0, reused = 0;
     double prompt_ms = 0, decode_ms = 0;
@@ -401,6 +406,9 @@ private:
         } else if (line.rfind("REUSED ", 0) == 0) {
             out.kind = EngineLine::REUSED;
             out.n = std::atoll(line.c_str() + 7);
+        } else if (line.rfind("SLOT ", 0) == 0) {
+            out.kind = EngineLine::SLOT;
+            std::sscanf(line.c_str(), "SLOT %lld %lld %lld %lld", &out.slot, &out.slot_n, &out.slot_held, &out.slot_prompt_n);
         } else if (line.rfind("ERR", 0) == 0) {
             out.kind    = EngineLine::ERR;
             out.message = line.size() > 4 ? line.substr(4) : "the engine reported an error";

@@ -246,6 +246,11 @@ struct strata_context_impl {
         uint64_t gen_metrics_accounted     = 0;
         int64_t  gen_metrics_last_us       = 0;
         int64_t  last_pp_log_us            = 0;
+        // --slots: the conversation slot the engine put the current request on (its SLOT line; -1: never reported)
+        int64_t  engine_slot               = -1;
+        int64_t  engine_slot_n             = 0;
+        uint64_t engine_slot_held          = 0;
+        uint64_t engine_slot_prompt_n      = 0;
     };
     mutable std::mutex telemetry_mtx;
     TelemetrySnap telemetry;
@@ -263,6 +268,11 @@ struct strata_context_impl {
             {"n_prompt_tokens_processed", telemetry.is_processing ? telemetry.n_prompt_tokens_processed : 0},
             {"n_prompt_tokens_cache", pc},
             {"n_generated_tokens", telemetry.is_processing ? telemetry.n_generated_tokens : 0},
+            // the --slots conversation the engine answered from (engine_slot -1: the engine has no slots)
+            {"engine_slot", telemetry.engine_slot},
+            {"engine_slot_n", telemetry.engine_slot_n},
+            {"engine_slot_held", telemetry.is_processing ? telemetry.engine_slot_held : 0},
+            {"engine_slot_prompt_n", telemetry.is_processing ? telemetry.engine_slot_prompt_n : 0},
             {"next_token", json::array({
                 {
                     {"has_next_token", telemetry.is_processing ? telemetry.has_next_token : true},
@@ -468,6 +478,10 @@ struct strata_context_impl {
             telemetry.gen_metrics_accounted     = 0;
             telemetry.gen_metrics_last_us       = 0;
             telemetry.last_pp_log_us            = 0;
+            telemetry.engine_slot               = -1;   // until this request's SLOT line says otherwise
+            telemetry.engine_slot_n             = 0;
+            telemetry.engine_slot_held          = 0;
+            telemetry.engine_slot_prompt_n      = 0;
         }
         SRV_INF("task %d: %s prompt=%d n_predict=%d\n", t.id, header.c_str(), n_prompt, slot.n_predict);
 
@@ -895,6 +909,20 @@ struct strata_context_impl {
                 finish_slot();
                 engine_dead = true;
                 queue_tasks.terminate();
+                break;
+
+            case EngineLine::SLOT:
+                {
+                    std::lock_guard<std::mutex> lk(telemetry_mtx);
+                    telemetry.engine_slot          = line.slot;
+                    telemetry.engine_slot_n        = line.slot_n;
+                    telemetry.engine_slot_held     = (uint64_t) std::max<long long>(0, line.slot_held);
+                    telemetry.engine_slot_prompt_n = (uint64_t) std::max<long long>(0, line.slot_prompt_n);
+                }
+                if (slot.task) {
+                    SRV_INF("slot 0: task %d: engine slot %lld of %lld: %lld of %lld prompt tokens held\n",
+                            slot.task->id, line.slot, line.slot_n, line.slot_held, line.slot_prompt_n);
+                }
                 break;
 
             case EngineLine::INFO:

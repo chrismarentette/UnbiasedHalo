@@ -178,6 +178,53 @@ text after a picture goes on as many positions later as the picture has lines or
 Gemma 4 counts a picture's rows like text, lets them see each other in its window layers and keeps its full
 layers causal, so it takes a picture in a call of its own (`whole()`). Both are what llama.cpp does.
 
+## Inkling 2 Mini on `strata-ik2`
+
+The one engine that is not `strata`/`strata-poly` talks the same process protocol: `strata-ik2`
+(`src/ik2/ik2_main.cu`) reads an Inkling 2 GGUF in place on AMD HIP and answers `unbiased-strata`
+as `--engine strata-ik2` (the quickstart: README; the head: docs/HEAD_VOCAB.md).
+
+**Architectures.** `general.architecture` of `inkling2` or `inkling2_loop`. The looped one carries a core of
+layers that runs `loop.count` times per token (the file's `loop.start/end`, its `loop.varying` refused), so a
+token's state lives in more than one layer visit and the front end accepts both names wherever it branches
+on Inkling.
+
+**Expert quants.** Besides NVFP4 and the `Q*_K` / `IQ3_XXS` / `IQ4_XS` families the engine grew the ten low-bit
+GGML types of GSQ-RCO files - `Q2_0`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_S`, `IQ4_NL`, `MXFP4`
+and `Q4_K` - decoded on the GPU a 32-value sub-block at a time and checked against ggml's own dequantizers by
+`tests/ik2_quants_ggml_test` (dequantize byte for byte, block sizes against `ggml_blck_size`). The head stays a
+plain type (`Q8_0`, `Q6_K` where the embedding width allows).
+
+**Conversations: `--parallel N` and `--slots N`.** Two ways to hold several conversations on one engine, never
+together (the start-up refuses both flags at once):
+
+- `--parallel N` (resident path): N conversations decode together, one token each per launch.
+- `--slots N` (1..16, `--serve` only): N conversations held at once, each with its own K / V rows and conv
+  histories; **requests still run one at a time**, and each request goes on with the slot that holds the most
+  of its prompt (its latest snapshot inside the shared prefix; else an empty slot; else the one used longest
+  ago). The engine prints `slots: N conversations of CTX tokens each` at load, `slots=N` on its start-up INFO
+  line, and one line per request when slots are on:
+
+  | Line | Where | Meaning |
+  | --- | --- | --- |
+  | `slot S of N: HELD of T tokens held` | stderr | the pick, upstream's line |
+  | `SLOT S N HELD T` | stdout | the same figures as protocol: the front end shows them on `/slots` as `engine_slot`, `engine_slot_n`, `engine_slot_held`, `engine_slot_prompt_n` |
+
+  `--slots > 1` is refused with `--draft`, with KV streaming (`--kv-streaming`, whose host rows are one
+  conversation's) and with `--parallel`; it turns the resident token path off (its graphs hold one
+  conversation's state) and sizes the K / V budget for N conversations' rows. `bench/inkling/slots_check.py`
+  is the check: two conversations interleaved on `--slots 2` give the tokens each gives alone, and a
+  conversation's second turn finds its own first turn held (`cached >= len(its first prompt)`).
+
+**The scorecard.** One JSON line a request on the engine's stderr, `scorecard {...}`: what a request cost in
+the terms a VRAM-constrained run is judged by - residency, the hit rate of the router's picks, experts no token
+has ever picked (cold), PCIe MiB a second, and picks computed on the CPU. The front end passes the engine's
+stderr through by not touching it, so the line lands in the server's log beside its own. A decode whose CPU
+share passes `IK2_CPU_MAX` (default 2%) is a `scorecard CRITICAL` line and exit 3 on the CLI path;
+`IK2_SCORECARD=0` turns the counting off. The front-end surface is unchanged by all of this: the GEN lines'
+`head_vocab=` field, `head_vocab_fallback_resident` and `head_vocab_full_head_requests_total` on `/metrics`
+mean exactly what docs/HEAD_VOCAB.md says.
+
 ## How a model is recognized
 
 A GGUF names its architecture in `general.architecture`. `Engine::open()` reads it and makes the class for it; a

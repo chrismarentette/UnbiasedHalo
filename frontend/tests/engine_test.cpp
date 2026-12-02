@@ -10,7 +10,9 @@
 //   5. ERR: a refused request leaves the adapter usable
 //   6. the engine dies mid-request: EOF is reported, reap_exit names the exit code
 //   7. a DONE whose prompt size does not match is visible to the caller (the context refuses such a reply)
-//   8/9/10. the head_vocab surface: the INFO geometry, the GEN line's head_vocab=, the full-head promote counter
+//   8/9/10/11/12. the head_vocab surface: the INFO geometry, the GEN line's head_vocab=, the full-head promote
+//      counter
+//   13. --slots: the engine's SLOT line reaches the adapter with its figures and does not disturb the request
 #include "engine.hpp"
 
 #include <cstdio>
@@ -28,8 +30,8 @@ static int failures = 0;
 
 struct Run {
     std::vector<int32_t> tokens;
-    EngineLine done;
-    bool got_done = false, got_err = false, got_eof = false;
+    EngineLine done, slot;
+    bool got_done = false, got_err = false, got_eof = false, got_slot = false;
     std::string err;
 };
 
@@ -46,6 +48,7 @@ static Run run(Engine & e, int cancel_after = -1, int timeout_ms = 5000) {
                 r.tokens.push_back(line.token);
                 if (cancel_after >= 0 && (int) r.tokens.size() == cancel_after) e.stop();
                 break;
+            case EngineLine::SLOT:  r.slot = line; r.got_slot = true; break;
             case EngineLine::DONE: r.done = line; r.got_done = true; return r;
             case EngineLine::ERR:  r.err = line.message; r.got_err = true; return r;
             case EngineLine::EOF_: r.got_eof = true; return r;
@@ -240,7 +243,27 @@ int main(int argc, char ** argv) {
         CHECK(e.head_vocab_full_head_requests() == -1);
         e.quit();
     }
+    // 13: --slots. The engine says which conversation a request went on with on a SLOT line before its answer;
+    //     the adapter parses it and the request itself is undisturbed. A second identical prompt goes on with the
+    //     same slot, holding the whole prompt (the fake mirrors strata-ik2's pick; its stderr scorecard is
+    //     invisible here by design - the adapter only ever reads stdout).
+    {
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_SLOTS", "2"}, {"FAKE_SCORECARD", "1"}}));
+        CHECK(e.info().at("slots") == "2");   // the geometry line carries it, like head_vocab's
+        CHECK(e.send_request("GEN 10", {5, 6, 7}));
+        Run r = run(e);
+        CHECK(r.got_done && r.got_slot);
+        CHECK(r.slot.slot == 0 && r.slot.slot_n == 2 && r.slot.slot_prompt_n == 3);
+        CHECK((r.tokens == std::vector<int32_t>{5, 6, 7}));
+        CHECK(e.send_request("GEN 10", {5, 6, 7}));   // the same conversation again
+        r = run(e);
+        CHECK(r.got_done && r.got_slot);
+        CHECK(r.slot.slot == 0 && r.slot.slot_held == 3);   // the slot that holds it wins, and holds it all
+        CHECK(!e.busy());
+        e.quit();
+    }
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    std::printf("engine_test: 12 cases passed\n");
+    std::printf("engine_test: 13 cases passed\n");
     return 0;
 }

@@ -57,6 +57,8 @@ void usage() {
         "                         handed to the engine (Qwen or Inkling); on the CPU (--threads N) unless --mmproj-gpu\n"
         "  --mmproj-gpu           encode on the card: about 1 GB of VRAM plus work buffers, taken before the engine\n"
         "                         sizes its expert cache only if the encoder loads first; for cards with room\n"
+        "  --slots N              engine conversation slots (1..16): N chats held on the engine at once, a\n"
+        "                         request going on with the one that holds most of its prompt (strata-ik2)\n"
         "  --picture-cache N      keep the encoded rows of the last N pictures (default 64, up to 1 GiB) so a chat\n"
         "                         that resends its pictures every turn encodes each once; 0 turns it off\n"
         "  --                     everything after it is passed to the engine; --serve is added\n"
@@ -135,6 +137,14 @@ int main(int argc, char ** argv) {
         if (a.rfind("--drafting=", 0) == 0) {
             engine_args.push_back("--drafting");
             engine_args.push_back(a.substr(11));
+            continue;
+        }
+        if (a == "--slots" || a.rfind("--slots=", 0) == 0) {   // (forwarded: the engine holds and picks the slots)
+            std::string v = a.rfind("--slots=", 0) == 0 ? a.substr(8) : (i + 1 < argc ? argv[++i] : "");
+            const int n_slots = std::atoi(v.c_str());
+            if (n_slots < 1 || n_slots > 16) { usage(); return 2; }
+            engine_args.push_back("--slots");
+            engine_args.push_back(std::to_string(n_slots));
             continue;
         }
         if (a == "--picture-cache") {

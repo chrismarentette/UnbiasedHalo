@@ -295,7 +295,8 @@ struct Visit {
 struct Model {
     Config c;
     std::vector<Layer> L;
-    std::vector<Visit> V;   // the visits of a token, in order
+    std::vector<Visit> V;   // the visits of a token, in order: the conversation's being run (use_seq)
+    std::vector<std::vector<Visit>> Vs;   // --slots: every conversation's visits (its K / V rows, rings, conv rows)
     Mat out_w;            // [n_rows][C]
     float *out_norm, *out_res_score, *embd_norm;
     float* lp_query_all = nullptr;   // a looped core's message queries, layer by layer ([n_core][4][C]: Layer::lp_query's)
@@ -303,6 +304,10 @@ struct Model {
     int embd_type;
 };
 
+// --slots N: N conversations held at once, each with its own K / V rows and conv histories; one runs at a time.
+// (--parallel keeps a conversation a slot the same way and also decodes them together; that is not this.)
+int g_n_seq = 1;
+inline void use_seq(Model& M, int s) { M.V = M.Vs[(size_t) s]; }
 inline Layer& bind_visit(Model& M, int v) {
     const Visit& Vi = M.V[v];
     Layer& Ly = M.L[Vi.l];
@@ -1565,6 +1570,96 @@ std::vector<DevCtx> g_dev;
 int g_cur = -1;
 Work& dev_work(int d) { return g_dev[d].W; }
 ExpertCache& dev_cache(int d) { return g_dev[d].EC; }
+// ---- the scorecard: what a request cost, in the terms a VRAM-constrained run is judged by.
+// Counted where the routes reach the host (the cache paths; the resident path keeps every expert in VRAM and routes
+// on the device, so it reports residency 1 and no picks).  One JSON line a request on stderr, "scorecard {...}":
+//   hit_rate      routed picks whose expert was in VRAM when the router chose it (prefetched ones included)
+//   residency     cache slots / experts
+//   cold          experts no token has picked since the engine started
+//   pcie_mib      expert bytes copied host -> device in the phase;  pcie_mib_s: over the phase's seconds
+//   cpu / waited  picks computed on the CPU lane / picks the GPU waited on a copy for
+// IK2_CPU_MAX (default 0.02): a decode phase with a larger share of its picks computed on the CPU is reported as
+// "scorecard CRITICAL ..." - the CPU lane is a stopgap for a miss, and at more than that it sets the decode speed.
+struct Scorecard {
+    struct Phase {
+        uint64_t picks = 0, in_vram = 0, cpu = 0, waited = 0, bytes_up = 0;
+    };
+    Phase ph[2];                   // the request's prefill (0) and decode (1)
+    int phase = 0;
+    uint64_t bytes_mark = 0;       // the caches' bytes_up when the phase began
+    uint64_t requests = 0, critical = 0;
+    std::vector<uint32_t> picked;  // [n_layer * E], since the start
+    int E = 0;
+    void init(int n_layer, int E_) { E = E_, picked.assign((size_t) n_layer * E_, 0); }
+    int cold() const {
+        int n = 0;
+        for (uint32_t v : picked) n += v == 0;
+        return n;
+    }
+};
+Scorecard g_sc;
+uint64_t sc_bytes_up() {
+    uint64_t b = 0;
+    for (auto& D : g_dev) b += D.EC.bytes_up;
+    return b;
+}
+// a request begins (its prefill), or its decode does
+void sc_phase(int phase) {
+    const uint64_t b = sc_bytes_up();
+    if (phase == 0) g_sc.ph[0] = g_sc.ph[1] = Scorecard::Phase{};
+    else g_sc.ph[g_sc.phase].bytes_up += b - g_sc.bytes_mark;
+    g_sc.phase = phase, g_sc.bytes_mark = b;
+}
+// the picks of a layer's tokens, before any of them is fetched
+void sc_route(int l, const int* top, int S, const ExpertCache& EC) {
+    if (g_sc.picked.empty()) return;
+    Scorecard::Phase& P = g_sc.ph[g_sc.phase];
+    const bool cached = !EC.loc.empty() && EC.layer_pool[l] >= 0;
+    for (int i = 0; i < S; ++i) {
+        ++g_sc.picked[(size_t) l * g_sc.E + top[i]];
+        P.in_vram += !cached || EC.has(l, top[i]);
+    }
+    P.picks += (uint64_t) S;
+}
+// the request's line; true when the decode's CPU share is past IK2_CPU_MAX
+bool sc_report(size_t prompt_tokens, int cached_tokens, int new_tokens, double prefill_s, double decode_s, bool resident) {
+    g_sc.ph[g_sc.phase].bytes_up += sc_bytes_up() - g_sc.bytes_mark;
+    g_sc.bytes_mark = sc_bytes_up();
+    ++g_sc.requests;
+    size_t slots = 0, cache_b = 0;
+    for (auto& D : g_dev) slots += (size_t) D.EC.total_slots(), cache_b += D.EC.total_bytes();
+    const size_t n_exp = g_sc.picked.size();
+    static const double cpu_max = getenv("IK2_CPU_MAX") ? std::atof(getenv("IK2_CPU_MAX")) : 0.02;
+    const Scorecard::Phase &A = g_sc.ph[0], &B = g_sc.ph[1];
+    const double cpu_share = B.picks ? (double) B.cpu / B.picks : 0.0;
+    const bool crit = cpu_share > cpu_max;
+    auto rate = [](uint64_t a, uint64_t b) { return b ? (double) a / b : 1.0; };
+    const size_t run = prompt_tokens - (size_t) cached_tokens;
+    std::fprintf(stderr,
+                 "scorecard {\"request\":%llu,\"resident\":%d,\"residency\":%.4f,\"cache_slots\":%zu,\"experts\":%zu,"
+                 "\"cache_mib\":%zu,\"cold\":%d,"
+                 "\"prefill\":{\"tokens\":%zu,\"s\":%.3f,\"tok_s\":%.1f,\"picks\":%llu,\"hit_rate\":%.4f,\"waited\":%llu,"
+                 "\"cpu\":%llu,\"pcie_mib\":%.1f,\"pcie_mib_s\":%.1f},"
+                 "\"decode\":{\"tokens\":%d,\"s\":%.3f,\"tok_s\":%.2f,\"picks\":%llu,\"hit_rate\":%.4f,\"waited\":%llu,"
+                 "\"cpu\":%llu,\"cpu_share\":%.4f,\"pcie_mib\":%.1f,\"pcie_mib_s\":%.1f},\"critical\":%d}\n",
+                 (unsigned long long) g_sc.requests, resident ? 1 : 0, resident || !n_exp ? 1.0 : (double) slots / n_exp,
+                 resident ? n_exp : slots, n_exp, cache_b >> 20, g_sc.cold(), run, prefill_s,
+                 prefill_s > 0 ? run / prefill_s : 0.0, (unsigned long long) A.picks, rate(A.in_vram, A.picks),
+                 (unsigned long long) A.waited, (unsigned long long) A.cpu, A.bytes_up / 1048576.0,
+                 prefill_s > 0 ? A.bytes_up / 1048576.0 / prefill_s : 0.0, new_tokens, decode_s,
+                 decode_s > 0 ? new_tokens / decode_s : 0.0, (unsigned long long) B.picks, rate(B.in_vram, B.picks),
+                 (unsigned long long) B.waited, (unsigned long long) B.cpu, cpu_share, B.bytes_up / 1048576.0,
+                 decode_s > 0 ? B.bytes_up / 1048576.0 / decode_s : 0.0, crit ? 1 : 0);
+    if (crit) {
+        ++g_sc.critical;
+        std::fprintf(stderr,
+                     "scorecard CRITICAL: %.1f%% of the decode's expert picks (%llu of %llu) were computed on the CPU, "
+                     "over the %.1f%% limit (IK2_CPU_MAX): the expert cache is too small for this workload\n",
+                     cpu_share * 100, (unsigned long long) B.cpu, (unsigned long long) B.picks, cpu_max * 100);
+    }
+    std::fflush(stderr);
+    return crit;
+}
 void use_dev(int d) {
     if (d == g_cur) return;
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;   // (the previous device's)
@@ -4731,6 +4826,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         const int* top = W.route_h;
         const float* w = (const float*) (W.route_h + S);
         pop_count(l, top, S);
+        sc_route(l, top, S, EC);
         g_pf.lap(g_pf.route);
         if (!dump.empty()) {   // the experts picked, [T][K] int32 (compare with the reference's blk.L.picks)
             FILE* f = std::fopen((dump + "/blk." + std::to_string(vis) + ".picks.i32").c_str(), "wb");
@@ -5097,6 +5193,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 }
             }
             g_n_cpu += n_jobs, g_n_wait += nw;
+            g_sc.ph[g_sc.phase].cpu += (uint64_t) n_jobs, g_sc.ph[g_sc.phase].waited += (uint64_t) nw;
             // the groups: a part's (0: in VRAM, 1: waited for) slots by expert, each expert's blocks read once
             int ng[2] = {0, 0};
             const uint8_t* gb[64];
@@ -5405,6 +5502,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int* top_h = W.route_h;
         const float* w_h = (const float*) (W.route_h + S);
         pop_count(l, top_h, S);
+        sc_route(l, top_h, S, EC);
         g_pf.lap(g_pf.route);
         if (g_trace) {
             const int hdr[3] = {l, T, c.K};
@@ -5749,6 +5847,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--gen") gen = std::atoi(next().c_str());
         else if (a == "--chunk") chunk = std::atoi(next().c_str());
+        else if (a == "--slots") g_n_seq = std::max(1, std::min(16, std::atoi(next().c_str())));   // (1 .. 16 conversations)
         else if (a == "--ctx" || a == "--max-context") ctx = std::atoi(next().c_str());   // (--max-context: serve/server.py's name)
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str());
         else if (a == "--threads") threads = std::atoi(next().c_str());
@@ -5929,6 +6028,7 @@ int main(int argc, char** argv) {
         if (!draft_path.empty() && (c.C != 2304 || c.n_visit != 48)) die("--draft: a looped model other than Inkling-2-Mini");
     }
     if (getenv("IK2_POP_OUT")) g_pop.assign((size_t) c.n_layer * c.E, 0), g_pop_E = c.E;
+    if (!(getenv("IK2_SCORECARD") && !std::atoi(getenv("IK2_SCORECARD")))) g_sc.init(c.n_layer, c.E);
     g_tp_F = c.F, g_tp_C = c.C;
     if (n_gpu == 2 && getenv("IK2_EP") && std::atoi(getenv("IK2_EP"))) {
         const double share = getenv("IK2_EP_SPLIT") ? std::atof(getenv("IK2_EP_SPLIT")) : 0.5;
@@ -6090,8 +6190,8 @@ int main(int argc, char** argv) {
         }
         for (int l = 0; l < c.n_layer; ++l) {
             const size_t cap = c.sliding[l] ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : (size_t) ctx;
-            kv_b += (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2 *
-                    (c.sliding[l] && serve ? g_par : 1);   // (--parallel: a sliding ring a conversation)
+            kv_b += (size_t) g_n_seq * (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2 *
+                    (c.sliding[l] && serve ? g_par : 1);   // (--parallel: a sliding ring a conversation; --slots: a KV a conversation)
         }
         g_dense_bytes = dense_b, g_exp_bytes = exp_b;
         size_t fr0 = 0, tot0 = 0;
@@ -6231,6 +6331,14 @@ int main(int argc, char** argv) {
         }
         if (fits && !getenv("IK2_DENSE")) g_dense_q8 = true;
         g_fast_want = fits && off_set != 1 && g_dense_q8 && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")));
+        // (the resident token path's graph and the drafter hold one conversation's state)
+        if (g_n_seq > 1) {
+            if (!serve) die("--slots is for --serve");
+            if (!draft_path.empty()) die("--slots with --draft: not supported (one conversation with the drafter)");
+            if (g_par > 1) die("--slots with --parallel: not supported (two multi-conversation schemes on one engine)");
+            if (g_kv_streaming || g_kv_swing >= 0) die("--slots with KV streaming (--kv-streaming): not supported (the host rows are one conversation's)");
+            g_fast_want = false;
+        }
         g_off_want = (off_set == 1 || (off_set != 0 && !fits)) && !getenv("IK2_DENSE");
 #ifdef STRATA_USE_HIP   // (AMD: the offload path is not checked there yet - the cache path where they do not fit)
         if (off_set != 1) g_off_want = false;
@@ -6495,9 +6603,10 @@ int main(int argc, char** argv) {
         }
     }
     // the visits of a token and their state (FP8 E4M3 or FP16 KV; sliding layers ring-buffered in both CLI and --serve)
-    M.V.resize(c.n_visit);
+    M.Vs.assign((size_t) g_n_seq, std::vector<Visit>((size_t) c.n_visit));
+    for (int sq = 0; sq < g_n_seq; ++sq)
     for (int v = 0; v < c.n_visit; ++v) {
-        Visit& Vi = M.V[v];
+        Visit& Vi = M.Vs[(size_t) sq][v];
         if (c.n_pass == 1 || v < c.core0) Vi.l = v;
         else if (v < c.core0 + c.n_pass * n_core) Vi.l = c.core0 + (v - c.core0) % n_core, Vi.pass = (v - c.core0) / n_core;
         else Vi.l = v - (c.n_pass - 1) * n_core;
@@ -6550,7 +6659,10 @@ int main(int argc, char** argv) {
         Vi.h_v = dalloc<float>(3 * KD);
         Vi.h_attn = dalloc<float>(3 * C);
         Vi.h_mlp = dalloc<float>(3 * C);
+        for (float* h : {Vi.h_k, Vi.h_v}) CU(cudaMemset(h, 0, 3 * KD * 4));   // (the conv histories start at zero)
+        for (float* h : {Vi.h_attn, Vi.h_mlp}) CU(cudaMemset(h, 0, 3 * C * 4));
     }
+    use_seq(M, 0);
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
@@ -6587,7 +6699,8 @@ int main(int argc, char** argv) {
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;
     {
         size_t kv_bytes = 0;
-        for (const auto& Vi : M.V) kv_bytes += (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2) * 2;
+        for (const auto& Vi : M.V) kv_bytes += (size_t) g_n_seq * Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2) * 2;
+        if (g_n_seq > 1) std::printf("slots: %d conversations of %d tokens each\n", g_n_seq, ctx);
         std::printf("kv cache: %s (%.2f GiB across %d layer%s)\n", g_kv_fp8 ? "FP8 E4M3" : "FP16",
                     kv_bytes / 1073741824.0, c.n_visit, c.n_pass > 1 ? " visits" : "s");
         std::fflush(stdout);
@@ -7395,7 +7508,22 @@ int main(int argc, char** argv) {
             std::vector<std::vector<uint8_t>> kv_k, kv_v;
         };
         const size_t kv_elem_b = g_kv_fp8 ? 1 : 2;
-        std::vector<Snap> snaps(8);
+        // --slots: what a conversation that is not running keeps (the one running has it in hist, snaps, ... below)
+        struct Parked {
+            std::vector<int> hist;
+            std::vector<uint64_t> hist_sig;
+            std::vector<float> last;
+            std::vector<Snap> snaps;
+            int snap_next = 0;
+            uint64_t used = 0;   // (the request it last ran: the one used longest ago gives way to a new conversation)
+        };
+        std::vector<Parked> parked((size_t) g_n_seq);
+        int seq_cur = 0;
+        uint64_t seq_clock = 0;
+        std::vector<Snap> snaps;
+        for (int sq = g_n_seq - 1; sq >= 0; --sq) {   // (conversation 0's last: it is the one that starts running)
+        use_seq(M, sq);
+        snaps.assign((size_t) (g_n_seq > 1 ? 4 : 8), Snap{});
         for (auto& sn : snaps) {
             sn.kv_k.resize(M.V.size());
             sn.kv_v.resize(M.V.size());
@@ -7410,6 +7538,8 @@ int main(int argc, char** argv) {
                     sn.kv_v[l].resize(bytes);
                 }
             }
+        }
+        if (sq > 0) parked[(size_t) sq].snaps = std::move(snaps);
         }
         int snap_next = 0;
         auto snap_copy = [&](Snap& sn, bool save) {
@@ -7585,16 +7715,16 @@ int main(int argc, char** argv) {
                         "convs)\n", g_par, ctx_s, slot_extra / 1073741824.0);
         }
         size_t kv_total = slot_extra;
-        for (const auto& Vi : M.V) kv_total += (size_t) Vi.kv_cap * KD * kv_elem_b * 2;
+        for (const auto& Vi : M.V) kv_total += (size_t) g_n_seq * Vi.kv_cap * KD * kv_elem_b * 2;
         if (serve_maya) {
             // (dspark= / lookup=: the drafters this start runs - the Monitor's Speculation; drafting= the choice)
             const bool sp = (drafter || g_lookup) && g_fast && g_block;
             const char* wd = getenv("IK2_WATCHDOG_S");
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
-                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s head_vocab=%d "
+                        "drafting=%s experts=%d parallel=%d slots=%d watchdog_s=%d path=%s head_vocab=%d "
                         "head_vocab_fallback=%d head_vocab_full_head_requests=%lld\n", g_kv_fp8 ? "fp8" : "f16", ctx,
                         g_two.on ? 2 : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
-                        c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
+                        c.n_layer * c.E, g_par, g_n_seq, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
                         g_fast ? "resident" : g_off ? "offload" : "cache",
                         g_hv.on ? g_hv.set.size() : 0,
                         // 0 here: seeded so /metrics reads the counter rather than nothing before the first promote
@@ -8219,6 +8349,44 @@ int main(int argc, char** argv) {
                             dn > 0 ? dt * 1e3 / dn : 0.0, tier_kv(dn, (long long) hist.size()).c_str(), dr.c_str());
                 stat_n = made, stat_t = t_now;
             };
+            if (g_n_seq > 1) {
+                // The conversation this request goes on with: the one that has the most tokens to give it (its
+                // latest snapshot inside the prefix they share, or the very same tokens); else one that holds
+                // nothing; else the one used longest ago.  Each keeps its own K / V rows, so nothing is copied.
+                Parked& me = parked[(size_t) seq_cur];
+                me.hist = std::move(hist), me.hist_sig = std::move(hist_sig), me.last = std::move(last);
+                me.snaps = std::move(snaps), me.snap_next = snap_next;
+                int pick = -1, pick_n = 0;
+                for (int sq = 0; sq < g_n_seq; ++sq) {
+                    const Parked& P = parked[(size_t) sq];
+                    size_t n = 0;
+                    while (n < P.hist.size() && n < ids.size() && P.hist[n] == ids[n] &&
+                           (n < P.hist_sig.size() ? P.hist_sig[n] : (uint64_t) 0) == sig[n])
+                        ++n;
+                    int reuse = (n == P.hist.size() && n == ids.size() && !P.last.empty()) ? (int) n : 0;
+                    for (const Snap& sn : P.snaps)
+                        if (sn.pos > 0 && sn.pos <= (int) n && sn.pos < (int) ids.size()) reuse = std::max(reuse, sn.pos);
+                    if (n == P.hist.size() && n < ids.size()) reuse = std::max(reuse, (int) n);   // (it goes straight on)
+                    if (reuse > pick_n) pick = sq, pick_n = reuse;
+                }
+                if (pick < 0)
+                    for (int sq = 0; sq < g_n_seq; ++sq)
+                        if (parked[(size_t) sq].hist.empty() && (pick < 0 || parked[(size_t) sq].used < parked[(size_t) pick].used))
+                            pick = sq;
+                if (pick < 0)
+                    for (int sq = 0; sq < g_n_seq; ++sq)
+                        if (pick < 0 || parked[(size_t) sq].used < parked[(size_t) pick].used) pick = sq;
+                Parked& to = parked[(size_t) pick];
+                hist = std::move(to.hist), hist_sig = std::move(to.hist_sig), last = std::move(to.last);
+                snaps = std::move(to.snaps), snap_next = to.snap_next;
+                to.used = ++seq_clock;
+                seq_cur = pick;
+                use_seq(M, pick);
+                std::fprintf(stderr, "slot %d of %d: %d of %zu tokens held\n", pick, g_n_seq, pick_n, ids.size());
+                // (the front end's line, same figures on stdout: SLOT slot of_slots held prompt_tokens)
+                std::printf("SLOT %d %d %d %zu\n", pick, g_n_seq, pick_n, ids.size());
+                std::fflush(stdout);
+            }
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
             auto hsig = [&](size_t i) { return i < hist_sig.size() ? hist_sig[i] : (uint64_t) 0; };
             while (L < hist.size() && L < ids.size() && hist[L] == ids[L] && hsig(L) == sig[L]) ++L;
@@ -8247,6 +8415,7 @@ int main(int argc, char** argv) {
             }
             const int cached = (int) L;
             const double t0 = now();
+            sc_phase(0);
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;
             for (auto& v : g_cnt_hist) v = 0;
             for (auto& v : g_src_hist) v = 0;
@@ -8316,6 +8485,7 @@ int main(int argc, char** argv) {
                 snap_copy(sn, true);
             }
             const double t1 = now();
+            sc_phase(1);
             if (getenv("IK2_STATS"))
                 std::printf("prefill stats: %zu tokens run, %llu expert copies (%.1f GiB) in %.2f s; experts that ran 1 / 2 / 3-7 / 8+ "
                             "tokens: %llu / %llu / %llu / %llu\n",
@@ -8481,6 +8651,7 @@ int main(int argc, char** argv) {
             if (serve_maya) stat_line(n_out, now());
             unsigned long long ph1 = 0, pn1 = 0;
             pick_counts(n_out, ph1, pn1);
+            sc_report(ids.size(), cached, n_out, t1 - t0, now() - t1, g_fast);
             if (serve_maya)   // (DONE's 6th and 7th fields: this answer's drafts kept and offered; 9th, 10th its picks
                               //  found in VRAM and all its picks)
                 std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d %llu %llu\n", n_out, ids.size(), (t1 - t0) * 1e3,
@@ -8585,6 +8756,7 @@ int main(int argc, char** argv) {
     // greedy generation
     g_pf = Prof{};
     std::vector<int> out;
+    sc_phase(1);   // (the scorecard: the prompt ran, the decode begins)
     const double tg = now();
     const uint64_t h0 = (uint64_t) ec_sum([](ExpertCache& e) { return e.hits; }),
                    m0 = (uint64_t) ec_sum([](ExpertCache& e) { return e.misses; });
@@ -8866,6 +9038,7 @@ int main(int argc, char** argv) {
         std::printf("generation: %d tokens in %.2f s (%.2f tok/s); cache %llu hits, %llu misses in it\n",
                     (int) out.size() - 1, gen_s, (out.size() - 1) / gen_s, (unsigned long long) (ec_sum([](ExpertCache& e) { return e.hits; }) - h0),
                     (unsigned long long) (ec_sum([](ExpertCache& e) { return e.misses; }) - m0));
+    const bool sc_crit = sc_report(prompt.size(), 0, std::max(0, (int) out.size() - 1), prompt_s, gen_s, g_fast);
     std::printf("generated:");
     for (int t : out) std::printf(" %d", t);
     std::printf("\n");
@@ -8873,5 +9046,5 @@ int main(int argc, char** argv) {
     if (g_trace) std::fclose(g_trace);
     pop_dump();
     g_offs.lane.reset();
-    return 0;
+    return sc_crit ? 3 : 0;   // (3: the scorecard's critical error - too many experts on the CPU)
 }

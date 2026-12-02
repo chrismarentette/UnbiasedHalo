@@ -20,6 +20,13 @@ Environment variables choose the answers, so one script covers the cases:
   FAKE_HEAD_SUBSET  comma-separated ids this fake's COMPACT head holds. With it set the fake answers a request
                     the subset cannot cover (or one that asks head_vocab=full) from the full head, and publishes
                     its promote count on an INFO line: head_vocab_full_head_requests=<n> (docs/HEAD_VOCAB.md).
+  FAKE_SLOTS        conversation slots to pretend (--slots N in the real engine): every request says which slot it
+                    went on with on a "SLOT <slot> <of> <held> <prompt>" line before its RESUME, picking the slot
+                    whose stored prompt shares the longest prefix (the engine's own rule, mirrored small).
+  FAKE_SCORECARD    if set, write one scorecard {...} JSON line to stderr per request, as strata-ik2 does: the
+                    front end passes the engine's stderr through untouched, so it lands in the server's log.
+  FAKE_ARGV_LOG     if set, write this process's argv (JSON) to this file at start: proof of what the front end
+                    forwarded before the `--`.
 """
 import os
 import select
@@ -36,6 +43,17 @@ if env("FAKE_HEAD_SUBSET"):
     hv_subset = {int(x) for x in env("FAKE_HEAD_SUBSET").split(",") if x}
 hv_full = 0
 
+# the conversation slots (--slots): what each one holds, and how it picks where a request goes
+n_slots = int(env("FAKE_SLOTS", "0") or 0)
+slot_prompts = [[] for _ in range(n_slots)]
+slot_used = [0] * n_slots
+seq_clock = 0
+requests_done = 0
+if env("FAKE_ARGV_LOG"):
+    import json
+    with open(env("FAKE_ARGV_LOG"), "a") as af:
+        af.write(json.dumps(sys.argv[1:]) + "\n")
+
 
 def say(s):
     out.write(s + "\n")
@@ -43,6 +61,8 @@ def say(s):
 
 
 info = "INFO engine=fake batch_slots=0"
+if n_slots:
+    info += " slots=%d" % n_slots
 if env("FAKE_INFO"):
     info += " " + env("FAKE_INFO")
 if hv_subset is not None:   # an engine with a compact head reports the promote counter from the start (0)
@@ -111,6 +131,36 @@ while True:
     if hv_subset is not None and (hv_mode == "full" or (hv_mode != "subset" and any(t not in hv_subset for t in prompt))):
         hv_full += 1
         say("INFO head_vocab_full_head_requests=%d" % hv_full)
+    if n_slots:
+        # the engine's rule in miniature: the slot that holds the most of this prompt, else an empty one,
+        # else the one used longest ago
+        pick, pick_n = -1, 0
+        for s in range(n_slots):
+            held = 0
+            while held < len(slot_prompts[s]) and held < prompt_n and slot_prompts[s][held] == prompt[held]:
+                held += 1
+            if held > pick_n:
+                pick, pick_n = s, held
+        if pick < 0:
+            for s in range(n_slots):
+                if not slot_prompts[s] and (pick < 0 or slot_used[s] < slot_used[pick]):
+                    pick = s
+        if pick < 0:
+            for s in range(n_slots):
+                if pick < 0 or slot_used[s] < slot_used[pick]:
+                    pick = s
+        seq_clock += 1
+        slot_used[pick] = seq_clock
+        say("SLOT %d %d %d %d" % (pick, n_slots, pick_n, prompt_n))
+    if env("FAKE_SCORECARD"):
+        requests_done += 1
+        sys.stderr.write('scorecard {"request":%d,"resident":0,"residency":1.0,"cache_slots":0,"experts":0,'
+                         '"cache_mib":0,"cold":0,"prefill":{"tokens":%d,"s":0.001,"tok_s":1000.0,"picks":0,'
+                         '"hit_rate":1.0,"waited":0,"cpu":0,"pcie_mib":0.0,"pcie_mib_s":0.0},'
+                         '"decode":{"tokens":0,"s":0.0,"tok_s":0.0,"picks":0,"hit_rate":1.0,"waited":0,'
+                         '"cpu":0,"cpu_share":0.0,"pcie_mib":0.0,"pcie_mib_s":0.0},"critical":0}\n'
+                         % (requests_done, prompt_n))
+        sys.stderr.flush()
     say("RESUME 0")
     say("PP %d %d 1 1000" % (prompt_n, prompt_n))
     if env("FAKE_N_TOKENS"):
@@ -138,4 +188,6 @@ while True:
             time.sleep(delay)
     first = False
     # DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>
+    if n_slots:
+        slot_prompts[pick] = prompt   # (what this conversation now is: its prompt plus the answer, held as a prompt)
     say("DONE %d %s 12.5 %.1f %s 0 0 0" % (produced, env("FAKE_PROMPT_N", str(prompt_n)), produced * 10.0, finish))
