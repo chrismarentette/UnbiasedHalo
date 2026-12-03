@@ -3,6 +3,7 @@
 // (maya-hy4's vision tower makes BF16 operands for hipBLAS' GemmEx, HIP_R_16BF).  Self-contained: HIP's own
 // hip_bf16.h is not in every ROCm the build supports, and its type has another name.
 #include <hip/hip_runtime.h>
+#include "win_legacy_macros.h"   // far/near/OUT/IN that <windows.h> leaves behind
 
 #include <cstdint>
 

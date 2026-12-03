@@ -3,6 +3,7 @@
 // include path).  It maps the CUDA driver API surface strata-poly uses for its virtual-memory-managed VRAM
 // (cuMemCreate, cuMemMap, ...) onto HIP's memory management API, which the HIP runtime provides.
 #include <hip/hip_runtime.h>
+#include "win_legacy_macros.h"   // far/near/OUT/IN that <windows.h> leaves behind
 
 // ROCm gives the VRAM of a released handle back only when the addresses it was mapped at are freed, and frees only
 // a whole reservation (#13): Engine::vmm_unmap() reserves the addresses again for the pieces it keeps.  Measured on

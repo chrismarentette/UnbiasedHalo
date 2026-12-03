@@ -14,6 +14,7 @@
 #define __grid_constant__
 #endif
 #include <hip/hip_version.h>
+#include "win_legacy_macros.h"   // far/near/OUT/IN that <windows.h> leaves behind
 // Do not let HIP's legacy macro corrupt libstdc++ attribute names.
 #ifdef __noinline__
 #undef __noinline__

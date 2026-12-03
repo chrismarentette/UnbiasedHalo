@@ -246,3 +246,42 @@ Built on top of `robertkarl/UnbiasedStrata` commit `9f75192`:
   - Added non-blocking `on_layer_progress` callbacks via `cudaLaunchHostFunc` (`hipLaunchHostFunc`) throttled to ~350 ms so `/slots` and `/metrics` update smoothly during 16k-token prefill chunks with zero GPU stall and unchanged `pp_reached` cancel checkpoints.
 - **Submodule (`third_party/llama.cpp` → `chrismarentette/llama.cpp`, forked from `robertkarl/llama.cpp`):**
   - Healed unconstrained Qwen3-Coder XML tool-call parsing (`common/parsers/qwen3-coder.cpp`, `tests/test-chat.cpp`): accept Python literals (`True`/`False`/`None`, single-quoted strings/containers), accept undeclared/alias `<parameter=...>` tags, and fall back to raw strings on malformed non-string JSON values while keeping strict GBNF generation unchanged.
+
+### `v0.3.4` — `strata-poly` mined from `PolyStrata` `v0.2.20-poly.9` (`b9eced7b`, 2026-12-01)
+
+Imported by mining, not merging: 7373 upstream commits since `d0cd84dc` put 17978 lines into the 35 `src/poly`
+files this fork carries — against 263 of ours and 16 conflict hunks — and 126 of those added lines carry an AMD
+marker. Every one of those figures comes from a script printed at the end of
+[`docs/POLY-POLY9-SYNC.md`](docs/POLY-POLY9-SYNC.md), which also holds the pattern and conflict-style choices behind
+the two that depend on them, the negative controls, and the refused pieces. That sentence covers the mining
+accounting only: the bullets below mix in figures from elsewhere, and where a bullet quotes tool output — the
+`far`/`near`/`OUT`/`IN` identifier sites, which `[7]` of the same script prints — the quote is command output held to
+its line by `doc_citation_guard`; the rest is prose, not a transcript.
+
+- **`src/poly/sparse_logits.hpp` + `sparse_logits_test.cpp`:** upstream's STPK v1 sparse logit container, verbatim
+  (64-byte header, `24 + 8 * top_k` record, double logsumexp and tail mass). Zero engine dependencies; it is what
+  lets two engines be scored by one implementation. Registered as `poly_sparse_logits_test`.
+- **`include/strata/hip_compat/win_legacy_macros.h`** (upstream `7f19930d`): undefines the Windows legacy macros
+  `far`/`near`/`OUT`/`IN` — `<minwindef.h>` defines them empty, and this tree declares `far`/`near` as identifiers in
+  seven places (`src/poly/main.cpp:1245`, `src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1421`,
+  `:1973`, `:5509`, `src/ik2/ik2_rdna.inc:560`, `src/kernels/sampler_parity.cpp:870`) and uses `OUT` as a macro and a
+  template parameter in two more. Applied to all seven shim
+  headers that reach a HIP system header rather than upstream's four files, each `#undef` behind its own `#ifdef` so
+  the header is inert — and therefore testable — on Linux (`tools/check_win_shim_guard.py`,
+  `tests/hip/windows_legacy_macros_fixture.cpp`).
+- **`doc_citation_guard`** (`tools/check_doc_citations.py`): reads every `path:line` this release's docs and A/B
+  tools cite and requires the cited line to contain what the prose claims, every cited line to carry an expectation
+  row, and every row to still be cited by something. It exists because the first cut of this release pointed at
+  `kBeside` three lines below where it is defined, and blamed `main.cpp` for a 32-token cap the engine does not
+  have; both were visible only to a reader who went and looked, and now looking is the test.
+- **`tools/hip/poly_hip_family.py`:** upstream's `POLY_HIP_FAMILIES` table (`gfx1151` rides with `rdna3`), kept
+  because the A/B harness stamps provenance with it and refuses to compare hosts across families; cross-checked
+  against `tools/hip/build_windows.bat` and every `tools/hip/gfx*-hipblaslt-*.txt`.
+- **`tools/kld_bench.py`:** upstream's KLD/PPL/Top-1 scorer with `sparse_kld_pos()`, `BucketAcc` and the `50.0` NLL
+  floor kept line for line, so measurements stay comparable with upstream's; the producers are ours
+  (`strata-poly --top-probs`, `--dump-logits`), because `Engine::eval_all_logits()` does not exist here.
+  `tools/check_stpk_parity.py` proves the C++ and Python writers emit the same bytes.
+- **`bench/ab/`:** the A/B harness against `llama.cpp` Vulkan on the same GGUFs — both arms teacher-forced over the
+  same salted ids so KL/Top-1/PPL are measured at the logits and never on sampled text, with the UMA room check
+  (`uma_room.py`: `MemAvailable` minus the resident engine's own floor, clamped by free GTT) refusing before exec and
+  a PID-scoped watchdog, because a pattern-based cleanup on a box already serving an engine is an outage.
