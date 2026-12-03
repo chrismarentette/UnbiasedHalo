@@ -147,7 +147,7 @@ def main() -> int:
         bad.append("FAIL: row-33 basis is false - src/kernels/cuda/sampler.cu is NOT a strata_kernels "
                    "source, so the wave64 (gfx906) build does not compile the sampler and the doc's "
                    "'it is built at wave64' premise no longer holds")
-    line(cmake, 384, "src/kernels/cuda/sampler.cu", bad)
+    line(cmake, 444, "src/kernels/cuda/sampler.cu", bad)
 
     # 2. gfx906 is a wave64 build OF the same .cu set: it forces STRATA_ENABLE_CUDA on.
     gfx_block = blocks_of(cmake, "if(STRATA_HIP_GFX906)", "gfx906")
