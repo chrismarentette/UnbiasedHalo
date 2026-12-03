@@ -243,7 +243,7 @@ class TracePlumbing(unittest.TestCase):
             self.assertEqual([s.pos for s in steps], [2, 3])
             self.assertEqual([s.token_id for s in steps], [2, 3])
             self.assertEqual([s.target_token_id for s in steps], [3, 4])
-            self.assertEqual(calls[0]["prompt"], [1, 2, 3])          # prefix through seq[2] inclusive
+            self.assertEqual(calls[0]["prompt"], [1, 2])             # prefix through seq[1] inclusive (predicts seq[2])
             self.assertTrue(calls[0]["cache_prompt"] and calls[0]["max_tokens"] == 1)
             p = pathlib.Path(td) / "a.stpk"
             K.write_stpk(p, steps, n_vocab=256, top_k=2, eval_start_pos=1)

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import pathlib
@@ -223,21 +224,36 @@ def trace_from_server(base: str, seq: list[int], n_vocab: int, top_k: int, start
     n = min(len(seq) - 1 - start_pos, max_positions)
     for i in range(start_pos, start_pos + n):
         got = server_json(base.rstrip("/") + "/completion",
-                          {"prompt": seq[: i + 2], "n_probs": top_k, "max_tokens": 1, "temperature": 0.0,
+                          {"prompt": seq[: i + 1], "n_probs": top_k, "max_tokens": 1, "temperature": 0.0,
                            "cache_prompt": True, "special": True}, timeout=timeout)
         content = (got.get("probs") or {}).get("content") or []
-        if not content:
+        comp_probs = got.get("completion_probabilities") or []
+        tops = []
+        if content:
+            for cand in content[:1] + list((content[0].get("top_logprobs") or [])):
+                tid = cand.get("id")
+                p = cand.get("prob")
+                if tid is None or p is None:
+                    continue
+                pair = (int(tid), float(p))
+                if pair not in tops:
+                    tops.append(pair)
+        elif comp_probs:
+            step0 = comp_probs[0]
+            cands = [step0] + list(step0.get("probs") or step0.get("top_probs") or step0.get("top_logprobs") or [])
+            for cand in cands:
+                tid = cand.get("id")
+                p = cand.get("prob")
+                if p is None and cand.get("logprob") is not None:
+                    p = math.exp(float(cand["logprob"]))
+                if tid is None or p is None:
+                    continue
+                pair = (int(tid), float(p))
+                if pair not in tops:
+                    tops.append(pair)
+        if not tops:
             raise RuntimeError(f"position {i}: the server answered with no probabilities; it needs to be started "
                                f"with logprobs enabled (raw keys: {sorted(got)})")
-        tops = []
-        for cand in content[:1] + list((content[0].get("top_logprobs") or [])):
-            tid = cand.get("id")
-            p = cand.get("prob")
-            if tid is None or p is None:
-                continue
-            pair = (int(tid), float(p))
-            if pair not in tops:
-                tops.append(pair)
         # record_from_probs (not llama_completion_to_records) because teacher forcing needs the *reference* id as
         # this position's target; that helper takes the sampled token as the target, which is a different question.
         steps.append(K.record_from_probs(i + 1, seq[i], seq[i + 1], tops, n_vocab, top_k))
@@ -503,6 +519,8 @@ def run_quality(cfg: dict, only: str | None, out_dir: pathlib.Path, top_k: int, 
             if not template:
                 print(f"  [{arm_name}] no trace command; skipped")
                 continue
+            if isinstance(template[0], list):
+                template = template[0]
             port = int(cfg.get("port", 8090))
             cmd = fill(template, model=model, cell="", salt=cfg.get("salt", ""), port=port,
                        extra=arm.get("extra", ""))
