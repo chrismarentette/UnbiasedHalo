@@ -203,7 +203,9 @@ import os, re, sys
 s = sys.stdin.read()
 s = s.replace(os.environ["REPO"], "<repo>").replace(os.environ["W"], "<scratch>")
 s = re.sub(r"\S*?/scratch/\S*", "<tmp>", s)          # a temporary directory some guard built
-s = re.sub(r"/home/[^/\s]+", "~", s)                  # and any other home-anchored path
+s = re.sub(r"/tmp/tmp\S*", "<tmp>", s)               # ... including the bare-/tmp kind, so a host whose
+                                                     # TMPDIR is not scratch-based prints the same line
+s = re.sub(r"/home/[^/\s]+", "~", s)                 # and any other home-anchored path
 sys.stdout.write(re.sub(r"(\.(?:cpp|hpp|cu|cuh|inc|py|txt)):([0-9]+)", r"\1 line \2", s))'
 }
 receipt() { python3 -c 'import json,sys; t=sys.stdin.read(); print(json.dumps(json.loads(t[t.index("{"):]), separators=(",",":")))' | mask; }
@@ -320,7 +322,7 @@ mutant — which is how a kill gets told apart from a fixture falling over. When
 PASS receipt it exits 4 with `SETUP ERROR: only N of 11 controls produced a PASS receipt` — a battery that ran
 nothing must not exit green, the same rule the `ctest` row of the Evidence table refuses to break. Captured at
 `a6dd3e9` and pasted at `eaaa005`; between that capture and this commit the tree gained only the paste below, the
-sentences naming it, and the receipt-count guard in the block above — every control is `git archive HEAD`, so none
+sentences naming it, and the fence's own fixes in the block above — every control is `git archive HEAD`, so none
 of the three can move a verdict, and re-running the battery at this commit reproduces every line except
 `timestamp_utc`. Four rewrites happen
 inside `mask` above, visibly and mechanically, so the paste below can live in a tracked file: the repository path
