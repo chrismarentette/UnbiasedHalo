@@ -37,7 +37,7 @@ strata-hip:
 	      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=$(HIP_RPATH)" \
 	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HIP_STRATA_DIR))/bin \
 	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(HIP_STRATA_DIR))/bin $(CMAKE_EXTRA)
-	cmake --build $(HIP_STRATA_DIR) -j $(JOBS) --target strata strata-poly unbiased-strata
+	cmake --build $(HIP_STRATA_DIR) -j $(JOBS) --target strata strata-poly && $(MAKE) frontend
 
 # Inkling 2 Mini on AMD HIP (RDNA 3 / 3.5 / 4).
 ik2-hip:

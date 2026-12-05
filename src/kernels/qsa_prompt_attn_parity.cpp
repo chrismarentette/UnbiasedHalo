@@ -358,6 +358,7 @@ int main(int argc, char** argv) {
         _putenv_s("STRATA_HIP_WMMA", "1");
 #else
         setenv("STRATA_HIP_WMMA", "1", 1);
+        setenv("STRATA_QSA_DECODE_WMMA", "0", 1);
 #endif
     }
 #endif
