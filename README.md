@@ -21,6 +21,7 @@ All model families are preserved and served through one pure-C++ front end (`unb
 - **Telemetry & observability:** `llama.cpp`-compatible `/slots`, `/metrics`, and `/health` (`GET /`) with live non-blocking sub-chunk prefill progress callbacks (`hipLaunchHostFunc` throttled ~350 ms) and `prompt eval time` / `eval time` logs.
 - **Runtime `lm_head` vocabulary subsetting (`v0.3.0`):** `--head-vocab FILE` and `--head-vocab-fallback` across both `strata` and `strata-ik2`, with zero GGUF modification. Generates sorted little-endian `int32` token-ID subsets (`tools/head_vocab.py`, verified by `tools/head_vocab_preflight.py`), gathers only active rows at load time (`HeadSubset` / planar Q8), intersects MTP draft vocabularies automatically, supports per-request `head_vocab=auto|subset|full` auto-promotion for non-subset prompts (e.g., CJK), and pairs with `STRATA_HEAD_Q8_PACKED=1` (MALL-bypass planar Q8 head + fused `lm_head_mix_q8_1`).
 - **GSQ-RCO speed & determinism (`v0.3.2` phase A, `strata-ik2`):** non-Q8 dense weights (`Q4_K`, `IQ4_NL`, ...) repack to planar `Q8_0` at load and fuse `wqkvrg`/`wqrg` when VRAM allows (portable loader path, upstream `maya-inkling-mini` `5193ff4e`; `IK2_REPACK_DENSE=0` rolls back). The IQ1/2/3 gate-up, IQ4_NL / Q2_0 down and grouped DSpark-verify MMA kernels (upstream `b8714427`, `c4aa8dce`) build under HIP with zero NVIDIA PTX on the portable wave32 fragment layer - opt-in on AMD via `IK2_EXPERT_MMA=1` until the operator A/B gate keeps them. The fast prefill's MoE output reduce stays an indexed fixed-order per-thread sum with no float atomics, so the same long prompt gives bit-identical greedy tokens across starts (the contract of upstream `Strata` `90577e65`, pinned by `ik2_kernels_test`).
+- **`v0.4.0` QFN `gfx1151` speed and budget suite:** end-to-end `reasoning_budget_tokens` (`T=1` cutoff + MTP resumption), `0`-spill `gfx1151` Wave32 QSA INT8 decode WMMA (`STRATA_QSA_DECODE_WMMA=1` default, `+12.1%` `66k` cache-hit decode, closer to FP16 KL), and `0`-spill prefill WMMA/GDN (`STRATA_PF_F16=1`, `STRATA_GDN_CHUNKED=1`, `STRATA_PF_HCDOWN=1`, `+16.8%` `66k` prefill to `1,502 tok/s` / `-7.5s` cold TTFT, `2x` lower prefill KL). See [CHANGELOG.md](CHANGELOG.md).
 - **Tool-call parser hardening:** `third_party/llama.cpp` (`chrismarentette/llama.cpp`) heals unconstrained Qwen3-Coder XML tool calls (Python literals `True`/`False`/`None`, undeclared parameter aliases, malformed non-string values) while keeping strict GBNF grammar generation unchanged.
 
 ## Build on Linux AMD ROCm / TheRock
@@ -51,10 +52,14 @@ Everything before `--` configures the `unbiased-strata` HTTP front end (`--host`
 **Qwen3.8-Flash-Next (`strata`, `UD-Q4_K_XL` pack + MTP runtime + vision):**
 
 ```bash
-STRATA_HIP_WMMA=1 STRATA_PF_FUSED=1 STRATA_SPEC_COUPLED=1 \
-  build-hip/bin/unbiased-strata --engine build-hip/bin/strata \
+STRATA_HIP_WMMA=1 STRATA_PA_FAST=1 STRATA_PF_FUSED=1 STRATA_PF_FUSED_KQ=1 \
+  STRATA_PF_F16=1 STRATA_GDN_CHUNKED=1 STRATA_PF_HCDOWN=1 STRATA_WMMA_GEMM=0 \
+  STRATA_SPEC_COUPLED=1 STRATA_HEAD_Q8_PACKED=1 \
+  build-frontend/bin/unbiased-strata --engine build-hip/bin/strata \
   -m /models/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf --mmproj /models/mmproj-BF16.gguf \
   --host 127.0.0.1 --port 8080 --alias qwen3.8-flash-next \
+  --reasoning-format deepseek --reasoning-preserve --jinja \
+  --chat-template-file /path/to/jschmied-qwen38.jinja \
   -- --pack /models/qfn-ud-q4kxl --native /models/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf \
      --vision --mmap-experts --expert-cache 24576 --vram-reserve-mib 8192 \
      --prefill 16384 --no-prefill-borrow --max-context 131072 --kv int8 \
