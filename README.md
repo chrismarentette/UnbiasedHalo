@@ -1,5 +1,14 @@
 # Unbiased Halo
 
+## Human generated message
+
+Started based on Bobs engine, a fork of PolyStrata as a base that stripped nonsense and is a build yourself solution.
+
+We strive to pull in any and all tricks and ideas from any and all engines we can find. Focused on running the best model options for the hardware, currently Qwen3.8 Flash Next.
+
+
+##  AI Generated: Read Me First
+
 > **Unbiased Halo** (`chrismarentette/UnbiasedHalo`) — diverged AMD Strix Halo (`gfx1151`, 128 GB UMA) and ROCm/HIP (`gfx1100`, `gfx1151`, `gfx1201`) inference engine fork. Originated from [`robertkarl/UnbiasedStrata`](https://github.com/robertkarl/UnbiasedStrata); diverged permanently at `v0.2.0` to focus exclusively on AMD ROCm/HIP hardware without carrying CUDA, Apple Silicon Metal, or Intel Arc SYCL backends.
 
 Internal CMake/binary names (`unbiased-strata`, `strata`, `strata-poly`, `strata-ik2`) are retained for tooling compatibility.
