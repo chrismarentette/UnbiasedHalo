@@ -65,8 +65,9 @@ frontend:
 
 # Front-end tests against a fake engine (frontend/tests/fake-engine.py): no GPU and no model needed.
 test: frontend
-	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target engine_test literals_test picture_cache_test hy4_sampling_test
+	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target engine_test literals_test picture_cache_test hy4_sampling_test reasoning_budget_test
 	$(BUILD_DIR)-frontend/bin/engine_test frontend/tests/fake-engine.py
+	$(BUILD_DIR)-frontend/bin/reasoning_budget_test
 	$(BUILD_DIR)-frontend/bin/hy4_sampling_test
 	$(BUILD_DIR)-frontend/bin/literals_test
 	$(BUILD_DIR)-frontend/bin/picture_cache_test

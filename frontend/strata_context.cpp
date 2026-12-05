@@ -19,6 +19,7 @@
 #include "build-info.h"
 #include "chat.h"
 #include "common.h"
+#include "reasoning-budget.h"
 #include "llama.h"
 #include "log.h"
 #include "gguf.h"
@@ -526,6 +527,61 @@ struct strata_context_impl {
         }
         if (!head_vocab.empty()) {
             h += " head_vocab=" + head_vocab;
+        }
+        if (s.reasoning_budget_tokens >= 0 && !s.reasoning_budget_start.empty() &&
+            !s.reasoning_budget_end.empty() && !s.reasoning_budget_forced.empty() &&
+            !engine_is_poly && !engine_is_hy4 && !engine_is_ik2) {
+            int init_state = 0;
+            if (llama_sampler * rb = common_reasoning_budget_init(
+                    vocab, {s.reasoning_budget_start}, s.reasoning_budget_end,
+                    s.reasoning_budget_forced, s.reasoning_budget_tokens)) {
+                if (!s.generation_prompt.empty()) {
+                    const auto prefill = common_tokenize(vocab, s.generation_prompt, false, true);
+                    for (llama_token tok : prefill) {
+                        llama_sampler_accept(rb, tok);
+                    }
+                }
+                switch (common_reasoning_budget_get_state(rb)) {
+                    case REASONING_BUDGET_IDLE:         init_state = 0; break;
+                    case REASONING_BUDGET_COUNTING:
+                    case REASONING_BUDGET_WAITING_UTF8: init_state = 1; break;
+                    case REASONING_BUDGET_FORCING:      init_state = 2; break;
+                    case REASONING_BUDGET_DONE:         init_state = 3; break;
+                }
+                llama_sampler_free(rb);
+            }
+            if (init_state == 0 && !s.generation_prompt.empty()) {
+                const std::string start_str = common_detokenize(vocab, s.reasoning_budget_start, true);
+                const size_t pos = !start_str.empty() ? s.generation_prompt.rfind(start_str) : std::string::npos;
+                if (pos != std::string::npos) {
+                    bool closed = false;
+                    for (const auto & eseq : s.reasoning_budget_end) {
+                        const std::string end_str = common_detokenize(vocab, eseq, true);
+                        if (!end_str.empty() && s.generation_prompt.find(end_str, pos + start_str.size()) != std::string::npos) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if (!closed) {
+                        init_state = s.reasoning_budget_tokens == 0 ? 2 : 1;
+                    }
+                }
+            }
+            auto append_ids = [&](const std::vector<llama_token> & seq) {
+                for (size_t i = 0; i < seq.size(); ++i) {
+                    if (i) h += ',';
+                    h += std::to_string((int) seq[i]);
+                }
+            };
+            h += " rb_tokens=" + std::to_string(s.reasoning_budget_tokens);
+            h += " rb_state=" + std::to_string(init_state);
+            h += " rb_start="; append_ids(s.reasoning_budget_start);
+            h += " rb_end=";
+            for (size_t j = 0; j < s.reasoning_budget_end.size(); ++j) {
+                if (j) h += ';';
+                append_ids(s.reasoning_budget_end[j]);
+            }
+            h += " rb_forced="; append_ids(s.reasoning_budget_forced);
         }
 
         if (!images_path.empty()) {
@@ -1407,6 +1463,10 @@ struct strata_context_impl {
             if (engine_is_hy4 && (!task.params.sampling.logit_bias.empty() || data.value("ignore_eos", false))) {
                 throw std::invalid_argument("Hy4 does not implement logit_bias or ignore_eos");
             }
+            if (task.params.sampling.reasoning_budget_tokens >= 0 &&
+                (engine_is_hy4 || engine_is_ik2 || engine_is_poly)) {
+                throw std::invalid_argument("this engine does not implement reasoning_budget_tokens");
+            }
             if (engine_is_ik2) {
                 const auto & s = task.params.sampling;
                 if (!s.logit_bias.empty() || data.value("ignore_eos", false)) {
@@ -1745,8 +1805,8 @@ bool strata_context::load(common_params & params, std::string & err) {
             /* allow_audio           */ false,
             /* allow_video           */ false,
             /* enable_thinking       */ enable_thinking,
-            /* reasoning_budget      */ -1, // needs a sampler the engine does not expose
-            /* reasoning_budget_msg  */ std::string(),
+            /* reasoning_budget      */ params.sampling.reasoning_budget_tokens,
+            /* reasoning_budget_msg  */ params.sampling.reasoning_budget_message,
             /* media_path            */ params.media_path,
             /* force_pure_content    */ params.force_pure_content_parser
         };

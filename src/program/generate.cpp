@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/reasoning_budget.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -11802,6 +11803,9 @@ int main(int argc, char** argv) {
             int req_penalty_last_n = 0;
             std::string req_bias_text;
             bool req_bias_present = false;
+            int32_t req_rb_tokens = -1;
+            int req_rb_state = 0;
+            std::string req_rb_start_text, req_rb_end_text, req_rb_forced_text;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
@@ -11851,6 +11855,11 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    else if (key == "rb_tokens") req_rb_tokens = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "rb_state") req_rb_state = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "rb_start") req_rb_start_text = tok.substr(eq + 1);
+                    else if (key == "rb_end") req_rb_end_text = tok.substr(eq + 1);
+                    else if (key == "rb_forced") req_rb_forced_text = tok.substr(eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
@@ -11893,6 +11902,23 @@ int main(int argc, char** argv) {
                 !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error))) {
                 std::printf("ERR logit_bias: %s\n", o.batch > 0 ? "continuous batching is not supported" : bias_error.c_str());
                 continue;
+            }
+            strata::core::ReasoningBudgetTracker rb;
+            if (req_rb_tokens >= 0) {
+                if (o.batch > 0) {
+                    std::printf("ERR reasoning_budget: continuous batching is not supported\n");
+                    continue;
+                }
+                std::vector<int32_t> rb_start, rb_forced;
+                std::vector<std::vector<int32_t>> rb_ends;
+                std::string rb_err;
+                if ((!req_rb_start_text.empty() && !strata::core::parse_rb_id_list(req_rb_start_text, (int) n_vocab, rb_start, rb_err)) ||
+                    !strata::core::parse_rb_id_seqs(req_rb_end_text, (int) n_vocab, rb_ends, rb_err) ||
+                    !strata::core::parse_rb_id_list(req_rb_forced_text, (int) n_vocab, rb_forced, rb_err)) {
+                    std::printf("ERR reasoning_budget: %s\n", rb_err.c_str());
+                    continue;
+                }
+                rb.init(req_rb_tokens, req_rb_state, std::move(rb_start), std::move(rb_ends), std::move(rb_forced));
             }
             std::string emb_path;
             if (geni && endp != nullptr) {
@@ -13783,6 +13809,7 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
+                                  : rb.active() ? "reasoning budget"
                                   : mtp.coupled() ? "coupled draft sampling" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
@@ -14429,8 +14456,9 @@ int main(int argc, char** argv) {
                 }
             }
             while (!pl_ran && !cancelled && produced_n < max_new) {
-                int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
-                if (use_mtp && req_spec_min_p > 0.0) {
+                const bool rb_forcing_step = rb.forcing();
+                int T = rb_forcing_step ? 1 : (use_mtp ? S_mtp : 1);   // no --mtp: one token a round unless a lookup draft fires
+                if (!rb_forcing_step && use_mtp && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
@@ -14440,7 +14468,7 @@ int main(int argc, char** argv) {
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 bool from_sfx = false;
                 int sfx_match = 0;
-                if (o.suffix_draft > 0 && !first_window) {
+                if (!rb_forcing_step && o.suffix_draft > 0 && !first_window) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
                     if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
@@ -14450,7 +14478,7 @@ int main(int argc, char** argv) {
                 }
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (!rb_forcing_step && o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -14581,6 +14609,16 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (rb_forcing_step) {
+                    outv[(size_t) a] = rb.next_forced();
+                } else if (rb.active()) {
+                    for (int i = merged ? a : 0; i <= a; ++i) {
+                        if (rb.observe(outv[(size_t) i])) {
+                            if (!merged) a = i;
+                            break;
+                        }
+                    }
+                }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -14639,7 +14677,7 @@ int main(int argc, char** argv) {
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
+                const bool drafted = !use_mtp || eos || produced_n >= max_new || rb.forcing() ||
                                      mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -14661,10 +14699,10 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (timed_round && !eos && chain_n == 0)
+                if (timed_round && !eos && !rb_forcing_step && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,
                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
+                else if (timed_round && !eos && !rb_forcing_step)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }

@@ -106,7 +106,8 @@ rm -f "$IMG"
 # The vocabulary-only GGUF's template has neither tools nor reasoning, so this runs a third server with upstream's
 # Qwen3 template (frontend/tests/data/qwen3-chat-template.jinja: tools through tojson, <think> blocks).
 TPL_PORT=$((PORT + 2)); TPL_URL=http://127.0.0.1:$TPL_PORT; TPL_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-tpl-XXXXXX")
-FAKE_TOKENS=9707,220,126190,230,1879 "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --jinja --chat-template-file "$HERE/data/qwen3-chat-template.jinja" --host 127.0.0.1 --port "$TPL_PORT" --alias fake -- --max-context 4096 > "$TPL_LOG" 2>&1 &
+TPL_GEN="${TMPDIR:-/tmp}/us2-e2e-tpl-gen.log"; rm -f "$TPL_GEN"
+FAKE_GEN_LOG="$TPL_GEN" FAKE_TOKENS=9707,220,126190,230,1879 "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --jinja --chat-template-file "$HERE/data/qwen3-chat-template.jinja" --host 127.0.0.1 --port "$TPL_PORT" --alias fake -- --max-context 4096 > "$TPL_LOG" 2>&1 &
 TPL_PID=$!
 trap 'kill $PID $SLOW_PID $TPL_PID 2>/dev/null; wait $PID $SLOW_PID $TPL_PID 2>/dev/null; rm -f "$LOG" "$SLOW_LOG" "$TPL_LOG" "$BIG"' EXIT
 for i in $(seq 1 100); do
@@ -224,6 +225,11 @@ check $([ "$code" = 200 ] && [ "$hv_full" = "$(( hv_n + 1 ))" ] && echo 0 || ech
 # above seeds it exactly as generate.cpp and ik2 do, and the checks above read it before any request), while an
 # engine that emits no such INFO field is tracked as -1 and gets NO series at all - never an invented zero
 # (docs/HEAD_VOCAB.md). This server exists only to hold that second shape: no FAKE_HEAD_SUBSET, no counter field.
+# reasoning_budget_tokens forwards rb_tokens= / rb_state= / rb_forced= on the GEN line
+rb_code=$(curl -s -o /dev/null -w '%{http_code}' "$TPL_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"reasoning_budget_tokens":5}')
+check $([ "$rb_code" = 200 ] && grep -q 'rb_tokens=5 rb_state=1 rb_start=' "$TPL_GEN" && grep -q 'rb_forced=' "$TPL_GEN" && echo 0 || echo 1) "reasoning_budget_tokens=5 forwards rb_tokens/rb_state=1/rb_forced to GEN ($rb_code)"
+rm -f "$TPL_GEN"
+
 HVN_PORT=$((PORT + 3)); HVN_URL=http://127.0.0.1:$HVN_PORT; HVN_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-hvn-XXXXXX")
 FAKE_HEAD_SUBSET= FAKE_INFO="head_vocab=4 head_vocab_fallback=1" FAKE_GEN_LOG= FAKE_TOKENS=9707 \
     "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$HVN_PORT" --alias fake -- --max-context 4096 > "$HVN_LOG" 2>&1 &
