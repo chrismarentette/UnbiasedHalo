@@ -25,7 +25,7 @@
 - **Build and test hygiene (`7808737`):**
   - Delegated `unbiased-strata` from `Makefile` `strata-hip` to `$(MAKE) frontend`, and pinned `STRATA_QSA_DECODE_WMMA=0` on `qsa_prompt_attn_parity`'s FP32 scalar oracle.
 
-### Verified `node2` (`gfx1151`) Benchmark Summary (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, `--kv int8`)
+### Verified Strix Halo (`gfx1151`, 128 GB UMA) Benchmark Summary (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, `--kv int8`)
 | Workload | Metric | Baseline (`v0.3.4`) | `v0.4.0` | Delta |
 |---|---|---:|---:|---:|
 | `3.2k` (`3,182` tok, median) | `pp_tps` / TTFT | `973.09` / `3.28s` | **`1,121.19` / `2.84s`** | **`+15.2%`** |
