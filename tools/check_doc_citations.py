@@ -64,14 +64,14 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/poly/main.cpp", 1205, 1208, r"--help"),
     ("src/poly/main.cpp", 1211, 1213, r"return 2"),
     # the producers the A/B harness reads, and the memory numbers its guard mirrors
-    ("src/core/verify.cpp", 3224, 3224, r"Verifier::window_logprobs"),
+    ("src/core/verify.cpp", 3316, 3316, r"Verifier::window_logprobs"),
     ("src/poly/engine.cpp", 297, 297, r"kBeside"),
     ("src/poly/engine.cpp", 304, 304, r"kBeside"),
     ("src/poly/engine.cpp", 322, 325, r"default_reserve_mib"),
     ("src/poly/engine.cpp", 1168, 1168, r"ram_tight_"),
     ("src/ik2/ik2_main.cu", 6367, 6367, r"8 << 30"),
     # the isa_guard registration: the library, not the binary
-    ("CMakeLists.txt", 2037, 2038, r"strata_kernels_cpu"),
+    ("CMakeLists.txt", 2039, 2040, r"strata_kernels_cpu"),
 )
 
 # Paths that only exist upstream (the post-4058aa782 layout, and the submodule): counted, never resolved.

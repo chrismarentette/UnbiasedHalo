@@ -115,7 +115,7 @@ that byte-faithful is what lets a number measured here be compared against a num
 different is the *producer*: upstream dumps full logits through `Engine::eval_all_logits()`, which exists only
 upstream — our engine has no `all_logits` option. Our arms are `strata-poly --top-probs N` (parsed at
 `src/poly/main.cpp:1185`, printed by `print_top()` at `src/poly/main.cpp:928`), the same teacher-forced walk through
-`llama-server`'s `/completion` for the Vulkan side, and `Verifier::window_logprobs()` (`src/core/verify.cpp:3224`) /
+`llama-server`'s `/completion` for the Vulkan side, and `Verifier::window_logprobs()` (`src/core/verify.cpp:3316`) /
 `--dump-logits` for full-vocabulary work. Both arms write STPK, so they are scored by one implementation.
 
 **4. The GPU family table** — `tools/hip/poly_hip_family.py` carries `POLY_HIP_FAMILIES` out of the prebuilt
@@ -408,7 +408,7 @@ Unconfirmed static analysis, marked as such:
 
 One failure was found running the wider host subset and is **not** from this change.
 `isa_guard_check` (`tools/check_isa_guard.py <build>/libstrata_kernels_cpu.a`, the file the test is registered
-against in `CMakeLists.txt:2037-2038`, and the test only registers with `-DSTRATA_BUILD_TESTS=ON`) prints
+against in `CMakeLists.txt:2039-2040`, and the test only registers with `-DSTRATA_BUILD_TESTS=ON`) prints
 `529 functions, 61 hold wide-ISA instructions, 2 not allowed` on this branch and names `iq512x_rows` in
 `iq_avx512.cpp.o` (5376 wide instructions, first `vmovdqa64`) and `tq_detail::tq_rows_avx512` in `tq_avx512.cpp.o`
 (243 wide, first `vmovq`). It is a stale allow-list, not new code: both sources are in the tree this branch starts
