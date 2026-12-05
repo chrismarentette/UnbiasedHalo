@@ -542,10 +542,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long
   # context (block scores, top-k, attention over each row's selection, indexer append), row by row; GPU, synthetic, no
   # model.  Not in the default build: `cmake --build <dir> --target qsa_rows_bench`.
-  if(STRATA_ENABLE_CUDA)
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(qsa_rows_bench EXCLUDE_FROM_ALL src/kernels/qsa_rows_bench.cpp)
-    target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(qsa_rows_bench PRIVATE strata_kernels CUDA::cudart)
+    target_include_directories(qsa_rows_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_rows_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
   # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
@@ -2433,4 +2433,12 @@ if(STRATA_BUILD_TESTS)
              ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(amd_wave32_tripwire PROPERTIES SKIP_RETURN_CODE 3)
   endif()
+endif()
+
+if(STRATA_ENABLE_HIP AND STRATA_BUILD_TESTS)
+  add_executable(hip_qsa_decode_wmma_parity tests/hip/qsa_decode_wmma_parity.cpp)
+  target_link_libraries(hip_qsa_decode_wmma_parity PRIVATE strata_kernels strata_hip_runtime)
+  add_test(NAME hip_qsa_decode_wmma_parity COMMAND hip_qsa_decode_wmma_parity)
+  set_tests_properties(hip_qsa_decode_wmma_parity PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(hip_qsa_decode_wmma_parity PROPERTIES TIMEOUT 120)
 endif()
