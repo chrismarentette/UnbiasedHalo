@@ -1,5 +1,8 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
+#if defined(__HIPCC__)
+#include "gdn_chunk_wmma.cuh"
+#endif
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -1826,6 +1829,25 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
         last_device = dev;
     }
     if (!gfx11) return false;
+    static const bool use_64 = [] {
+        const char* v = std::getenv("STRATA_GDN_CHUNK64");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (use_64 && T >= gdn64::BT) {
+        const int64_t nch64 = (T + gdn64::BT - 1) / gdn64::BT;
+        uint8_t* scratch_bytes = reinterpret_cast<uint8_t*>(y);
+        _Float16* ao = reinterpret_cast<_Float16*>(scratch_bytes);
+        _Float16* o_raw = reinterpret_cast<_Float16*>(scratch_bytes + (size_t) T * HV * gdn64::BT * sizeof(_Float16));
+        _Float16* q16 = reinterpret_cast<_Float16*>(scratch_bytes + (size_t) T * (HV * gdn64::BT + HV * S) * sizeof(_Float16));
+        float* gcs = reinterpret_cast<float*>(scratch_bytes + (size_t) T * (HV * gdn64::BT + HV * S + HK * S) * sizeof(_Float16));
+        gdn64::gdn64_kkt_prep_kernel<HK, HV, S, C><<<dim3(HK, (unsigned) nch64), gdn64::NTHR_KKT, 0, s>>>(
+            h, gate, beta, ao, q16, gcs, T);
+        gdn64::gdn64_chunk_scan_kernel<HK, HV, S, C><<<dim3((unsigned) (S / gdn64::BV), HV), gdn64::NTHR_SCAN, 0, s>>>(
+            state, h, q16, gcs, beta, ao, o_raw, T);
+        gdn64::gdn64_out_norm16_kernel<HV, S><<<(unsigned) std::min<int64_t>(T * HV, 4096), S, 0, s>>>(
+            z, gamma, eps, o_raw, y16, T * HV, ld16);
+        return true;
+    }
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     _Float16* tp = reinterpret_cast<_Float16*>(y);
     gdn_wmma_prep_kernel<<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, gate, beta, tp, T);

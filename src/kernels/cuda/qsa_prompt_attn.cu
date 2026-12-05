@@ -497,6 +497,14 @@ struct Smem2 {
     float lsum[16];
     float mrow[16];
 };
+
+__device__ __forceinline__ void pa_lds_barrier() {
+#if STRATA_PA_WMMA && STRATA_PA_GFX11
+    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
 // Turing (register staging): one stage - the next chunk's pieces wait in registers until this chunk's p.v is done -
 // and the q.k partials of cell group nt (8 cells) in the 512 bytes of the warp's own K slice that held those cells
 // (read by then), so a block takes ~19.7 KB and three fit a Turing SM (one did, at 45.6 KB: four warps on four
@@ -2042,7 +2050,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
 #pragma unroll
             for (int i = 0; i < 8; ++i) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * cd.ksc[nt];
         }
-        __syncthreads();
+        pa_lds_barrier();
         // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
         {
             const int r = t >> 3, sub = t & 7;
@@ -2075,44 +2083,44 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                 S.mrow[r] = m_new;
             }
         }
-        __syncthreads();
-        // p.v over this wave's 64 dims: 4 tiles of 16 dims, 2 k-steps of 16 cells
+        pa_lds_barrier();
+        // p.v over this wave's 64 dims: pre-pack ah/al for both k-steps, accumulate one 16-dim tile at a time (-24 VGPRs)
         {
             float vmax = S.vs[warp][lane];
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
-            wf8 tmp[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) tmp[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            wh8 ah[2], al[2];
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const int cb = ks * 16 + PA_KOFF(half);   // this lane's PA_KL cells
-                wh8 ah, al;
+                const int cb = ks * 16 + PA_KOFF(half);
 #pragma unroll
                 for (int i = 0; i < PA_KL; ++i) {
                     const float pv = S.p[col][cb + i] * (S.vs[warp][cb + i] * vup);
                     const _Float16 hi = (_Float16) pv;
-                    ah[i] = hi;
-                    al[i] = (_Float16) (pv - (float) hi);
-                }
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int d = j * 16 + col;
-                    wh8 b;
-#pragma unroll
-                    for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
-                    tmp[j] = wmma_f16(ah, b, tmp[j]);
-                    if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
+                    ah[ks][i] = hi;
+                    if constexpr (SPLIT) al[ks][i] = (_Float16) (pv - (float) hi);
                 }
             }
             float a[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) a[i] = S.alpha[PA_ROW(i, half)];
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
+            for (int j = 0; j < 4; ++j) {
+                const int d = j * 16 + col;
+                wf8 tmp = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-                for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(acc[j][i], a[i], tmp[j][i] * vdown);
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int cb = ks * 16 + PA_KOFF(half);
+                    wh8 b;
+#pragma unroll
+                    for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
+                    tmp = wmma_f16(ah[ks], b, tmp);
+                    if constexpr (SPLIT) tmp = wmma_f16(al[ks], b, tmp);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(acc[j][i], a[i], tmp[i] * vdown);
+            }
         }
         // no barrier here: `v`/`vs` are this wave's own, and `p`/`alpha`/`valid` are rewritten only after the next
         // chunk's first barrier (which every wave reaches after its p.v)
