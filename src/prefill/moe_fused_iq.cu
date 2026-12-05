@@ -774,8 +774,10 @@ constexpr bool nw_capped(int wt) {
 #if defined(STRATA_W_LB) || !defined(__clang_major__) || __clang_major__ < 22
     (void) wt;
     return true;
-#elif defined(__gfx1151__) && __clang_major__ == 23
-    return wt != T_IQ2_XS && wt != T_Q8_0;
+#elif (defined(__gfx1151__) || defined(__HIPCC__)) && __clang_major__ == 23
+    // Only formats whose LB=8 instantiation compiles with 0 VGPR spills on clang 23;
+    // Q4_K / Q5_K / Q6_K / Q5_1 / IQ4_NL / IQ2_S / IQ3_S / IQ2_XS / Q8_0 stay uncapped (0 spills).
+    return wt == T_IQ2_XXS || wt == T_IQ3_XXS;
 #else
     (void) wt;
     return false;
@@ -881,9 +883,9 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         if (NS > 1) load_unit<WT>(unit(1), sub(1), raw);
         __syncthreads();                                          // srow
         const bool on = 32 * wn < nrows;
-        const uint8_t* brow[2];
+        const uint8_t* brow[2] = {nullptr, nullptr};
 #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) brow[nt] = act + (size_t) srow[32 * wn + 16 * nt + l16] * ACT_LD;
+        for (int nt = 0; nt < 2; ++nt) if constexpr (!GU) brow[nt] = act + (size_t) srow[32 * wn + 16 * nt + l16] * ACT_LD;
         float acc[2][2][8];
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
@@ -896,24 +898,26 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         auto fetch_b = [&](int s, nw_frag (&q)[2][4], float2 (&x)[2], float2 (&sm)[2]) {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
+                const uint8_t* br = (!GU ? brow[nt] : (act + (size_t) srow[32 * wn + 16 * nt + l16] * ACT_LD)) + s * AB;
 #if STRATA_NAT_W12
-                const uint2* p = reinterpret_cast<const uint2*>(brow[nt] + s * AB + 8 * hi);   // k 16 j + 8 hi .. + 7
+                const uint2* p = reinterpret_cast<const uint2*>(br + 8 * hi);   // k 16 j + 8 hi .. + 7
                 q[nt][0] = p[0]; q[nt][1] = p[2]; q[nt][2] = p[4]; q[nt][3] = p[6];
 #else
-                const uint4* p = reinterpret_cast<const uint4*>(brow[nt] + s * AB);
+                const uint4* p = reinterpret_cast<const uint4*>(br);
                 q[nt][0] = p[0]; q[nt][1] = p[1]; q[nt][2] = p[2]; q[nt][3] = p[3];
 #endif
-                x[nt] = *reinterpret_cast<const float2*>(brow[nt] + s * AB + 64);
-                if constexpr (has_min(WT)) sm[nt] = *reinterpret_cast<const float2*>(brow[nt] + s * AB + 72);
+                x[nt] = *reinterpret_cast<const float2*>(br + 64);
+                if constexpr (has_min(WT)) sm[nt] = *reinterpret_cast<const float2*>(br + 72);
                 else sm[nt] = make_float2(0.0f, 0.0f);
             }
         };
+        constexpr bool PREFETCH_B = (WT != T_Q5_K && WT != T_Q5_1);
         if (on) fetch_b(0, bq, bx, bsum);
         for (int s = 0; s < NS; ++s) {
             __syncthreads();                                      // stage s's weights are in buffer s & 1
             nw_frag nbq[2][4];
             float2 nbx[2], nbsum[2];
-            if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
+            if constexpr (PREFETCH_B) { if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum); }
             if (on) {
                 const int bf = s & 1;
 #pragma unroll
@@ -929,12 +933,6 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                         const uint4* ap = reinterpret_cast<const uint4*>(&wt[bf][rb + l16][32 * h]);
                         const nw_ab A0 = nw_v(ap[0]), A1 = nw_v(ap[1]);
 #endif
-                        float w0[8], w1[8];
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            const float2 sw = *reinterpret_cast<const float2*>(&ws[bf][rb + NW_DROW(i, hi)][2 * h]);
-                            w0[i] = sw.x; w1[i] = sw.y;
-                        }
 #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) {
                             const float dx = h ? bx[nt].y : bx[nt].x;
@@ -944,15 +942,17 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                                 const nw_i8 d0 = nw_wmma(A0, B0, m), d1 = nw_wmma(A1, B1, m);
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) {
-                                    const float v = fmaf(w1[i], dotf(d1[i]), w0[i] * dotf(d0[i]));
+                                    const float2 sw = *reinterpret_cast<const float2*>(&ws[bf][rb + NW_DROW(i, hi)][2 * h]);
+                                    const float v = fmaf(sw.y, dotf(d1[i]), sw.x * dotf(d0[i]));
                                     acc[mt][nt][i] = fmaf(dx, v, acc[mt][nt][i]);
                                 }
                             } else {
                                 const nw_i8 d = nw_wmma(A1, B1, nw_wmma(A0, B0, m));
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) {
-                                    acc[mt][nt][i] = fmaf(w0[i] * dx, dotf(d[i]), acc[mt][nt][i]);
-                                    if constexpr (has_min(WT)) acc[mt][nt][i] = fmaf(w1[i] * dx, h ? bsum[nt].y : bsum[nt].x, acc[mt][nt][i]);
+                                    const float2 sw = *reinterpret_cast<const float2*>(&ws[bf][rb + NW_DROW(i, hi)][2 * h]);
+                                    acc[mt][nt][i] = fmaf(sw.x * dx, dotf(d[i]), acc[mt][nt][i]);
+                                    if constexpr (has_min(WT)) acc[mt][nt][i] = fmaf(sw.y * dx, h ? bsum[nt].y : bsum[nt].x, acc[mt][nt][i]);
                                 }
                             }
                         }
@@ -964,13 +964,14 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                 __syncthreads();                                      // the writes of every thread are in LDS before the next stage reads them (#1180)
                 if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
                 if (on) {
+                    if constexpr (PREFETCH_B) {
 #pragma unroll
-                    for (int nt = 0; nt < 2; ++nt) {
-                        bx[nt] = nbx[nt];
-                        bsum[nt] = nbsum[nt];
+                        for (int nt = 0; nt < 2; ++nt) {
+                            bx[nt] = nbx[nt]; bsum[nt] = nbsum[nt];
 #pragma unroll
-                        for (int j = 0; j < 4; ++j) bq[nt][j] = nbq[nt][j];
-                    }
+                            for (int j = 0; j < 4; ++j) bq[nt][j] = nbq[nt][j];
+                        }
+                    } else fetch_b(s + 1, bq, bx, bsum);
                 }
             }
         }
@@ -1436,9 +1437,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #ifdef STRATA_W_NO_OCC
         const bool occ_gu = false, occ_d = false;
 #else
-        const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
-                            g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS;
-        const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL;
+        const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ3_XXS;
+        const bool occ_d = false;
 #endif
         if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
@@ -1450,7 +1450,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
-#define STRATA_NW_GU(T) do { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
+#define STRATA_NW_GU(T) do { if constexpr (nw_capped(T)) { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
         // STRATA_PF_F16=1: gfx11's F16 matrix cores - the K-quants' kernels (moe_f16_kq.cu) and native_f16_kernel for
         // f16_gu / f16_d (gfx12's WMMA layout differs, so it keeps the int8 kernels)
         const bool f16 = !d.w12 && f16::requested();
@@ -1484,7 +1484,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             default: STRATA_NW_GU(T_IQ4_XS); break;
         }
 #undef STRATA_NW_GU
-#define STRATA_NW_D(T) do { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
+#define STRATA_NW_D(T) do { if constexpr (nw_capped(T)) { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
         if (f16 && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s);
         else if (f16 && f16_d(g.d_type)) {
             if (g.d_type == T_Q2_0) STRATA_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
