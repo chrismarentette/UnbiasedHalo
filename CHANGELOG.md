@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.4.4 — 2026-12-05
+
+`gfx1151` (Strix Halo 128 GB UMA) `Qwen4-35B-A3B` (`-DSTRATA_GEOMETRY=q4_lite`, sibling binary `strata-q4` via `make q4-hip`) release + `v0.4.2` Strix Halo multi-engine shootout report (`docs/benchmarks/v042-strix-halo-shootout.md`).
+
+### Highlights
+- **Compile-time model geometry parameterization & `q4_lite` (`strata-q4`):**
+  - Added `cmake/strata_geometry.cmake`, `include/strata/core/geometry.hpp`, `include/strata/core/geometry_checks.hpp`, `include/strata/core/family_layout.hpp`, and `geometries/{flash_next,q4_lite,q4_mid,q4_deep,q4_big}.hpp` plus `make q4-hip` (`build-hip-q4/bin/strata-q4`), separating `Qwen4-35B-A3B` (`40` trunk layers, `n_embd=2048`, `n_head=16`, `n_head_kv=2`, `hc=4`, `hc_lr=256`, `n_expert=256`, `n_expert_used=8`, `n_ff=512`, `ssm_v_heads=32`, `per_layer_token_embd` PLE) cleanly from the `Qwen3.8-Flash-Next` hot path.
+  - Added `IQ4_XS` (`21`) and `Q4_K` (`12`) down-projection expert dispatch to `STRATA_D_FMTS(X)` in `src/kernels/cuda/iq_kernels.cu`, parameterized `Verifier::init()` top-$k$ bounds (`src/core/verify.cpp`) and prefill `moe_combine*` / `peer_scatter_add` / `split_q` / `gate_attn` dimensions (`src/prefill/kernels.cu`) against `kCompiledGeometry`, and parameterized `tests/core/{model_family_test,gguf_geometry_test}.cpp`.
+  - Added `tools/qwen4_split_gguf.py` for 40-layer trunk splitting and verified `tools/iq_pack.py --compat-bf16` + `native_experts.txt` (`v3`, `IQ3_S` gate/up + `IQ4_XS` down).
+- **`v0.4.2` Strix Halo Shootout (`docs/benchmarks/v042-strix-halo-shootout.md`):**
+  - Published the controlled `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`C=1`, `temp=0.0`, `256` out) comparison across `UnbiasedHalo v0.4.2` (`T=1` & `T=2`), `gufo-org/gufo`, `talus-public`, and `strix-llama.cpp` (Vulkan RADV), plus `StillDeadcode/radiance` applicability notes.
+- **`strata-ik2` safety fixes (`7ad3358`, merged on `main`):**
+  - Adopted `fatal_exit` `_Exit(1)` and `--slots` draft conv pointer propagation (`fix/ik2-upstream-safety`).
+
+### Verified Strix Halo (`gfx1151`, 128 GB UMA) Summary (`PORTABLE=1`)
+| Check / Workload | Result | Notes |
+|---|---|---|
+| `Qwen4-35B-A3B-UD-IQ3_XXS` (`131072` ctx, `--expert-cache 10240`, `--kv int8`, `--suffix-draft 3`, no MTP) | Cold `5.02s` · `tg`: **`53.36`** (`3.2k`) / **`67.03`** (`8k`) / **`81.59`** (`64k`) tok/s · `pp`: `716.64 / 770.02 / 726.14` | vs `strix-llama.cpp` HIP (`q8_0` KV): `+10.5%` / `+39.7%` / `+77.5%` decode throughput |
+| `Qwen4` 10-Prompt Greedy Parity, Tools & Budget (`thinking=off`, `64` tok) | `3/10` exact text (`p04`/`p07`/`p08`), `25–75` char LCP on remaining 7; `tool_valid: True`; `reasoning_budget_tokens=32/64` clean | `compat-bf16` rounding (`max |err| 0.0155`) + `int8` vs `q8_0` KV |
+| `QFN` Zero-Regression Gate (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, `256k`, `int8`) | `T=1`: `835.83 pp / 52.42 tg` (`3.2k`, `80.6%` MTP), `1169.53 pp / 57.92 tg` (`8k`, `80.6%` MTP); `T=2`: `635.07 pp / 40.01 tg` | Deterministic greedy parity across runs |
+| Static, Test & Kernel Gates | `0` new `.hip_fatbin` spills (`37` pre-existing); `isa_guard` `0/8129` (`strata`) & `0/8122` (`strata-q4`) | `make test`, `build-hip-q4-tests`, `row33`, `wave32`, `win_shim_guard`, `doc_citation_guard`, `nul_bytes` PASS |
+
 ## v0.4.2 — 2026-12-05
 
 `gfx1151` (Strix Halo 128 GB UMA) per-request dynamic `loop_passes=1|2|3` release (`Qwen3.8-Flash-Next`, zero model reload switching).
