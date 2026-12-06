@@ -103,12 +103,20 @@ namespace {
 
 namespace k = ik2::k;
 
+// Leave without running atexit handlers: in --serve a stdin reader thread holds stdin's lock during
+// getline(std::cin), so std::exit() can deadlock flushing streams and stall the frontend (upstream 9bcb4ca).
+[[noreturn]] void fatal_exit() {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
 #define CU(x)                                                                                              \
     do {                                                                                                   \
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "maya-ik2: %s: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                  \
         }                                                                                                  \
     } while (0)
 #define CB(x)                                                                                              \
@@ -116,13 +124,13 @@ namespace k = ik2::k;
         cublasStatus_t e_ = (x);                                                                           \
         if (e_ != CUBLAS_STATUS_SUCCESS) {                                                                 \
             std::fprintf(stderr, "maya-ik2: %s: cuBLAS status %d (line %d)\n", #x, (int) e_, __LINE__);    \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                  \
         }                                                                                                  \
     } while (0)
 
 [[noreturn]] void die(const std::string& m) {
     std::fprintf(stderr, "maya-ik2: %s\n", m.c_str());
-    std::exit(1);
+    fatal_exit();
 }
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -7163,6 +7171,15 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4; ++i) {
                 Vi.rec_old[i] = dalloc<float>(3 * cc[i]);
                 Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
+            }
+        }
+        // Propagate scratch verify-window record pointers to all --slots sequences (upstream 6591b9f class).
+        for (size_t sq = 1; sq < M.Vs.size(); ++sq) {
+            for (size_t vi = 0; vi < M.Vs[0].size(); ++vi) {
+                for (int i = 0; i < 4; ++i) {
+                    M.Vs[sq][vi].rec_old[i] = M.Vs[0][vi].rec_old[i];
+                    M.Vs[sq][vi].rec_x[i] = M.Vs[0][vi].rec_x[i];
+                }
             }
         }
         use_seq(M, 0);
