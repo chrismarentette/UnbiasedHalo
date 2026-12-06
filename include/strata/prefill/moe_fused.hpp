@@ -15,12 +15,17 @@
 // rounding of the activations and of H) by about as much as MMQ differs from FP32 (tests/cuda/prefill_fused_moe_test).
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace strata::prefill::fused {
 
 /// Routed rows (token, k pairs of one expert) per tile.
+constexpr int kMoeEmbd = (int) strata::core::kCompiledGeometry.n_embd;
+constexpr int kMoeFF = (int) strata::core::kCompiledGeometry.n_ff;
+constexpr int kMoeGuRows = 2 * kMoeFF;
 constexpr int kTileRows = 64;
 /// Experts per launch: their blob pointers travel in the launch's parameters (1 KB).
 constexpr int kMaxBatch = 128;

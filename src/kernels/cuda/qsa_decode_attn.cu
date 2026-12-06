@@ -20,7 +20,8 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
+constexpr int G = (int) (strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv);
+static_assert(G % 4 == 0 && G <= 16, "qsa_decode_attn: G must be 4, 8, 12 or 16");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
@@ -31,6 +32,41 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+
+template <int GG> __device__ __forceinline__ void fold_cell(float (&acc)[GG], const float* w, float v) {
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    if constexpr (GG == 12) {
+        const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
+        acc[0] = fmaf(w0.x, v, acc[0]);  acc[1] = fmaf(w0.y, v, acc[1]);
+        acc[2] = fmaf(w0.z, v, acc[2]);  acc[3] = fmaf(w0.w, v, acc[3]);
+        acc[4] = fmaf(w1.x, v, acc[4]);  acc[5] = fmaf(w1.y, v, acc[5]);
+        acc[6] = fmaf(w1.z, v, acc[6]);  acc[7] = fmaf(w1.w, v, acc[7]);
+        acc[8] = fmaf(w2.x, v, acc[8]);  acc[9] = fmaf(w2.y, v, acc[9]);
+        acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < GG / 4; ++i) {
+        const float4 x = w4[i];
+        acc[4 * i + 0] = fmaf(x.x, v, acc[4 * i + 0]);
+        acc[4 * i + 1] = fmaf(x.y, v, acc[4 * i + 1]);
+        acc[4 * i + 2] = fmaf(x.z, v, acc[4 * i + 2]);
+        acc[4 * i + 3] = fmaf(x.w, v, acc[4 * i + 3]);
+    }
+}
+template <int GG> __device__ __forceinline__ void fold_cell_v3(float (&acc)[GG], const float* w, float v) {
+    if constexpr (GG == 12) {
+        const float4 p0 = *reinterpret_cast<const float4*>(&w[0]);
+        const float4 p1 = *reinterpret_cast<const float4*>(&w[4]);
+        const float4 p2 = *reinterpret_cast<const float4*>(&w[8]);
+        const float pr[GG] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w, p2.x, p2.y, p2.z, p2.w};
+#pragma unroll
+        for (int h = 0; h < GG; ++h) acc[h] = fmaf(pr[h], v, acc[h]);
+    } else {
+        fold_cell<GG>(acc, w, v);
+    }
+}
+
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -747,12 +783,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
         const float v = (float) p.v_q[srow[c] * HD + t] * sc;
-        const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
-        const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
-        const float4 p2 = *reinterpret_cast<const float4*>(&spt[c][8]);
-        const float pr[G] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w, p2.x, p2.y, p2.z, p2.w};
-#pragma unroll
-        for (int h = 0; h < G; ++h) acc[h] = fmaf(pr[h], v, acc[h]);
+        fold_cell_v3<G>(acc, &spt[c][0], v);
     }
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];

@@ -57,7 +57,8 @@ struct ModelGeometry {
     // appended for the model families (Qwen3.6 = qwen35moe); the defaults keep Flash-Next's values
     int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
     ModelFamily family = ModelFamily::Qwen4Exp;
-    int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
+    int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (blk.40)
+    uint64_t ple_table_rows = 320001536ull; ///< per_layer_token_embd row count (QFN 320M, q4_lite 160M)
 
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
@@ -67,8 +68,20 @@ struct ModelGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+}  // namespace strata::core
+
+#if __has_include("strata/core/geometry_selected.hpp")
+#include "strata/core/geometry_selected.hpp"
+#else
+namespace strata::core {
+inline constexpr const char* kGeometryName = "flash_next";
 inline constexpr ModelGeometry kCompiledGeometry{};
+}  // namespace strata::core
+#endif
+
+#include "strata/core/geometry_checks.hpp"
+
+namespace strata::core {
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.

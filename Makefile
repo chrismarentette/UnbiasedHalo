@@ -13,11 +13,12 @@ HIP_CXX        ?= $(firstword $(wildcard $(ROCM_PATH)/bin/amdclang++ $(ROCM_PATH
 HIP_CC         ?= $(patsubst %++,%,$(HIP_CXX))
 HIP_BUILD_DIR  ?= build-hip-ik2
 HIP_STRATA_DIR ?= build-hip
+HIP_Q4_DIR     ?= build-hip-q4
 HIP_RPATH      ?= \$$ORIGIN;$(ROCM_PATH)/lib;$(ROCM_PATH)/lib/rocm_sysdeps/lib;$(ROCM_PATH)/lib/llvm/lib
 PORTABLE_FLAG  ?= $(if $(PORTABLE),-DSTRATA_PORTABLE=ON,)
 JOBS           ?= $(shell n=$$(nproc 2>/dev/null || echo 4); [ $$n -gt 16 ] && n=16; echo $$n)
 
-.PHONY: build hip strata-hip ik2-hip inkling frontend test clean
+.PHONY: build hip strata-hip q4-hip ik2-hip inkling frontend test clean
 
 build: hip
 
@@ -38,6 +39,25 @@ strata-hip:
 	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HIP_STRATA_DIR))/bin \
 	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(HIP_STRATA_DIR))/bin $(CMAKE_EXTRA)
 	cmake --build $(HIP_STRATA_DIR) -j $(JOBS) --target strata strata-poly && $(MAKE) frontend
+
+# Qwen4-35B-A3B (q4_lite geometry) from the unified strata engine -> build-hip-q4/bin/strata-q4.
+q4-hip:
+	@test -f third_party/llama.cpp/ggml/CMakeLists.txt || \
+	  { echo "third_party/llama.cpp is empty: run 'git submodule update --init' first"; exit 1; }
+	@test -n "$(ROCM_PATH)" && test -x "$(HIP_CXX)" || \
+	  { echo "ROCm C++/HIP compiler not found; set ROCM_PATH=/path/to/rocm"; exit 1; }
+	cmake -S . -B $(HIP_Q4_DIR) -DCMAKE_BUILD_TYPE=Release \
+	      -DSTRATA_GEOMETRY=q4_lite \
+	      -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=ON -DSTRATA_BUILD_IK2=OFF \
+	      -DSTRATA_PREFILL_MMQ=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_Q6K_EXPERTS=ON \
+	      -DSTRATA_BUILD_DSV41=OFF -DSTRATA_BUILD_TESTS=OFF $(PORTABLE_FLAG) \
+	      -DCMAKE_PREFIX_PATH="$(ROCM_PATH)" -DCMAKE_C_COMPILER="$(HIP_CC)" -DCMAKE_CXX_COMPILER="$(HIP_CXX)" -DCMAKE_HIP_COMPILER="$(HIP_CXX)" \
+	      -DCMAKE_HIP_ARCHITECTURES="$(AMDGPU_TARGETS)" \
+	      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=$(HIP_RPATH)" \
+	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HIP_Q4_DIR))/bin \
+	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(HIP_Q4_DIR))/bin $(CMAKE_EXTRA)
+	cmake --build $(HIP_Q4_DIR) -j $(JOBS) --target strata
+	cp -f $(HIP_Q4_DIR)/bin/strata $(HIP_Q4_DIR)/bin/strata-q4
 
 # Inkling 2 Mini on AMD HIP (RDNA 3 / 3.5 / 4).
 ik2-hip:
@@ -74,4 +94,4 @@ test: frontend
 	frontend/tests/e2e.sh $(BUILD_DIR)-frontend/bin/unbiased-strata
 
 clean:
-	rm -rf $(BUILD_DIR) $(HIP_STRATA_DIR) $(HIP_BUILD_DIR) $(BUILD_DIR)-frontend
+	rm -rf $(BUILD_DIR) $(HIP_STRATA_DIR) $(HIP_Q4_DIR) $(HIP_BUILD_DIR) $(BUILD_DIR)-frontend

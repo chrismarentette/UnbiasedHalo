@@ -1,3 +1,4 @@
+#include "strata/core/geometry.hpp"
 // src/prefill/moe_f16_common.cuh - the parts the gfx11 F16 prompt-expert kernels share (STRATA_PF_F16=1): the
 // switch, the work item's width, the int8 activations staged as F16, the WMMA over the token tiles and the two
 // epilogues.  moe_f16_kq.cu (the K-quant kernels) and moe_fused_iq.cu (the other native formats) include it.
@@ -46,9 +47,10 @@ namespace strata::prefill::fused::f16 {
 
 constexpr int AB = 80;           // activation / H bytes per 64 values: 64 codes, {d0, d1}, {sum0, sum1}
 constexpr int THREADS = 256;
-constexpr int ROWS = 128;        // weight rows per work item
-constexpr int GU_NFB = 640 / 64, D_NFB = 2560 / ROWS;   // work items per tile: 64 features, 128 output rows
-constexpr int GU_ACT_LD = 2560 / 64 * AB, H_LD = 640 / 64 * AB;   // bytes per activation / H row
+constexpr int kF16N = (int) strata::core::kCompiledGeometry.n_embd, kF16FF = (int) strata::core::kCompiledGeometry.n_ff;
+constexpr int ROWS = 128;
+constexpr int GU_NFB = kF16FF / 64, D_NFB = kF16N / ROWS;
+constexpr int GU_ACT_LD = kF16N / 64 * AB, H_LD = kF16FF / 64 * AB;
 
 /// STRATA_PF_F16=1 (on top of STRATA_PF_FUSED=1): the covered formats take the F16 kernels on gfx11.
 inline bool requested() {
@@ -241,7 +243,7 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const int flat = q * 32 + lane, t = j * 16 + (flat >> 4);
-            if (t < nrows) dm[(size_t) (row0 + t) * 2560 + r0 + (flat & 15)] = tile[flat];
+            if (t < nrows) dm[(size_t) (row0 + t) * kF16N + r0 + (flat & 15)] = tile[flat];
         }
         __builtin_amdgcn_wave_barrier();
     }

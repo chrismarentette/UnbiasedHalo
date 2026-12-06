@@ -9,7 +9,7 @@
 # and is wrong about its own performance, which is the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.45 LANGUAGES CXX)
-
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)
 option(STRATA_BUILD_IK2 "Build the native Inkling 2 engine for AMD HIP (gfx1151)" OFF)
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can

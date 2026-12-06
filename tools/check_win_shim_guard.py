@@ -8,7 +8,7 @@ build every one of them lands on top of our identifiers: `const bool far` in src
 in src/poly/conversations_test.cpp:66, `const bool near` at src/ik2/ik2_kernels.cu:1421, src/ik2/ik2_kernels.cu:1973
 and src/ik2/ik2_kernels.cu:5509,
 src/ik2/ik2_rdna.inc:560 and src/kernels/sampler_parity.cpp:870, and `OUT` as a macro parameter at
-src/prefill/moe_fused_iq.cu:1458 and a template parameter at src/kernels/cuda/verify_kernels.cu:394.  Upstream
+src/prefill/moe_fused_iq.cu:1460 and a template parameter at src/kernels/cuda/verify_kernels.cu:395.  Upstream
 fixed four files in 7f19930d; this fork has more shim headers than upstream does, so the protection is the rule
 rather than the patch - a header that reaches a HIP header without the shim after it is a build break on a machine
 nobody in this repo owns.  The rule globs this directory's `*.h`: the one header that reaches a HIP system header and

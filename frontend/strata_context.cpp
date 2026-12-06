@@ -52,6 +52,14 @@ std::string hy4_effort(const std::string & effort) {
     return "high";
 }
 
+// Qwen4 Jinja accepts only ('xhigh', 'high', 'low', 'off').
+std::string qwen4_effort(const std::string & effort) {
+    if (effort == "none" || effort == "no_think" || effort == "off" || effort == "disabled" || effort == "false") return "off";
+    if (effort == "minimal" || effort == "low") return "low";
+    if (effort == "max" || effort == "xhigh" || effort == "maximum") return "xhigh";
+    return "high";
+}
+
 // how long update_slots() waits for an engine line before returning to the queue (which then sees cancels)
 constexpr int ENGINE_POLL_MS = 20;
 
@@ -204,6 +212,7 @@ struct strata_context_impl {
     strata_frontend::Literals literals;
 
     bool                         inkling_chat = false;
+    bool                         qwen4_chat = false;
     server_chat_params           chat_params;
     std::map<std::string, bool>  chat_caps;
     std::mutex head_vocab_mtx;
@@ -1764,13 +1773,19 @@ bool strata_context::load(common_params & params, std::string & err) {
             return id >= 0 && gguf_get_kv_type(meta.get(), id) == GGUF_TYPE_STRING
                 ? gguf_get_val_str(meta.get(), id) : "";
         };
-        if (meta_string("general.architecture") == "inkling2" || meta_string("general.architecture") == "inkling2_loop") {
-            const std::string pre = meta_string("tokenizer.ggml.pre");
+        const std::string m_arch = meta_string("general.architecture");
+        const std::string pre = meta_string("tokenizer.ggml.pre");
+        if (m_arch == "inkling2" || m_arch == "inkling2_loop") {
             if (pre == "inkling2" || pre == "inkling" || pre == "gpt-4o") {
                 snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
                 ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "granite-embed-multi-97m");
             }
+        } else if (m_arch == "qwen4exp" && pre == "qwen4") {
+            snprintf(ov[0].val_str, sizeof(ov[0].val_str), "%s", "qwen4exp");
+            snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
+            ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+            snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "qwen35");
         }
         meta.reset();
         mparams.kv_overrides = ov;
@@ -1802,6 +1817,18 @@ bool strata_context::load(common_params & params, std::string & err) {
                 ? std::string_view(embedded) : std::string_view(chat_template);
             I.inkling_chat = params.use_jinja && source.find("<|content_invoke_tool_json|>") != source.npos &&
                              source.find("<|content_thinking|>") != source.npos;
+            I.qwen4_chat = params.use_jinja && source.find("('xhigh', 'high', 'low', 'off')") != source.npos;
+            if (I.qwen4_chat) {
+                auto & defaults = params.default_template_kwargs;
+                if (defaults.count("enable_thinking") && defaults.at("enable_thinking") == "false") {
+                    defaults["reasoning_effort"] = json("off").dump();
+                } else if (defaults.count("reasoning_effort")) {
+                    auto effort = json::parse(defaults.at("reasoning_effort"));
+                    if (effort.is_string()) {
+                        defaults["reasoning_effort"] = json(qwen4_effort(effort.get<std::string>())).dump();
+                    }
+                }
+            }
             if (I.inkling_chat) {
                 if (chat_template.empty()) chat_template = embedded;
                 // The pinned Jinja supports compact JSON separators. The template
@@ -2006,6 +2033,18 @@ void strata_context::init_routes(server_http_context & http) {
             if (!effort.empty()) {
                 body["reasoning_effort"] = hy4_effort(effort);
                 body["chat_template_kwargs"]["enable_thinking"] = body["reasoning_effort"] != "no_think";
+            }
+        } else if (I->qwen4_chat) {
+            auto kwargs = body.value("chat_template_kwargs", json::object());
+            std::string effort = json_value(body, "reasoning_effort", json_value(kwargs, "reasoning_effort", std::string()));
+            if (kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean() && !kwargs.at("enable_thinking").get<bool>()) {
+                effort = "off";
+            }
+            if (!effort.empty()) {
+                const std::string qe = qwen4_effort(effort);
+                body["reasoning_effort"] = qe;
+                body["chat_template_kwargs"]["reasoning_effort"] = qe;
+                body["chat_template_kwargs"]["enable_thinking"] = qe != "off";
             }
         }
         bool marked = false;

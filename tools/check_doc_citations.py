@@ -54,8 +54,8 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/ik2/ik2_kernels.cu", 5509, 5509, r"const bool near"),
     ("src/ik2/ik2_rdna.inc", 560, 560, r"const bool near"),
     ("src/kernels/sampler_parity.cpp", 870, 870, r"const bool near"),
-    ("src/prefill/moe_fused_iq.cu", 1458, 1458, r"#define STRATA_F16_LAUNCH"),
-    ("src/kernels/cuda/verify_kernels.cu", 394, 394, r"template<bool OUT>"),
+    ("src/prefill/moe_fused_iq.cu", 1460, 1460, r"#define STRATA_F16_LAUNCH"),
+    ("src/kernels/cuda/verify_kernels.cu", 395, 395, r"template<bool OUT>"),
     # what --top-probs actually does (and does not) do
     ("src/poly/main.cpp", 928, 928, r"void print_top\("),
     ("src/poly/main.cpp", 928, 941, r"std::min\(n, n_vocab\)"),

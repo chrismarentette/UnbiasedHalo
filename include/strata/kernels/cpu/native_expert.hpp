@@ -11,12 +11,20 @@
 #include <cstdint>
 #include <string>
 
+#include "strata/core/geometry.hpp"
+
 namespace strata::kernels::cpu {
 
+constexpr size_t native_act_bytes_for(int64_t n) {
+    const size_t q8k = (size_t) (n / 256) * 292, q81 = (size_t) (n / 32) * 36;
+    return q8k > q81 ? q8k : q81;
+}
+
 /// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292).
-inline constexpr size_t kNativeActBytes = 4096;
-/// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292).
-inline constexpr size_t kNativeHBytes = 1024;
+inline constexpr size_t kNativeActBytes =
+    native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) : 4096;
+inline constexpr size_t kNativeHBytes =
+    native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 1024;
 
 /// One layer's native expert geometry.
 struct NativeFmt {

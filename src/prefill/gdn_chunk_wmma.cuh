@@ -1,3 +1,4 @@
+#include "strata/kernels/gdn_pairing.hpp"
 // src/prefill/gdn_chunk_wmma.cuh
 // 64-token WY chunked GDN scan for gfx11 (RDNA3 / RDNA3.5) wave32 WMMA,
 // adapted from radiance/libhalo (halo_gdn_kkt_solve.hip + halo_gdn_chunk_scan.hip)
@@ -215,7 +216,7 @@ __global__ void __launch_bounds__(NTHR_KKT) gdn64_kkt_prep_kernel(
     }
 
     for (int hh = 0; hh < HG_RATIO; ++hh) {
-        const int vh = qh + hh * HK;
+        const int vh = STRATA_GDN_VH(qh, hh, HK, HV);
 
         // Per-head gate prefix sum (two 32-token halves -> 64 tokens) and beta.
         if (tid < BT) {

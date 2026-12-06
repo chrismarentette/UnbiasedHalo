@@ -84,7 +84,7 @@ files) undefines `far`, `near`, `OUT` and `IN` after the Windows headers. `<minw
 macros, and our own sources use those identifiers: seven declarations of `far`/`near` — `src/poly/main.cpp:1245`,
 `src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1421`, `:1973` and `:5509`, `src/ik2/ik2_rdna.inc:560`,
 `src/kernels/sampler_parity.cpp:870` — and two uses of `OUT` as an identifier, a macro parameter at
-`src/prefill/moe_fused_iq.cu:1458` and a template parameter at `src/kernels/cuda/verify_kernels.cu:394`. `[7]` counts
+`src/prefill/moe_fused_iq.cu:1460` and a template parameter at `src/kernels/cuda/verify_kernels.cu:395`. `[7]` counts
 **120** textual `\bIN\b`/`\bOUT\b` hits across `src/` and `include/` and **116** of them on a comment or licence line;
 the four that are not are the two above plus the two lines that *use* them (`OUT` in the macro's kernel launch,
 `!OUT` in the template's body).
