@@ -329,7 +329,7 @@ def start_watchdog(kids: Children, out_dir: pathlib.Path, log=print, interval: f
 class Watchdog(threading.Thread):
     """Stop this run when *this run* is what pushed MemAvailable under the resident engine's floor.
 
-    The floor is the number the resident engine plans against (src/ik2/ik2_main.cu:6367: max(8 GiB, 10 % MemTotal));
+    The floor is the number the resident engine plans against (src/ik2/ik2_main.cu:6375: max(8 GiB, 10 % MemTotal));
     going under it means the A/B run has taken memory the running engine counted on.  Two conditions, not one:
     availability under the floor, and a drop of at least `slack_mib` from what this run measured when it started.
     A machine that was already under the floor when we began is not our doing (and check_room() should have

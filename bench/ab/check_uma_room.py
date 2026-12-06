@@ -41,7 +41,7 @@ import sys
 
 KBESIDE_MIB = 1536          # src/poly/engine.cpp:297 - restated on purpose: this is the independent recomputation
 RESERVE_MIB = 256           # default_reserve_mib()'s floor
-FLOOR_MIN_MIB = 8 * 1024    # src/ik2/ik2_main.cu:6367 - max(8 GiB, 10 % MemTotal)
+FLOOR_MIN_MIB = 8 * 1024    # src/ik2/ik2_main.cu:6375 - max(8 GiB, 10 % MemTotal)
 FLOOR_TOTAL_PCT = 0.10
 
 

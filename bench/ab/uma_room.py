@@ -12,7 +12,7 @@ The numbers are taken from the code that will actually load the model, not inven
                      src/poly/engine.cpp:1168 ram_tight = model file + 4 GiB > MemAvailable, and a tight machine
                        gets the larger device reserve (default_reserve_mib at :322: 512..1024 MiB instead of
                        256..768).
-  the APU floor      src/ik2/ik2_main.cu:6367 room = min(GTT free, MemAvailable - max(8 GiB, 10 % MemTotal)):
+  the APU floor      src/ik2/ik2_main.cu:6375 room = min(GTT free, MemAvailable - max(8 GiB, 10 % MemTotal)):
                        what the resident Inkling engine holds back for the system.  The A/B arms are held to the
                        same floor, because the point of the guard is that the resident engine never notices.
 
@@ -47,7 +47,7 @@ RAM_TIGHT_MARGIN_MIB = 4096
 # src/poly/engine.cpp:322-325 - default_reserve_mib(): 256..768 MiB normally, 512..1024 when RAM is tight.
 RESERVE_NORMAL = (256, 768)
 RESERVE_TIGHT = (512, 1024)
-# src/ik2/ik2_main.cu:6367 - what the resident engine leaves the system: max(8 GiB, 10 % MemTotal).
+# src/ik2/ik2_main.cu:6375 - what the resident engine leaves the system: max(8 GiB, 10 % MemTotal).
 FLOOR_MIN_MIB = 8 * 1024
 FLOOR_TOTAL_PCT = 0.10
 

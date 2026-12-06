@@ -69,7 +69,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/poly/engine.cpp", 304, 304, r"kBeside"),
     ("src/poly/engine.cpp", 322, 325, r"default_reserve_mib"),
     ("src/poly/engine.cpp", 1168, 1168, r"ram_tight_"),
-    ("src/ik2/ik2_main.cu", 6367, 6367, r"8 << 30"),
+    ("src/ik2/ik2_main.cu", 6375, 6375, r"8 << 30"),
     # the isa_guard registration: the library, not the binary
     ("CMakeLists.txt", 2039, 2040, r"strata_kernels_cpu"),
 )
