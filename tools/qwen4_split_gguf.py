@@ -78,6 +78,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--mtp-out", default="", help="optional standalone qwen4exp-mtp GGUF output")
     a = ap.parse_args()
     src = Path(a.gguf)
     r = gguf.GGUFReader(str(src))
@@ -94,6 +95,23 @@ def main() -> int:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
     splits = merged_splits(meta)
     drop_prefix = "blk.%d." % trunk
+    lr = int(meta[p + "hyper_connection.low_rank"])
+    hc = int(meta[p + "hyper_connection.count"])
+    mtp_w = None
+    if a.mtp_out:
+        mtp_w = gguf.GGUFWriter(a.mtp_out, arch="qwen4exp-mtp")
+        mtp_w.data_alignment = r.alignment
+        for key, f in r.fields.items():
+            if key.startswith("GGUF.") or key == "general.architecture" or key.startswith("split."):
+                continue
+            vtype = gguf.GGUFValueType(f.types[0])
+            subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
+            val = f.contents()
+            if key == p + "block_count":
+                val = n_mtp
+            elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
+                val = list(val)[trunk:]
+            mtp_w.add_key_value(key, val, vtype, subtype)
 
     w = gguf.GGUFWriter(a.out, arch="qwen4exp")
     w.data_alignment = r.alignment
@@ -114,8 +132,25 @@ def main() -> int:
             val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
+    mtp_written = 0
     for t in r.tensors:
-        if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
+        if t.name.startswith(drop_prefix):
+            if mtp_w is not None:
+                short = t.name[len(drop_prefix):]
+                if short in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+                    rows = int(t.shape[1])
+                    row_bytes = t.data.nbytes // rows
+                    flat = t.data.reshape(-1).view(np.uint8)
+                    stem = short[:-len("_down_inject.weight")]
+                    for suf, r0, r1 in (("_down.weight", 0, lr), ("_inject.weight", lr, lr + hc)):
+                        part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
+                        mtp_w.add_tensor(stem + suf, part, raw_dtype=t.tensor_type)
+                        mtp_written += 1
+                else:
+                    mtp_w.add_tensor(short, t.data, raw_dtype=t.tensor_type)
+                    mtp_written += 1
+            continue
+        if t.name == "per_layer_token_embd.weight":
             continue
         data = t.data
         if t.name in splits:
@@ -140,6 +175,12 @@ def main() -> int:
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+    if mtp_w is not None:
+        mtp_w.write_header_to_file()
+        mtp_w.write_kv_data_to_file()
+        mtp_w.write_tensors_to_file()
+        mtp_w.close()
+        print("wrote %s: %d MTP tensors" % (a.mtp_out, mtp_written))
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
     return 0

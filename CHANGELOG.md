@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.4.6 — 2026-12-06
+
+`gfx1151` (Strix Halo 128 GB UMA) `strata-q4` (`Qwen4-35B-A3B`) `blk.40.nextn.hc_head_*` 4-stream MTP speculative decoding release.
+
+### Highlights
+- **4-stream Hyper-Connection MTP (`blk.40`, `q4_lite` / `strata-q4`):**
+  - Added `qwen4exp` `blk.<trunk>.*` extraction and runtime conversion in `tools/mtp_pack.py` (`--gguf`), `tools/qwen4_split_gguf.py` (`--mtp-out`), and `tools/mtp_rt.py` (`--experts native|q2_0`): splits `nextn.eh_proj` into `fc_embedding` + `fc_hidden` (`Q8_0`), `hc_{attn,ffn}_down_inject` into `down` + `inject` (`BF16`), maps `nextn.hc_head_{norm,down,up}` to `hyper_connection_mixer.*`, preserves standard `F32` RMSNorm weights, and preserves native `Q4_K` `blk.40` experts (`experts.txt`, `432 MiB`) without re-quantization loss.
+  - Added native-expert `MtpDrafter` dispatch (`native_exp_`, `nat_xq_`, `native_expert_grouped`) gated on `if constexpr (kCompiledGeometry.n_mtp_layers > 0)` in `include/strata/core/mtp.hpp` and `src/core/mtp.cpp` (zero runtime branches on `flash_next`).
+  - Wired `draft_geometry = strata::core::kCompiledGeometry` and automatic per-stream `hnorm` (`mtp_hnorm_stream = true` when `n_mtp_layers > 0`) in `src/program/generate.cpp`, coexisting cleanly with `STRATA_SUFFIX_HYST=8`, `reasoning_budget_tokens`, and bounded `--expert-cache` (`4096` / `--resident-experts`).
+
+### Verified Strix Halo (`gfx1151`, 128 GB UMA) Summary (`PORTABLE=1`, `131072` ctx, `--kv int8`, `128`-row `hipBLASLt`)
+| Workload | `strix-llama.cpp` HIP (`q8_0` KV) | `strata-q4` (`v0.4.5` suffix-only) | `strata-q4` (`v0.4.6` 4-stream MTP + `HYST=8`) | Decode Gain | Draft Accept % |
+|---|---:|---:|---:|---|---|
+| `short_mixed` (`~3.2k`) | `1,184.8 pp` / `48.2 tg` | `1,552.3 pp` / `55.3 tg` | `1,540.1 pp` / **`73.1 tg`** | **`+32.2%`** vs suffix / **`+51.7%`** vs `strix-llama` | `76.2%` (`269/353`) |
+| `verbatim_edit` (`~8k`) | `1,095.0 pp` / `48.0 tg` | `1,835.5 pp` / `66.5 tg` | `1,821.2 pp` / **`91.4 tg`** (`92.9` peak) | **`+37.4%`** vs suffix / **`+90.5%`** vs `strix-llama` | `77.4%` (`339/438`) |
+| `deep_context` (`~64k`) | `1,034.3 pp` / `45.8 tg` | `1,792.3 pp` / `72.0 tg` (`53.0` r0) | `1,775.8 pp` / **`84.7 tg`** (`66.5` r0) | **`+17.7%`** vs suffix / **`+85.0%`** vs `strix-llama` | `87.0%` (`160/184`) |
+
+- **Parity, Footprint & Regression Gates:**
+  - `3/3` bit-exact greedy (`temp=0`) token parity vs no-MTP (`tool_valid=True`, `reasoning_budget_tokens=32` ok, bounded `--expert-cache 4096` ok).
+  - Peak GTT (`131072` ctx): `19,271.7 MiB -> 19,943.9 MiB` (`+672 MiB` for `blk.40` native `Q4_K` MTP + KV/scratch).
+  - `QFN` zero-regression (`256k`, `int8`): `T=1` `51.67 tg` (`368347c1d2a7ce9a`), `T=2` `40.45 tg` (`d507e5c4f3822c15`); `0` new `.hip_fatbin` spills (`38` on both `strata` and `strata-q4`), `0` `check_isa_guard.py` violations, `make test`, `ctest`, and all AMD audit tripwires PASS.
+
 ## v0.4.5 — 2026-12-06
 
 `gfx1151` (Strix Halo 128 GB UMA) `q4_lite` (`strata-q4`) `hipBLASLt` prefill tuning, `STRATA_SH_STREAM=1` validation, and release polish.

@@ -131,13 +131,86 @@ QUANT = {"q2_0": (q2_0, gguf.GGMLQuantizationType.Q2_0, 64, 18),
          "q8_0": (q8_0, gguf.GGMLQuantizationType.Q8_0, 32, 34)}
 
 
+def pack_gguf(src_path: str, out_path: str, experts_mode: str, check_experts: int) -> int:
+    r = gguf.GGUFReader(src_path)
+    meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
+    arch = meta.get("general.architecture")
+    if arch != "qwen4exp":
+        raise ValueError(f"--gguf expects qwen4exp, got {arch!r}")
+    p = "qwen4exp."
+    block_count = int(meta[p + "block_count"])
+    n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
+    if n_mtp <= 0:
+        raise ValueError(f"{src_path} has no in-file MTP block (nextn_predict_layers={n_mtp})")
+    trunk = block_count - n_mtp
+    prefix = f"blk.{trunk}."
+    lr = int(meta[p + "hyper_connection.low_rank"])
+    hc = int(meta[p + "hyper_connection.count"])
+
+    w = gguf.GGUFWriter(out_path, arch="qwen4exp-mtp")
+    w.data_alignment = r.alignment
+    for key, f in r.fields.items():
+        if key.startswith("GGUF.") or key == "general.architecture" or key.startswith("split."):
+            continue
+        vtype = gguf.GGUFValueType(f.types[0])
+        subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
+        val = f.contents()
+        if key == p + "block_count":
+            val = n_mtp
+        elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
+            val = list(val)[trunk:]
+        w.add_key_value(key, val, vtype, subtype)
+    w.add_string("strata.mtp.source", f"{Path(src_path).name} {prefix}*")
+    w.add_string("strata.mtp.expert_format", experts_mode)
+
+    written = 0
+    for t in r.tensors:
+        if not t.name.startswith(prefix):
+            continue
+        short = t.name[len(prefix):]
+        if short in ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"):
+            rows = int(t.shape[1])
+            row_bytes = t.data.nbytes // rows
+            flat = t.data.reshape(-1).view(np.uint8)
+            stem = short[:-len("_down_inject.weight")]
+            for suf, r0, r1 in (("_down.weight", 0, lr), ("_inject.weight", lr, lr + hc)):
+                part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
+                w.add_tensor(stem + suf, part, raw_dtype=t.tensor_type)
+                written += 1
+        elif short in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight") and experts_mode != "native":
+            fn, qtype, block, block_bytes = QUANT[experts_mode]
+            dq = gguf.quants.dequantize(t.data, t.tensor_type).astype(np.float32)
+            parts = [fn(dq[e]) for e in range(dq.shape[0])]
+            blob = np.concatenate(parts)
+            w.add_tensor(short, blob, raw_shape=list(dq.shape[:-1]) + [dq.shape[-1] // block * block_bytes], raw_dtype=qtype)
+            written += 1
+        else:
+            w.add_tensor(short, t.data, raw_dtype=t.tensor_type)
+            written += 1
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    print(f"wrote {out_path}: {written} tensors from {prefix}* (experts={experts_mode})")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--src", required=True, help="directory written by tools/mtp_fetch.py fetch")
-    ap.add_argument("--experts", choices=sorted(QUANT), default="q2_0")
+    ap.add_argument("--src", default="", help="directory written by tools/mtp_fetch.py fetch")
+    ap.add_argument("--gguf", default="", help="qwen4exp shard-1 GGUF carrying blk.<trunk>.*")
+    ap.add_argument("--experts", choices=sorted(QUANT) + ["native"], default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--check-experts", type=int, default=8, help="experts per tensor used for the error report")
     a = ap.parse_args()
+    if bool(a.src) == bool(a.gguf):
+        ap.error("pass exactly one of --src or --gguf")
+    if a.gguf:
+        return pack_gguf(a.gguf, a.out, a.experts or "native", a.check_experts)
+    if not a.experts:
+        a.experts = "q2_0"
+    if a.experts == "native":
+        ap.error("--experts native is only valid with --gguf")
     src = Path(a.src)
     manifest = json.loads((src / "mtp-manifest.json").read_text())
     fn, qtype, block, block_bytes = QUANT[a.experts]
