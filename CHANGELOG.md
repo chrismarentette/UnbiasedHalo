@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.4.2 — 2026-12-05
+
+`gfx1151` (Strix Halo 128 GB UMA) per-request dynamic `loop_passes=1|2|3` release (`Qwen3.8-Flash-Next`, zero model reload switching).
+
+### Highlights
+- **Per-request `GEN loop_passes=1|2|3` (`--loop-max-passes`, dual-folded `rem_idx`, HIP Graph + `ConvCache` isolation):**
+  - Pre-folds `PassPlan` tables (`WorkspaceEntry`, `CrossPassMixer`, per-pass LoRA `b_eff` with shared `lora_a` pointers) across `T = 2..max_passes` (`rem_idx = T - 1 - p`) and exposes `loop_adapter_set_passes()` so a single resident server (`--loop-passes 1 --loop-max-passes 3`) switches between `T=1` stock parity and `T=2`/`T=3` looped depth per HTTP/GEN request with **zero model reload**.
+  - Allocates `SessionState`, `Prefill`, `Verifier`, and `bal_` loop scratch whenever `loop_adapter().capable()`, and keys `Verifier` HIP Graph banks (`exec_`, `exec_nr_`, `commit_exec_`, `bkey`) by `pass_slot()` (all `1..max_passes` banks captured up front in `capture_all()`).
+  - Isolates `ConversationCache`, `ConvCheckpoint`, `BSlot`, `RESUME` session files, and `session_config_fingerprint` by `loop_passes` (`T=1`, `T=2`, and `T=3` prefixes never cross-hit or drop each other).
+  - Wired `"loop_passes": 1|2|3` request parsing and `400` validation in `unbiased-strata` (`frontend/strata_context.cpp` + `frontend/tests/e2e.sh`).
+- **Lightweight `SuffixDrafter` hysteresis (`STRATA_SUFFIX_HYST=8`):**
+  - When `SuffixDrafter` hits a strong verbatim match (`last_match() >= 8`), `MtpDrafter::draft()` still runs `round_exec_` to keep MTP KV aligned and verify `drafts[0] == sfx_tok0`, then skips `step_exec_[1..max_steps-1]` (`53.99 tok/s` `tg` and `93.2%` overall draft acceptance at `T=2` on verbatim code edits).
+- **Asymmetric looping feasibility note:**
+  - Added `docs/T-PREFILL-1-T-DECODE-2-FEASIBILITY.md` documenting why zero-shot `T_prefill=1, T_decode=2` is unsafe without `LoopBridge` training (`[16, 40)` distribution shift + unpopulated pass-1 K/V and GDN slots).
+
+### Verified Strix Halo (`gfx1151`, 128 GB UMA) Verification & Throughput (`256k` ctx, `--kv int8`)
+| Check / Workload | Result | Notes |
+|---|---|---|
+| UMA Headroom (`--loop-max-passes 2` / `3`) | `96,752.1 MiB` (`22,117 MiB` free) / `98,026.1 MiB` (`20,782 MiB` free) | `+1,274 MiB` delta from `max_passes=2` to `3` at `256k` |
+| Dynamic Switch (`1 -> 2 -> 3 -> 1`, single PID) | **`sha256: a365a162d9aadd1b`** (`T=1` before == `T=1` after == stock `v0.4.1`) | Zero reload; `T=2` (`4ae7506210b88e7d`) & `T=3` (`367a066c4610fb8f`) distinct; bad `0`/`4` -> `400` |
+| `ConvCache` / `RESUME` Isolation (`>5k` tok) | `T=2 after T=1 reused=0`; `T=1 hit reused=5218`; `T=2 hit reused=5218` | Zero cross-pass leakage |
+| `3.2k` (`6,026` tok) Single-PID `T=1 / T=2 / T=3` | `pp: 1175.38 / 875.96 / 651.62` · `tg: 53.48 / 40.36 / 31.73` | MTP `76.7% / 77.9% / 77.8%` |
+| `STRATA_SUFFIX_HYST=8` + Tools (`T=1`, `T=2`) | `53.99 tok/s` `tg` (`726/779` drafts, `352/386` suffix) · `tool_valid: True` (`T=1` & `T=2`) | Same resident server |
+| Static / Unit / Kernel Gates | `0` VGPR/SGPR spills (`12/12` kernels), `22/22` `ctest`, `make test`, AMD audits | `isa_guard` (`529` funcs, `0` violations), `row33`, `wave32`, `doc_citation_guard` |
+
 ## v0.4.1 — 2026-12-05
 
 `gfx1151` (Strix Halo 128 GB UMA) Looped `Qwen3.8-Flash-Next` (`--loop-adapter` / `--loop-passes`) release (`UD-Q4_K_XL`, `--kv int8`, `--mmap-experts`, `256k` context, `jschmied-qwen38.jinja` + `--reasoning-preserve`).
