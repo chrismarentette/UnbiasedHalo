@@ -27,15 +27,22 @@ All model families are preserved and served through one pure-C++ front end (`unb
 
 ## Measured Benchmarks
 
-Hardware stamp across all archived gate runs below: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`)**, **128 GB UMA**, **ROCm/HIP `7.14.1`**, **`C=1`**, **`temp=0.0`**, **`--kv int8`**, and calibrated **`128`-row `hipBLASLt` tuning** (`90` rows on `v0.4.2`, `128` rows from `v0.4.5+`). Every row traces directly to a committed sanitized artifact in [`bench/results/`](bench/results/) and its release tag:
+Hardware stamp: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`)**, **128 GB UMA**, **ROCm/HIP `7.14.1`**, **`C=1`**, **`temp=0.0`**, **`--kv int8`**, and calibrated **`hipBLASLt` tuning** (`90` rows on `v0.4.2`, `128` rows from `v0.4.5+`). Values are `pp / tg` (`tok/s`); each row links to its sanitized artifact in [`bench/results/`](bench/results/) and release tag:
 
-| Model & Quant | Release Tag | Context & Config | `short_mixed` (`~3.2k`) `pp` / `tg` | `verbatim_edit` (`~8k`) `pp` / `tg` | `deep_context` (`~64k`) `pp` / `tg` | Baseline Comparison | Source Artifact |
-|---|---|---|---:|---:|---:|---|---|
-| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `v0.4.2` | `256k`, `T=1`, MTP + Suffix | `989.5` / `48.2` | `1,252.9` / `60.9` (`88.2%` MTP) | `1,256.0` / `44.8` | vs `strix-llama.cpp` Vulkan RADV (`128k`, `q8_0` KV): `815.6 / 45.6`, `829.9 / 43.6`, `794.6 / 37.5` | [`bench/results/v042-strix-halo-shootout.json`](bench/results/v042-strix-halo-shootout.json) |
-| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `v0.4.2` | `256k`, `T=2` looped (`loop_passes=2`) | `639.2` / `36.8` | `775.8` / `41.9` | `784.1` / `31.9` | Zero-reload `T=1`/`T=2` switch on one PID (`T=1` SHA bit-identical) | [`bench/results/v042-strix-halo-shootout.json`](bench/results/v042-strix-halo-shootout.json) |
-| **Qwen4-35B-A3B** (`UD-IQ3_XXS`) | `v0.4.6` | `131k`, `strata-q4`, 4-stream MTP + `STRATA_SUFFIX_HYST` (`=8`) | `1,540.1` / **`73.1`** (`76.2%` MTP) | `1,821.2` / **`91.4`** (`77.4%` MTP) | `1,775.8` / **`84.7`** (`87.0%` MTP) | vs `strix-llama.cpp` HIP (`q8_0` KV): `1,184.8 / 48.2`, `1,095.0 / 48.0`, `1,034.3 / 45.8` (`+51.7%` to `+90.5%` decode) | [`bench/results/v046-q4-mtp.json`](bench/results/v046-q4-mtp.json) |
-| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `v0.4.7` | `256k`, `PORTABLE=1`, UMA page-cache hygiene | `43.65s` cold service load; `0` incremental major faults | — | `15–16 GiB` Linux `buff/cache`, `0` swap-out | Verified `gguf_reader_test`, `52/54` CPU `ctest`, `0` `isa_guard` violations, `38` `.hip_fatbin` spills (`delta=0`) | [`bench/results/v047-uma-hygiene.json`](bench/results/v047-uma-hygiene.json) |
-| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `v0.4.8` | `256k`, `T=1` & `T=2`, `gr_down_v3` `0`-spill (`#pragma unroll 1`) | `T=1`: `805.3` / **`54.36`** (`75.8%`) · `T=2`: `695.1` / `31.42` | — | `T=1`: `1,380.3` / **`55.97`** (`75.6%`) · `T=2`: `877.0` / `40.75` (`76.8%`) | `.hip_fatbin` spills **`38 -> 35`** (`0` `gr_down_v3` spills); `T=1` bit-exact parity (`2/2`); side-stream LLC prefetch rejected (`-9.8%` `64k T=1`) | [`bench/results/v048-qfn-abba.json`](bench/results/v048-qfn-abba.json) |
+| Model (`Quant`) | Config | `3.2k` (`pp / tg`) | `8k` (`pp / tg`) | `64k` (`pp / tg`) | Release & Data |
+|---|---|---:|---:|---:|---|
+| **QFN** (`UD-Q4_K_XL`) | `256k`, `T=1` | `989.5 / 48.2` | `1,252.9 / 60.9` | `1,256.0 / 44.8` | [`v0.4.2`](bench/results/v042-strix-halo-shootout.json) |
+| **QFN** (`UD-Q4_K_XL`) | `256k`, `T=2` | `639.2 / 36.8` | `775.8 / 41.9` | `784.1 / 31.9` | [`v0.4.2`](bench/results/v042-strix-halo-shootout.json) |
+| `strix-llama.cpp` Vulkan | `128k`, `q8_0` KV | `815.6 / 45.6` | `829.9 / 43.6` | `794.6 / 37.5` | [`v0.4.2`](bench/results/v042-strix-halo-shootout.json) |
+| **Qwen4-35B** (`UD-IQ3_XXS`) | `131k`, 4-stream MTP | `1,540.1 / 73.1` | `1,821.2 / 91.4` | `1,775.8 / 84.7` | [`v0.4.6`](bench/results/v046-q4-mtp.json) |
+| `strix-llama.cpp` HIP | `131k`, `q8_0` KV | `1,184.8 / 48.2` | `1,095.0 / 48.0` | `1,034.3 / 45.8` | [`v0.4.6`](bench/results/v046-q4-mtp.json) |
+| **QFN** (`UD-Q4_K_XL`) | `256k`, `T=1`, `0`-spill | `805.3 / 54.36` | — | `1,380.3 / 55.97` | [`v0.4.8`](bench/results/v048-qfn-abba.json) |
+| **QFN** (`UD-Q4_K_XL`) | `256k`, `T=2`, `0`-spill | `695.1 / 31.42` | — | `877.0 / 40.75` | [`v0.4.8`](bench/results/v048-qfn-abba.json) |
+
+- **`v0.4.2` (`QFN` `UD-Q4_K_XL`):** `88.2%` MTP acceptance at `8k`; zero-reload `T=1`/`T=2` switching on one PID with bit-identical `T=1` SHA parity.
+- **`v0.4.6` (`Qwen4-35B-A3B`, `strata-q4` + `STRATA_SUFFIX_HYST` `=8`):** `+51.7%` to `+90.5%` decode over `strix-llama.cpp` HIP (`76.2%–87.0%` draft acceptance).
+- **`v0.4.7` (UMA hygiene, [`v047-uma-hygiene.json`](bench/results/v047-uma-hygiene.json)):** `43.65s` cold service load, `0` incremental major faults, `15–16 GiB` Linux `buff/cache`, `0` swap-out, `52/54` CPU `ctest` (`gguf_reader_test` PASS), `0` `isa_guard` violations.
+- **`v0.4.8` (`gr_down_v3` `0`-spill, [`v048-qfn-abba.json`](bench/results/v048-qfn-abba.json)):** `.hip_fatbin` spills **`38 -> 35`** (`0` `gr_down_v3` spills), `2/2` `T=1` bit-exact SHA parity, `75.6%–76.8%` MTP acceptance; side-stream LLC prefetch rejected (`-9.8%` `64k T=1`).
 
 ## Engineering Highlights
 

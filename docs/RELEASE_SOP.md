@@ -9,6 +9,7 @@ Four-step checklist for every tagged release (`vX.Y.Z`):
 2. **Sync `README.md` and `CHANGELOG.md`:**
    - Update `CHANGELOG.md` with release highlights, verified gate metrics, and known caveats.
    - Update `README.md` **Measured Benchmarks** only with numbers traceable to a committed `bench/results/*.json` artifact and release tag.
+   - Keep `README.md` Markdown tables compact for GitHub's standard `~900px` column (`<= 6` columns, short numeric cells; move baseline narrative and notes to bullet items below the table so columns do not clip horizontally).
 
 3. **Run freshness, sanitization, and binary gates:**
    - Run `python3 tools/check_doc_citations.py .` (validates `path:line` citations and documented `STRATA_*` / `IK2_*` environment variables).
