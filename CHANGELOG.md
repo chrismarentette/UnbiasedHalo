@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.4.8 — 2026-12-06
+
+`gfx1151` (Strix Halo 128 GB UMA) `gr_down_v3` `0`-spill cleanup, sanitized benchmark archive, and documentation/citation freshness gate release.
+
+### Highlights
+- **`gr_down_v3_kernel` `0`-Spill Cleanup (`src/kernels/cuda/fused_gr.cu:681`):**
+  - Changed `#pragma unroll` to `#pragma unroll 1` on the `q`-dot loop in `gr_down_v3_kernel<S, MAX_T, EXACT_T>`, eliminating all three `78` / `163` / `238` VGPR spills on `<1,{4,5,6},true>` and cutting total `.hip_fatbin` nonzero-spill kernels from **`38` to `35`** across both `strata` and `strata-q4` (`0` `gr_down_v3` spills).
+- **Documentation, Sanitized Benchmark Archive, and Freshness Gates (`4dc3374`):**
+  - Archived sanitized gate JSONs in `bench/results/` (`v0.4.2`, `v0.4.6`, `v0.4.7`, `v0.4.8`).
+  - Enhanced `README.md` with hardware-stamped Measured Benchmarks, 6 Engineering Highlights, Honest Trade-Offs, and explicit ecosystem attributions.
+  - Added `docs/ENGINEERING_NOTES.md` (6 core techniques, CI tripwires, and 5 empirical negative results on `gfx1151`) and `docs/RELEASE_SOP.md`, and extended `tools/check_doc_citations.py` to verify `README.md` / `docs/ENGINEERING_NOTES.md` citations and documented `STRATA_*` / `IK2_*` env vars.
+
+### Verified (`gfx1151`, 128 GB UMA, ROCm `7.14.1`, `PORTABLE=1`, `256k` ctx, `--kv int8`, `128`-row `hipBLASLt`)
+- **`QFN` (`Qwen3.8-Flash-Next-256k`, `ABCCBA` gate, `bench/results/v048-qfn-abba.json`):**
+  - `short_mixed` (`~3.2k`): `T=1` `805.3 pp` / **`54.36 tg`** (`75.8%` MTP, `2/2` bit-exact SHA); `T=2` `695.1 pp` / `31.42 tg` (`72.2%` MTP).
+  - `deep_context` (`~64k`): `T=1` `1,380.3 pp` / **`55.97 tg`** (`75.6%` MTP, `2/2` bit-exact SHA); `T=2` `877.0 pp` / `40.75 tg` (`76.8%` MTP, `2/2` bit-exact SHA).
+  - Peak GTT: `97,614.1 MiB`; `check_isa_guard.py`: `0 not allowed` on both `strata` (`8131` funcs) and `strata-q4` (`8124` funcs).
+- **Rejected Experiment Recorded as Negative Result:** Side-stream LLC decode weight prefetch regressed `deep_context T=1` decode by `-9.8%` (`55.97 -> 50.25 tg`) due to 32 MB MALL and stream contention with `QFN`'s concurrent `STRATA_SH_STREAM=1` pipeline; excluded from `v0.4.8` and documented in `docs/ENGINEERING_NOTES.md`.
+
 ## v0.4.7 — 2026-12-06
 
 `gfx1151` (Strix Halo 128 GB UMA) page-cache hygiene and streaming tool-call parser hardening release.

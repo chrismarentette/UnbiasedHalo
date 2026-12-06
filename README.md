@@ -35,6 +35,7 @@ Hardware stamp across all archived gate runs below: **AMD Ryzen AI Max+ 395 / Ra
 | **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `v0.4.2` | `256k`, `T=2` looped (`loop_passes=2`) | `639.2` / `36.8` | `775.8` / `41.9` | `784.1` / `31.9` | Zero-reload `T=1`/`T=2` switch on one PID (`T=1` SHA bit-identical) | [`bench/results/v042-strix-halo-shootout.json`](bench/results/v042-strix-halo-shootout.json) |
 | **Qwen4-35B-A3B** (`UD-IQ3_XXS`) | `v0.4.6` | `131k`, `strata-q4`, 4-stream MTP + `STRATA_SUFFIX_HYST` (`=8`) | `1,540.1` / **`73.1`** (`76.2%` MTP) | `1,821.2` / **`91.4`** (`77.4%` MTP) | `1,775.8` / **`84.7`** (`87.0%` MTP) | vs `strix-llama.cpp` HIP (`q8_0` KV): `1,184.8 / 48.2`, `1,095.0 / 48.0`, `1,034.3 / 45.8` (`+51.7%` to `+90.5%` decode) | [`bench/results/v046-q4-mtp.json`](bench/results/v046-q4-mtp.json) |
 | **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `v0.4.7` | `256k`, `PORTABLE=1`, UMA page-cache hygiene | `43.65s` cold service load; `0` incremental major faults | — | `15–16 GiB` Linux `buff/cache`, `0` swap-out | Verified `gguf_reader_test`, `52/54` CPU `ctest`, `0` `isa_guard` violations, `38` `.hip_fatbin` spills (`delta=0`) | [`bench/results/v047-uma-hygiene.json`](bench/results/v047-uma-hygiene.json) |
+| **Qwen3.8-Flash-Next** (`UD-Q4_K_XL`) | `v0.4.8` | `256k`, `T=1` & `T=2`, `gr_down_v3` `0`-spill (`#pragma unroll 1`) | `T=1`: `805.3` / **`54.36`** (`75.8%`) · `T=2`: `695.1` / `31.42` | — | `T=1`: `1,380.3` / **`55.97`** (`75.6%`) · `T=2`: `877.0` / `40.75` (`76.8%`) | `.hip_fatbin` spills **`38 -> 35`** (`0` `gr_down_v3` spills); `T=1` bit-exact parity (`2/2`); side-stream LLC prefetch rejected (`-9.8%` `64k T=1`) | [`bench/results/v048-qfn-abba.json`](bench/results/v048-qfn-abba.json) |
 
 ## Engineering Highlights
 
@@ -134,7 +135,7 @@ cp data/draft_vocab.bin <mtp>/rt/draft_vocab.bin
 
 - [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) — 6 architectural differentiators, CI tripwire contract, and `gfx1151` negative results
 - [docs/RELEASE_SOP.md](docs/RELEASE_SOP.md) — 4-step release, citation, and sanitization checklist
-- [bench/results/](bench/results/) — archived sanitized gate artifacts (`v0.4.2`, `v0.4.6`, `v0.4.7`, `v0.4.8` candidate)
+- [bench/results/](bench/results/) — archived sanitized gate artifacts (`v0.4.2`, `v0.4.6`, `v0.4.7`, `v0.4.8`)
 - [docs/HEAD_VOCAB.md](docs/HEAD_VOCAB.md) & [docs/HEAD_VOCAB_STAGING.md](docs/HEAD_VOCAB_STAGING.md) — runtime `lm_head` subsetting, fallback protocol, `/metrics`, and staging pre-flight
 - [docs/STRIX_HALO.md](docs/STRIX_HALO.md) — Strix Halo (`gfx1151`) architecture, kernel/UMA notes
 - [docs/AMD_HIP.md](docs/AMD_HIP.md) & [docs/AMD_HIP_PERFORMANCE.md](docs/AMD_HIP_PERFORMANCE.md) — ROCm/HIP backend details & tuning

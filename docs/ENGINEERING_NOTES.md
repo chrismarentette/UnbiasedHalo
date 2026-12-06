@@ -30,7 +30,7 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 | Gate | Enforced Invariant | Tool / Target |
 |---|---|---|
 | Host ISA portability | `0` unlisted wide-ISA instructions in `PORTABLE=1` binaries | `tools/check_isa_guard.py` |
-| Kernel register spills | `0` new `.hip_fatbin` VGPR/SGPR spills vs baseline (`llvm-objcopy` + `llvm-readelf --notes`) | Release binary audit (`v0.4.6`/`v0.4.7` `38`; `v0.4.8` candidate `35`) |
+| Kernel register spills | `0` new `.hip_fatbin` VGPR/SGPR spills vs baseline (`llvm-objcopy` + `llvm-readelf --notes`) | Release binary audit (`v0.4.6`/`v0.4.7` `38`; `v0.4.8` `35`) |
 | Wave32 safety | Sampler shuffle sites match Wave32 contract; width-64 mask builtins rejected | `tools/amd_audit/check_row33_basis.py`, `tools/amd_audit/check_wave32_tripwire.py` |
 | Win32 macro / NUL hygiene | Legacy `far`/`near` shims intact; zero NUL bytes in source files | `tools/check_win_shim_guard.py`, `tools/test_source_nul_bytes.py` |
 | Citation and env freshness | Every `path:line` citation and documented `STRATA_*` / `IK2_*` env var exists | `tools/check_doc_citations.py` |
@@ -52,6 +52,6 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
    - *Observation:* Non-linear 4-bit centroids (`iq4_nl`) cannot feed RDNA 3.5 `i8 x i8` matrix cores (`attn_chunk_wmma_i8_body`, `src/kernels/cuda/qsa_decode_attn.cu:360`) without unpacking back to `FP16`. Meanwhile `--kv int8` already fits `256k` `Qwen3.8-Flash-Next` within `~93.4 GiB` (`~25 GiB` UMA headroom). Rejected for `strata`; deferred only as a future `512k` memory-saving option for `strata-poly`.
 4. **`--spec-draft-adaptive` vs fixed-depth speculative drafting (`strix-llama.cpp` baseline check):**
    - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:14808`) on fixed 4-step native MTP.
-5. **Side-stream LLC decode weight prefetch (`v0.4.8` candidate ABBA evaluation, `bench/results/v048-qfn-abba.json`):**
+5. **Side-stream LLC decode weight prefetch (`v0.4.8` ABBA evaluation, `bench/results/v048-qfn-abba.json`):**
    - *Hypothesis:* Launching a read-only prefetch kernel on a side stream between MoE blocks would keep small norm/GDN/QSA/HC weights hot in the 32 MB MALL.
-   - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:58`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:622`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) passed cleanly.
+   - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:58`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:622`, `#pragma unroll 1` at `src/kernels/cuda/fused_gr.cu:681`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) shipped in `v0.4.8`.

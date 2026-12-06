@@ -1,7 +1,7 @@
 {
-  "status": "evaluated_pending_promotion",
+  "status": "released",
   "base_commit": "a610419",
-  "ch1_commit": "602d60a",
+  "ch1_commit": "85bc4eb",
   "ch2_rejected_commit": "a968b03",
   "hardware": {
     "apu": "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151)",
@@ -686,5 +686,6 @@
         }
       ]
     }
-  }
+  },
+  "release_tag": "v0.4.8"
 }

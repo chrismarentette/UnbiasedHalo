@@ -92,6 +92,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/ik2/ik2_rdna.inc", 96, 96, r"Ws\[kRmBN \* kRmLd\]"),
     ("src/ik2/ik2_rdna.inc", 275, 275, r"experts_rdna_reg32_kernel\("),
     ("src/kernels/cuda/fused_gr.cu", 622, 622, r"gr_down_v3_kernel\("),
+    ("src/kernels/cuda/fused_gr.cu", 681, 681, r"#pragma unroll 1"),
 )
 
 # Paths that only exist upstream (the post-4058aa782 layout, and the submodule): counted, never resolved.
