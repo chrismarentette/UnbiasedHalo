@@ -38,6 +38,9 @@
 #include <set>
 #include <chrono>
 #include <thread>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 #include <unistd.h>
 
 using strata_frontend::Engine;
@@ -708,6 +711,15 @@ struct strata_context_impl {
             err = "cannot load the vision encoder " + p.mmproj.path;
             return false;
         }
+#ifndef _WIN32
+        if (p.mmproj_use_gpu) {
+            const int mm_fd = ::open(p.mmproj.path.c_str(), O_RDONLY);
+            if (mm_fd >= 0) {
+                ::posix_fadvise(mm_fd, 0, 0, POSIX_FADV_DONTNEED);
+                ::close(mm_fd);
+            }
+        }
+#endif
         vision_width = proj_width;
         image_pad_id = pad[0];
         p_mmproj_gpu = p.mmproj_use_gpu;

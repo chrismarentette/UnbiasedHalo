@@ -139,6 +139,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
+        gguf.mark_uploaded(*tensor, bytes);
+        gguf.release_uploaded_pages();
         weights_ = weights;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
         scratch_ = scratch;
@@ -402,6 +404,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 #endif
             dev_ = d;
         }
+        gguf.mark_uploaded(*t, bytes_);
+        gguf.release_uploaded_pages();
         type_ = (int) t->type;
         n_embd_ = n_embd;
         n_vocab_ = n_vocab;

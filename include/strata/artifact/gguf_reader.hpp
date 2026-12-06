@@ -391,6 +391,56 @@ public:
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
+    /// Record a tensor byte span whose contents have been copied to GPU/host-pinned buffers.
+    void mark_uploaded(const TensorInfo& t, uint64_t bytes) const {
+        if (bytes == 0) return;
+        const uint64_t start = data_start_ + t.offset;
+        if (start > size_ || bytes > size_ - start) return;
+        uploaded_spans_.emplace_back(start, start + bytes);
+    }
+
+    /// Unmap the GGUF mapping and ask the OS page cache to drop only the inward page-aligned spans
+    /// recorded via `mark_uploaded`. Using `posix_fadvise(POSIX_FADV_DONTNEED)` *after* `munmap()` ensures
+    /// clean dense-GGUF file pages are evicted from Linux `buff/cache` without touching adjacent
+    /// `--mmap-experts` or `--ple-io mmap` tensors that may share the same shard.
+    void release_uploaded_pages() const {
+#ifndef _WIN32
+        if (base_) {
+            ::munmap((void*)base_, size_);
+            base_ = nullptr;
+        }
+        if (fd_ >= 0 && !uploaded_spans_.empty()) {
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            const uint64_t page = ps > 0 ? (uint64_t)ps : 4096ULL;
+            std::sort(uploaded_spans_.begin(), uploaded_spans_.end());
+            uint64_t cur_s = uploaded_spans_[0].first;
+            uint64_t cur_e = uploaded_spans_[0].second;
+            auto drop_span = [&](uint64_t s, uint64_t e) {
+                const uint64_t aligned_s = (s + page - 1) & ~(page - 1);
+                const uint64_t aligned_e = e & ~(page - 1);
+                if (aligned_e > aligned_s) {
+                    ::posix_fadvise(fd_, (off_t)aligned_s, (off_t)(aligned_e - aligned_s), POSIX_FADV_DONTNEED);
+                }
+            };
+            for (size_t i = 1; i < uploaded_spans_.size(); ++i) {
+                if (uploaded_spans_[i].first <= cur_e) {
+                    cur_e = (std::max)(cur_e, uploaded_spans_[i].second);
+                } else {
+                    drop_span(cur_s, cur_e);
+                    cur_s = uploaded_spans_[i].first;
+                    cur_e = uploaded_spans_[i].second;
+                }
+            }
+            drop_span(cur_s, cur_e);
+            uploaded_spans_.clear();
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
 private:
     void open() {
 #ifdef _WIN32
@@ -431,9 +481,11 @@ private:
         if (base_) UnmapViewOfFile(base_);
         if (map_) CloseHandle((HANDLE)map_);
         if (file_) CloseHandle((HANDLE)file_);
+        base_ = nullptr; map_ = nullptr; file_ = nullptr;
 #else
         if (base_) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);
+        base_ = nullptr; fd_ = -1;
 #endif
     }
 
@@ -485,15 +537,16 @@ private:
     }
 
     std::string path_;
-    const uint8_t* base_ = nullptr;
+    mutable const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
     uint32_t version_ = 0;
 #ifdef _WIN32
     void* file_ = nullptr;
     void* map_ = nullptr;
 #else
-    int fd_ = -1;
+    mutable int fd_ = -1;
 #endif
+    mutable std::vector<std::pair<uint64_t, uint64_t>> uploaded_spans_;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };

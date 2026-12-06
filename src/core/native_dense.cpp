@@ -357,6 +357,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
+                gguf.mark_uploaded(tensor, bytes);
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 allocated += alloc_bytes(bytes);
@@ -403,10 +404,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                    cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
+                    gguf.mark_uploaded(tensor, f32_inject ? (uint64_t) ref.ne0 * (uint64_t) ref.ne1 * sizeof(float) : bytes);
                     ref.hc_q8 = p;
                     weights_.push_back(p);
                     hc_q8_bytes += bytes;
                 }
+            gguf.release_uploaded_pages();
         }
         if (hc_q8_env()) {
             // a bf16 pack stores no Q8_0 copy: quantize the layers' down / up projections. A row the arena kept

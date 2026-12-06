@@ -81,6 +81,25 @@ int main() {
         check(err.empty() && n == 2 && both, "distinct names: the file opens and find() sees both tensors");
     }
     {
+        const auto path = write_gguf({"blk.0.attn_q.weight", "blk.0.attn_k.weight"});
+        std::string err;
+        bool released_ok = false;
+        try {
+            strata::GgufFile g(path.string());
+            const auto* t = g.find("blk.0.attn_q.weight");
+            if (t) {
+                g.mark_uploaded(*t, strata::tensor_payload_bytes(*t));
+                g.release_uploaded_pages();
+                g.release_uploaded_pages();   // idempotent second call
+                released_ok = true;
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(path);
+        check(err.empty() && released_ok, "release_uploaded_pages: marks span, releases pages, and stays idempotent");
+    }
+    {
         const auto path = write_gguf({"blk.0.attn_q.weight", "blk.0.attn_q.weight"});
         std::string err;
         try {
