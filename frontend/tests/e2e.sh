@@ -205,6 +205,18 @@ for mode in auto subset full; do
 done
 code=$(curl -s -o "$BIG" -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","max_tokens":2,"messages":[{"role":"user","content":"hi"}],"head_vocab":"bogus"}')
 check $([ "$code" = 400 ] && echo 0 || echo 1) "head_vocab=bogus -> $code"
+
+# loop_passes pass-through: per-request loop_passes=1|2|3 reaches GEN; invalid values are 400
+check $([ "$(grep -c 'loop_passes=' "$FAKE_GEN_LOG" 2>/dev/null)" = 0 ] && echo 0 || echo 1) "no loop_passes without a request field"
+for lp in 1 2 3; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d "{\"model\":\"fake\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"loop_passes\":$lp}")
+  check $([ "$code" = 200 ] && echo 0 || echo 1) "loop_passes=$lp -> $code"
+  check $(grep -q "loop_passes=$lp " "$FAKE_GEN_LOG" && echo 0 || echo 1) "GEN line carries loop_passes=$lp"
+done
+for bad_lp in 0 4 '"two"'; do
+  code=$(curl -s -o "$BIG" -w '%{http_code}' "$URL/v1/chat/completions" -H 'content-type: application/json' -d "{\"model\":\"fake\",\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"loop_passes\":$bad_lp}")
+  check $([ "$code" = 400 ] && echo 0 || echo 1) "loop_passes=$bad_lp -> $code"
+done
 # /metrics: the residency capability is a GAUGE and the per-request promote is a COUNTER. The gauge used to be
 # head_vocab_fallback_total, and any scraper that ran rate() over it believed it: the old name must stay gone.
 metrics_all=$(curl -s "$URL/metrics")

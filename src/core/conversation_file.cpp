@@ -688,7 +688,9 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
 
 void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
     for (int64_t g : s.geometry) o.i64(g);
-    o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
+    o.i64(s.layer_lo); o.i64(s.layer_hi);
+    const uint64_t lp_enc = (uint64_t) std::max(0, s.loop_passes - 1);
+    o.u64((s.cvec ? 1ull : 0ull) | (lp_enc << 8));
     put_checkpoint(o, s.live);
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
@@ -772,8 +774,10 @@ bool get_payload(In& in, SavedConversation& s) {
     if (in.limits.layer_range &&
         (in.limits.layer_range->first != s.layer_lo || in.limits.layer_range->second != s.layer_hi))
         return in.fail("saved with another layer range than this runtime's");
-    if (cvec > 1) return in.fail("invalid cvec flag");
-    s.cvec = cvec == 1;
+    const uint64_t lp_raw = (cvec >> 8) & 0xffull;
+    if ((cvec & ~0xff01ull) != 0 || lp_raw > 7ull) return in.fail("invalid cvec flag");
+    s.cvec = (cvec & 1ull) != 0;
+    s.loop_passes = 1 + (int) lp_raw;
     if (!get_checkpoint(in, s.live)) return false;
     uint64_t n = 0;
     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
@@ -894,6 +898,8 @@ uint64_t session_config_fingerprint(const SessionConfig& c) {
     b.f64("rope.beta_fast", c.rope.beta_fast);
     b.f64("rope.beta_slow", c.rope.beta_slow);
     b.u64("cvec", c.cvec);
+    b.u64("loop_adapter", c.loop_adapter);
+    b.i64("loop_max_passes", c.loop_max_passes);
     b.u64("switches", c.switches.size());
     for (const auto& [name, value] : c.switches) b.i64("switch." + name, value);
     return b.digest();

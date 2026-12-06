@@ -80,6 +80,7 @@ struct Slot {
 
     int32_t n_predict = -1;
     std::string head_vocab; // auto|subset|full, for head_vocab= on the GEN line (frontend-only)
+    int loop_passes = 0;    // 0 = engine default, 1..3 = loop_passes= on the GEN line
 
     std::string images_path; // the request's picture rows for GENI (step 8); unlinked when the slot is released
     std::vector<uint64_t> image_keys; // one per picture, for img_keys= on the GENI line (0: none)
@@ -207,6 +208,7 @@ struct strata_context_impl {
     std::map<std::string, bool>  chat_caps;
     std::mutex head_vocab_mtx;
     std::map<size_t, std::string> head_vocab_by_id; // task id -> auto|subset|full (frontend-only)
+    std::map<size_t, int> loop_passes_by_id;        // task id -> 1..3 (frontend-only)
     std::vector<llama_logit_bias> logit_bias_eog; // empty: the engine applies logit bias itself
 
     std::string model_name;
@@ -397,13 +399,18 @@ struct strata_context_impl {
         slot.task = std::make_unique<server_task>(std::move(task));
         const server_task & t = *slot.task;
 
-        // the request's head_vocab (frontend-only: the parser keeps its own copy per task id)
+        // the request's head_vocab & loop_passes (frontend-only: the parser keeps its own copy per task id)
         {
             std::lock_guard<std::mutex> lk(head_vocab_mtx);
             auto it_hv = head_vocab_by_id.find(t.id);
             if (it_hv != head_vocab_by_id.end()) {
                 slot.head_vocab = it_hv->second;
                 head_vocab_by_id.erase(it_hv);
+            }
+            auto it_lp = loop_passes_by_id.find(t.id);
+            if (it_lp != loop_passes_by_id.end()) {
+                slot.loop_passes = it_lp->second;
+                loop_passes_by_id.erase(it_lp);
             }
         }
 
@@ -454,7 +461,7 @@ struct strata_context_impl {
                     t.id, t.params.sampling.grammar.grammar.size());
         }
 
-        const std::string header = gen_header(t, slot.n_predict, slot.images_path, slot.image_keys, slot.head_vocab);
+        const std::string header = gen_header(t, slot.n_predict, slot.images_path, slot.image_keys, slot.head_vocab, slot.loop_passes);
         if (!engine.send_request(header, ids)) {
             send_error(t, "the engine is not running", ERROR_TYPE_UNAVAILABLE);
             slot.release();
@@ -495,7 +502,8 @@ struct strata_context_impl {
     // `GEN <max_new> key=value...` from the request's sampling parameters. Absent keys mean greedy to the engine
     // (generate.cpp: "Absent = greedy"), so temperature <= 0 sends none of them.
     std::string gen_header(const server_task & t, int32_t max_new, const std::string & images_path,
-                           const std::vector<uint64_t> & image_keys, const std::string & head_vocab) const {
+                           const std::vector<uint64_t> & image_keys, const std::string & head_vocab,
+                           int loop_passes = 0) const {
         const auto & s = t.params.sampling;
         std::string h = (images_path.empty() ? "GEN " : "GENI ") + std::to_string(max_new);
         char b[128];
@@ -527,6 +535,9 @@ struct strata_context_impl {
         }
         if (!head_vocab.empty()) {
             h += " head_vocab=" + head_vocab;
+        }
+        if (loop_passes > 0) {
+            h += " loop_passes=" + std::to_string(loop_passes);
         }
         if (s.reasoning_budget_tokens >= 0 && !s.reasoning_budget_start.empty() &&
             !s.reasoning_budget_end.empty() && !s.reasoning_budget_forced.empty() &&
@@ -1500,6 +1511,23 @@ struct strata_context_impl {
                     head_vocab_by_id[task.id] = hv_mode;
                 }
             }
+            if (data.contains("loop_passes")) {
+                auto lp_it = data.at("loop_passes");
+                if (!lp_it.is_number_integer()) {
+                    throw std::invalid_argument("loop_passes: expected integer 1, 2 or 3");
+                }
+                const int lp_val = lp_it.get<int>();
+                if (lp_val < 1 || lp_val > 3) {
+                    throw std::invalid_argument("loop_passes: expected integer 1, 2 or 3");
+                }
+                if (engine_is_poly || engine_is_hy4 || engine_is_ik2) {
+                    throw std::invalid_argument("loop_passes is only supported on the strata engine");
+                }
+                {
+                    std::lock_guard<std::mutex> lk(head_vocab_mtx);
+                    loop_passes_by_id[task.id] = lp_val;
+                }
+            }
             sse_ping_interval = task.params.sse_ping_interval;
 
             task.params.res_type          = res_type;
@@ -1990,8 +2018,9 @@ void strata_context::init_routes(server_http_context & http) {
         const bool no_thinking = I->inkling_chat &&
             strata_frontend::prepare_inkling_chat(body, I->params.default_template_kwargs);
         json data = oaicompat_chat_params_parse(body, I->chat_params, files);
-        // Frontend-only request field: the OpenAI parsers rebuild their json and would drop it.
+        // Frontend-only request fields: the OpenAI parsers rebuild their json and would drop them.
         if (body.contains("head_vocab")) { data["head_vocab"] = body.at("head_vocab"); }
+        if (body.contains("loop_passes")) { data["loop_passes"] = body.at("loop_passes"); }
         if (I->inkling_chat && !I->params.force_pure_content_parser) {
             auto tools = body.value("tools", json::array());
             if (body.value("tool_choice", json("auto")) == "none") tools.clear();

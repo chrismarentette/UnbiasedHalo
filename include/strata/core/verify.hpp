@@ -428,6 +428,7 @@ private:
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
         k.push_back(head_slot());   // the compact rows and the full ones are different graphs (head_vocab)
+        k.push_back(pass_slot());
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -578,8 +579,10 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
-    cudaGraphExec_t exec_[9][2] = {};      ///< [window T][head slot: 0 full rows, 1 the compact subset's]
-    cudaGraphExec_t exec_nr_[9][2] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    static constexpr int kMaxLoopGraphPasses = 4;   ///< HIP Graph banks for loop_passes = 1..4
+    int pass_slot() const;   // 0..kMaxLoopGraphPasses-1 (loop_passes - 1 when loop_adapter capable, else 0)
+    cudaGraphExec_t exec_[kMaxLoopGraphPasses][9][2] = {};      ///< [pass_slot][window T][head slot]
+    cudaGraphExec_t exec_nr_[kMaxLoopGraphPasses][9][2] = {};   // #871: doorbell variant
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
@@ -587,7 +590,7 @@ private:
     // fork b063c13 (STRATA_SIDE_MIXER=2): a second branch for the GDN gate projection and the QSA queries' chain
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
-    cudaGraphExec_t commit_exec_ = nullptr;
+    cudaGraphExec_t commit_exec_[kMaxLoopGraphPasses] = {};
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

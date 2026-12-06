@@ -769,6 +769,17 @@ int main() {
     }
 #endif
 
+    {
+        SavedConversation lp2 = sample();
+        lp2.loop_passes = 2;
+        const fs::path p2 = dir / "loop2.bin";
+        check(session_file_write(p2.string(), lp2, id, written, error), "loop_passes=2 write");
+        SavedConversation back;
+        size_t rb = 0;
+        check(session_file_read(p2.string(), id, back, rb, error) && back.loop_passes == 2,
+              "loop_passes=2 round-trips cleanly");
+    }
+
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
     return 0;

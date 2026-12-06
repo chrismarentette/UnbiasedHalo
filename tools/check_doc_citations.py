@@ -64,7 +64,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/poly/main.cpp", 1205, 1208, r"--help"),
     ("src/poly/main.cpp", 1211, 1213, r"return 2"),
     # the producers the A/B harness reads, and the memory numbers its guard mirrors
-    ("src/core/verify.cpp", 3316, 3316, r"Verifier::window_logprobs"),
+    ("src/core/verify.cpp", 3331, 3331, r"Verifier::window_logprobs"),
     ("src/poly/engine.cpp", 297, 297, r"kBeside"),
     ("src/poly/engine.cpp", 304, 304, r"kBeside"),
     ("src/poly/engine.cpp", 322, 325, r"default_reserve_mib"),

@@ -784,6 +784,7 @@ struct Options {
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given; 1 = stock parity)
+    int loop_max_passes = 0;               ///< --loop-max-passes N (serve default: max(loop_passes, 3))
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
@@ -941,7 +942,8 @@ void usage() {
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
-                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; 1 = stock parity, supports 1..8)\n"
+                 "  --loop-passes N      default recurrent core passes T when --loop-adapter is set (default 2; 1 = stock parity)\n"
+                 "  --loop-max-passes N  max pre-folded T for per-request GEN loop_passes=1..N (--serve default: max(T,3))\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -2601,6 +2603,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-max-passes") o.loop_max_passes = std::atoi(next("--loop-max-passes"));
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
@@ -4106,13 +4109,16 @@ int main(int argc, char** argv) {
             return 2;
         }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        const int max_passes = o.loop_max_passes > 0
+                                   ? std::max(o.loop_max_passes, passes)
+                                   : (o.serve ? std::max(passes, 3) : passes);
         std::string loop_sum, loop_err;
-        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
-                                                loop_sum, loop_err)) {
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, max_passes, o.loop_cd_omega, g.n_layers,
+                                                g.n_embd, g.hc, loop_sum, loop_err)) {
             std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
             return 2;
         }
-        if (strata::kernels::loop_adapter().loaded()) {
+        if (strata::kernels::loop_adapter().capable()) {
             // Audit Fix #2: clamp speculative window <= 8 when looped GDN commit disables batched GDN commit
             if (o.spec > strata::kernels::kVerifyMaxT) {
                 std::fprintf(stderr, "strata generate: clamping --spec %d -> %d under --loop-adapter (GDN verify cap)\n",
@@ -8960,6 +8966,10 @@ int main(int argc, char** argv) {
         // checkpoints taken inside it
         ConvCheckpoint::PromptPlan seg_plan;
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
+        const int boot_loop_passes = strata::kernels::loop_adapter().capable()
+                                         ? strata::kernels::loop_adapter().num_passes
+                                         : 1;
+        int loop_passes_cached = boot_loop_passes;
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
         strata::core::ConversationCache conversations(
@@ -9021,6 +9031,12 @@ int main(int argc, char** argv) {
                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                           rope_cfg.beta_slow};
                 c.cvec = cvec_digest;
+                c.loop_adapter = strata::kernels::loop_adapter().capable()
+                                     ? fnv1a(o.loop_adapter.data(), o.loop_adapter.size())
+                                     : 0;
+                c.loop_max_passes = strata::kernels::loop_adapter().capable()
+                                        ? strata::kernels::loop_adapter().max_passes
+                                        : 1;
                 c.switches = {
                     {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
                     {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
@@ -9063,7 +9079,8 @@ int main(int argc, char** argv) {
             }
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
-            if (const size_t dropped = conversations.drop_superseded(live, live_imgs, checks, cvec_cached))
+            if (const size_t dropped =
+                    conversations.drop_superseded(live, live_imgs, checks, cvec_cached, loop_passes_cached))
                 std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
                              "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
             // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
@@ -9080,7 +9097,8 @@ int main(int argc, char** argv) {
                 strata::core::ConversationCheckpointSplit& cs; std::vector<ConvCheckpoint>& checks; bool on;
                 ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
             } merge_back{cs, checks, n_st > 0};
-            const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
+            const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached,
+                                                      loop_passes_cached};
             auto reuse = conversations.take_reuse();
             std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
             stage_reuse.resize(n_st);
@@ -9090,7 +9108,8 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < n_st; ++k) {
                 auto& st = stages[k];
                 const strata::core::OnDevice on(st->dev);
-                const strata::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
+                const strata::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached,
+                                                            loop_passes_cached};
                 size_t b = 0;
                 if (!strata::core::conversation_snapshot_bytes(view_k, st->ss, g, draft_of(k), b, err)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
@@ -9179,7 +9198,8 @@ int main(int argc, char** argv) {
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
                     if (cudaDeviceSynchronize() != cudaSuccess) { err = "stage sync failed"; return false; }
-                    const strata::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
+                    const strata::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached,
+                                                                loop_passes_cached};
                     strata::core::SavedConversation part;
                     if (!strata::core::conversation_snapshot_save(part, view_k, st->ss, g, draft_of(k), err,
                             std::move(stage_reuse[k]), &reused_bytes))
@@ -10908,6 +10928,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids;
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
+            int loop_passes = 1;           ///< loop_passes setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -11849,6 +11870,8 @@ int main(int argc, char** argv) {
             int req_rb_state = 0;
             std::string req_rb_start_text, req_rb_end_text, req_rb_forced_text;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            int req_loop_passes = boot_loop_passes;
+            bool req_loop_passes_bad = false;
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
@@ -11903,6 +11926,13 @@ int main(int argc, char** argv) {
                     else if (key == "rb_end") req_rb_end_text = tok.substr(eq + 1);
                     else if (key == "rb_forced") req_rb_forced_text = tok.substr(eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "loop_passes") {
+                        const char* vs = tok.c_str() + eq + 1;
+                        char* ve = nullptr;
+                        const long lv = std::strtol(vs, &ve, 10);
+                        if (ve == vs || *ve != '\0' || lv < 1 || lv > 8) req_loop_passes_bad = true;
+                        else req_loop_passes = (int) lv;
+                    }
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
@@ -12105,6 +12135,18 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
+            if (req_loop_passes_bad ||
+                (req_loop_passes > 1 && !strata::kernels::loop_adapter().capable()) ||
+                (strata::kernels::loop_adapter().capable() &&
+                 req_loop_passes > strata::kernels::loop_adapter().max_passes)) {
+                std::printf("ERR loop_passes: %s\n",
+                            req_loop_passes_bad ? "expected integer 1..8"
+                            : !strata::kernels::loop_adapter().capable()
+                                ? "requires --loop-adapter"
+                                : "exceeds loaded --loop-max-passes");
+                std::fflush(stdout);
+                continue;
+            }
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
@@ -12170,7 +12212,7 @@ int main(int argc, char** argv) {
             }
             int64_t resume = 0;
             bool from_live = false;
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if (o.prompt_cache > 0 && want_cvec == cvec_cached && req_loop_passes == loop_passes_cached) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
@@ -12184,9 +12226,11 @@ int main(int argc, char** argv) {
             // of a slot's checkpoint this request moved into `checks` (from the slot it is admitted to), -1: none
             int lent_slot = -1;
             int64_t moved_in = -1;
-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok)
+            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached &&
+                req_loop_passes == loop_passes_cached && live_ok)
                 for (int b = 0; b < (int) bs.size(); ++b) {
-                    if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
+                    if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].loop_passes != loop_passes_cached ||
+                        bs[(size_t) b].tainted) continue;   // (#879)
                     for (const ConvCheckpoint& c : bs[(size_t) b].checks) {
                         const int64_t L = (int64_t) c.ids.size();
                         if (L > resume && L <= (int64_t) live.size() && starts_with(c.ids, c.imgs) &&
@@ -12217,7 +12261,8 @@ int main(int argc, char** argv) {
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
-                    if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
+                    if (sl.cvec != want_cvec || sl.loop_passes != req_loop_passes ||
+                        !(idle_source || active_source)) continue;
                     if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
@@ -12264,7 +12309,7 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            const auto parked = conversations.best(ids, req_imgs, want_cvec, req_loop_passes);
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
@@ -12325,9 +12370,10 @@ int main(int argc, char** argv) {
             // this conversation wrote last), so a conversation that advanced fewer than N tokens since then keeps it:
             // it still holds this conversation's prefix, and re-parking writes the whole snapshot only for the next
             // turn to drop it again.  0 (the default) parks every turn, as before.
-            const size_t park_held = o.conversation_cache_park_gain > 0
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
-                                         : 0;
+            const size_t park_held =
+                o.conversation_cache_park_gain > 0
+                    ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_passes_cached)
+                    : 0;
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
                                     (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain;
             if (borrow && !pin_sibling && park_worth) {
@@ -12435,6 +12481,7 @@ int main(int argc, char** argv) {
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
+                loop_passes_cached = donor->loop_passes;
                 resume = parked.tokens;
                 from_live = false;
                 conversations.count_borrow();
@@ -12489,6 +12536,7 @@ int main(int argc, char** argv) {
                     if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
                 }
                 cvec_cached = incoming->cvec;
+                loop_passes_cached = incoming->loop_passes;
                 resume = parked.tokens;
                 from_live = parked.live;
                 if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
@@ -12503,12 +12551,22 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
-            if (want_cvec != cvec_cached) {
+            if (want_cvec != cvec_cached || req_loop_passes != loop_passes_cached) {
                 live_ok = false;
                 checks.clear();
+                tail_ckpt_len = -1;
                 cvec_cached = want_cvec;
+                loop_passes_cached = req_loop_passes;
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+            {
+                std::string lp_err;
+                if (!strata::kernels::loop_adapter_set_passes(req_loop_passes, lp_err)) {
+                    std::printf("ERR %s\n", lp_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
@@ -13095,6 +13153,7 @@ int main(int argc, char** argv) {
                         sl.partial_from0 = read_from == 0 || resumed_from0;
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
+                        sl.loop_passes = loop_passes_cached;
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }))
@@ -14719,8 +14778,22 @@ int main(int argc, char** argv) {
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
+                static const int sfx_hyst_min = [] {
+                    const char* v = std::getenv("STRATA_SUFFIX_HYST");
+                    return v != nullptr ? std::max(0, std::atoi(v)) : 8;
+                }();
+                int32_t sfx_tok0 = -1;
+                if (o.suffix_draft > 0 && sfx_hyst_min > 0 && use_mtp && !eos && produced_n < max_new && !rb.forcing()) {
+                    std::vector<int32_t> hsbuf((size_t) std::max(2, o.suffix_draft));
+                    const int hk = sfx.propose((int) hsbuf.size(), hsbuf.data());
+                    if (hk >= 2 && sfx.last_match() >= sfx_hyst_min &&
+                        policy.choose((int) hsbuf.size(), hk, sfx.last_match()).lookup) {
+                        sfx_tok0 = hsbuf[0];
+                    }
+                }
                 const bool drafted = !use_mtp || eos || produced_n >= max_new || rb.forcing() ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                               (float) req_spec_min_p, nullptr, sfx_tok0);
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -14974,6 +15047,7 @@ int main(int argc, char** argv) {
                         sl.draft_ready = true;
                     }
                     sl.cvec = cvec_cached;
+                    sl.loop_passes = loop_passes_cached;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)

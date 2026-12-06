@@ -58,7 +58,8 @@ struct LoopStep {
 
 struct LoopAdapter {
     bool is_loaded = false;
-    int num_passes = 1;            ///< T (1 = off, 2+ = looped)
+    int num_passes = 1;            ///< active T for the current request (1 = off, 2+ = looped)
+    int max_passes = 1;            ///< max T pre-folded & allocated at boot (1..8)
     int core_start = 16;           ///< inclusive
     int core_end = 32;             ///< exclusive
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
@@ -75,9 +76,11 @@ struct LoopAdapter {
     std::string mode = "gated_workspace";
     std::string ckpt_path;
 
+    bool capable() const { return is_loaded && max_passes >= 2; }
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+    int max_extra_passes() const { return capable() ? (max_passes - 1) : 0; }
 
     /// Lookup pre-folded LoRA for `(pass, physical_layer, target)`. Returns null if absent.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;
@@ -102,10 +105,18 @@ struct LoopAdapter {
 /// Global loaded loop adapter (unloaded by default).
 const LoopAdapter& loop_adapter();
 
-/// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
-/// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
-bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+/// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold pass gates for every
+/// `T in 2..max_passes`, set active `num_passes`, and upload FP32 weights + tiny fixed scratch buffers.
+bool loop_adapter_load(const std::string& safetensors_path, int default_passes, int max_passes, float cd_omega,
+                       int64_t n_layers, int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+
+inline bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
+                              int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
+    return loop_adapter_load(safetensors_path, num_passes, num_passes, cd_omega, n_layers, n_embd, hc, summary, err);
+}
+
+/// Switch active `num_passes` (`1 .. max_passes`) between requests without reloading weights.
+bool loop_adapter_set_passes(int num_passes, std::string& err);
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.

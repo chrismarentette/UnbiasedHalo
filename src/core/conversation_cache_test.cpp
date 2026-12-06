@@ -558,5 +558,24 @@ int main() {
         check(tiny.put(std::move(p2)), "a pinned one fits an empty cache");
         check(!tiny.put(image({7,8,9})) && tiny.size() == 1, "nothing else fits beside it: parking is refused, the pin stays");
     }
+    {   // loop_passes isolation: parked states for T=1, T=2, T=3 never cross-hit or drop each other
+        ConversationCache cache(1 << 20, 6);
+        auto e1 = image({1,2,3,4});
+        e1.loop_passes = 1;
+        e1.checkpoints.push_back(ConversationCheckpoint{});
+        e1.checkpoints.back().ids = {1,2,3};
+        auto e2 = image({1,2,3,4,5});
+        e2.loop_passes = 2;
+        e2.checkpoints.push_back(ConversationCheckpoint{});
+        e2.checkpoints.back().ids = {1,2,3,4};
+        check(cache.put(std::move(e1)) && cache.put(std::move(e2)) && cache.size() == 2,
+              "loop_passes=1 and loop_passes=2 coexist without dropping each other");
+        check(cache.best(std::vector<int32_t>{1,2,3,4,5,9}, {}, true, 1).tokens == 4,
+              "best(..., loop_passes=1) matches only T=1");
+        check(cache.best(std::vector<int32_t>{1,2,3,4,5,9}, {}, true, 2).tokens == 5,
+              "best(..., loop_passes=2) matches only T=2");
+        check(cache.best(std::vector<int32_t>{1,2,3,4,5,9}, {}, true, 3).tokens == 0,
+              "best(..., loop_passes=3) does not match T=1 or T=2");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
