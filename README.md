@@ -4,8 +4,17 @@
 
 Started based on Bobs engine, a fork of PolyStrata as a base that stripped nonsense and is a build yourself solution.
 
-We strive to pull in any and all tricks and ideas from any and all engines we can find. Focused on running the best model options for the hardware, currently Qwen3.8 Flash Next.
+We use multiple heads with llama-swap to serve models with the best option.
 
+We strive to pull in any and all tricks and ideas from any and all engines we can find. Focused on running the best model options for the hardware.
+
+Features we have added:
+Runtime pruning
+Zero-reload per request looping
+Metrics support
+Highly optimized over strix-llama.cpp, Strata, etc.
+
+Llama.cpp supports more models OOB. Gufo is faster to a point at lower context limits. We may add a head for hrx-loom which has faster raw Inkling speeds. Unbiased Halo uses unconstrained tool calls, use llama is you want safer choice.
 
 ##  AI Generated: Read Me First
 
