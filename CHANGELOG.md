@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.4.7 — 2026-12-06
+
+`gfx1151` (Strix Halo 128 GB UMA) page-cache hygiene and streaming tool-call parser hardening release.
+
+### Highlights
+- **UMA Page-Cache Hygiene (`include/strata/artifact/gguf_reader.hpp`, `src/core/native_{dense,head}.cpp`, `frontend/strata_context.cpp`):**
+  - Added `GgufFile::mark_uploaded()` and `GgufFile::release_uploaded_pages()` to `munmap()` and issue inward page-aligned `posix_fadvise(..., POSIX_FADV_DONTNEED)` strictly for dense, output-head, and embedding tensors after GPU upload, evicting clean uploaded GGUF pages from Linux `buff/cache` without disturbing adjacent `--mmap-experts` or `--ple-io mmap` tensors that share a shard.
+  - Added `posix_fadvise(POSIX_FADV_DONTNEED)` for GPU-offloaded `--mmproj` (`--mmproj-gpu`) files post-load while leaving CPU-resident vision weights untouched.
+  - Added unit test coverage in `src/artifact/gguf_reader_test.cpp`.
+- **Streaming Tool-Call Parser Hardening (`third_party/llama.cpp` submodule `tools/server/server-task.cpp`):**
+  - Hardened `task_result_state::update_chat_msg()` against `common_chat_msg_diff::compute_diffs` / `string_diff` `Invalid diff` exceptions when unconstrained fallback or re-parse content diverges from an already-streamed prefix (holding partial deltas, preserving the streamed prefix on final, and guarding `compute_diffs` before mutating `chat_msg`).
+
 ## v0.4.6 — 2026-12-06
 
 `gfx1151` (Strix Halo 128 GB UMA) `strata-q4` (`Qwen4-35B-A3B`) `blk.40.nextn.hc_head_*` 4-stream MTP speculative decoding release.
