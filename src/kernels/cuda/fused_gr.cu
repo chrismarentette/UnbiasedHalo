@@ -678,7 +678,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_v3_kernel(GrMulti m, float* _
         float acc[MAX_T];
 #pragma unroll
         for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
-#pragma unroll
+#pragma unroll 1   // v0.4.8: no q-interleaving (keep the unpacked weight regs short-lived, 0 spills)
         for (int q = 0; q < TQS; ++q) {
             const int j = lane + 32 * q;
             const Bf16x8 wvq = unpack8(__ldg(w4 + j));
