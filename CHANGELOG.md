@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.4.1 — 2026-12-05
+
+`gfx1151` (Strix Halo 128 GB UMA) Looped `Qwen3.8-Flash-Next` (`--loop-adapter` / `--loop-passes`) release (`UD-Q4_K_XL`, `--kv int8`, `--mmap-experts`, `256k` context, `jschmied-qwen38.jinja` + `--reasoning-preserve`).
+
+### Highlights
+- **Looped `Qwen3.8-Flash-Next` adapter support (`--loop-adapter`, `--loop-passes`, `--loop-cd-omega`):**
+  - Added `src/kernels/cuda/loop_adapter.cu` (`WorkspaceEntry`, `CrossPassMixer`, per-pass LoRAs, `loop_gdn_ab_epilogue`, `loop_cd_hidden`, `build_loop_schedule`) and wired CLI/runtime support across `strata`, `verify.cpp`, `prefill.cpp`, `session.cpp`, `conversation_state.cpp`, and `shared_expert.cu`.
+  - Parses both flat and nested `"loop_config"` + `"T_max"` metadata in `version: 3` adapter JSONs (`ckpt_final.json`), with `--loop-passes 1` executing stock 48-layer parity (`loaded() == false`).
+  - Automatically clamps speculative verify windows (`--lookup-max-t <= 8`) when `--loop-adapter` (`T >= 2`) is active (`1..8`-token HIP Graph capture verified).
+  - Updated `session.cpp` / `conversation_state.cpp` state carve checks for extra `n_gdn + x_gdn` and `n_qsa + x_qsa` loop slots, and kept `STRATA_PF_HCDOWN=1` isolated across loop boundaries (`stp.materialize_after`).
+  - Verified **`0` VGPR/SGPR spills** across all 12 kernels in `loop_adapter.cu.o` (`gfx1151` HSACO via `llvm-readelf --notes`) and live `rocblas_sgemm` + custom kernel execution under HIP Graph capture (`n_tok=1` and `n_tok=16`).
+- **Evaluated and discarded (`strata-ik2` hybrid Scalar + INT8 WMMA MoE verify):**
+  - Profiled `cnt >= 5` MoE routing frequency under `strata-ik2`'s verify window across `4k` and `64k` prompts on `Inkling-2-Mini`: `cnt >= 5` triggered on only `0.05%–1.15%` of dispatches, so the hybrid verify port was discarded. Parked `SAM` linear-chain drafting (`B=8..16`) for future evaluation.
+
+### Verified Strix Halo (`gfx1151`, 128 GB UMA) Benchmark Summary (`Qwen3.8-Flash-Next-UD-Q4_K_XL`, `--kv int8`)
+| Workload / Metric | `v0.4.0` (`main`) | `T=1` Parity (`--loop-passes 1`) | `T=2` Looped (`--loop-passes 2`, `64` eff. layers) |
+|---|---:|---:|---:|
+| Greedy Parity (`3.2k`, `seed=20261205`) | `sha256: 3eb742df16e6e030` | **`sha256: 3eb742df16e6e030`** (bit-exact) | `sha256: 2594b5412d37afb3` |
+| UMA Used (`GTT + VRAM`) | `93,289.9 MiB` | `93,290.0 MiB` (`-0.8 MiB` vs cool ref) | `96,744.1 MiB` (`+3,454.2 MiB` / `22,301 MiB` free) |
+| `3.2k` Median `pp_tps` / TTFT | `1,101.33` / `2.89s` | **`1,107.60` / `2.88s`** | `699.82` / `4.55s` |
+| `3.2k` Median `tg_tps` / MTP | `54.28` / `77.4%` | **`55.95` / `82.8%`** | `42.17` / **`79.8%`** |
+| `66k` (`99,018` tok) `turn1_cold` `pp` / TTFT | `1,454.90` / `68.10s` | — | `876.95` / `112.95s` |
+| `66k` `turn1_cold` `tg_tps` / MTP | `57.34` / `80.0%` | — | `44.53` / **`89.7%`** |
+| `66k` `turn2_hit` `tg_tps` / MTP | `54.29` / `83.4%` | — | `45.18` / **`85.9%`** |
+| `66k` `turn3_hit` `tg_tps` / MTP | `66.23` / `92.6%` | — | `44.57` / `92.3%` |
+| `66k` `tool_valid` (`3` turns) | `3/3 True` | — | **`3/3 True`** |
+
 ## v0.4.0 — 2026-12-05
 
 `gfx1151` (Strix Halo 128 GB UMA) prefill, decode, reasoning-budget, and chat-template release for `Qwen3.8-Flash-Next` (`UD-Q4_K_XL`, `--kv int8`, `--mmap-experts`, `256k` context).
