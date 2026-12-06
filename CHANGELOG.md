@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.5 — 2026-12-06
+
+`gfx1151` (Strix Halo 128 GB UMA) `q4_lite` (`strata-q4`) `hipBLASLt` prefill tuning, `STRATA_SH_STREAM=1` validation, and release polish.
+
+### Highlights
+- **`q4_lite` (`strata-q4`) `hipBLASLt` tuning (`tools/hip/gfx1151-hipblaslt-100401.txt`, ROCm `100401`):**
+  - Calibrated **38** `q4_lite` prefill GEMM rows (`10` `bf16` dense/attention shapes across `T=2048, 8192, 16384` plus `2` `f16` MoE expert shapes `(1024,2048)` and `(2048,512)` across `T=32, 2048, 8192, 16384`) and appended them to `tools/hip/gfx1151-hipblaslt-100401.txt` (`128` rows total; all `90` `Qwen3.8-Flash-Next` rows untouched), reducing `strata-q4` `no calibration` fallbacks from `12` unique shapes to `0`.
+  - `Qwen4-35B-A3B-UD-IQ3_XXS` (`strata-q4`, `STRATA_PF_GEMM=1`, `STRATA_PF_FUSED=1`) prefill jumped **`+35.0%`** at `3.2k` (`1,145.7 -> 1,546.8 tok/s`, `-26.1%` prompt latency) and **`+36.6%`** at `64k` (`1,306.2 -> 1,784.3 tok/s`, `-26.4%` prompt latency), outperforming `strix-llama.cpp` HIP by `+30.5%` (`3.2k`) and `+72.5%` (`64k`).
+- **`STRATA_SH_STREAM=1` A/B on `Qwen3.8-Flash-Next` (`--mmap-experts`, `256k`):**
+  - Verified `STRATA_SH_STREAM=1` (default) vs `0`: tied at `3.2k` (`976.5 pp / 49.0 tg` vs `975.4 pp / 49.1 tg`) and clearly ahead at `64k` (`1,252.0 pp / 47.3 tg` vs `1,248.9 pp / 37.1–45.8 tg`), confirming `STRATA_SH_STREAM=1` stays enabled in `src/core/arch_defaults.cpp`.
+- **`strata-ik2` upstream safety & runtime template polish:**
+  - Confirmed `strata-ik2` `fatal_exit` `_Exit(1)` and `--slots` draft conv pointer propagation (`ed5d2fc` / `7ad3358`, included in `v0.4.4+` `PORTABLE=1` builds) alongside updated runtime `jschmied-qwen38.jinja` inline `<think>` / empty-reasoning guard (`bailing_v3.jinja` semantics).
+
+### Verified Strix Halo (`gfx1151`, 128 GB UMA) Summary (`PORTABLE=1`)
+| Check / Workload | Before | After (`v0.4.5`) | Delta / Notes |
+|---|---:|---:|---|
+| `strata-q4` `short_mixed` (`~3.2k`, `UD-IQ3_XXS`) | `1,145.7 tok/s` (`2,790 ms`) | **`1,546.8 tok/s`** (`2,063 ms`) | **`+35.0%`** prefill (`0` `hipBLASLt` fallbacks) |
+| `strata-q4` `deep_context` (`~64k`, `UD-IQ3_XXS`) | `1,306.2 tok/s` (`49,088 ms`) | **`1,784.3 tok/s`** (`36,118 ms`) | **`+36.6%`** prefill (`0` `hipBLASLt` fallbacks) |
+| `QFN` `STRATA_SH_STREAM=1` vs `0` (`256k`, `int8`) | `1,248.9 pp / 37.1–45.8 tg` (`SH=0`, `64k`) | **`1,252.0 pp / 47.3 tg`** (`SH=1`, `64k`) | Keeps `STRATA_SH_STREAM=1` default |
+| Repo & Kernel Gates | `check_doc_citations`, `check_win_shim_guard`, `row33`, `wave32`, `nul_bytes`, `make test` | **PASS** | `13/13` `engine_test`, `literals_test`, `e2e.sh` |
+
 ## v0.4.4 — 2026-12-05
 
 `gfx1151` (Strix Halo 128 GB UMA) `Qwen4-35B-A3B` (`-DSTRATA_GEOMETRY=q4_lite`, sibling binary `strata-q4` via `make q4-hip`) release + `v0.4.2` Strix Halo multi-engine shootout report (`docs/benchmarks/v042-strix-halo-shootout.md`).
