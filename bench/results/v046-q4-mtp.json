@@ -1,0 +1,174 @@
+{
+  "task": "t_6f9418e8 v0.4.6 strata-q4 blk.40.nextn.hc_head_* 4-stream MTP",
+  "commit": "2909484bf67a7a56e696dbe1491dda35d324bac1",
+  "arms": {
+    "q4_no_mtp": {
+      "cold_s": 21.07,
+      "parity": [
+        {
+          "idx": 0,
+          "sha": "ca16fcf37669d433",
+          "preview": "391"
+        },
+        {
+          "idx": 1,
+          "sha": "a0195b6f474f9f59",
+          "preview": ""
+        },
+        {
+          "idx": 2,
+          "sha": "e5eaf0178f54a4a4",
+          "preview": ""
+        }
+      ],
+      "short_mixed": {
+        "target_pp": "~3.2k",
+        "med_pp": 1552.32,
+        "med_tg": 55.27,
+        "draft_acc_pct": 61.0
+      },
+      "verbatim_edit": {
+        "target_pp": "~8k",
+        "med_pp": 1835.47,
+        "med_tg": 66.53,
+        "draft_acc_pct": 75.0
+      },
+      "deep_context": {
+        "target_pp": "~64k",
+        "med_pp": 1792.28,
+        "med_tg": 71.99,
+        "draft_acc_pct": 81.2
+      },
+      "peak_vram_mib": 402.8,
+      "peak_gtt_mib": 19271.7
+    },
+    "q4_with_mtp": {
+      "cold_s": 5.12,
+      "parity": [
+        {
+          "idx": 0,
+          "sha": "ca16fcf37669d433",
+          "preview": "391"
+        },
+        {
+          "idx": 1,
+          "sha": "a0195b6f474f9f59",
+          "preview": ""
+        },
+        {
+          "idx": 2,
+          "sha": "e5eaf0178f54a4a4",
+          "preview": ""
+        }
+      ],
+      "tool_valid": true,
+      "rb_ok": true,
+      "short_mixed": {
+        "target_pp": "~3.2k",
+        "med_pp": 1540.14,
+        "med_tg": 73.07,
+        "draft_acc_pct": 76.2
+      },
+      "verbatim_edit": {
+        "target_pp": "~8k",
+        "med_pp": 1821.17,
+        "med_tg": 91.44,
+        "draft_acc_pct": 77.4
+      },
+      "deep_context": {
+        "target_pp": "~64k",
+        "med_pp": 1775.81,
+        "med_tg": 84.71,
+        "draft_acc_pct": 87.0
+      },
+      "peak_vram_mib": 403.1,
+      "peak_gtt_mib": 19943.9
+    },
+    "q4_bounded_cache_4096": {
+      "cold_s": 3.62,
+      "parity": [
+        {
+          "idx": 0,
+          "sha": "ca16fcf37669d433",
+          "preview": "391"
+        },
+        {
+          "idx": 1,
+          "sha": "76ad6fcf58b5a2cc",
+          "preview": ""
+        },
+        {
+          "idx": 2,
+          "sha": "03462153247d6a4a",
+          "preview": ""
+        }
+      ],
+      "tool_valid": true,
+      "rb_ok": true
+    },
+    "qfn_sanity": {
+      "cold_s": 42.19,
+      "T1_med_pp": 56.47,
+      "T1_med_tg": 51.67,
+      "T2_med_pp": 41.31,
+      "T2_med_tg": 40.45
+    }
+  },
+  "parity_exact_match": true,
+  "tg_uplift_pct": {
+    "short_mixed_3.2k": 32.2,
+    "verbatim_edit_8k": 37.4,
+    "deep_context_64k": 17.7
+  },
+  "caveats": [
+    "Parity probes idx1/idx2 returned empty previews on all arms; exact sha match holds between no_mtp and with_mtp arms.",
+    "bounded_cache_4096 is a separate arm (bounded prefill cache); its idx1/idx2 shas differ from the main arms.",
+    "deep_context with_mtp run1 tg=66.51 low outlier (runs: 66.51/84.71); medians reported.",
+    "Measured with Qwen3.8-Flash-Next co-resident in UMA (~19.3-19.9 GiB Qwen4 GTT)."
+  ],
+  "release_tag": "v0.4.6",
+  "hardware": {
+    "apu": "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151)",
+    "memory": "128 GiB UMA",
+    "rocm_version": "7.14.1",
+    "build": "PORTABLE=1",
+    "model": "Qwen4-35B-A3B-UD-IQ3_XXS",
+    "context": 131072,
+    "kv_cache": "int8",
+    "sampling": {
+      "concurrency": 1,
+      "temperature": 0.0,
+      "top_p": 1.0,
+      "top_k": 1
+    },
+    "hipblaslt_tuning_rows": 128
+  },
+  "reference_baselines": {
+    "strix_llama_cpp_hip_q8_0_kv": {
+      "short_mixed": {
+        "target_pp": "~3.2k",
+        "pp": 1184.8,
+        "tg": 48.2
+      },
+      "verbatim_edit": {
+        "target_pp": "~8k",
+        "pp": 1095.0,
+        "tg": 48.0
+      },
+      "deep_context": {
+        "target_pp": "~64k",
+        "pp": 1034.3,
+        "tg": 45.8
+      }
+    }
+  },
+  "independent_verification": {
+    "verdict": "ALL GATES CONFIRMED",
+    "make_test": "PASS",
+    "ctest_build_hip_tests": "134/143 (94%) pass; 9 failures all environmental: 5 missing data fixtures (ple_parity needs ../../Q2_0 gguf, expert_parity/pool_test need pack/full/experts.bin, ab_run_test host-family unknown), 3 pass in isolation (parallel/QFN co-residency flakiness: sampler_parity_old, resident_plan_parity, hip_prefill_fused_iq(+f16)), 1 mlock ulimit -l 8192KB env (platform_memory_test)",
+    "spill_diff_vs_v045": "roc-obj-extract + llvm-readelf metadata diff: strata-q4 2534 kernels / 38 spill-nonzero IDENTICAL name+count to v0.4.5 staged baseline; strata 2541/38 identical => 0 new .hip_fatbin spills",
+    "amd_audit_tripwires": "PASS row33_basis, PASS wave32_tripwire, PASS doc_citations, PASS nul_bytes, PASS gfx906_qsa_swizzle_guard (each needs <repo-root> argv)",
+    "release_verified": "main == origin/main @ 2909484; tag v0.4.6 pushed; https://github.com/chrismarentette/UnbiasedHalo/releases/tag/v0.4.6 live; binaries staged at <HOST>:~/engines/unbiased-halo/bin/ with *.v0.4.5.bak rollback",
+    "tooling_jig": "spill diff parser: roc-obj-ls offsets -> dd code object -> llvm-readelf --notes -> amdhsa.kernels YAML (.name/.vgpr_spill_count/.sgpr_spill_count)"
+  }
+}

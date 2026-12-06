@@ -33,6 +33,9 @@ import sys
 # Files whose citations are checked. These are the v0.3.4 docs plus the A/B tools whose comments cite engine lines;
 # the wider corpus is not this release's claim to keep honest.
 SOURCES = (
+    "README.md",
+    "docs/ENGINEERING_NOTES.md",
+    "docs/RELEASE_SOP.md",
     "docs/POLY-POLY9-SYNC.md",
     "docs/TEST_REQUESTS.md",
     "UPSTREAM.md",
@@ -72,6 +75,23 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/ik2/ik2_main.cu", 6375, 6375, r"8 << 30"),
     # the isa_guard registration: the library, not the binary
     ("CMakeLists.txt", 2039, 2040, r"strata_kernels_cpu"),
+    # README.md and docs/ENGINEERING_NOTES.md technical citations
+    ("src/kernels/cuda/loop_adapter.cu", 1023, 1023, r"bool loop_adapter_set_passes\("),
+    ("src/core/verify.cpp", 4210, 4210, r"loop_adapter_set_passes\("),
+    ("frontend/strata_context.cpp", 1535, 1535, r"loop_passes"),
+    ("include/strata/artifact/gguf_reader.hpp", 406, 406, r"void release_uploaded_pages\(\) const"),
+    ("src/kernels/cuda/qsa_decode_attn.cu", 360, 360, r"attn_chunk_wmma_i8_body\("),
+    ("src/kernels/cuda/qsa_decode_attn.cu", 657, 657, r"bool decode_wmma_attn\(\)"),
+    ("src/core/arch_defaults.cpp", 51, 51, r"STRATA_QSA_DECODE_WMMA"),
+    ("src/core/arch_defaults.cpp", 58, 58, r"STRATA_SH_STREAM"),
+    ("src/prefill/gdn_chunk_wmma.cuh", 14, 14, r"#define STRATA_GDN64_WMMA 1"),
+    ("src/program/generate.cpp", 14808, 14808, r"STRATA_SUFFIX_HYST"),
+    ("src/core/mtp.cpp", 1220, 1220, r"native_expert_grouped\("),
+    ("src/core/mtp.cpp", 1709, 1709, r"sfx_tok0 < 0"),
+    ("include/strata/core/geometry.hpp", 23, 23, r"struct ModelGeometry"),
+    ("src/ik2/ik2_rdna.inc", 96, 96, r"Ws\[kRmBN \* kRmLd\]"),
+    ("src/ik2/ik2_rdna.inc", 275, 275, r"experts_rdna_reg32_kernel\("),
+    ("src/kernels/cuda/fused_gr.cu", 622, 622, r"gr_down_v3_kernel\("),
 )
 
 # Paths that only exist upstream (the post-4058aa782 layout, and the submodule): counted, never resolved.
@@ -82,7 +102,7 @@ UPSTREAM_ONLY = re.compile(r"^(engine|terminal|app)/|^(third_party|tools/hip/bui
 # in backticks, which is what separates a citation from a Python slice (`s[:400]`), a JSON field
 # ({"top_k":32}) and a `host:port`.
 TOKEN = re.compile(
-    r"(?P<file>[A-Za-z0-9_./-]+\.(?:cpp|hpp|cu|cuh|inc|py|txt))(?::(?P<a>\d+)(?:-(?P<b>\d+))?)?"
+    r"(?P<file>[A-Za-z0-9_./-]+\.(?:cpp|hpp|cuh|cu|inc|py|txt))(?::(?P<a>\d+)(?:-(?P<b>\d+))?)?"
     r"|`:(?P<c>\d+)(?:-(?P<d>\d+))?`")
 
 
@@ -177,9 +197,37 @@ def main(argv: list[str]) -> int:
             rc = fail(f"the docs point at {f}:{a}{'' if b == a else '-' + str(b)} for {pat!r}; that range reads "
                       f"{body[0].strip()[:88]!r}") or rc
 
+    # 4. Validate documented STRATA_* and IK2_* env vars in README.md and docs/ENGINEERING_NOTES.md.
+    env_sources = ("README.md", "docs/ENGINEERING_NOTES.md")
+    env_re = re.compile(r"\b((?:STRATA|IK2)_[A-Z0-9_]+)\b")
+    doc_envs: dict[str, set[str]] = {}
+    for rel in env_sources:
+        text = (root / rel).read_text(encoding="utf-8")
+        for m in env_re.finditer(text):
+            name = m.group(1)
+            if name.endswith("_"):
+                continue
+            doc_envs.setdefault(name, set()).add(rel)
+
+    code_dirs = ("include", "src", "frontend", "tools", "bench")
+    code_files = [root / "CMakeLists.txt", root / "Makefile"]
+    for d in code_dirs:
+        dp = root / d
+        if dp.is_dir():
+            for fp in dp.rglob("*"):
+                if fp.is_file() and fp.suffix in {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inc", ".py", ".cmake", ".sh"}:
+                    code_files.append(fp)
+    corpus = "\n".join(fp.read_text(encoding="utf-8", errors="ignore") for fp in code_files if fp.is_file())
+    env_checked = 0
+    for env_name, refs in sorted(doc_envs.items()):
+        env_checked += 1
+        if env_name not in corpus:
+            rc = fail(f"{', '.join(sorted(refs))} references `{env_name}` which was not found in codebase") or rc
+
     if rc == 0:
         print(f"PASS: {len(EXPECT)} citation expectations hold against their lines, from "
-              f"{len(found)} citations in {len(SOURCES)} files ({upstream_only} upstream-only paths not resolved)")
+              f"{len(found)} citations in {len(SOURCES)} files ({upstream_only} upstream-only paths not resolved); "
+              f"{env_checked} documented env vars verified")
     return rc
 
 

@@ -1,0 +1,41 @@
+{
+  "release_tag": "v0.4.7",
+  "commit": "a610419b5de86aaae7598e8b1a3353201770e877",
+  "feature_commit": "850282a",
+  "submodule_commit": "efe5af6c2",
+  "hardware": {
+    "apu": "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151)",
+    "memory": "128 GiB UMA",
+    "rocm_version": "7.14.1",
+    "build": "PORTABLE=1"
+  },
+  "changes": [
+    "GgufFile::mark_uploaded() / release_uploaded_pages() inward page-aligned POSIX_FADV_DONTNEED post-munmap() for NativeDense, NativeHead, NativeEmbed, and GPU-offloaded mmproj without evicting adjacent --mmap-experts or --ple-io mmap tensors.",
+    "third_party/llama.cpp server-task.cpp task_result_state::update_chat_msg() prefix-divergence and compute_diffs guard."
+  ],
+  "gates": {
+    "make_test": "PASS",
+    "ctest_cpu_suite": "52/54 passed (2 missing external pack/full/experts.bin fixture: expert_parity, pool_test)",
+    "gguf_reader_test": "PASS",
+    "check_isa_guard": {
+      "strata": "0 not allowed",
+      "strata-q4": "0 not allowed"
+    },
+    "hip_fatbin_spills": {
+      "strata": 38,
+      "strata-q4": 38,
+      "delta": 0
+    },
+    "amd_audits": "PASS (row33_basis, wave32_tripwire, doc_citations, win_shim_guard, nul_bytes)"
+  },
+  "live_uma_observation": {
+    "model": "Qwen3.8-Flash-Next-256k",
+    "kv_cache": "int8",
+    "context": 262144,
+    "service_cold_load_s": 43.65,
+    "linux_buff_cache_gib": "15-16",
+    "swap_out_pages": 0,
+    "incremental_turn_major_faults": 0,
+    "note": "No separate isolated cold-boot before/after A/B benchmark was recorded for v0.4.7 beyond gguf_reader_test, cold-load service restore, and live UMA page-cache telemetry."
+  }
+}

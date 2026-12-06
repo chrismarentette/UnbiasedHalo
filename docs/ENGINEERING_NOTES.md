@@ -1,0 +1,57 @@
+# Unbiased Halo Engineering Notes (`gfx1151` / Strix Halo)
+
+Technical notes on the six core techniques, binary-level CI tripwires, and empirical negative results measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, ROCm/HIP `7.14.1`).
+
+---
+
+## 1. Core Techniques
+
+### 1.1 Zero-Reload Per-Request Cache-Safe `loop_passes=1|2|3` (`v0.4.2`)
+- **Pre-folded execution plans:** When a looped adapter is loaded (`--loop-adapter`, `--loop-max-passes 3`), the runtime pre-folds `PassPlan` tables (`WorkspaceEntry`, `CrossPassMixer`, and per-pass LoRA `b_eff` with shared `lora_a` pointers) for `T = 2..max_passes` (`rem_idx = T - 1 - p`), and `loop_adapter_set_passes()` (`src/kernels/cuda/loop_adapter.cu:1023`) switches the active pass count between requests with zero weight reload.
+- **HIP Graph and `ConvCache` isolation:** `Verifier::capture_all()` (`src/core/verify.cpp:4210`) captures separate graph banks keyed by `pass_slot()`, and `ConversationCache` / `RESUME` / `session_config_fingerprint` isolate state by `loop_passes` so `T=1`, `T=2`, and `T=3` prefixes never cross-hit.
+- **HTTP boundary validation:** `unbiased-strata` parses `"loop_passes": 1|2|3` per request (`frontend/strata_context.cpp:1535`), returning `HTTP 400` on out-of-range values and preserving bit-exact `T=1` parity (`sha256: a365a162d9aadd1b` before and after `T=2`/`T=3` runs on the same PID).
+
+### 1.2 Inward Page-Aligned `POSIX_FADV_DONTNEED` Post-`munmap()` (`v0.4.7`)
+- **Why `madvise(MADV_DONTNEED)` alone is insufficient on Linux UMA:** On file-backed `mmap()` regions, `madvise(MADV_DONTNEED)` only zaps process PTEs while clean pages remain resident in the Linux page cache (`buff/cache`), doubling memory pressure on 128 GB unified memory alongside GPU allocations.
+- **Implementation:** `GgufFile::mark_uploaded()` / `release_uploaded_pages()` (`include/strata/artifact/gguf_reader.hpp:406`) records uploaded dense, embedding, and output-head tensor spans, calls `munmap()`, and issues inward page-aligned `posix_fadvise(..., POSIX_FADV_DONTNEED)` (`src/artifact/gguf_reader_test.cpp`) without disturbing adjacent `--mmap-experts` or `--ple-io mmap` tensors sharing the same GGUF shard. GPU-offloaded `--mmproj` files receive the same post-load eviction.
+
+### 1.3 0-Spill Wave32 Hybrid-Attention Kernels (GDN + QSA INT8 WMMA)
+- **QSA INT8 decode WMMA (`STRATA_QSA_DECODE_WMMA`):** `attn_chunk_wmma_i8_body` (`src/kernels/cuda/qsa_decode_attn.cu:360`, default on `gfx1151` via `decode_wmma_attn()` at `src/kernels/cuda/qsa_decode_attn.cu:657` and `src/core/arch_defaults.cpp:51`) runs `i8 x i8` matrix cores with `0` VGPR/SGPR spills. On `66k` `Qwen3.8-Flash-Next` (`--kv int8`), cache-hit decode rose `+12.1%` (`50.86 -> 56.99 tok/s`) while lowering KL divergence vs `--kv fp16` (`0.03480 -> 0.03173`).
+- **64-token WY chunked GDN scan (`STRATA_GDN_CHUNKED`):** `STRATA_GDN64_WMMA` (`src/prefill/gdn_chunk_wmma.cuh:14`) executes FP16 Wave32 WMMA matrix-core recurrences with FP32 state accumulation (`0` spills), pairing with `STRATA_PF_F16`, `STRATA_PF_HCDOWN`, `STRATA_PF_GEMM`, `STRATA_PF_FUSED`, `STRATA_PF_FUSED_KQ`, `STRATA_HC_Q8`, `STRATA_SH_STREAM` (`src/core/arch_defaults.cpp:58`), and calibrated `STRATA_HIPBLASLT_TUNING` (`128` rows in `tools/hip/gfx1151-hipblaslt-100401.txt`).
+
+### 1.4 Hysteresis-Gated Suffix Drafting on 4-Stream Native MTP (`STRATA_SUFFIX_HYST`)
+- **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:14808`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1709`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
+- **4-stream Hyper-Connection `Qwen4` MTP (`v0.4.6`):** `strata-q4` dispatches native `Q4_K` `blk.40` draft experts (`native_expert_grouped` at `src/core/mtp.cpp:1220`) with `STRATA_SPEC_COUPLED`, reaching `73.1` (`3.2k`), `91.4` (`8k`), and `84.7` (`64k`) `tok/s` decode (`76.2%–87.0%` acceptance) on `Qwen4-35B-A3B-UD-IQ3_XXS` (`bench/results/v046-q4-mtp.json`).
+
+### 1.5 Zero-Branch Compile-Time Geometry Specialization (`STRATA_GEOMETRY`)
+- `ModelGeometry` (`include/strata/core/geometry.hpp:23`) binds trunk layer counts, attention/GDN dimensions, MoE expert counts, and `hc` streams at compile time via `-DSTRATA_GEOMETRY=q4_lite` (`Makefile` target `q4-hip` -> `strata-q4`), allowing kernels to `static_assert` shapes with zero runtime branching on the primary `flash_next` (`strata`) path while sharing one frontend and kernel codebase.
+
+### 1.6 Binary-Level `gfx11` CI Tripwires and Unconstrained Agent Guardrails
+| Gate | Enforced Invariant | Tool / Target |
+|---|---|---|
+| Host ISA portability | `0` unlisted wide-ISA instructions in `PORTABLE=1` binaries | `tools/check_isa_guard.py` |
+| Kernel register spills | `0` new `.hip_fatbin` VGPR/SGPR spills vs baseline (`llvm-objcopy` + `llvm-readelf --notes`) | Release binary audit (`v0.4.6`/`v0.4.7` `38`; `v0.4.8` candidate `35`) |
+| Wave32 safety | Sampler shuffle sites match Wave32 contract; width-64 mask builtins rejected | `tools/amd_audit/check_row33_basis.py`, `tools/amd_audit/check_wave32_tripwire.py` |
+| Win32 macro / NUL hygiene | Legacy `far`/`near` shims intact; zero NUL bytes in source files | `tools/check_win_shim_guard.py`, `tools/test_source_nul_bytes.py` |
+| Citation and env freshness | Every `path:line` citation and documented `STRATA_*` / `IK2_*` env var exists | `tools/check_doc_citations.py` |
+| KLD and greedy parity | `0.0` KL drift (`IK2` async vs sync) and bit-exact `T=1` greedy token SHA | `bench/inkling/parity.py`, `bench/correctness/` |
+| Unconstrained tool parsing | Prefix-divergence and `compute_diffs` exception guard in `update_chat_msg()` | `third_party/llama.cpp` `tools/server/server-task.cpp` (`efe5af6c2`) |
+
+---
+
+## 2. Empirical Negative Results on `gfx1151`
+
+Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rejected** because benchmarks regressed or failed parity:
+
+1. **`__builtin_nontemporal_load` (`ntload`) on MoE expert weight slabs (`v0.4.0`):**
+   - *Hypothesis:* Bypassing L2/32 MB MALL cache on large MoE expert reads would preserve MALL capacity for activations.
+   - *Measurement:* `moe_combine4_kernel` was flat (`-1.5%`), while bypassing MALL on shared expert weight blocks slowed `gemm gate/up` by **`+25.9%`** (`66k` `turn1_cold` regressed from `44.52s` to `47.11s`). Discarded before `v0.4.0`.
+2. **Register-direct / MMA expert paths vs `Ws` LDS staging (`strata-ik2`):**
+   - *Observation:* LDS `Ws[kRmBN * kRmLd]` staging (`src/ik2/ik2_rdna.inc:96`) keeps general quant tile pressure bounded (`32x128` tiles), whereas register-direct `experts_rdna_reg32_kernel` (`src/ik2/ik2_rdna.inc:275`) consumes `115` VGPRs per thread. Furthermore, enabling `IK2_EXPERT_MMA` regressed `Inkling-2-Mini` `4k` decode by **`-8.9%`** (`AD-IQ3_XXS`) and **`-44.0%`** (`AD-IQ2_XXS-Q2`) with `~3–4e-3` KL drift vs the default `Ws`/scalar path (`v0.3.2` A/B gate). Kept off by default (`IK2_REPACK_DENSE` remains default `1`).
+3. **`iq4_nl` non-linear KV cache vs `i8x8` WMMA (`STRATA_QSA_DECODE_WMMA`):**
+   - *Observation:* Non-linear 4-bit centroids (`iq4_nl`) cannot feed RDNA 3.5 `i8 x i8` matrix cores (`attn_chunk_wmma_i8_body`, `src/kernels/cuda/qsa_decode_attn.cu:360`) without unpacking back to `FP16`. Meanwhile `--kv int8` already fits `256k` `Qwen3.8-Flash-Next` within `~93.4 GiB` (`~25 GiB` UMA headroom). Rejected for `strata`; deferred only as a future `512k` memory-saving option for `strata-poly`.
+4. **`--spec-draft-adaptive` vs fixed-depth speculative drafting (`strix-llama.cpp` baseline check):**
+   - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:14808`) on fixed 4-step native MTP.
+5. **Side-stream LLC decode weight prefetch (`v0.4.8` candidate ABBA evaluation, `bench/results/v048-qfn-abba.json`):**
+   - *Hypothesis:* Launching a read-only prefetch kernel on a side stream between MoE blocks would keep small norm/GDN/QSA/HC weights hot in the 32 MB MALL.
+   - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:58`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:622`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) passed cleanly.
