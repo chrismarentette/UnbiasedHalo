@@ -17,6 +17,10 @@
   - `short_mixed` (`~3.2k`): `T=1` `805.3 pp` / **`54.36 tg`** (`75.8%` MTP, `2/2` bit-exact SHA); `T=2` `695.1 pp` / `31.42 tg` (`72.2%` MTP).
   - `deep_context` (`~64k`): `T=1` `1,380.3 pp` / **`55.97 tg`** (`75.6%` MTP, `2/2` bit-exact SHA); `T=2` `877.0 pp` / `40.75 tg` (`76.8%` MTP, `2/2` bit-exact SHA).
   - Peak GTT: `97,614.1 MiB`; `check_isa_guard.py`: `0 not allowed` on both `strata` (`8131` funcs) and `strata-q4` (`8124` funcs).
+- **HIP Verify/MTP Coherent Handshake & System-Scope Spin-Wait Fix (`fix/hip-verify-coherent`, `bench/results/v048-verify-coherent.json`):**
+  - Defaulted `STRATA_VERIFY_COHERENT` ON for HIP builds in `src/core/verify.cpp` and `src/core/mtp.cpp` (`hipHostMallocMapped | hipHostMallocCoherent`; `STRATA_VERIFY_COHERENT=0` opts out), added `std::atomic_thread_fence(seq_cst)` + `_mm_sfence()` before raising `*h_flag_ = 1` on non-PLE / pipelined `ar_on()` paths, and added `__atomic_store_n(..., __ATOMIC_RELEASE)` in `release_gpu_waits()`.
+  - Added `strata_load_acquire_sys()` (`__hip_atomic_load(..., __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)`, emitting `global_load_b32 glc + buffer_gl1_inv + buffer_gl0_inv`) across all GPU spin-waits in `src/kernels/cuda/verify_kernels.cu` and `src/kernels/cuda/elementwise.cu`, eliminating 60s `issue #29` verify-window stalls caused by stale GPU GL2 reads on non-coherent mapped pages.
+  - Verified on `gfx1151`: `9/9` HIP/verify `ctest` pass, `0` new `.hip_fatbin` spills on `strata` (`35` total) and `strata-q4` (`35` total), `T=1` bit-exact SHA parity on both `QFN` (`3.8k` + `77.9k`) and `Qwen4-35B-A3B` (`128k`), and `22/22` consecutive `QFN` multi-context stress requests (`4k..104k` fresh tokens) with `0` stalls (`52.57 tok/s` mean `tg`).
 - **Rejected Experiment Recorded as Negative Result:** Side-stream LLC decode weight prefetch regressed `deep_context T=1` decode by `-9.8%` (`55.97 -> 50.25 tg`) due to 32 MB MALL and stream contention with `QFN`'s concurrent `STRATA_SH_STREAM=1` pipeline; excluded from `v0.4.8` and documented in `docs/ENGINEERING_NOTES.md`.
 
 ## v0.4.7 — 2026-12-06
