@@ -1163,8 +1163,15 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 }
 
 namespace {
+__device__ __forceinline__ uint32_t strata_load_acquire_sys(const volatile uint32_t* p) {
+#if defined(__HIPCC__)
+    return __hip_atomic_load(const_cast<const uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-    while (*flag < value) strata_spin_pause();
+    while (strata_load_acquire_sys(flag) < value) strata_spin_pause();
     __threadfence_system();
 }
 
@@ -1187,7 +1194,7 @@ __device__ __forceinline__ unsigned long long strata_now_ns() {
 __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t value, uint32_t* err,
                                     unsigned long long timeout_ns) {
     const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
-    while (*flag < value) {
+    while (strata_load_acquire_sys(flag) < value) {
         strata_spin_pause();
         if (timeout_ns && strata_now_ns() - t0 > timeout_ns) {
             *(volatile uint32_t*) err = 1u;
@@ -1224,7 +1231,7 @@ __global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, 
 __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint32_t value, volatile unsigned long long* t_in,
                                             volatile unsigned long long* t_out) {
     if (t_in != nullptr) *t_in = strata_now_ns();
-    while (*flag < value) strata_spin_pause();
+    while (strata_load_acquire_sys(flag) < value) strata_spin_pause();
     __threadfence_system();
     if (t_out != nullptr) *t_out = strata_now_ns();
 }
@@ -1425,7 +1432,7 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
-    while (*flag < value) strata_spin_pause();
+    while (strata_load_acquire_sys(flag) < value) strata_spin_pause();
     __threadfence_system();
 }
 __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
@@ -1472,7 +1479,7 @@ namespace {
 __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t value, int32_t* __restrict__ dst,
                                      const volatile int32_t* src, int n) {
     if (threadIdx.x == 0) {
-        while (*flag < value) strata_spin_pause();
+        while (strata_load_acquire_sys(flag) < value) strata_spin_pause();
         __threadfence_system();
     }
     __syncthreads();

@@ -83,7 +83,7 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void** h, void** d) {
-    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
+    const unsigned fl = (unsigned) cudaHostAllocMapped | (peer_portable() ? (unsigned) cudaHostAllocPortable : 0u); const char* vc = std::getenv("STRATA_VERIFY_COHERENT"); const bool coh = vc == nullptr || (vc[0] != 0 && vc[0] != '0'); if ((coh ? hipHostMalloc(h, bytes, fl | hipHostMallocCoherent) : cudaHostAlloc(h, bytes, fl)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }

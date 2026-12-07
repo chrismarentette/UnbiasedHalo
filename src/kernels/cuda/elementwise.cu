@@ -13,6 +13,13 @@
 
 namespace strata::kernels {
 namespace {
+__device__ __forceinline__ uint32_t strata_load_acquire_sys(const volatile uint32_t* p) {
+#if defined(__HIPCC__)
+    return __hip_atomic_load(const_cast<const uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *p;
+#endif
+}
 
 constexpr int THREADS = 256;
 
@@ -216,7 +223,7 @@ __global__ void doorbell_ring_kernel(uint32_t* seq) {
 
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
     const uint32_t want = *seq;
-    while (*flag != want) strata_spin_pause();
+    while (strata_load_acquire_sys(flag) != want) strata_spin_pause();
     __threadfence_system();
 }
 
@@ -242,7 +249,7 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     __shared__ int hit;
     if (threadIdx.x == 0) {
         if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
-            while (*wait_flag < wait_value) strata_spin_pause();
+            while (strata_load_acquire_sys(wait_flag) < wait_value) strata_spin_pause();
             __threadfence_system();
         }
         int h = 0;

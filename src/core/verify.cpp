@@ -190,7 +190,7 @@ bool env_on(const char* name) {
     return e != nullptr && e[0] != 0 && e[0] != '0';
 }
 #if defined(STRATA_USE_HIP)
-const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
+const bool g_coherent = [] { const char* e = std::getenv("STRATA_VERIFY_COHERENT"); return e == nullptr || (e[0] != 0 && e[0] != '0'); }();
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
@@ -459,7 +459,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
     for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
-        if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+        if (p != nullptr) { __atomic_store_n(p, UINT32_MAX, __ATOMIC_RELEASE); }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     _mm_sfence();
     const OnDevice on_device(device_);
@@ -3012,7 +3012,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             *flag = 1;
             ms_host += ms_since(tp);
         } else {
-            *flag = 1;
+            std::atomic_thread_fence(std::memory_order_seq_cst); _mm_sfence(); *flag = 1;
         }
     } else
     for (int64_t k = 0; k < steps; ++k) {
@@ -4335,7 +4335,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     if (ar_on()) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
         if (!gather_ple()) return -1;
-        *(volatile uint32_t*) h_flag_ = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst); _mm_sfence(); *(volatile uint32_t*) h_flag_ = 1;
         fl_k_ = fl_total_;
         progress_tick();
         return 1;
