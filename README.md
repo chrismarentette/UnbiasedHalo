@@ -151,6 +151,7 @@ cp data/draft_vocab.bin <mtp>/rt/draft_vocab.bin
 
 - [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) — 6 architectural differentiators, CI tripwire contract, and `gfx1151` negative results
 - [docs/RELEASE_SOP.md](docs/RELEASE_SOP.md) — 4-step release, citation, and sanitization checklist
+- [docs/REPORTING_ETHIC.md](docs/REPORTING_ETHIC.md) — evaluation, parity-class, and reproducible-artifact reporting standard
 - [bench/results/](bench/results/) — archived sanitized gate artifacts (`v0.4.2`, `v0.4.6`, `v0.4.7`, `v0.4.8`)
 - [docs/HEAD_VOCAB.md](docs/HEAD_VOCAB.md) & [docs/HEAD_VOCAB_STAGING.md](docs/HEAD_VOCAB_STAGING.md) — runtime `lm_head` subsetting, fallback protocol, `/metrics`, and staging pre-flight
 - [docs/STRIX_HALO.md](docs/STRIX_HALO.md) — Strix Halo (`gfx1151`) architecture, kernel/UMA notes

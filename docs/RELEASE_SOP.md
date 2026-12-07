@@ -1,6 +1,6 @@
 # Unbiased Halo Release SOP
 
-Four-step checklist for every tagged release (`vX.Y.Z`):
+Four-step checklist for every tagged release (`vX.Y.Z`): Must satisfy [docs/REPORTING_ETHIC.md](REPORTING_ETHIC.md) (parity classes, controlled baselines, Section 4 artifact schema).
 
 1. **Archive sanitized gate artifacts (`bench/results/`):**
    - Export verified benchmark and parity summary JSONs into `bench/results/` (strip all hostnames, LAN IPs, local usernames, and local filesystem prefixes).

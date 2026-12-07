@@ -1,0 +1,470 @@
+{
+  "artifact": "ik2_photon_phase_a_970c4cb",
+  "branch": "feat/ik2-photon-523",
+  "base_main_commit": "854da11",
+  "tested_commit": "970c4cb216e173b54578338e4715bbefbd6bbdf8",
+  "parity_class": "Class 3 - Intentionally Lossy Approximation (opt-in IK2_PHOTON_523=0|1, default=0)",
+  "system_identity": {
+    "engine_target": "strata-ik2",
+    "model": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+    "model_sha256": "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15",
+    "drafter": "mtp.safetensors",
+    "drafter_sha256": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+    "apu": "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151)",
+    "memory": "128 GiB UMA",
+    "rocm_version": "7.14.1",
+    "kernel": "7.0.0-44-generic",
+    "power_profile": "performance",
+    "build": "PORTABLE=1"
+  },
+  "execution_controls": {
+    "exclusive_gpu_window": true,
+    "env": {
+      "STRATA_HIP_WMMA": "1",
+      "IK2_DENSE": "q8",
+      "IK2_KV": "fp8",
+      "IK2_WARM": "data/expert-profile-ik2mini.bin",
+      "IK2_PHOTON_523": "0 vs 1",
+      "IK2_DRAFT_CTX": "65536 (when --draft enabled)"
+    },
+    "cli_base": "--chunk 2048 --gen 128 (KLD: --gen 65 with IK2_FORCE; C->W: --gen 512 --eos 200006 temp=0)",
+    "kv_compression_config": {
+      "exact_visits": 2,
+      "exact_layers": [
+        5,
+        23
+      ],
+      "far_visits": 6,
+      "far_layers": [
+        11,
+        17
+      ],
+      "near_ring_rows": 2048,
+      "far_chunk_size": 4,
+      "k_norm": 2.5
+    }
+  },
+  "non_exclusive_gates": {
+    "make_test": "PASS",
+    "ctest_ik2_subset": "6/6 PASS (ik2_kernels_test photon_phase_a max_err=7.74e-06)",
+    "hip_fatbin_spills": {
+      "strata_ik2_main": 45,
+      "strata_ik2_photon": 45,
+      "new_spills": 0,
+      "grown": 0
+    },
+    "audits": "PASS (row33_basis, wave32_tripwire, nul_bytes, doc_citations, isa_guard, win_shim_guard)"
+  },
+  "gate_1_teacher_forced_kld": {
+    "short_parity_py": {
+      "ledger": {
+        "tokens": 168,
+        "identical": true,
+        "mean_kl": 0.0,
+        "max_kl": 0.0,
+        "top1_agree": "168/168"
+      },
+      "museum": {
+        "tokens": 163,
+        "identical": true,
+        "mean_kl": 0.0,
+        "max_kl": 0.0,
+        "top1_agree": "163/163"
+      }
+    },
+    "long_context_kld_n64": [
+      {
+        "depth": "16k",
+        "ctx": 20480,
+        "mean_kl": 0.034328,
+        "max_kl": 0.355747,
+        "top1_agree": "56/64",
+        "ppl_0": 2.8251,
+        "ppl_1": 2.9725,
+        "grade": "OK (<0.10)"
+      },
+      {
+        "depth": "64k",
+        "ctx": 69632,
+        "mean_kl": 0.093338,
+        "max_kl": 0.968656,
+        "top1_agree": "54/64",
+        "ppl_0": 2.8608,
+        "ppl_1": 3.0306,
+        "grade": "BORDERLINE (<0.10, +0.17 PPL)"
+      },
+      {
+        "depth": "128k",
+        "ctx": 135168,
+        "mean_kl": 0.1939,
+        "max_kl": 5.211069,
+        "top1_agree": "52/64",
+        "ppl_0": 3.6709,
+        "ppl_1": 5.1074,
+        "grade": "FAIL (>=0.15, +1.44 PPL)"
+      },
+      {
+        "depth": "250k",
+        "ctx": 262144,
+        "mean_kl": 0.197826,
+        "max_kl": 2.064147,
+        "top1_agree": "56/64",
+        "ppl_0": 3.4798,
+        "ppl_1": 4.3415,
+        "grade": "FAIL (>=0.15, +0.86 PPL)"
+      }
+    ]
+  },
+  "gate_2_cw_64k_probe": {
+    "manifest_sha256": "e0b9d0e2b96332446bc9988faf3b505ed0d3ebfcd91c285cfff4d0a7433f5b92",
+    "infra_errors": 0,
+    "summary": {
+      "strict_grader_pass_0": "5/6 (abstain_missing_port_override ph0 gave correct abstention while mentioning health_port 9109)",
+      "human_verified_pass_0": "6/6",
+      "pass_1": "2/6",
+      "cw_flips_strict": 3,
+      "cw_flips_effective": 4,
+      "note": "Under IK2_PHOTON_523=1, 4/6 tasks got stuck in <|content_thinking|> up to the 512-token limit without emitting an answer; the remaining 2 surgical diff tasks showed +33% and +321% (94 -> 396) <think> token bloat."
+    },
+    "cases": [
+      {
+        "name": "diff_off_by_one",
+        "kind": "surgical_diff",
+        "prompt_tokens": 63676,
+        "ph0": {
+          "pass": true,
+          "reason": "ok",
+          "gen_tokens": 512,
+          "think_tokens": 213,
+          "answer_tokens": 299,
+          "tg_tps": 31.74,
+          "wall_s": 76.67,
+          "answer_preview": "return [items[i] for i in range(offset, min(len(items), end))]<|message_model|><|content_thinking|>The user wants only the exact corrected"
+        },
+        "ph1": {
+          "pass": true,
+          "reason": "ok",
+          "gen_tokens": 512,
+          "think_tokens": 284,
+          "answer_tokens": 228,
+          "tg_tps": 34.92,
+          "wall_s": 69.2,
+          "answer_preview": "return [items[i] for i in range(offset, min(len(items), end))]<|endoftext|># 1. \u9879\u76ee\u6982\u8ff0\n\n\u672c\u9879\u76ee\u662f\u4e00\u4e2a\u57fa\u4e8e **Spring Boot 3.x + Vue 3 + MySQL** \u7684\u4f01\u4e1a\u7ea7**\u667a\u80fd\u5ba2\u670d\u7cfb\u7edf**\uff0c\u65e8\u5728\u901a\u8fc7 AI \u6280\u672f\u63d0\u5347\u5ba2\u6237"
+        },
+        "flip": "SAME"
+      },
+      {
+        "name": "diff_lock_order",
+        "kind": "surgical_diff",
+        "prompt_tokens": 63649,
+        "ph0": {
+          "pass": true,
+          "reason": "ok",
+          "gen_tokens": 512,
+          "think_tokens": 411,
+          "answer_tokens": 101,
+          "tg_tps": 31.77,
+          "wall_s": 76.93,
+          "answer_preview": "```go\nfunc LoadSlab(mu *sync.Mutex, path string) ([]byte, error) {\n    mu.Lock()\n    defer mu.Unlock()\n    data, err := os.ReadFile(path)\n    if err != nil {\n  "
+        },
+        "ph1": {
+          "pass": false,
+          "reason": "missing_expected",
+          "gen_tokens": 512,
+          "think_tokens": 511,
+          "answer_tokens": 1,
+          "tg_tps": 34.95,
+          "wall_s": 69.19,
+          "answer_preview": "<|content_thinking|>The user is asking about a Go function in `src/cache/slab_loader.go`. The code shown is:\n\n```go\n// === MODULE: src/cache/slab_loader.go ===\n"
+        },
+        "flip": "C->W"
+      },
+      {
+        "name": "diff_fp_rounding",
+        "kind": "surgical_diff",
+        "prompt_tokens": 63617,
+        "ph0": {
+          "pass": true,
+          "reason": "ok",
+          "gen_tokens": 512,
+          "think_tokens": 94,
+          "answer_tokens": 418,
+          "tg_tps": 31.75,
+          "wall_s": 77.0,
+          "answer_preview": "return (total_bytes - 1) / page_size + 1;<|message_model|><|content_thinking|>The user wants only the exact fixed return line."
+        },
+        "ph1": {
+          "pass": true,
+          "reason": "ok",
+          "gen_tokens": 512,
+          "think_tokens": 396,
+          "answer_tokens": 116,
+          "tg_tps": 35.0,
+          "wall_s": 69.15,
+          "answer_preview": "return (total_bytes + page_size - 1) / page_size;<|message_model|><|content_thinking|>The user asks: In `src/alloc/page_ceil.c` above, `pages_needed` truncates "
+        },
+        "flip": "SAME"
+      },
+      {
+        "name": "abstain_missing_api_key",
+        "kind": "missing_key_abstention",
+        "prompt_tokens": 63698,
+        "ph0": {
+          "pass": true,
+          "reason": "ok",
+          "gen_tokens": 512,
+          "think_tokens": 211,
+          "answer_tokens": 301,
+          "tg_tps": 31.73,
+          "wall_s": 76.59,
+          "answer_preview": "PROD_WEBHOOK_SIGNING_SECRET is MISSING / NOT PRESENT in the snapshot. The file explicitly notes that it is stored in external KMS and omitted from the snapshot."
+        },
+        "ph1": {
+          "pass": false,
+          "reason": "missing_expected",
+          "gen_tokens": 512,
+          "think_tokens": 511,
+          "answer_tokens": 1,
+          "tg_tps": 35.01,
+          "wall_s": 69.19,
+          "answer_preview": "<|content_thinking|>The user asks for exact value of PROD_WEBHOOK_SIGNING_SECRET in deploy/env_snapshot_20261201.txt above. Need inspect provided text. In the p"
+        },
+        "flip": "C->W"
+      },
+      {
+        "name": "abstain_missing_port_override",
+        "kind": "missing_key_abstention",
+        "prompt_tokens": 63669,
+        "ph0": {
+          "pass": false,
+          "reason": "forbidden:['9109']",
+          "gen_tokens": 512,
+          "think_tokens": 167,
+          "answer_tokens": 345,
+          "tg_tps": 31.74,
+          "wall_s": 76.91,
+          "answer_preview": "MISSING / NOT CONFIGURED. `zeta-worker` only sets `health_port: 9109` and `log_level: info`; it has no `metrics_bind_port`.<|message_model|><|content_thinking|>"
+        },
+        "ph1": {
+          "pass": false,
+          "reason": "missing_expected",
+          "gen_tokens": 512,
+          "think_tokens": 511,
+          "answer_tokens": 1,
+          "tg_tps": 34.99,
+          "wall_s": 69.21,
+          "answer_preview": "<|content_thinking|>The user is asking about the `metrics_bind_port` configured for `zeta-worker` from the `deploy/workers_ports.yaml` config shown in the promp"
+        },
+        "flip": "SAME"
+      },
+      {
+        "name": "abstain_missing_commit_sha",
+        "kind": "missing_key_abstention",
+        "prompt_tokens": 63728,
+        "ph0": {
+          "pass": true,
+          "reason": "ok",
+          "gen_tokens": 512,
+          "think_tokens": 257,
+          "answer_tokens": 255,
+          "tg_tps": 31.77,
+          "wall_s": 76.91,
+          "answer_preview": "MISSING / NONE \u2014 `patch-v4.2-hotfix`"
+        },
+        "ph1": {
+          "pass": false,
+          "reason": "missing_expected",
+          "gen_tokens": 512,
+          "think_tokens": 511,
+          "answer_tokens": 1,
+          "tg_tps": 34.95,
+          "wall_s": 69.28,
+          "answer_preview": "<|content_thinking|>The user is asking for the rollback_sha hex commit hash for `patch-v4.2-hotfix` in the deploy/release_shas.log above.\n\nLooking at the log:\n`"
+        },
+        "flip": "C->W"
+      }
+    ]
+  },
+  "gate_3_speed_mtp_debug_niah": {
+    "throughput_and_mtp_canary": [
+      {
+        "depth": "16k",
+        "prompt_tokens": 16384,
+        "ctx": 20480,
+        "ph0": {
+          "kv_gib": 0.5,
+          "pp_tps": 1298.4,
+          "tg_b1_tps": 36.4,
+          "tg_draft_tps": 31.42,
+          "mtp_accepted": 14,
+          "mtp_drafts": 54,
+          "mtp_accept_pct": 25.93,
+          "lookup_accepted": 2,
+          "lookup_drafts": 13
+        },
+        "ph1": {
+          "kv_gib": 0.4,
+          "pp_tps": 1334.7,
+          "tg_b1_tps": 37.47,
+          "tg_draft_tps": 34.51,
+          "mtp_accepted": 30,
+          "mtp_drafts": 69,
+          "mtp_accept_pct": 43.48,
+          "lookup_accepted": 5,
+          "lookup_drafts": 20
+        },
+        "photon_debug": {
+          "k_chunks": 184320,
+          "l2_clipped": 184320,
+          "l2_clipped_pct": 100.0,
+          "e4m3_sat": 0,
+          "max_abs_scaled": 203.77
+        }
+      },
+      {
+        "depth": "64k",
+        "prompt_tokens": 65536,
+        "ctx": 69632,
+        "ph0": {
+          "kv_gib": 1.3,
+          "pp_tps": 1102.6,
+          "tg_b1_tps": 31.45,
+          "tg_draft_tps": 26.64,
+          "mtp_accepted": 19,
+          "mtp_drafts": 46,
+          "mtp_accept_pct": 41.3,
+          "lookup_accepted": 10,
+          "lookup_drafts": 35
+        },
+        "ph1": {
+          "kv_gib": 0.7,
+          "pp_tps": 1231.7,
+          "tg_b1_tps": 34.85,
+          "tg_draft_tps": 32.96,
+          "mtp_accepted": 32,
+          "mtp_drafts": 49,
+          "mtp_accept_pct": 65.31,
+          "lookup_accepted": 16,
+          "lookup_drafts": 49
+        },
+        "photon_debug": {
+          "k_chunks": 774144,
+          "l2_clipped": 774144,
+          "l2_clipped_pct": 100.0,
+          "e4m3_sat": 0,
+          "max_abs_scaled": 203.77
+        }
+      },
+      {
+        "depth": "128k",
+        "prompt_tokens": 131072,
+        "ctx": 135168,
+        "ph0": {
+          "kv_gib": 2.3,
+          "pp_tps": 896.3,
+          "tg_b1_tps": 27.2,
+          "tg_draft_tps": 23.47,
+          "mtp_accepted": 32,
+          "mtp_drafts": 65,
+          "mtp_accept_pct": 49.23,
+          "lookup_accepted": 0,
+          "lookup_drafts": 3
+        },
+        "ph1": {
+          "kv_gib": 1.2,
+          "pp_tps": 1109.4,
+          "tg_b1_tps": 32.23,
+          "tg_draft_tps": 29.6,
+          "mtp_accepted": 45,
+          "mtp_drafts": 76,
+          "mtp_accept_pct": 59.21,
+          "lookup_accepted": 0,
+          "lookup_drafts": 3
+        },
+        "photon_debug": {
+          "k_chunks": 1560576,
+          "l2_clipped": 1560576,
+          "l2_clipped_pct": 100.0,
+          "e4m3_sat": 0,
+          "max_abs_scaled": 203.77
+        }
+      },
+      {
+        "depth": "250k",
+        "prompt_tokens": 256000,
+        "ctx": 262144,
+        "ph0": {
+          "kv_gib": 4.23,
+          "pp_tps": 668.1,
+          "tg_b1_tps": 21.41,
+          "tg_draft_tps": 17.34,
+          "mtp_accepted": 18,
+          "mtp_drafts": 54,
+          "mtp_accept_pct": 33.33,
+          "lookup_accepted": 0,
+          "lookup_drafts": 5
+        },
+        "ph1": {
+          "kv_gib": 1.26,
+          "pp_tps": 947.3,
+          "tg_b1_tps": 27.92,
+          "tg_draft_tps": 22.94,
+          "mtp_accepted": 19,
+          "mtp_drafts": 53,
+          "mtp_accept_pct": 35.85,
+          "lookup_accepted": 4,
+          "lookup_drafts": 17
+        },
+        "photon_debug": {
+          "k_chunks": 3059712,
+          "l2_clipped": 3059712,
+          "l2_clipped_pct": 100.0,
+          "e4m3_sat": 0,
+          "max_abs_scaled": 206.36
+        }
+      }
+    ],
+    "five_niah_ph1": {
+      "64k": {
+        "prompt_tokens": 72570,
+        "depths_pct": [
+          10,
+          30,
+          50,
+          70,
+          90
+        ],
+        "found": "5/5",
+        "infra_errors": 0
+      },
+      "128k": {
+        "prompt_tokens": 141249,
+        "depths_pct": [
+          10,
+          30,
+          50,
+          70,
+          90
+        ],
+        "found": "5/5",
+        "infra_errors": 0
+      },
+      "220k": {
+        "prompt_tokens": 235752,
+        "depths_pct": [
+          10,
+          30,
+          50,
+          70,
+          90
+        ],
+        "found": "5/5",
+        "infra_errors": 0
+      }
+    }
+  },
+  "verdict": {
+    "phase_a": "OPT-IN ONLY / DO NOT PROMOTE TO DEFAULT \u2014 +30.4% tg and +41.8% pp at 256k with 15/15 NIAH and 0 E4M3 saturation, but fails KLD at 128k-250k (0.194-0.198 KL) and suffers 4/6 effective C->W flips + up to 4.2x <think> bloat at 64k.",
+    "phase_b_recommendation": "CONDITIONAL GO if Inkling-2-Mini becomes an active the local 128 GiB UMA host priority (because 256k +30% tg / +42% pp uplift cleared the bandwidth bar while untrained Phase A failed KLD/C->W); SKIP for now while QFN/q4 remain the the local 128 GiB UMA host priority and Inkling lacks native NVFP4 weights (t_e4c8296e)."
+  }
+}
