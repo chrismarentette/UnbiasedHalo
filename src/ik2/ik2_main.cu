@@ -282,6 +282,8 @@ struct Layer {
     // the state: of the visit being run (bind_visit)
     uint16_t *kc = nullptr, *vc = nullptr;         // FP16 [kv_cap][KV * D] (IK2_KV=f16)
     uint8_t *kc8 = nullptr, *vc8 = nullptr;        // FP8 E4M3 [kv_cap][KV * D] (IK2_KV=fp8)
+    uint8_t *kc4 = nullptr, *vc4 = nullptr;        // Q4 global KV [kv_cap][KV * 64] (IK2_KV=q4)
+    uint16_t *ksc4 = nullptr, *vsc4 = nullptr;     // Q4 global KV scales [kv_cap][KV * 4]
     int kv_cap = 0;
     bool kv_host = false;                          // (KV streaming) kc8 / vc8 (kc / vc) are pinned host RAM
     float *h_k, *h_v, *h_attn, *h_mlp;             // conv histories [3][C']
@@ -296,6 +298,8 @@ struct Visit {
     int pass = 0;     // the core's pass (0: its first, or a layer outside the core)
     uint16_t *kc = nullptr, *vc = nullptr;
     uint8_t *kc8 = nullptr, *vc8 = nullptr;
+    uint8_t *kc4 = nullptr, *vc4 = nullptr;
+    uint16_t *ksc4 = nullptr, *vsc4 = nullptr;
     int kv_cap = 0;
     bool kv_host = false;
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
@@ -321,7 +325,7 @@ inline void use_seq(Model& M, int s) { M.V = M.Vs[(size_t) s]; }
 inline Layer& bind_visit(Model& M, int v) {
     const Visit& Vi = M.V[v];
     Layer& Ly = M.L[Vi.l];
-    Ly.kc = Vi.kc, Ly.vc = Vi.vc, Ly.kc8 = Vi.kc8, Ly.vc8 = Vi.vc8, Ly.kv_cap = Vi.kv_cap, Ly.kv_host = Vi.kv_host;
+    Ly.kc = Vi.kc, Ly.vc = Vi.vc, Ly.kc8 = Vi.kc8, Ly.vc8 = Vi.vc8, Ly.kc4 = Vi.kc4, Ly.vc4 = Vi.vc4, Ly.ksc4 = Vi.ksc4, Ly.vsc4 = Vi.vsc4, Ly.kv_cap = Vi.kv_cap, Ly.kv_host = Vi.kv_host;
     Ly.h_k = Vi.h_k, Ly.h_v = Vi.h_v, Ly.h_attn = Vi.h_attn, Ly.h_mlp = Vi.h_mlp;
     for (int i = 0; i < 4; ++i) Ly.rec_old[i] = Vi.rec_old[i], Ly.rec_x[i] = Vi.rec_x[i];
     return Ly;
@@ -491,6 +495,9 @@ bool g_repack_dense = false;   // IK2_REPACK_DENSE=0: keep non-Q8 dense weights 
 // top-1 token (KL mean 8.5e-4) and FP8 changed 5 (KL 8.3e-3): Inkling's router is full of near-ties, so FP8's 1.5% in
 // layer 0's attention output already moves 7 of 48 tokens' experts.  The full layers' cache is 32 KB a token in FP16.
 bool g_kv_fp8 = false;
+bool g_kv_q4 = false;
+inline bool layer_kv_q4(const Layer& Ly) { return g_kv_q4 && !Ly.sliding; }
+inline bool layer_kv_fp8(const Layer& Ly) { return g_kv_fp8 || (g_kv_q4 && Ly.sliding); }
 bool g_head_q4 = false;
 // KV streaming (--kv-streaming auto|on|off, --kv-resident N): the full-attention visits' K / V (the context's whole
 // length each) of all but N of them in pinned host RAM, mapped for the GPU.  Every attention over a full visit reads
@@ -2030,7 +2037,13 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f;
     const float v_scale = 32.0f;
     const float k_inv = 1.0f / k_scale, v_inv = 1.0f / v_scale;
-    if (g_kv_fp8) {
+    const bool use_q4 = layer_kv_q4(Ly);
+    const bool use_fp8 = layer_kv_fp8(Ly);
+    if (use_q4) {
+        k::prep_qkv_r_q4(q_p, Ly.q_clip, W.kconv, Ly.kc4, Ly.ksc4, W.vconv, Ly.vc4, Ly.vsc4, r_p, Ly.r_clip, T, c.H,
+                         c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, Ly.sliding ? nullptr : pos_p, c.alpha,
+                         c.n_floor, pos0, Ly.kv_cap, g_s);
+    } else if (use_fp8) {
         k::prep_qkv_r_fp8(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, T, c.H, c.KV, c.D, c.d_rel,
                           c.qk_clip, c.rel_clip, c.eps, Ly.sliding ? nullptr : pos_p, c.alpha, c.n_floor, pos0,
                           Ly.kv_cap, k_scale, v_scale, g_s);
@@ -2062,7 +2075,10 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         else Ly.kc = (uint16_t*) g_kv_stage_k, Ly.vc = (uint16_t*) g_kv_stage_v;
     }
     if (T == 1) {
-        if (g_kv_fp8) {
+        if (use_q4) {
+            k::attn_decode_q4(q_p, r_p, sink_p, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, attn_kv_cap, c.H, c.KV, c.D, k0, nk,
+                              pos0, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
+        } else if (use_fp8) {
             k::attn_decode_fp8(q_p, r_p, sink_p, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, k0, nk, pos0,
                                qk_scale * k_inv, v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         } else {
@@ -2070,7 +2086,10 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                                Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         }
     } else if (T <= 8 && g_group && g_group_attn) {
-        if (g_kv_fp8) {
+        if (use_q4) {
+            k::attn_multi_q4(q_p, r_p, sink_p, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, attn_kv_cap, T, c.H, c.KV, k0, nk,
+                             pos0, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
+        } else if (use_fp8) {
             k::attn_multi_fp8(q_p, r_p, sink_p, Ly.kc8, Ly.vc8, attn_kv_cap, T, c.H, c.KV, k0, nk, pos0,
                               qk_scale * k_inv, v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         } else {
@@ -2101,7 +2120,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             const int Tq_max = std::max(1, (int) std::min<size_t>(T, W.lg_cap / ((size_t) c.H * (c.D + 2))));
             for (int ts = 0; ts < T && pa70; ts += Tq_max) {
                 const int Tq = std::min(Tq_max, T - ts);
-                pa70 = g_kv_fp8
+                pa70 = use_q4 ? false : use_fp8
                     ? k::attn_prompt_v70_fp8(W.x16 + (size_t) ts * HD, HD, Ly.kc8, Ly.vc8, c.H, c.KV, Tq, pos0 + ts,
                                              qk_scale * k_inv, v_inv, r_p + (size_t) ts * HR, HR, Ly.rel_proj, c.d_rel,
                                              extent, sink_p + (size_t) ts * c.H, W.o + (size_t) ts * HD, HD, W.lg,
@@ -2134,7 +2153,11 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                                 CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
                 const int k_lo = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
                 const int ns = k::attn_flash_splits(Tq, c.H, pos0 + ts + Tq - k_lo, g_n_sm);
-                if (g_kv_fp8)
+                if (use_q4)
+                    k::attn_flash_q4(W.x16 + (size_t) ts * HD, HD, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, attn_kv_cap, c.H,
+                                     c.KV, c.D, Tq, pos0 + ts, qk_scale, W.relb, extent, window,
+                                     sink_p + (size_t) ts * c.H, W.o + (size_t) ts * HD, HD, W.lg, W.lg_cap, ns, g_s);
+                else if (use_fp8)
                     k::attn_flash_fp8(W.x16 + (size_t) ts * HD, HD, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, Tq,
                                       pos0 + ts, qk_scale * k_inv, v_inv, W.relb, extent, window,
                                       sink_p + (size_t) ts * c.H, W.o + (size_t) ts * HD, HD, W.lg, W.lg_cap, ns, g_s);
@@ -2151,11 +2174,15 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             if (W.relb) Tq = std::min(Tq, Work::kRelbRows);
             const int nk_s = pos0 + ts + Tq - k0_s;
             const long long qn = (long long) Tq * nk_s;
-            if (g_kv_fp8) {
+            if (use_q4 || use_fp8) {
                 for (int k_off = 0; k_off < nk_s; k_off += W.kv_tmp_cap) {
                     const int nk_c = std::min(W.kv_tmp_cap, nk_s - k_off);
-                    k::unpack_kv_fp8_to_f16(Ly.kc8, Ly.vc8, attn_kv_cap, k0_s + k_off, nk_c, KD, k_inv, v_inv, W.kv_k16,
-                                            W.kv_v16, g_s);
+                    if (use_q4)
+                        k::unpack_kv_q4_to_f16(Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, attn_kv_cap, k0_s + k_off, nk_c,
+                                               c.KV, c.D, W.kv_k16, W.kv_v16, g_s);
+                    else
+                        k::unpack_kv_fp8_to_f16(Ly.kc8, Ly.vc8, attn_kv_cap, k0_s + k_off, nk_c, KD, k_inv, v_inv,
+                                                W.kv_k16, W.kv_v16, g_s);
                     for (int g = 0; g < c.KV; ++g) {
                         const uint16_t* Kp = W.kv_k16 + (size_t) g * c.D;
                         CB(cublasGemmStridedBatchedEx(
@@ -2169,8 +2196,12 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 for (int k_off = 0; k_off < nk_s; k_off += W.kv_tmp_cap) {
                     const int nk_c = std::min(W.kv_tmp_cap, nk_s - k_off);
                     if (nk_s > W.kv_tmp_cap) {
-                        k::unpack_kv_fp8_to_f16(Ly.kc8, Ly.vc8, attn_kv_cap, k0_s + k_off, nk_c, KD, k_inv, v_inv,
-                                                W.kv_k16, W.kv_v16, g_s);
+                        if (use_q4)
+                            k::unpack_kv_q4_to_f16(Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, attn_kv_cap, k0_s + k_off, nk_c,
+                                                   c.KV, c.D, W.kv_k16, W.kv_v16, g_s);
+                        else
+                            k::unpack_kv_fp8_to_f16(Ly.kc8, Ly.vc8, attn_kv_cap, k0_s + k_off, nk_c, KD, k_inv, v_inv,
+                                                    W.kv_k16, W.kv_v16, g_s);
                     }
                     const float beta = k_off == 0 ? zero : one;
                     for (int g = 0; g < c.KV; ++g) {
@@ -3021,7 +3052,19 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 if (next_copy < parts.size()) issue_copy();
             }
         };
-        if (g_kv_fp8) {
+        if (layer_kv_q4(Ly)) {
+            k::prep_qkv_r_q4_at(q_p, Ly.q_clip, W.kconv, Ly.kc4, Ly.ksc4, W.vconv, Ly.vc4, Ly.vsc4, r_p, Ly.r_clip, c.H,
+                                c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
+                                c.n_floor, Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+            if (mma)
+                k::attn_decode_mma_q4(q16, r_p, W.sink, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, ring, c.H, c.KV, W.pos, 0,
+                                      ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16,
+                                      g_s);
+            else
+                k::attn_decode_q4_at(q_p, r_p, W.sink, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, Ly.sliding ? Ly.kv_cap : 0,
+                                     c.H, c.KV, W.pos, P, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o,
+                                     g_s);
+        } else if (layer_kv_fp8(Ly)) {
             k::prep_qkv_r_fp8_at(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
                                  c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap,
                                  k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
@@ -3985,7 +4028,20 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 const int* pt = W.pos + t;
                 uint16_t* q16t = mma ? W.x16 + (size_t) t * HD : nullptr;
                 float* sk = W.sink + (size_t) t * c.H;
-                if (g_kv_fp8) {
+                if (layer_kv_q4(Ly)) {
+                    k::prep_qkv_r_q4_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, Ly.kc4, Ly.ksc4,
+                                        W.vconv + (size_t) t * KD, Ly.vc4, Ly.vsc4, rt, Ly.r_clip, c.H, c.KV, c.D,
+                                        c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding, c.alpha, c.n_floor,
+                                        Ly.kv_cap, q16t, g_s, Ly.sink16, W.xq + (size_t) t * C, C, sk);
+                    if (mma)
+                        k::attn_decode_mma_q4(q16t, rt, sk, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, ring, c.H, c.KV, pt, 0,
+                                              ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
+                                              W.x16 + (size_t) t * HD, g_s);
+                    else
+                        k::attn_decode_q4_at(qt, rt, sk, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4,
+                                             Ly.sliding ? Ly.kv_cap : 0, c.H, c.KV, pt, P, qk_scale, Ly.rel_proj,
+                                             c.d_rel, extent, window, W.lg, ot, g_s);
+                } else if (layer_kv_fp8(Ly)) {
                     k::prep_qkv_r_fp8_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, Ly.kc8, W.vconv + (size_t) t * KD,
                                          Ly.vc8, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps,
                                          pt, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s,
@@ -4013,7 +4069,13 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 }
                 if (!mma) k::gate_mul_f16(ot, gt, (size_t) HD, W.x16 + (size_t) t * HD, true, g_s);
             }
-        } else if (g_kv_fp8) {
+        } else if (layer_kv_q4(Ly)) {
+            k::prep_qkv_r_q4_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc4, Ly.ksc4, W.vconv, Ly.vc4, Ly.vsc4, r_p, r_ld,
+                                   Ly.r_clip, T, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos,
+                                   !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+            k::attn_block_q4(q16, r_p, r_ld, W.sink, Ly.kc4, Ly.ksc4, Ly.vc4, Ly.vsc4, ring, c.H, c.KV, W.pos, T, ns,
+                             qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
+        } else if (layer_kv_fp8(Ly)) {
             k::prep_qkv_r_fp8_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, r_ld, Ly.r_clip, T, c.H,
                                     c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha,
                                     c.n_floor, Ly.kv_cap, k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
@@ -4219,6 +4281,8 @@ void block_rollback(int n) {
 constexpr int kParMax = 8;
 struct SlotVisit {
     uint8_t *kc8 = nullptr, *vc8 = nullptr;
+    uint8_t *kc4 = nullptr, *vc4 = nullptr;
+    uint16_t *ksc4 = nullptr, *vsc4 = nullptr;
     uint16_t *kc = nullptr, *vc = nullptr;
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
 };
@@ -4278,18 +4342,23 @@ size_t slots_init(Model& M, int n, int ctx, int ctx_s) {
     g_slots.assign(n, std::vector<SlotVisit>(M.V.size()));
     for (size_t v = 0; v < M.V.size(); ++v) {
         Visit& Vi = M.V[v];
-        g_slots[0][v] = {Vi.kc8, Vi.vc8, Vi.kc, Vi.vc, Vi.h_k, Vi.h_v, Vi.h_attn, Vi.h_mlp};
-        const bool ring = M.L[Vi.l].sliding;   // (a sliding layer reads its ring modulo kv_cap: a ring a slot)
-        use_dev(M.L[Vi.l].dev);
+        g_slots[0][v] = {Vi.kc8, Vi.vc8, Vi.kc4, Vi.vc4, Vi.ksc4, Vi.vsc4, Vi.kc, Vi.vc, Vi.h_k, Vi.h_v, Vi.h_attn, Vi.h_mlp};
+        const Layer& Ly_v = M.L[Vi.l];
+        const bool ring = Ly_v.sliding;   // (a sliding layer reads its ring modulo kv_cap: a ring a slot)
+        use_dev(Ly_v.dev);
         for (int s = 1; s < n; ++s) {
             SlotVisit& x = g_slots[s][v];
             if (ring) {
-                if (g_kv_fp8) x.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD), x.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
+                if (layer_kv_fp8(Ly_v)) x.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD), x.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
                 else x.kc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD), x.vc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
-                extra += 2 * (size_t) Vi.kv_cap * KD * eb;
+                extra += 2 * (size_t) Vi.kv_cap * KD * (layer_kv_fp8(Ly_v) ? 1 : 2);
+            } else if (layer_kv_q4(Ly_v)) {
+                const size_t off4 = (size_t) s * ctx_s * (c.KV * 64), offs = (size_t) s * ctx_s * (c.KV * 4);
+                x.kc4 = Vi.kc4 + off4, x.vc4 = Vi.vc4 + off4;
+                x.ksc4 = Vi.ksc4 + offs, x.vsc4 = Vi.vsc4 + offs;
             } else {
                 const size_t off = (size_t) s * ctx_s * KD;
-                if (g_kv_fp8) x.kc8 = Vi.kc8 + off, x.vc8 = Vi.vc8 + off;
+                if (layer_kv_fp8(Ly_v)) x.kc8 = Vi.kc8 + off, x.vc8 = Vi.vc8 + off;
                 else x.kc = Vi.kc + off, x.vc = Vi.vc + off;
             }
             x.h_k = dalloc<float>(3 * KD), x.h_v = dalloc<float>(3 * KD);
@@ -4450,7 +4519,19 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             const int* pt = W.pos + t;
             uint16_t* q16t = mma ? W.x16 + (size_t) t * HD : nullptr;
             float* sk = W.sink + (size_t) t * c.H;
-            if (g_kv_fp8) {
+            if (layer_kv_q4(Ly)) {
+                k::prep_qkv_r_q4_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc4, S.ksc4, W.vconv + (size_t) t * KD,
+                                    S.vc4, S.vsc4, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip,
+                                    c.eps, pt, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16,
+                                    W.xq + (size_t) t * C, C, sk);
+                if (mma)
+                    k::attn_decode_mma_q4(q16t, rt, sk, S.kc4, S.ksc4, S.vc4, S.vsc4, ring, c.H, c.KV, pt, 0, ns,
+                                          qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
+                                          W.x16 + (size_t) t * HD, g_s);
+                else
+                    k::attn_decode_q4_at(qt, rt, sk, S.kc4, S.ksc4, S.vc4, S.vsc4, ring, c.H, c.KV, pt, P, qk_scale,
+                                         Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
+            } else if (layer_kv_fp8(Ly)) {
                 k::prep_qkv_r_fp8_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, S.kc8, W.vconv + (size_t) t * KD, S.vc8, rt,
                                      Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding,
                                      c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s, Ly.sink16,
@@ -5526,7 +5607,7 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     const Config& c = M.c;
     // the attention's scratch for 256 queries against the whole context: few, large GEMMs (the default ~400 MB left
     // room for only ~20 queries a step at 100k tokens) - also lent for a short prompt at the end of a long context
-    const size_t lg_want = (g_flash && !g_kv_fp8 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
+    const size_t lg_want = (g_flash && !g_kv_fp8 && !g_kv_q4 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
     const bool long_ctx = lg_want > W.lg_cap;
     if (n <= W.T_sup && !long_ctx) return W.T_sup;
     int p = -1;
@@ -5802,7 +5883,7 @@ std::string draft_key(const std::string& model, const std::string& draft_path, i
     char buf[640];
     std::snprintf(buf, sizeof buf, "ik2 drafting v1|%s %.0f GB sm_%d%d|driver %d|%s %lld|drafter %lld|ctx %d %s",
                   p.name, p.totalGlobalMem / 1e9, p.major, p.minor, drv, base.c_str(), fsize(model),
-                  draft_path.empty() ? -1LL : fsize(draft_path), ctx, g_kv_fp8 ? "fp8" : "f16");
+                  draft_path.empty() ? -1LL : fsize(draft_path), ctx, g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"));
     return buf;
 }
 // the remembered choice (0 .. 3, kDraftNames), or -1; tps: its four figures
@@ -6070,10 +6151,12 @@ int main(int argc, char** argv) {
     g_dense_q8 = getenv("IK2_DENSE") && std::string(getenv("IK2_DENSE")) == "q8";
     if (getenv("IK2_KV")) {
         const std::string kv = getenv("IK2_KV");
-        if (kv == "f16" || kv == "fp16") g_kv_fp8 = false;
-        else if (kv == "fp8" || kv == "e4m3") g_kv_fp8 = true;
-        else die("unknown IK2_KV=" + kv + " (expected fp8 or f16)");
-    } if (kv_cli >= 0) g_kv_fp8 = kv_cli != 0;
+        if (kv == "f16" || kv == "fp16") g_kv_fp8 = false, g_kv_q4 = false;
+        else if (kv == "fp8" || kv == "e4m3") g_kv_fp8 = true, g_kv_q4 = false;
+        else if (kv == "q4") g_kv_q4 = true, g_kv_fp8 = false;
+        else die("unknown IK2_KV=" + kv + " (expected q4, fp8 or f16)");
+    }
+    if (kv_cli >= 0) g_kv_fp8 = (kv_cli == 1), g_kv_q4 = (kv_cli == 2);
     g_head_q4 = !(getenv("INKLING_HEAD_Q4") && !std::atoi(getenv("INKLING_HEAD_Q4")));
     if (getenv("IK2_TRACE") && *getenv("IK2_TRACE")) {
         g_trace = std::fopen(getenv("IK2_TRACE"), "wb");
@@ -6372,7 +6455,7 @@ int main(int argc, char** argv) {
         }
         for (int l = 0; l < c.n_layer; ++l) {
             const size_t cap = c.sliding[l] ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : (size_t) ctx;
-            kv_b += (size_t) g_n_seq * (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2 *
+            kv_b += (size_t) g_n_seq * (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * (g_kv_q4 && !c.sliding[l] ? (size_t) c.KV * (64 + 8) : (size_t) c.KV * c.D * (g_kv_fp8 || g_kv_q4 ? 1 : 2)) * 2 *
                     (c.sliding[l] && serve ? g_par : 1);   // (--parallel: a sliding ring a conversation; --slots: a KV a conversation)
         }
         size_t fr0 = 0, tot0 = 0;
@@ -6413,7 +6496,7 @@ int main(int argc, char** argv) {
         // (KV streaming: one GPU only - off on two GPUs (the split's GPU 1 rows), the CPU lane off beside it below)
         if (g_kv_stream == 1 && g_two.want)
             std::printf("NOTE KV streaming is off on two GPUs (--kv-streaming on not taken): the cache stays in VRAM\n");
-        if (g_kv_stream != 0 && !g_two.want) {
+        if (g_kv_stream != 0 && !g_two.want && !g_kv_q4) {
             const size_t eb = g_kv_fp8 ? 1 : 2, vis_b = (size_t) ctx * c.KV * c.D * eb * 2;
             size_t slide_b = 0;
             int n_full = 0;
@@ -6834,7 +6917,12 @@ int main(int argc, char** argv) {
                     CU(cudaEventCreateWithFlags(&g_ring_done[s], cudaEventDisableTiming));
                 }
             }
-        } else if (g_kv_fp8) {
+        } else if (layer_kv_q4(Ly)) {
+            Vi.kc4 = dalloc<uint8_t>((size_t) Vi.kv_cap * (c.KV * 64));
+            Vi.vc4 = dalloc<uint8_t>((size_t) Vi.kv_cap * (c.KV * 64));
+            Vi.ksc4 = dalloc<uint16_t>((size_t) Vi.kv_cap * (c.KV * 4));
+            Vi.vsc4 = dalloc<uint16_t>((size_t) Vi.kv_cap * (c.KV * 4));
+        } else if (layer_kv_fp8(Ly)) {
             Vi.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
             Vi.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
         } else {
@@ -6842,9 +6930,16 @@ int main(int argc, char** argv) {
             Vi.vc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
         }
         if (g_depth > 0 && !Vi.kv_host) {   // (IK2_DEPTH tests: the positions before the prompt read as zeros)
-            const size_t b = (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2);
-            CU(cudaMemset(g_kv_fp8 ? (void*) Vi.kc8 : (void*) Vi.kc, 0, b));
-            CU(cudaMemset(g_kv_fp8 ? (void*) Vi.vc8 : (void*) Vi.vc, 0, b));
+            if (layer_kv_q4(Ly)) {
+                CU(cudaMemset(Vi.kc4, 0x88, (size_t) Vi.kv_cap * (c.KV * 64)));
+                CU(cudaMemset(Vi.vc4, 0x88, (size_t) Vi.kv_cap * (c.KV * 64)));
+                CU(cudaMemset(Vi.ksc4, 0, (size_t) Vi.kv_cap * (c.KV * 4) * 2));
+                CU(cudaMemset(Vi.vsc4, 0, (size_t) Vi.kv_cap * (c.KV * 4) * 2));
+            } else {
+                const size_t b = (size_t) Vi.kv_cap * KD * (layer_kv_fp8(Ly) ? 1 : 2);
+                CU(cudaMemset(layer_kv_fp8(Ly) ? (void*) Vi.kc8 : (void*) Vi.kc, 0, b));
+                CU(cudaMemset(layer_kv_fp8(Ly) ? (void*) Vi.vc8 : (void*) Vi.vc, 0, b));
+            }
         }
         Vi.h_k = dalloc<float>(3 * KD);
         Vi.h_v = dalloc<float>(3 * KD);
@@ -6897,9 +6992,14 @@ int main(int argc, char** argv) {
     if (g_repack_f32) cudaFree(g_repack_f32), g_repack_f32 = nullptr, g_repack_f32_n = 0;
     {
         size_t kv_bytes = 0;
-        for (const auto& Vi : M.V) kv_bytes += (size_t) g_n_seq * Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2) * 2;
+        for (const auto& Vi : M.V) {
+            const Layer& Ly = M.L[Vi.l];
+            kv_bytes += (size_t) g_n_seq * Vi.kv_cap *
+                        (layer_kv_q4(Ly) ? (size_t) c.KV * (64 + 8) : KD * (layer_kv_fp8(Ly) ? 1 : 2)) * 2;
+        }
         if (g_n_seq > 1) std::printf("slots: %d conversations of %d tokens each\n", g_n_seq, ctx);
-        std::printf("kv cache: %s (%.2f GiB across %d layer%s)\n", g_kv_fp8 ? "FP8 E4M3" : "FP16",
+        std::printf("kv cache: %s (%.2f GiB across %d layer%s)\n",
+                    g_kv_q4 ? "Q4 global + FP8 SWA" : (g_kv_fp8 ? "FP8 E4M3" : "FP16"),
                     kv_bytes / 1073741824.0, c.n_visit, c.n_pass > 1 ? " visits" : "s");
         std::fflush(stdout);
     }
@@ -7250,7 +7350,7 @@ int main(int argc, char** argv) {
         W.relb_ext = std::max(c.extent, c.extent_swa);
         W.relb = dalloc<float>((size_t) Work::kRelbRows * c.H * W.relb_ext);
     }
-    if (g_kv_fp8) {
+    if (g_kv_fp8 || g_kv_q4) {
         W.kv_tmp_cap = std::min(ctx, 32768);
         W.kv_k16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
         W.kv_v16 = dalloc<uint16_t>((size_t) W.kv_tmp_cap * KD);
@@ -7717,7 +7817,7 @@ int main(int argc, char** argv) {
             std::vector<float*> h;   // [layer * 4 + conv]
             std::vector<std::vector<uint8_t>> kv_k, kv_v;
         };
-        const size_t kv_elem_b = g_kv_fp8 ? 1 : 2;
+        const size_t kv_elem_b = (g_kv_fp8 || g_kv_q4) ? 1 : 2;
         // --slots: what a conversation that is not running keeps (the one running has it in hist, snaps, ... below)
         struct Parked {
             std::vector<int> hist;
@@ -7770,8 +7870,8 @@ int main(int argc, char** argv) {
                     const int s0 = k_start % Ly.kv_cap;
                     const int n1 = std::min(w, Ly.kv_cap - s0);
                     const int n2 = w - n1;
-                    uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
-                    uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
+                    uint8_t* dk = layer_kv_fp8(Ly) ? Ly.kc8 : (uint8_t*) Ly.kc;
+                    uint8_t* dv = layer_kv_fp8(Ly) ? Ly.vc8 : (uint8_t*) Ly.vc;
                     uint8_t* hk = sn.kv_k[l].data();
                     uint8_t* hv = sn.kv_v[l].data();
                     CU(cudaMemcpyAsync(save ? hk : dk + (size_t) s0 * row_b, save ? dk + (size_t) s0 * row_b : hk,
@@ -7941,7 +8041,7 @@ int main(int argc, char** argv) {
             const char* wd = getenv("IK2_WATCHDOG_S");
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
                         "drafting=%s experts=%d parallel=%d slots=%d watchdog_s=%d path=%s head_vocab=%d "
-                        "head_vocab_fallback=%d head_vocab_full_head_requests=%lld\n", g_kv_fp8 ? "fp8" : "f16", ctx,
+                        "head_vocab_fallback=%d head_vocab_full_head_requests=%lld\n", g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"), ctx,
                         g_two.on ? 2 : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, g_n_seq, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
                         g_fast ? "resident" : g_off ? "offload" : "cache",

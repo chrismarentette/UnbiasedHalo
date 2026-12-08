@@ -95,7 +95,8 @@ inline bool ik2_logpos_compat_arg(const std::string& a, NextFn&& next, int& chun
         const std::string v = next();
         if (v == "f16" || v == "fp16") kv_cli = 0;
         else if (v == "fp8" || v == "e4m3") kv_cli = 1;
-        else die_fn("unknown --kv=" + v + " (expected fp8 or f16)");
+        else if (v == "q4") kv_cli = 2;
+        else die_fn("unknown --kv=" + v + " (expected q4, fp8 or f16)");
         return true;
     }
     if (a == "--prefill") {

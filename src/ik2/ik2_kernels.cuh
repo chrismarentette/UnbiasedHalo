@@ -597,6 +597,53 @@ void gather_cols_f16(const uint16_t* src, int R, int ld_src, const int32_t* ids,
 /// idx[i] = map[idx[i]] - compact head rows back to canonical token ids (map device [n_map]).
 void remap_ids(int* idx, int n, const int32_t* map, cudaStream_t s);
 
+// ---- kv_kind_q4 (IK2_KV=q4): paged 4-bit global KV [cap][KV*64] + FP16 scales [cap][KV*4] (1 scale / 32 dims)
+void prep_qkv_r_q4(float* q, const float* q_clip, const float* k_in, uint8_t* kc4, uint16_t* ksc4,
+                   const float* v_in, uint8_t* vc4, uint16_t* vsc4, float* r, const float* r_clip, int T, int H,
+                   int KV, int D, int d_rel, float qk_clip, float rel_clip, float eps, const int* pos, float alpha,
+                   float n_floor, int pos0, int kv_cap, cudaStream_t s);
+void prep_qkv_r_q4_at(float* q, const float* q_clip, const float* k_in, uint8_t* kc4, uint16_t* ksc4,
+                      const float* v_in, uint8_t* vc4, uint16_t* vsc4, float* r, const float* r_clip, int H, int KV,
+                      int D, int d_rel, float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale,
+                      float alpha, float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s,
+                      const uint16_t* sink_w = nullptr, const float* sink_x = nullptr, int sink_k = 0,
+                      float* sink_y = nullptr);
+void prep_qkv_r_q4_block(float* q, int q_ld, const float* q_clip, const float* k_in, uint8_t* kc4, uint16_t* ksc4,
+                         const float* v_in, uint8_t* vc4, uint16_t* vsc4, float* r, int r_ld, const float* r_clip,
+                         int T, int H, int KV, int D, int d_rel, float qk_clip, float rel_clip, float eps,
+                         const int* pos, bool log_scale, float alpha, float n_floor, int kv_cap, uint16_t* q16,
+                         cudaStream_t s, const uint16_t* sink_w = nullptr, const float* sink_x = nullptr,
+                         int sink_k = 0, float* sink_y = nullptr);
+void attn_decode_q4(const float* q, const float* r, const float* sink, const uint8_t* kc4, const uint16_t* ksc4,
+                    const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv, int D, int k0, int nk,
+                    int qpos, float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                    float* out, cudaStream_t s);
+void attn_decode_q4_at(const float* q, const float* r, const float* sink, const uint8_t* kc4, const uint16_t* ksc4,
+                       const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv, const int* pos, int P,
+                       float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                       float* out, cudaStream_t s);
+void attn_multi_q4(const float* q, const float* r, const float* sink, const uint8_t* kc4, const uint16_t* ksc4,
+                   const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int nq, int H, int Hkv, int k0, int nk,
+                   int qpos0, float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                   float* out, cudaStream_t s);
+void attn_decode_mma_q4(const uint16_t* q16, const float* r, const float* sink, const uint8_t* kc4,
+                        const uint16_t* ksc4, const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv,
+                        const int* pos, int qpos, int n_split, float qk_scale, const float* proj, int d_rel,
+                        int extent, int window, float* scratch, float* out, const float* gate = nullptr,
+                        uint16_t* out16 = nullptr, cudaStream_t s = 0, int blk0 = 0, int nblk = -1, int phase = 0);
+void attn_block_q4(const uint16_t* q16, const float* r, int r_ld, const float* sink, const uint8_t* kc4,
+                   const uint16_t* ksc4, const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv,
+                   const int* pos, int T, int n_split, float qk_scale, const float* proj, int d_rel, int extent,
+                   int window, float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                   cudaStream_t s);
+void attn_flash_q4(const uint16_t* q16, int q_ld, const uint8_t* kc4, const uint16_t* ksc4, const uint8_t* vc4,
+                   const uint16_t* vsc4, int kv_cap, int H, int KV, int D, int Tq, int qpos0, float qk_scale,
+                   const float* bias, int extent, int window, const float* sink, float* out, int o_ld,
+                   float* scratch, size_t scratch_floats, int n_split, cudaStream_t s);
+void unpack_kv_q4_to_f16(const uint8_t* kc4, const uint16_t* ksc4, const uint8_t* vc4, const uint16_t* vsc4,
+                         int kv_cap, int k0, int nk, int KV, int D, uint16_t* k_out16, uint16_t* v_out16,
+                         cudaStream_t s);
+
 // ---- INKLING_HEAD_Q4: 2-stage Q4->Q8 LM head shortlist for exact greedy argmax
 constexpr int kHeadQ4Blocks = 256;
 constexpr int kHeadQ4Cands = kHeadQ4Blocks * 4;

@@ -466,15 +466,58 @@ __device__ __forceinline__ void store_v_warp(const float* vp, uint16_t* vdst, in
 __device__ __forceinline__ void store_v_warp(const float* vp, uint8_t* vdst, int D, float eps, float v_scale) {
     rms_fp8_warp(vp, vdst, D, eps, v_scale);
 }
+__device__ __forceinline__ float sub8_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    return v;
+}
+__device__ __forceinline__ void quant_q4_warp_32(float x0, float x1, float x2, float x3, uint8_t* dst,
+                                                 uint16_t* sc_dst) {
+    const int lane = threadIdx.x & 31;
+    const float amax = sub8_max(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+    const uint16_t sc_h = f2h(amax * (1.0f / 7.0f));
+    const float sc_f = h2f(sc_h);
+    const float inv = sc_f > 0.0f ? (1.0f / sc_f) : 0.0f;
+    auto qv = [&](float v) -> uint32_t {
+        return (uint32_t) ((int) fminf(7.0f, fmaxf(-7.0f, rintf(v * inv))) + 8);
+    };
+    ((uint16_t*) dst)[lane] = (uint16_t) (qv(x0) | (qv(x1) << 4) | (qv(x2) << 8) | (qv(x3) << 12));
+    if ((lane & 7) == 0) sc_dst[lane >> 3] = sc_h;
+}
+__device__ __forceinline__ void store_k_q4_warp(const float* src, uint8_t* dst, uint16_t* sc_dst, int D, float th) {
+    const int lane = threadIdx.x & 31;
+    const float4 xv = ((const float4*) src)[lane];
+    const float nrm = sqrtf(wsum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w));
+    const float f = fminf(1.0f, th / (nrm + 1e-6f));
+    quant_q4_warp_32(xv.x * f, xv.y * f, xv.z * f, xv.w * f, dst, sc_dst);
+}
+__device__ __forceinline__ void store_v_q4_warp(const float* src, uint8_t* dst, uint16_t* sc_dst, int D, float eps) {
+    const int lane = threadIdx.x & 31;
+    const float4 xv = ((const float4*) src)[lane];
+    const float rs = rsqrtf(wsum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w) / (float) D + eps);
+    quant_q4_warp_32(xv.x * rs, xv.y * rs, xv.z * rs, xv.w * rs, dst, sc_dst);
+}
+__device__ __forceinline__ void q4x4_h4(uint16_t w, float sc, uint32_t& lo, uint32_t& hi) {
+    lo = ((uint32_t) f2h((float) ((int) (w & 0xFu) - 8) * sc)) |
+         ((uint32_t) f2h((float) ((int) ((w >> 4) & 0xFu) - 8) * sc) << 16);
+    hi = ((uint32_t) f2h((float) ((int) ((w >> 8) & 0xFu) - 8) * sc)) |
+         ((uint32_t) f2h((float) ((int) ((w >> 12) & 0xFu) - 8) * sc) << 16);
+}
+__device__ __forceinline__ void q4_pair_h2(uint8_t b0, float s0, uint8_t b1, float s1, uint32_t& h0, uint32_t& h1) {
+    h0 = f2_to_u32((float) ((int) (b0 & 0xFu) - 8) * s0, (float) ((int) (b1 & 0xFu) - 8) * s1);
+    h1 = f2_to_u32((float) ((int) (b0 >> 4) - 8) * s0, (float) ((int) (b1 >> 4) - 8) * s1);
+}
 
 // 1 warp (32 threads) per group across all q, k, v, r groups of T tokens
-template <class KV>
+template <class KV, bool Q4 = false>
 __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const float* k_in, KV* kc, const float* v_in,
                                        KV* vc, float* r, const float* r_clip, int T, int H, int KVh, int D, int d_rel,
                                        float qk_clip, float rel_clip, float eps, const int* pos, float alpha,
                                        float n_floor, int pos0, int kv_cap, float k_scale, float v_scale,
                                        const int* pos0_d, uint16_t* q16, const uint16_t* sink_w, const float* sink_x,
-                                       int sink_k, float* sink_y, int q_ld = 0, int r_ld = 0) {
+                                       int sink_k, float* sink_y, int q_ld = 0, int r_ld = 0,
+                                       uint16_t* ksc4 = nullptr, uint16_t* vsc4 = nullptr) {
     if (pos0_d) pos0 = *pos0_d;   // (a token of a replayed graph: its position read here)
     const int gid = blockIdx.x;
     const int per_tok = 2 * H + 2 * KVh;
@@ -504,14 +547,24 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
         const int kv = rem - H;
         const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
         const float* kp = k_in + ((size_t) t * KVh + kv) * D;
-        KV* kdst = kc + ((size_t) slot * KVh + kv) * D;
-        store_k_warp(kp, kdst, D, qk_clip, k_scale);
+        if constexpr (Q4) {
+            store_k_q4_warp(kp, (uint8_t*) kc + ((size_t) slot * KVh + kv) * 64,
+                            ksc4 + ((size_t) slot * KVh + kv) * 4, D, qk_clip);
+        } else {
+            KV* kdst = kc + ((size_t) slot * KVh + kv) * D;
+            store_k_warp(kp, kdst, D, qk_clip, k_scale);
+        }
     } else if (rem < H + 2 * KVh) {
         const int kv = rem - H - KVh;
         const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
         const float* vp = v_in + ((size_t) t * KVh + kv) * D;
-        KV* vdst = vc + ((size_t) slot * KVh + kv) * D;
-        store_v_warp(vp, vdst, D, eps, v_scale);
+        if constexpr (Q4) {
+            store_v_q4_warp(vp, (uint8_t*) vc + ((size_t) slot * KVh + kv) * 64,
+                            vsc4 + ((size_t) slot * KVh + kv) * 4, D, eps);
+        } else {
+            KV* vdst = vc + ((size_t) slot * KVh + kv) * D;
+            store_v_warp(vp, vdst, D, eps, v_scale);
+        }
     } else {
         const int h = rem - H - 2 * KVh;
         float* rp = r + (size_t) t * r_ld + (size_t) h * d_rel;
@@ -1641,13 +1694,14 @@ __device__ __forceinline__ int wa_active(int qpos, int window, int nw, int& k_lo
     return min(nw, (n_steps + kWaMin - 1) / kWaMin);
 }
 
-template <class KVT>
+template <class KVT, bool Q4 = false>
 __global__ void __launch_bounds__(kWaNW * 32, 4)
 attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
                        int kv_cap, int H, int Hkv, const int* pos_d, int qpos, float qk_scale,
                        const float* __restrict__ r, const float* __restrict__ proj, int d_rel, bool rel4, int extent,
                        int window, int n_split, float* __restrict__ o_part, float2* __restrict__ ml_part,
-                       int blk0) {
+                       int blk0, const uint16_t* __restrict__ ksc4 = nullptr,
+                       const uint16_t* __restrict__ vsc4 = nullptr) {
     constexpr bool F8 = sizeof(KVT) == 1;
     if (pos_d) qpos = *pos_d;   // (a token of a replayed graph: its position read here)
     const int lane = threadIdx.x & 31, gr = lane >> 2, tq = lane & 3;
@@ -1675,8 +1729,9 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
     for (int j = 0; j < kFaD / 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
     float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
     const float sc = qk_scale * kLog2e;
-    const KVT* kg = kc + (size_t) g * kFaD + tq * 4;    // the lane's values of a K row (+ 16 kk) ...
-    const KVT* vg = vc + (size_t) g * kFaD + gr * 16;   // ... and of a V row
+    const KVT* kg = kc + (size_t) g * (Q4 ? 64 : kFaD) + (Q4 ? tq * 2 : tq * 4);
+    const KVT* vg = vc + (size_t) g * (Q4 ? 64 : kFaD) + (Q4 ? gr * 8 : gr * 16);
+    const int KD4 = Hkv * 64, SC4 = Hkv * 4;
     const float* ra = r + (size_t) (g * R + (a_ok ? qa : 0)) * d_rel;   // (the bias: the heads' r)
     const float* rb = r + (size_t) (g * R + (b_ok ? qb : 0)) * d_rel;
     const int src = tq * 8 + (gr >> 1);   // the lane with head gr's logits of the key 2 tq (+ 4: of the key 2 tq + 1)
@@ -1685,19 +1740,36 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
     for (int st = st0; st < st1; ++st) {
         const int kt = k_lo + st * 16, kmax = qpos - kt;
         const int row0 = kv_cap > 0 ? kt % kv_cap : kt;
-        // a key's row in the cache (a key past the token's: the token's row, its logits masked below)
-        auto row = [&](int key) {
+        auto row_idx = [&](int key) {
             int rw = row0 + min(key, kmax);
             if (kv_cap > 0 && rw >= kv_cap) rw -= kv_cap;
-            return (size_t) rw * KD;
+            return (size_t) rw;
         };
+        auto row = [&](int key) { return row_idx(key) * (Q4 ? (size_t) KD4 : (size_t) KD); };
         // Q K^T: the keys gr and gr + 8
         float sa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         {
             const KVT* p0 = kg + row(gr);
             const KVT* p1 = kg + row(gr + 8);
             uint32_t ka[kFaD / 16][4];
-            if constexpr (F8) {
+            if constexpr (Q4) {
+                const size_t r0 = row_idx(gr), r1 = row_idx(gr + 8);
+                const uint16_t* ks0 = ksc4 + r0 * SC4 + (size_t) g * 4;
+                const uint16_t* ks1 = ksc4 + r1 * SC4 + (size_t) g * 4;
+                float s0[4], s1[4];
+#pragma unroll
+                for (int sb_i = 0; sb_i < 4; ++sb_i) {
+                    s0[sb_i] = h2f(__ldg(ks0 + sb_i));
+                    s1[sb_i] = h2f(__ldg(ks1 + sb_i));
+                }
+#pragma unroll
+                for (int kk = 0; kk < kFaD / 16; ++kk) {
+                    const uint16_t w0 = __ldg((const uint16_t*) (p0 + kk * 8));
+                    const uint16_t w1 = __ldg((const uint16_t*) (p1 + kk * 8));
+                    q4x4_h4(w0, s0[kk >> 1], ka[kk][0], ka[kk][2]);
+                    q4x4_h4(w1, s1[kk >> 1], ka[kk][1], ka[kk][3]);
+                }
+            } else if constexpr (F8) {
                 uint32_t w0[kFaD / 16], w1[kFaD / 16];
 #pragma unroll
                 for (int kk = 0; kk < kFaD / 16; ++kk) {
@@ -1779,7 +1851,28 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__
             const KVT* v1 = vg + row(2 * tq + 1);
             const KVT* v8 = vg + row(2 * tq + 8);
             const KVT* v9 = vg + row(2 * tq + 9);
-            if constexpr (F8) {
+            if constexpr (Q4) {
+                const float vs0 = h2f(__ldg(vsc4 + row_idx(2 * tq) * SC4 + (size_t) g * 4 + (gr >> 1)));
+                const float vs1 = h2f(__ldg(vsc4 + row_idx(2 * tq + 1) * SC4 + (size_t) g * 4 + (gr >> 1)));
+                const float vs8 = h2f(__ldg(vsc4 + row_idx(2 * tq + 8) * SC4 + (size_t) g * 4 + (gr >> 1)));
+                const float vs9 = h2f(__ldg(vsc4 + row_idx(2 * tq + 9) * SC4 + (size_t) g * 4 + (gr >> 1)));
+                const uint2 r0 = __ldg((const uint2*) v0), r1 = __ldg((const uint2*) v1);
+                const uint2 r8 = __ldg((const uint2*) v8), r9 = __ldg((const uint2*) v9);
+                const uint32_t x0[2] = {r0.x, r0.y}, x1[2] = {r1.x, r1.y};
+                const uint32_t x8[2] = {r8.x, r8.y}, x9[2] = {r9.x, r9.y};
+#pragma unroll
+                for (int w2 = 0; w2 < 2; ++w2) {
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        uint32_t a[4];
+                        q4_pair_h2((uint8_t) ((x0[w2] >> (8 * b)) & 0xFFu), vs0,
+                                   (uint8_t) ((x1[w2] >> (8 * b)) & 0xFFu), vs1, a[0], a[1]);
+                        q4_pair_h2((uint8_t) ((x8[w2] >> (8 * b)) & 0xFFu), vs8,
+                                   (uint8_t) ((x9[w2] >> (8 * b)) & 0xFFu), vs9, a[2], a[3]);
+                        mma16816(o[4 * w2 + b], a, pb0, pb1);
+                    }
+                }
+            } else if constexpr (F8) {
                 const uint4 r0 = __ldg((const uint4*) v0), r1 = __ldg((const uint4*) v1);
                 const uint4 r8 = __ldg((const uint4*) v8), r9 = __ldg((const uint4*) v9);
                 const uint32_t x0[4] = {r0.x, r0.y, r0.z, r0.w}, x1[4] = {r1.x, r1.y, r1.z, r1.w};
@@ -4448,13 +4541,22 @@ __device__ __forceinline__ float4 v_load4<uint8_t>(const uint8_t* vr, int lane) 
                        e4m3fn_to_f32(vr[o + 3]));
 }
 
-template <class KV>
+__device__ __forceinline__ float4 v_load4_q4(const uint8_t* vr, const uint16_t* sc, int lane) {
+    const uint16_t w = __ldg((const uint16_t*) vr + lane);
+    const float s = h2f(__ldg(sc + (lane >> 3)));
+    return make_float4((float) ((int) (w & 0xFu) - 8) * s, (float) ((int) ((w >> 4) & 0xFu) - 8) * s,
+                       (float) ((int) ((w >> 8) & 0xFu) - 8) * s, (float) ((int) ((w >> 12) & 0xFu) - 8) * s);
+}
+
+template <class KV, bool Q4 = false>
 __device__ __forceinline__ void attn_flash_range(const float* qh, const float* rh, const KV* kc, const KV* vc,
                                                  int KD, int g, int kv_cap, int k0, int j0, int j1, int qpos,
                                                  float qk_scale, const float* proj, int d_rel, int extent, int window,
-                                                 float* sm_m, float* sm_s, float sm_o[][128]) {
+                                                 float* sm_m, float* sm_s, float sm_o[][128],
+                                                 const uint16_t* ksc4 = nullptr, const uint16_t* vsc4 = nullptr) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int o = lane * 4;
+    const int Hkv = KD >> 7;
     const float4 q4 = (((uintptr_t) qh & 15) == 0) ? __ldg((const float4*) (qh + o))
                                                     : make_float4(qh[o], qh[o + 1], qh[o + 2], qh[o + 3]);
     const float r_lane = (lane < d_rel) ? __ldg(rh + lane) : 0.0f;
@@ -4465,8 +4567,10 @@ __device__ __forceinline__ void attn_flash_range(const float* qh, const float* r
         const int dist = qpos - pos;
         if (dist < 0 || dist >= window) continue;
         const int slot = kv_cap > 0 ? pos % kv_cap : pos;
-        const size_t head_off = (size_t) slot * KD + (size_t) g * 128;
-        const float4 k4 = v_load4(kc + head_off, lane);
+        const size_t head_off = Q4 ? ((size_t) slot * Hkv + g) * 64 : ((size_t) slot * KD + (size_t) g * 128);
+        const size_t sc_off = ((size_t) slot * Hkv + g) * 4;
+        const float4 k4 = Q4 ? v_load4_q4((const uint8_t*) kc + head_off, ksc4 + sc_off, lane)
+                             : v_load4(kc + head_off, lane);
         float a = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
         float l = wsum(a) * qk_scale;
         if (dist < extent) {
@@ -4474,7 +4578,8 @@ __device__ __forceinline__ void attn_flash_range(const float* qh, const float* r
             l += wsum(b);
         }
         if (l > -INFINITY) {
-            const float4 v4 = v_load4(vc + head_off, lane);
+            const float4 v4 = Q4 ? v_load4_q4((const uint8_t*) vc + head_off, vsc4 + sc_off, lane)
+                                 : v_load4(vc + head_off, lane);
             const float m_new = fmaxf(m_w, l);
             const float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
             const float beta = expf(l - m_new);
@@ -4495,10 +4600,11 @@ __device__ __forceinline__ void attn_flash_range(const float* qh, const float* r
 }
 
 // Unified split kernel for both attn_decode (gridDim.z = 1) and attn_multi (gridDim.z = nq).
-template <class KV>
+template <class KV, bool Q4 = false>
 __global__ void attn_split_kernel(const float* q, const float* r, const KV* kc, const KV* vc, int kv_cap, int H,
                                   int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj, int d_rel,
-                                  int extent, int window, float* part, const int* pos_d) {
+                                  int extent, int window, float* part, const int* pos_d,
+                                  const uint16_t* ksc4 = nullptr, const uint16_t* vsc4 = nullptr) {
     if (pos_d) {   // (tokens of a replayed graph: the first's position read here, the keys they may see from it)
         qpos0 = *pos_d;
         k0 = window < (1 << 30) ? max(0, qpos0 - window + 1) : 0;
@@ -4511,8 +4617,8 @@ __global__ void attn_split_kernel(const float* q, const float* r, const KV* kc, 
     const int len = (nk + P - 1) / P, j0 = p * len, j1 = min(nk, j0 + len);
     const float* qh = q + ((size_t) qi * H + h) * 128;
     const float* rh = r + ((size_t) qi * H + h) * d_rel;
-    attn_flash_range(qh, rh, kc, vc, KD, g, kv_cap, k0, j0, j1, qpos, qk_scale, proj, d_rel, extent, window, sm_m,
-                     sm_s, sm_o);
+    attn_flash_range<KV, Q4>(qh, rh, kc, vc, KD, g, kv_cap, k0, j0, j1, qpos, qk_scale, proj, d_rel, extent, window,
+                             sm_m, sm_s, sm_o, ksc4, vsc4);
     const float M = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
     float sum = 0.0f, o = 0.0f;
     if (M > -INFINITY) {
@@ -7371,6 +7477,30 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
                                                                                  out, o_ld, v_inv_scale);
     check("attn_flash_combine");
 }
+void attn_flash_q4(const uint16_t* q16, int q_ld, const uint8_t* kc4, const uint16_t* ksc4, const uint8_t* vc4,
+                   const uint16_t* vsc4, int kv_cap, int H, int KV, int D, int Tq, int qpos0, float qk_scale,
+                   const float* bias, int extent, int window, const float* sink, float* out, int o_ld,
+                   float* scratch, size_t scratch_floats, int n_split, cudaStream_t s) {
+    if (Tq <= 0) return;
+    if (D != kFaD) {
+        std::fprintf(stderr, "ik2::k::attn_flash_q4: D = %d, not 128\n", D);
+        std::abort();
+    }
+    const size_t per_split = (size_t) Tq * H * (kFaD + 2);
+    n_split = std::max(1, std::min<int>(n_split, (int) (scratch_floats / per_split)));
+    float* o_part = scratch;
+    float2* ml_part = (float2*) (scratch + (size_t) n_split * Tq * H * kFaD);
+#ifdef STRATA_USE_HIP
+    attn_flash_rdna<uint8_t, true>(q16, q_ld, kc4, vc4, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window,
+                                   n_split, o_part, ml_part, s, ksc4, vsc4);
+#else
+    std::fprintf(stderr, "ik2::k::attn_flash_q4: HIP/RDNA only\n");
+    std::abort();
+#endif
+    attn_flash_combine_kernel<<<dim3((unsigned) Tq, (unsigned) H), kFaD, 0, s>>>(o_part, ml_part, n_split, Tq, H, sink,
+                                                                                 out, o_ld, 1.0f);
+    check("attn_flash_q4 (combine)");
+}
 int attn_flash_splits(int Tq, int H, int nk, int n_sm) {
     const int blocks = (Tq + 16 * kFaNW - 1) / (16 * kFaNW) * H;
     const int want = (6 * n_sm + blocks - 1) / blocks;   // (about three waves of two blocks an SM)
@@ -8040,6 +8170,17 @@ void prep_qkv_r_fp8(float* q, const float* q_clip, const float* k_in, uint8_t* k
         pos0, kv_cap, k_scale, v_scale, nullptr, nullptr, nullptr, nullptr, 0, nullptr);
     check("prep_qkv_r_fp8");
 }
+void prep_qkv_r_q4(float* q, const float* q_clip, const float* k_in, uint8_t* kc4, uint16_t* ksc4,
+                   const float* v_in, uint8_t* vc4, uint16_t* vsc4, float* r, const float* r_clip, int T, int H,
+                   int KV, int D, int d_rel, float qk_clip, float rel_clip, float eps, const int* pos, float alpha,
+                   float n_floor, int pos0, int kv_cap, cudaStream_t s) {
+    if (T <= 0) return;
+    const int total = T * (2 * H + 2 * KV);
+    prep_qkv_r_impl_kernel<uint8_t, true><<<(unsigned) total, 32, 0, s>>>(
+        q, q_clip, k_in, kc4, v_in, vc4, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, alpha, n_floor,
+        pos0, kv_cap, 1.0f, 1.0f, nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, 0, ksc4, vsc4);
+    check("prep_qkv_r_q4");
+}
 
 template <class KV>
 void attn_multi_impl(const float* q, const float* r, const float* sink, const KV* kc, const KV* vc, int kv_cap,
@@ -8142,6 +8283,30 @@ void attn_decode_fp8(const float* q, const float* r, const float* sink, const ui
                      float* out, cudaStream_t s) {
     attn_decode_impl(q, r, sink, kc, vc, kv_cap, H, Hkv, D, k0, nk, qpos, qk_scale, v_inv_scale, proj, d_rel, extent,
                      window, scratch, out, s);
+}
+void attn_decode_q4(const float* q, const float* r, const float* sink, const uint8_t* kc4, const uint16_t* ksc4,
+                    const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv, int D, int k0, int nk,
+                    int qpos, float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                    float* out, cudaStream_t s) {
+    if (d_rel > 32) std::abort();
+    const int P = std::min(128, std::max(1, (nk + 63) / 64));
+    attn_split_kernel<uint8_t, true><<<dim3(H, P), 128, 0, s>>>(
+        q, r, kc4, vc4, kv_cap, H, Hkv, k0, nk, qpos, qk_scale, proj, d_rel, extent, window, scratch, nullptr, ksc4,
+        vsc4);
+    check("attn_decode_q4 (split)");
+    attn_combine_kernel<<<dim3(H, 1), 128, 0, s>>>(sink, scratch, H, P, 1.0f, out);
+    check("attn_decode_q4 (combine)");
+}
+void attn_multi_q4(const float* q, const float* r, const float* sink, const uint8_t* kc4, const uint16_t* ksc4,
+                   const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int nq, int H, int Hkv, int k0, int nk,
+                   int qpos0, float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                   float* out, cudaStream_t s) {
+    const int P = std::min(128, std::max(1, (nk + 63) / 64));
+    attn_split_kernel<uint8_t, true><<<dim3(H, P, nq), 128, 0, s>>>(
+        q, r, kc4, vc4, kv_cap, H, Hkv, k0, nk, qpos0, qk_scale, proj, d_rel, extent, window, scratch, nullptr, ksc4,
+        vsc4);
+    check("attn_multi_q4 (split)");
+    attn_combine_kernel<<<dim3(H, nq), 128, 0, s>>>(sink, scratch, H, P, 1.0f, out);
 }
 
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
@@ -8506,6 +8671,27 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
     attn_combine_kernel<<<dim3(H, 1), 128, 0, s>>>(sink, scratch, H, P, v_inv_scale, out);
     check("attn_decode_fp8_at (combine)");
 }
+void prep_qkv_r_q4_at(float* q, const float* q_clip, const float* k_in, uint8_t* kc4, uint16_t* ksc4,
+                      const float* v_in, uint8_t* vc4, uint16_t* vsc4, float* r, const float* r_clip, int H, int KV,
+                      int D, int d_rel, float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale,
+                      float alpha, float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w,
+                      const float* sink_x, int sink_k, float* sink_y) {
+    prep_qkv_r_impl_kernel<uint8_t, true><<<(unsigned) (2 * H + 2 * KV + (sink_w ? H : 0)), 32, 0, s>>>(
+        q, q_clip, k_in, kc4, v_in, vc4, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps,
+        log_scale ? pos : nullptr, alpha, n_floor, 0, kv_cap, 1.0f, 1.0f, pos, q16, sink_w, sink_x, sink_k, sink_y, 0,
+        0, ksc4, vsc4);
+    check("prep_qkv_r_q4_at");
+}
+void attn_decode_q4_at(const float* q, const float* r, const float* sink, const uint8_t* kc4, const uint16_t* ksc4,
+                       const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv, const int* pos, int P,
+                       float qk_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
+                       float* out, cudaStream_t s) {
+    attn_split_kernel<uint8_t, true><<<dim3(H, P), 128, 0, s>>>(
+        q, r, kc4, vc4, kv_cap, H, Hkv, 0, 0, 0, qk_scale, proj, d_rel, extent, window, scratch, pos, ksc4, vsc4);
+    check("attn_decode_q4_at (split)");
+    attn_combine_kernel<<<dim3(H, 1), 128, 0, s>>>(sink, scratch, H, P, 1.0f, out);
+    check("attn_decode_q4_at (combine)");
+}
 
 int attn_decode_mma_blocks(int Hkv) {
     int dev = 0, n_sm = 0, occ16 = 0, occ8 = 0;
@@ -8569,6 +8755,27 @@ void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink,
     attn_decode_mma_impl(q16, r, sink, kc, vc, kv_cap, H, Hkv, pos, qpos, n_split, qk_scale, v_inv_scale, proj, d_rel,
                          extent, window, scratch, out, gate, out16, s, blk0, nblk, phase);
 }
+void attn_decode_mma_q4(const uint16_t* q16, const float* r, const float* sink, const uint8_t* kc4,
+                        const uint16_t* ksc4, const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv,
+                        const int* pos, int qpos, int n_split, float qk_scale, const float* proj, int d_rel,
+                        int extent, int window, float* scratch, float* out, const float* gate, uint16_t* out16,
+                        cudaStream_t s, int blk0, int nblk, int phase) {
+    if (H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16)) std::abort();
+    float* o_part = scratch;
+    float2* ml_part = (float2*) (o_part + (size_t) n_split * kWaNW * H * kFaD);
+    const bool rel4 = d_rel % 4 == 0 && (((uintptr_t) r | (uintptr_t) proj) & 15) == 0;
+    if (nblk < 0) blk0 = 0, nblk = n_split;
+    if (phase != 2 && nblk > 0) {
+        attn_decode_mma_kernel<uint8_t, true><<<dim3((unsigned) Hkv, (unsigned) nblk), kWaNW * 32, 0, s>>>(
+            q16, kc4, vc4, kv_cap, H, Hkv, pos, qpos, qk_scale, r, proj, d_rel, rel4, extent, window, n_split, o_part,
+            ml_part, blk0, ksc4, vsc4);
+        check("attn_decode_mma_q4");
+    }
+    if (phase == 1) return;
+    attn_decode_mma_combine_kernel<<<(unsigned) H, kFaD, (size_t) (kFaD + n_split * kWaNW) * sizeof(float), s>>>(
+        o_part, ml_part, n_split, H, sink, 1.0f, pos, qpos, window, gate, out, out16);
+    check("attn_decode_mma_q4 (combine)");
+}
 void attn_decode_mma_keys(int qpos, int n_split, int b0, int b1, int& lo, int& hi) {
     // (the kernels' split of a layer without a window: wa_active / wa_used_v70 on the host)
     const int nw = n_split * kWaNW, S = arch_class() == 70 ? 32 : 16;
@@ -8598,6 +8805,41 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, int kv_cap, int 
     unpack_kv_fp8_to_f16_kernel<<<blocks, kBlk, 0, s>>>(kc, vc, kv_cap, k0, nk, KD, k_inv_scale, v_inv_scale, k_out16,
                                                         v_out16);
     check("unpack_kv_fp8_to_f16");
+}
+
+__global__ void unpack_kv_q4_to_f16_kernel(const uint8_t* kc4, const uint16_t* ksc4, const uint8_t* vc4,
+                                           const uint16_t* vsc4, int kv_cap, int k0, int nk, int KV, int D,
+                                           uint16_t* k_out16, uint16_t* v_out16) {
+    const size_t total = (size_t) nk * KV * D;
+    const int KD = KV * D, KD4 = KV * (D >> 1), SC4 = KV * (D >> 5);
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const int r = (int) (idx / KD), c = (int) (idx % KD);
+        const int pos = k0 + r, slot = kv_cap > 0 ? pos % kv_cap : pos;
+        const int g = c / D, d = c % D;
+        const size_t b_off = (size_t) slot * KD4 + (size_t) g * (D >> 1) + (d >> 1);
+        const size_t s_off = (size_t) slot * SC4 + (size_t) g * (D >> 5) + (d >> 5);
+        if (k_out16) {
+            const uint8_t b = kc4[b_off];
+            const int q = (int) ((d & 1) ? (b >> 4) : (b & 0xFu)) - 8;
+            k_out16[idx] = f2h((float) q * h2f(ksc4[s_off]));
+        }
+        if (v_out16) {
+            const uint8_t b = vc4[b_off];
+            const int q = (int) ((d & 1) ? (b >> 4) : (b & 0xFu)) - 8;
+            v_out16[idx] = f2h((float) q * h2f(vsc4[s_off]));
+        }
+    }
+}
+
+void unpack_kv_q4_to_f16(const uint8_t* kc4, const uint16_t* ksc4, const uint8_t* vc4, const uint16_t* vsc4,
+                         int kv_cap, int k0, int nk, int KV, int D, uint16_t* k_out16, uint16_t* v_out16,
+                         cudaStream_t s) {
+    if (nk <= 0 || KV <= 0 || D <= 0) return;
+    const size_t total = (size_t) nk * KV * D;
+    const unsigned blocks = (unsigned) std::min<size_t>((total + kBlk - 1) / kBlk, 65535u);
+    unpack_kv_q4_to_f16_kernel<<<blocks, kBlk, 0, s>>>(kc4, ksc4, vc4, vsc4, kv_cap, k0, nk, KV, D, k_out16, v_out16);
+    check("unpack_kv_q4_to_f16");
 }
 
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s) {
@@ -8747,6 +8989,22 @@ void attn_block_fp8(const uint16_t* q16, const float* r, int r_ld, const float* 
     attn_block_impl<uint8_t>(q16, r, r_ld, sink, kc, vc, kv_cap, H, Hkv, pos, T, n_split, qk_scale, v_inv_scale,
                              proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
 }
+void attn_block_q4(const uint16_t* q16, const float* r, int r_ld, const float* sink, const uint8_t* kc4,
+                   const uint16_t* ksc4, const uint8_t* vc4, const uint16_t* vsc4, int kv_cap, int H, int Hkv,
+                   const int* pos, int T, int n_split, float qk_scale, const float* proj, int d_rel, int extent,
+                   int window, float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                   cudaStream_t s) {
+    need_class(75, "attn_block_q4");
+    const int R = H / Hkv, NC = T * R;
+    if (H % Hkv || T < 1 || NC > 24 || n_split < 1 || (kv_cap > 0 && kv_cap < 16 + T)) std::abort();
+    const int HD = H * kFaD;
+    for (int t = 0; t < T; ++t) {
+        attn_decode_mma_q4(q16 + (size_t) t * HD, r + (size_t) t * r_ld, sink + (size_t) t * H, kc4, ksc4, vc4, vsc4,
+                           kv_cap, H, Hkv, pos + t, 0, n_split, qk_scale, proj, d_rel, extent, window, scratch,
+                           out + (size_t) t * HD, gate ? gate + (size_t) t * gate_ld : nullptr,
+                           out16 ? out16 + (size_t) t * HD : nullptr, s);
+    }
+}
 size_t attn_block_scratch(int H, int T, int n_split) { return (size_t) n_split * kWaNW * T * H * (kFaD + 2); }
 
 void conv_block(const float* x, int x_ld, float* hist, const float* w, const float* dyn, int d_ld, int heads, int T,
@@ -8810,6 +9068,17 @@ void prep_qkv_r_fp8_block(float* q, int q_ld, const float* q_clip, const float* 
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
         alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld);
     check("prep_qkv_r_fp8_block");
+}
+void prep_qkv_r_q4_block(float* q, int q_ld, const float* q_clip, const float* k_in, uint8_t* kc4, uint16_t* ksc4,
+                         const float* v_in, uint8_t* vc4, uint16_t* vsc4, float* r, int r_ld, const float* r_clip,
+                         int T, int H, int KV, int D, int d_rel, float qk_clip, float rel_clip, float eps,
+                         const int* pos, bool log_scale, float alpha, float n_floor, int kv_cap, uint16_t* q16,
+                         cudaStream_t s, const uint16_t* sink_w, const float* sink_x, int sink_k, float* sink_y) {
+    prep_qkv_r_impl_kernel<uint8_t, true><<<(unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, 0, s>>>(
+        q, q_clip, k_in, kc4, v_in, vc4, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps,
+        log_scale ? pos : nullptr, alpha, n_floor, 0, kv_cap, 1.0f, 1.0f, pos, q16, sink_w, sink_x, sink_k, sink_y,
+        q_ld, r_ld, ksc4, vsc4);
+    check("prep_qkv_r_q4_block");
 }
 void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* k_in, uint16_t* kc, const float* v_in,
                           uint16_t* vc, float* r, int r_ld, const float* r_clip, int T, int H, int KV, int D, int d_rel,
