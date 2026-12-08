@@ -68,10 +68,10 @@ def _pad_to_tokens(
     target_tokens: int,
     kind: str,
 ) -> tuple[str, int]:
-    """Build a haystack of ~target_tokens words/subwords with anchors/injections placed at target fractions."""
-    # Empirically ~1.25 tokens per whitespace-separated log line token in GPT-2/Qwen/Inkling BPE;
-    # we budget conservatively using 1.15 tokens/word so BPE token count >= target_tokens.
-    target_words = int(target_tokens / 1.15)
+    """Build a haystack of ~target_tokens BPE tokens with anchors/injections placed at target fractions."""
+    # Measured on llama.cpp/Inkling BPE: structured log lines are ~4.11 BPE tok/word and tool lines ~4.80 BPE tok/word.
+    tpw = 4.65 if kind == "tool" else 4.00
+    target_words = max(1, int(target_tokens / tpw))
     sorted_items = sorted(prefix_items, key=lambda x: x[0])
     chunks: list[str] = []
     words = 0
@@ -93,7 +93,7 @@ def _pad_to_tokens(
         chunks.append(block)
         words += len(block.split())
         item_idx += 1
-    return "".join(chunks), int(words * 1.15)
+    return "".join(chunks), int(words * tpw)
 
 
 def build_cases(seed: int = 20261207, context_tokens: int = 65536) -> list[RetentionCase]:
