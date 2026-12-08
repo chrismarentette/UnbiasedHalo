@@ -232,6 +232,8 @@ struct Mat {
     //  blocks' FP16 scales [N][K / 32] - which a warp reads 128 values an instruction; raw is then null)
     int8_t* q8 = nullptr;
     uint16_t* q8d = nullptr;
+    uint8_t* q4 = nullptr;      // INKLING_HEAD_Q4=1: 4-bit head shadow [N][K / 2] + scales q4d [N][K / 32]
+    uint16_t* q4d = nullptr;
     uint8_t* raw = nullptr;     // IK2_DENSE=q8: the blocks, one token's products straight over them
     uint16_t* f16 = nullptr;    // else (the default): an FP16 copy, every product a cuBLAS GEMM - measured faster on an
     int type = 0, N = 0, K = 0; // RTX PRO 6000 (16 against 21 ms a token), for 4 GiB more VRAM
@@ -489,6 +491,7 @@ bool g_repack_dense = false;   // IK2_REPACK_DENSE=0: keep non-Q8 dense weights 
 // top-1 token (KL mean 8.5e-4) and FP8 changed 5 (KL 8.3e-3): Inkling's router is full of near-ties, so FP8's 1.5% in
 // layer 0's attention output already moves 7 of 48 tokens' experts.  The full layers' cache is 32 KB a token in FP16.
 bool g_kv_fp8 = false;
+bool g_head_q4 = false;
 // KV streaming (--kv-streaming auto|on|off, --kv-resident N): the full-attention visits' K / V (the context's whole
 // length each) of all but N of them in pinned host RAM, mapped for the GPU.  Every attention over a full visit reads
 // all its positions: a token copies them into a VRAM ring as it goes (below), a short verify window reads them over
@@ -1507,6 +1510,8 @@ struct Work {
     int *gidx_h[2] = {}, *inv_h[2] = {};
     float *sg_h[2] = {}, *su_h[2] = {}, *wt_h[2] = {};
     int *argmax_d = nullptr, *argmax_h = nullptr;
+    float* head_cand_val = nullptr;
+    int* head_cand_idx = nullptr;
     std::vector<cudaEvent_t> miss_ev;
     // prefill: the next layer's experts copied in while this one runs (prefetch_layer)
     // the prefetches in flight, a ring by layer: their batches' events, expert -> its batch
@@ -2698,9 +2703,15 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
                 argmax_out->resize(nt);
                 for (int i = 0; i < nt; i += 16) {
                     const int n = std::min(16, nt - i);
-                    matmul(*hv.mat, W.xq + (size_t) (t0 + i) * C, W.x16 + (size_t) i * C, n, W.logits, hv.rows);
-                    if (n == 1) k::argmax_sum(W.logits, nullptr, nullptr, hv.scan, W.argmax_d + i, g_s);
-                    else k::argmax_rows(W.logits, hv.rows, n, hv.scan, W.argmax_d + i, g_s);
+                    if (n == 1 && hv.mat->q4 && hv.scan == c.n_vocab && g_head_q4) {
+                        k::mv_q4p_q8_rerank_argmax(hv.mat->q4, hv.mat->q4d, hv.mat->q8, hv.mat->q8d, hv.scan,
+                                                   hv.mat->K, W.xq + (size_t) (t0 + i) * C, W.head_cand_val,
+                                                   W.head_cand_idx, W.argmax_d + i, g_s);
+                    } else {
+                        matmul(*hv.mat, W.xq + (size_t) (t0 + i) * C, W.x16 + (size_t) i * C, n, W.logits, hv.rows);
+                        if (n == 1) k::argmax_sum(W.logits, nullptr, nullptr, hv.scan, W.argmax_d + i, g_s);
+                        else k::argmax_rows(W.logits, hv.rows, n, hv.scan, W.argmax_d + i, g_s);
+                    }
                 }
                 CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) nt * 4, cudaMemcpyDeviceToHost, g_s));
                 CU(cudaStreamSynchronize(g_s));
@@ -3143,15 +3154,22 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
-        mv1(*hv.mat, W.xq, W.logits);
         if (out_mode == OutMode::kArgmax) {
-            k::argmax_sum(W.logits, nullptr, nullptr, hv.scan, W.argmax_d, g_s);
+            if (hv.mat->q4 && hv.scan == c.n_vocab && g_head_q4) {
+                k::mv_q4p_q8_rerank_argmax(hv.mat->q4, hv.mat->q4d, hv.mat->q8, hv.mat->q8d, hv.scan, hv.mat->K,
+                                           W.xq, W.head_cand_val, W.head_cand_idx, W.argmax_d, g_s);
+            } else {
+                mv1(*hv.mat, W.xq, W.logits);
+                k::argmax_sum(W.logits, nullptr, nullptr, hv.scan, W.argmax_d, g_s);
+            }
             CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
-        } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
+        } else if (out_mode == OutMode::kCand) {
+            mv1(*hv.mat, W.xq, W.logits);   // (the softcap keeps the logits within +- logit_cap)
             k::softcap(W.logits, (size_t) hv.rows, c.logit_cap, g_s);
             k::cand_topk(W.logits, hv.scan, -c.logit_cap, c.logit_cap, kCandK, kCandCap, W.cand_part, W.cand_d, g_s);
             CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
         } else {
+            mv1(*hv.mat, W.xq, W.logits);
             k::softcap(W.logits, (size_t) hv.rows, c.logit_cap, g_s);
             CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) hv.scan * 4, cudaMemcpyDeviceToHost, g_s));
         }
@@ -6056,6 +6074,7 @@ int main(int argc, char** argv) {
         else if (kv == "fp8" || kv == "e4m3") g_kv_fp8 = true;
         else die("unknown IK2_KV=" + kv + " (expected fp8 or f16)");
     } if (kv_cli >= 0) g_kv_fp8 = kv_cli != 0;
+    g_head_q4 = !(getenv("INKLING_HEAD_Q4") && !std::atoi(getenv("INKLING_HEAD_Q4")));
     if (getenv("IK2_TRACE") && *getenv("IK2_TRACE")) {
         g_trace = std::fopen(getenv("IK2_TRACE"), "wb");
         if (!g_trace) die(std::string("cannot write ") + getenv("IK2_TRACE"));
@@ -6837,6 +6856,12 @@ int main(int argc, char** argv) {
     use_seq(M, 0);
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
+    if (g_head_q4 && M.out_w.q8 && (M.out_w.K & 255) == 0 && (head_vocab_path.empty() || head_vocab_fallback)) {
+        M.out_w.q4 = dalloc<uint8_t>((size_t) M.out_w.N * (M.out_w.K >> 1));
+        M.out_w.q4d = dalloc<uint16_t>((size_t) M.out_w.N * (M.out_w.K >> 5));
+        k::repack_q8p_to_q4p(M.out_w.q8, M.out_w.q8d, M.out_w.N, M.out_w.K, M.out_w.q4, M.out_w.q4d, g_s);
+        CU(cudaStreamSynchronize(g_s));
+    }
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
         g_w16_n = (2 * HD + 2 * KD + (size_t) c.H * c.d_rel) * C;
         g_w16 = dalloc<uint16_t>(g_w16_n);
@@ -7267,6 +7292,8 @@ int main(int argc, char** argv) {
     CU(cudaHostAlloc(&W.pos_h, (size_t) W.T_host * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.route_h, S_host * 8, cudaHostAllocPortable));
     W.argmax_d = dalloc<int>(Tm);
+    W.head_cand_val = dalloc<float>(k::kHeadQ4Cands);
+    W.head_cand_idx = dalloc<int>(k::kHeadQ4Cands);
     CU(cudaHostAlloc(&W.argmax_h, Tm * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.logits_h, (size_t) c.n_rows * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.cand_h, (size_t) (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));

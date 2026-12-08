@@ -597,4 +597,12 @@ void gather_cols_f16(const uint16_t* src, int R, int ld_src, const int32_t* ids,
 /// idx[i] = map[idx[i]] - compact head rows back to canonical token ids (map device [n_map]).
 void remap_ids(int* idx, int n, const int32_t* map, cudaStream_t s);
 
+// ---- INKLING_HEAD_Q4: 2-stage Q4->Q8 LM head shortlist for exact greedy argmax
+constexpr int kHeadQ4Blocks = 256;
+constexpr int kHeadQ4Cands = kHeadQ4Blocks * 4;
+void repack_q8p_to_q4p(const int8_t* q8, const uint16_t* q8d, int N, int K, uint8_t* q4, uint16_t* q4d,
+                       cudaStream_t s);
+void mv_q4p_q8_rerank_argmax(const uint8_t* q4, const uint16_t* q4d, const int8_t* q8, const uint16_t* q8d, int N,
+                             int K, const float* x, float* cand_val, int* cand_idx, int* out_argmax, cudaStream_t s);
+
 }  // namespace ik2::k

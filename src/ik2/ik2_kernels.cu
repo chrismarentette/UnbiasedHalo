@@ -8157,6 +8157,260 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
 void mv_q8p(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, cudaStream_t s) {
     mv_q8p_conv(q, d, N, K, x, y, MvConv{}, MvConv{}, s);
 }
+
+__global__ void repack_q8p_to_q4p_kernel(const int8_t* __restrict__ q8, const uint16_t* __restrict__ q8d, size_t nblk,
+                                         uint8_t* __restrict__ q4, uint16_t* __restrict__ q4d) {
+    const size_t bi = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= nblk) return;
+    const float s_q8 = h2f(q8d[bi]);
+    const uint32_t* src32 = (const uint32_t*) (q8 + bi * 32);
+    uint32_t vw[8];
+    int amax = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const uint32_t word = src32[w];
+        vw[w] = word;
+        amax = max(amax, abs((int) (int8_t) (word & 0xFFu)));
+        amax = max(amax, abs((int) (int8_t) ((word >> 8) & 0xFFu)));
+        amax = max(amax, abs((int) (int8_t) ((word >> 16) & 0xFFu)));
+        amax = max(amax, abs((int) (int8_t) ((word >> 24) & 0xFFu)));
+    }
+    uint32_t* dst32 = (uint32_t*) (q4 + bi * 16);
+    if (amax == 0 || s_q8 == 0.0f) {
+        dst32[0] = dst32[1] = dst32[2] = dst32[3] = 0x88888888u;
+        q4d[bi] = 0;
+        return;
+    }
+    const float f_amax = (float) amax;
+    float best_st = f_amax * (1.0f / 7.5f), best_err = 1e30f;
+    const float mults[5] = {0.72f, 0.80f, 0.87f, 0.94f, 1.00f};
+#pragma unroll
+    for (int mi = 0; mi < 5; ++mi) {
+        const float st = (f_amax * mults[mi]) * (1.0f / 7.5f);
+        const float inv_st = 1.0f / st;
+        float err = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t word = vw[w];
+            for (int sh = 0; sh < 32; sh += 8) {
+                const float fv = (float) (int) (int8_t) ((word >> sh) & 0xFFu);
+                const float q = fminf(7.0f, fmaxf(-8.0f, rintf(fv * inv_st)));
+                const float diff = fv - q * st;
+                err = fmaf(diff, diff, err);
+            }
+        }
+        if (err < best_err) best_err = err, best_st = st;
+    }
+    const float inv_st = 1.0f / best_st;
+    uint8_t* dst8 = q4 + bi * 16;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const uint32_t word = vw[w];
+        const int q0 = (int) fminf(7.0f, fmaxf(-8.0f, rintf((float) (int8_t) (word & 0xFFu) * inv_st))) + 8;
+        const int q1 = (int) fminf(7.0f, fmaxf(-8.0f, rintf((float) (int8_t) ((word >> 8) & 0xFFu) * inv_st))) + 8;
+        const int q2 = (int) fminf(7.0f, fmaxf(-8.0f, rintf((float) (int8_t) ((word >> 16) & 0xFFu) * inv_st))) + 8;
+        const int q3 = (int) fminf(7.0f, fmaxf(-8.0f, rintf((float) (int8_t) ((word >> 24) & 0xFFu) * inv_st))) + 8;
+        dst8[2 * w + 0] = (uint8_t) (q0 | (q1 << 4));
+        dst8[2 * w + 1] = (uint8_t) (q2 | (q3 << 4));
+    }
+    q4d[bi] = f2h(s_q8 * best_st);
+}
+
+__global__ void __launch_bounds__(128)
+mv_q4p_screen_kernel(const uint8_t* __restrict__ q4, const uint16_t* __restrict__ q4d, int N, int K,
+                     const float* __restrict__ x, float* __restrict__ cand_val, int* __restrict__ cand_idx) {
+    extern __shared__ float s_buf[];
+    float* s_x = s_buf;
+    for (int i = threadIdx.x; i < K; i += 128) s_x[i] = x[i];
+    __syncthreads();
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r0 = (N * (int) blockIdx.x) / kHeadQ4Blocks;
+    const int r1 = (N * ((int) blockIdx.x + 1)) / kHeadQ4Blocks;
+    const float4* sx4 = (const float4*) s_x;
+    const int n_it = K >> 8;
+    const int k2 = K >> 1, k5 = K >> 5;
+
+    float b1v = -INFINITY, b2v = -INFINITY;
+    int b1i = 0x7fffffff, b2i = 0x7fffffff;
+
+    for (int row = r0 + warp; row < r1; row += 4) {
+        const uint32_t* qr = (const uint32_t*) (q4 + (size_t) row * k2);
+        const uint16_t* dr = q4d + (size_t) row * k5;
+        float acc = 0.0f;
+#pragma unroll 3
+        for (int it = 0; it < n_it; ++it) {
+            const uint32_t w = __ldg(qr + it * 32 + lane);
+            const float4 xa = sx4[(it * 32 + lane) * 2];
+            const float4 xb = sx4[(it * 32 + lane) * 2 + 1];
+            const float dv = h2f(__ldg(dr + it * 8 + (lane >> 2)));
+            const float s =
+                (float) ((int) (w & 0xFu) - 8) * xa.x + (float) ((int) ((w >> 4) & 0xFu) - 8) * xa.y +
+                (float) ((int) ((w >> 8) & 0xFu) - 8) * xa.z + (float) ((int) ((w >> 12) & 0xFu) - 8) * xa.w +
+                (float) ((int) ((w >> 16) & 0xFu) - 8) * xb.x + (float) ((int) ((w >> 20) & 0xFu) - 8) * xb.y +
+                (float) ((int) ((w >> 24) & 0xFu) - 8) * xb.z + (float) ((int) ((w >> 28) & 0xFu) - 8) * xb.w;
+            acc = fmaf(dv, s, acc);
+        }
+        acc = wsum(acc);
+        if (lane == 0 && isfinite(acc)) {
+            if (acc > b1v || (acc == b1v && row < b1i)) {
+                b2v = b1v, b2i = b1i;
+                b1v = acc, b1i = row;
+            } else if (acc > b2v || (acc == b2v && row < b2i)) {
+                b2v = acc, b2i = row;
+            }
+        }
+    }
+
+    __shared__ float s_cv[8];
+    __shared__ int s_ci[8];
+    if (lane == 0) {
+        s_cv[warp * 2 + 0] = b1v, s_ci[warp * 2 + 0] = b1i;
+        s_cv[warp * 2 + 1] = b2v, s_ci[warp * 2 + 1] = b2i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float used_v[4];
+        int used_i[4];
+        for (int p = 0; p < 4; ++p) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff, bk = -1;
+            for (int k = 0; k < 8; ++k) {
+                const float v = s_cv[k];
+                const int idx = s_ci[k];
+                if (idx >= N) continue;
+                if (v > bv || (v == bv && idx < bi)) bv = v, bi = idx, bk = k;
+            }
+            used_v[p] = bv, used_i[p] = bi;
+            if (bk >= 0) s_cv[bk] = -INFINITY;
+        }
+        for (int p = 0; p < 4; ++p) {
+            cand_val[blockIdx.x * 4 + p] = used_v[p];
+            cand_idx[blockIdx.x * 4 + p] = used_i[p];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+mv_q8p_rerank_argmax_kernel(const int8_t* __restrict__ q8, const uint16_t* __restrict__ q8d, int N, int K,
+                            const float* __restrict__ x, const float* __restrict__ cand_val,
+                            const int* __restrict__ cand_idx, int* __restrict__ out_argmax) {
+    extern __shared__ float s_buf[];
+    float* s_x = s_buf;
+    for (int i = threadIdx.x; i < K; i += 256) s_x[i] = x[i];
+    __syncthreads();
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float s_wmax[8], s_gmax;
+    __shared__ int s_wmaxi[8], s_gmaxi;
+    __shared__ int s_rr[128];
+    __shared__ unsigned int s_cnt;
+
+    float lm = -INFINITY;
+    int li = 0x7fffffff;
+    for (int i = tid; i < kHeadQ4Cands; i += 256) {
+        const int idx = cand_idx[i];
+        const float v = cand_val[i];
+        if (idx >= 0 && idx < N && isfinite(v) && (v > lm || (v == lm && idx < li))) lm = v, li = idx;
+    }
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, lm, sh);
+        const int oi = __shfl_xor_sync(0xffffffffu, li, sh);
+        if (ov > lm || (ov == lm && oi < li)) lm = ov, li = oi;
+    }
+    if (lane == 0) s_wmax[warp] = lm, s_wmaxi[warp] = li;
+    __syncthreads();
+    if (tid == 0) {
+        float gm = -INFINITY;
+        int gi = 0x7fffffff;
+        for (int w = 0; w < 8; ++w)
+            if (s_wmax[w] > gm || (s_wmax[w] == gm && s_wmaxi[w] < gi)) gm = s_wmax[w], gi = s_wmaxi[w];
+        s_gmax = gm, s_gmaxi = gi;
+    }
+    __syncthreads();
+
+    const float gmax = s_gmax;
+    const float margins[4] = {16.0f, 6.0f, 2.0f, 0.25f};
+    int n_rr = 0;
+    for (int mi = 0; mi < 4; ++mi) {
+        if (tid == 0) s_cnt = 0u;
+        __syncthreads();
+        const float thresh = gmax - margins[mi];
+        for (int i = tid; i < kHeadQ4Cands; i += 256) {
+            const int idx = cand_idx[i];
+            const float v = cand_val[i];
+            if (idx >= 0 && idx < N && v >= thresh) {
+                const unsigned int p = atomicAdd(&s_cnt, 1u);
+                if (p < 128u) s_rr[p] = idx;
+            }
+        }
+        __syncthreads();
+        const unsigned int raw_cnt = s_cnt;
+        if (raw_cnt <= 128u || mi == 3) {
+            n_rr = (int) min(raw_cnt, 128u);
+            break;
+        }
+    }
+    if (n_rr == 0) {
+        if (tid == 0) *out_argmax = s_gmaxi < N ? s_gmaxi : 0;
+        return;
+    }
+
+    const float4* sx4 = (const float4*) s_x;
+    const int n_it = K >> 8;
+    const int k5 = K >> 5;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int c = warp; c < n_rr; c += 8) {
+        const int row = s_rr[c];
+        const uint2* q2 = (const uint2*) (q8 + (size_t) row * K);
+        const uint16_t* dr = q8d + (size_t) row * k5;
+        float acc = 0.0f;
+#pragma unroll 3
+        for (int it = 0; it < n_it; ++it) {
+            const uint2 w = __ldg(q2 + it * 32 + lane);
+            const float4 xa = sx4[(it * 32 + lane) * 2], xb = sx4[(it * 32 + lane) * 2 + 1];
+            const float dv = h2f(__ldg(dr + it * 8 + (lane >> 2)));
+            acc += dv * ((float) (int8_t) (w.x & 0xFFu) * xa.x + (float) (int8_t) ((w.x >> 8) & 0xFFu) * xa.y +
+                         (float) (int8_t) ((w.x >> 16) & 0xFFu) * xa.z + (float) (int8_t) (w.x >> 24) * xa.w +
+                         (float) (int8_t) (w.y & 0xFFu) * xb.x + (float) (int8_t) ((w.y >> 8) & 0xFFu) * xb.y +
+                         (float) (int8_t) ((w.y >> 16) & 0xFFu) * xb.z + (float) (int8_t) (w.y >> 24) * xb.w);
+        }
+        acc = wsum(acc);
+        if (lane == 0 && (acc > bv || (acc == bv && row < bi))) bv = acc, bi = row;
+    }
+    if (lane == 0) s_wmax[warp] = bv, s_wmaxi[warp] = bi;
+    __syncthreads();
+    if (tid == 0) {
+        float gm = -INFINITY;
+        int gi = 0x7fffffff;
+        for (int w = 0; w < 8; ++w)
+            if (s_wmax[w] > gm || (s_wmax[w] == gm && s_wmaxi[w] < gi)) gm = s_wmax[w], gi = s_wmaxi[w];
+        *out_argmax = gi < N ? gi : 0;
+    }
+}
+
+void repack_q8p_to_q4p(const int8_t* q8, const uint16_t* q8d, int N, int K, uint8_t* q4, uint16_t* q4d,
+                       cudaStream_t s) {
+    if (N <= 0 || K <= 0) return;
+    const size_t nblk = (size_t) N * (K >> 5);
+    repack_q8p_to_q4p_kernel<<<(unsigned) ((nblk + 255) / 256), 256, 0, s>>>(q8, q8d, nblk, q4, q4d);
+    check("repack_q8p_to_q4p");
+}
+
+void mv_q4p_q8_rerank_argmax(const uint8_t* q4, const uint16_t* q4d, const int8_t* q8, const uint16_t* q8d, int N,
+                             int K, const float* x, float* cand_val, int* cand_idx, int* out_argmax, cudaStream_t s) {
+    if (N <= 0) return;
+    if ((K & 255) != 0 || ((uintptr_t) q4 & 3) || ((uintptr_t) q8 & 3) || ((uintptr_t) x & 15)) {
+        std::fprintf(stderr, "ik2::k::mv_q4p_q8_rerank_argmax: K %d or alignment\n", K);
+        std::abort();
+    }
+    const size_t sh = (size_t) K * sizeof(float);
+    mv_q4p_screen_kernel<<<kHeadQ4Blocks, 128, sh, s>>>(q4, q4d, N, K, x, cand_val, cand_idx);
+    check("mv_q4p_screen");
+    mv_q8p_rerank_argmax_kernel<<<1, 256, sh, s>>>(q8, q8d, N, K, x, cand_val, cand_idx, out_argmax);
+    check("mv_q8p_rerank_argmax");
+}
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s) {
     if (!n) return;
     if ((n & 3) == 0 && (((uintptr_t) q & 3) == 0) && (((uintptr_t) out & 7) == 0)) {
