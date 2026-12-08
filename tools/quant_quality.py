@@ -49,13 +49,18 @@ DROP_FLAG = {"--serve", "--vision", "--resident-experts", "--resident-cpu-expert
 def cmd_ids(a) -> int:
     sys.path.insert(0, str(HERE))
     import strata_tokenizer as ST  # noqa: E402
-    tp = pathlib.Path(a.tokenizer)
-    vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
-    toks = [None] * len(vocab)
-    for t, i in vocab.items():
-        toks[i] = t
-    tok = ST.Tokenizer(toks, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tp / "token_type.json").read_text()))
+    if a.gguf:
+        tok = ST.Tokenizer.from_gguf(pathlib.Path(a.gguf))
+    elif a.tokenizer:
+        tp = pathlib.Path(a.tokenizer)
+        vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
+        toks = [None] * len(vocab)
+        for t, i in vocab.items():
+            toks[i] = t
+        tok = ST.Tokenizer(toks, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
+                           json.loads((tp / "token_type.json").read_text()))
+    else:
+        raise SystemExit("ids requires --tokenizer DIR or --gguf PATH")
     segs = []
     for name in SEGMENTS:
         text = (pathlib.Path(a.set) / f"{name}.txt").read_text(encoding="utf-8")
@@ -117,6 +122,8 @@ def cmd_run(a) -> int:
         env[k] = v
     env["STRATA_LOGPOS"] = str(out)
     env["STRATA_LOGPOS_TOPK"] = str(TOPK)
+    env["IK2_LOGPOS"] = str(out)
+    env["IK2_LOGPOS_TOPK"] = str(TOPK)
     if mem_available_gb() < a.min_free_gb:
         raise SystemExit(f"only {mem_available_gb():.0f} GB available (< {a.min_free_gb}): not starting an engine")
     args = engine_args(cfg, a.gpu_experts, st["seg_tokens"])
@@ -342,7 +349,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("ids")
-    p.add_argument("--tokenizer", required=True)
+    p.add_argument("--tokenizer")
+    p.add_argument("--gguf")
     p.add_argument("--set", default=str(SET_DIR))
     p.add_argument("--seg-tokens", type=int, default=1000)
     p.add_argument("--out")

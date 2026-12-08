@@ -37,7 +37,7 @@
 #include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
 #include "strata/kernels/cpu/pool.hpp"
-
+#include "ik2_logpos.hpp"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -5969,7 +5969,7 @@ void check_preview(int n_gpu, bool serve) {
 
 int main(int argc, char** argv) {
     std::string model, toks, dump, draft_path, drafting, head_vocab_path;
-    bool head_vocab_fallback = false;   // (--head-vocab-fallback: keep the full head beside the compact one)
+    bool head_vocab_fallback = false; int kv_cli = -1;   // (--head-vocab-fallback: keep full head)
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
@@ -6026,7 +6026,7 @@ int main(int argc, char** argv) {
             drafting = next();
             if (drafting != "auto" && drafting != "on" && drafting != "off") die("--drafting: auto, on or off");
         }
-        else die("unknown argument " + a);
+        else if (!ik2_logpos_compat_arg(a, next, chunk, eos_ids, drafting, kv_cli, die)) die("unknown argument " + a);
     }
     g_depth = getenv("IK2_DEPTH") ? std::max(0, std::atoi(getenv("IK2_DEPTH"))) : 0;   // (tests: a long context's speed without its prompt)
     if (head_vocab_fallback && head_vocab_path.empty())
@@ -6055,7 +6055,7 @@ int main(int argc, char** argv) {
         if (kv == "f16" || kv == "fp16") g_kv_fp8 = false;
         else if (kv == "fp8" || kv == "e4m3") g_kv_fp8 = true;
         else die("unknown IK2_KV=" + kv + " (expected fp8 or f16)");
-    }
+    } if (kv_cli >= 0) g_kv_fp8 = kv_cli != 0;
     if (getenv("IK2_TRACE") && *getenv("IK2_TRACE")) {
         g_trace = std::fopen(getenv("IK2_TRACE"), "wb");
         if (!g_trace) die(std::string("cannot write ") + getenv("IK2_TRACE"));
@@ -6848,7 +6848,7 @@ int main(int argc, char** argv) {
     if (!k::block_values(M.embd_type) && !plain_type((uint32_t) M.embd_type)) die("token_embd's type");
     if (!head_vocab_path.empty()) {   // (the compact head: docs/HEAD_VOCAB.md - gather first, release after --draft's fold)
         g_hv.keep_full = head_vocab_fallback;
-        const bool dump_logits = !dump.empty() || getenv("IK2_LOGITS_OUT");
+        const bool dump_logits = !dump.empty() || getenv("IK2_LOGITS_OUT") || ik2_logpos_env_path() != nullptr;
         if (dump_logits && !g_hv.keep_full)
             die("--head-vocab without --head-vocab-fallback releases the full head, and --dump / IK2_LOGITS_OUT "
                 "write logits of every prompt position over the whole vocabulary: use --head-vocab-fallback "
@@ -7801,6 +7801,15 @@ int main(int argc, char** argv) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
+        const char* logpos_path = ik2_logpos_env_path();
+        std::FILE* logpos_file = nullptr;
+        if (logpos_path != nullptr) {
+            if (g_par > 1) die("IK2_LOGPOS / STRATA_LOGPOS does not support --parallel > 1");
+            logpos_file = std::fopen(logpos_path, "ab");
+            if (logpos_file == nullptr) die(std::string("IK2_LOGPOS: cannot open ") + logpos_path);
+        }
+        const int logpos_topk = ik2_logpos_env_topk();
+        const int32_t logpos_extra = ik2_logpos_env_extra(c.n_vocab, eos_ids);
         // --drafting auto, not measured on this PC yet: each source that loaded - none, the prompt lookup, the
         // drafter, both - times greedy answers to IK2_DRAFT_IDS's requests (IK2_DRAFT_TOKENS each, 128), the
         // fastest kept (within IK2_DRAFT_TIE, 3%, of none: none) and remembered; the answers are the same whichever
@@ -8437,6 +8446,14 @@ int main(int argc, char** argv) {
                 stops = parse_ints(stops_s);
             }
             const std::vector<int> ids = parse_ints(ids_s);
+            bool bad_tok = false;
+            for (int id : ids) if (id < 0 || id >= c.n_vocab) { bad_tok = true; break; }
+            if (bad_tok) {
+                if (serve_maya) std::printf("ERR token id out of range [0, %d)\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n", c.n_vocab, ids.size());
+                else std::printf("@END error bad_token %zu 0 0 0\n", ids.size());
+                std::fflush(stdout);
+                continue;
+            }
             if (ids.empty() || (int) ids.size() + max_new > ctx) {
                 if (serve_maya)
                     std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
@@ -8596,6 +8613,10 @@ int main(int argc, char** argv) {
                     reset(), L = 0;
                 }
             }
+            if (logpos_file != nullptr && L > 0) {
+                reset();
+                L = 0;
+            }
             const int cached = (int) L;
             const double t0 = now();
             sc_phase(0);
@@ -8607,7 +8628,7 @@ int main(int argc, char** argv) {
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
-                if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
+                if (logpos_file == nullptr && T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
                     BigScratch bs;
                     const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
                     for (size_t p0 = L; p0 < ids.size(); p0 += T_pass) {
@@ -8631,18 +8652,41 @@ int main(int argc, char** argv) {
                     }
                     big_end(g_dev[0].W, dev_cache(0), bs);
                 } else {
-                    for (size_t p0 = L; p0 < ids.size(); p0 += chunk) {
+                    const int step_chunk = logpos_file != nullptr ? std::min(chunk, 512) : chunk;
+                    for (size_t p0 = L; p0 < ids.size(); p0 += step_chunk) {
                         beat("a prompt pass");
                         if (g_cancel) {   // (a prompt half run: nothing of it is kept)
                             cancelled = true;
                             break;
                         }
-                        const int n = (int) std::min<size_t>(chunk, ids.size() - p0);
+                        const int n = (int) std::min<size_t>(step_chunk, ids.size() - p0);
                         const bool last_c = p0 + n == ids.size();
+                        const bool need_all = logpos_file != nullptr;
                         std::vector<float> lo;
-                        forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
+                        forward(M, ids.data() + p0, n, (int) p0, need_all,
+                                (need_all || last_c) ? OutMode::kLogits : OutMode::kNone,
                                 std::string(), lo, nullptr, t_exp);
-                        if (last_c) last = std::move(lo);
+                        if (logpos_file != nullptr) {
+                            const int n_score = p0 + 1 < ids.size()
+                                                    ? (int) std::min<size_t>((size_t) n, ids.size() - 1 - p0)
+                                                    : 0;
+                            std::string lperr;
+                            if (n_score > 0 &&
+                                !ik2_logpos_write_rows(lo.data(), n_score, c.n_vocab, (int64_t) p0,
+                                                       ids.data() + p0 + 1, logpos_extra, logpos_topk,
+                                                       logpos_file, lperr)) {
+                                std::printf("ERR %s\n", lperr.c_str());
+                                std::fflush(stdout);
+                                cancelled = true;
+                                break;
+                            }
+                            if (last_c && !lo.empty()) {
+                                last.assign(lo.begin() + (size_t) (n - 1) * c.n_vocab,
+                                            lo.begin() + (size_t) n * c.n_vocab);
+                            }
+                        } else if (last_c) {
+                            last = std::move(lo);
+                        }
                         if (drafter) {   // (the drafter's context for these positions, from their taps)
                             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
                             if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
@@ -8847,6 +8891,7 @@ int main(int argc, char** argv) {
             busy = false;
             g_wd_busy = false;
         }
+        if (logpos_file != nullptr) std::fclose(logpos_file);
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT / end of input: out at once, as maya-hy4 - the OS frees the pinned runs and the driver's state)
