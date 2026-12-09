@@ -130,6 +130,31 @@ option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 
+# A fresh checkout 3-fails ple_parity, expert_parity and pool_test: their oracles are deterministic but gitignored
+# parity fixtures (pack/full/experts.bin, pack/full/dense.bin, bench/micro/ple_*.bin). Generate them once as a
+# fixture setup into the source tree - the working directory of all three tests - and never over real captures
+# (--if-missing). Registered wherever any consumer can be registered; mirrors the iq_parity_fixtures pattern.
+if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_BUILD_TESTS)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  set(_local_parity_python "")
+  if(Python3_Interpreter_FOUND)
+    foreach(_lp_cand "${Python3_EXECUTABLE}" python3 python)
+      execute_process(COMMAND ${_lp_cand} -c "import numpy" OUTPUT_QUIET ERROR_QUIET RESULT_VARIABLE _lp_probe)
+      if(_lp_probe EQUAL 0)
+        set(_local_parity_python "${_lp_cand}")
+        break()
+      endif()
+    endforeach()
+  endif()
+  if(NOT _local_parity_python STREQUAL "")
+    add_test(NAME local_parity_fixtures
+             COMMAND ${_local_parity_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_local_parity_fixtures.py
+                     --repo-root ${CMAKE_CURRENT_SOURCE_DIR} --if-missing)
+    # exit 3: numpy is missing - a skip, not a failure (the three consumers then behave exactly as before this change)
+    set_tests_properties(local_parity_fixtures PROPERTIES FIXTURES_SETUP local_parity_fixture_data SKIP_RETURN_CODE 3 TIMEOUT 300)
+  endif()
+endif()
+
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
@@ -1276,6 +1301,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME ple_parity COMMAND ple_parity --selftest
     --in "${STRATA_PLE_FIXTURE_DIR}/ple_in.bin" --out "${STRATA_PLE_FIXTURE_DIR}/ple_out.bin"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  if(TEST local_parity_fixtures)
+    set_tests_properties(ple_parity PROPERTIES FIXTURES_REQUIRED local_parity_fixture_data)
+  endif()
 
   # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
   add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)
@@ -1341,6 +1369,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(platform_memory_test src/platform/memory_test.cpp)
   target_link_libraries(platform_memory_test PRIVATE strata_core ${_strata_gpu_runtime_target})
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
+  # a host whose RLIMIT_MEMLOCK (ulimit -l) cannot cover the 256 MiB mlock skips with the reason printed (exit 77);
+  # on a permissive host a real lock_resident bug still fails fatally
+  set_tests_properties(platform_memory_test PROPERTIES SKIP_RETURN_CODE 77)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
@@ -2012,10 +2043,16 @@ if(STRATA_BUILD_TESTS)
   # missing file would otherwise be reported as a pass by a test that skipped everything.
   add_test(NAME expert_parity COMMAND expert_parity --selftest
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  if(TEST local_parity_fixtures)
+    set_tests_properties(expert_parity PROPERTIES FIXTURES_REQUIRED local_parity_fixture_data)
+  endif()
 
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE strata_kernels_cpu)
   add_test(NAME pool_test COMMAND pool_test --selftest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  if(TEST local_parity_fixtures)
+    set_tests_properties(pool_test PROPERTIES FIXTURES_REQUIRED local_parity_fixture_data)
+  endif()
   # issue #29: tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE strata_kernels_cpu)

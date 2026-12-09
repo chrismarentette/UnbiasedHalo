@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -76,6 +79,19 @@ int file_cache_keeps_cases() {
 int main() {
     int fail_keeps = file_cache_keeps_cases();
     const uint64_t bytes = 256ull << 20;
+#if defined(__linux__) || defined(__APPLE__)
+    // The lock below needs an RLIMIT_MEMLOCK at least this size. A locked-down host (ulimit -l of a few MiB)
+    // cannot run this check at ALL, and a locked-down host is not an mlock bug: SKIP (ctest SKIP_RETURN_CODE 77)
+    // with the reason printed, but only when the pure-logic cases above passed. On a permissive host the full
+    // check below stays fatal, exactly as before.
+    struct rlimit rl;
+    if (!fail_keeps && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < bytes) {
+        std::printf("platform_memory_test: SKIP - RLIMIT_MEMLOCK soft limit is %llu KiB, below the %llu MiB this "
+                    "test mlocks (ulimit -l); re-run where mlocking is permitted to exercise lock_resident\n",
+                    (unsigned long long) (rl.rlim_cur >> 10), (unsigned long long) (bytes >> 20));
+        return 77;
+    }
+#endif
     void* p = std::malloc(bytes);
     if (p == nullptr) return 2;
     std::memset(p, 1, bytes);

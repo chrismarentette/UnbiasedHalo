@@ -14,7 +14,12 @@ from __future__ import annotations
 import argparse
 import pathlib
 import struct
-import numpy as np
+import sys
+try:
+    import numpy as np
+except ImportError:  # the CTest registration treats exit 3 as a skip, like iq_parity_fixtures
+    print("gen_local_parity_fixtures: numpy is required to generate the local parity fixtures", file=sys.stderr)
+    raise SystemExit(3)
 
 N_EMBD = 2560
 HC = 4
@@ -202,11 +207,24 @@ def generate_ple_fixtures(root: pathlib.Path) -> None:
     print(f"wrote {in_path} ({in_path.stat().st_size} B) and {out_path} ({out_path.stat().st_size} B)")
 
 
+GENERATED_OUTPUTS = ("pack/full/experts.bin", "pack/full/dense.bin",
+                     "bench/micro/ple_in.bin", "bench/micro/ple_out.bin")
+
+def fixtures_present(root: pathlib.Path) -> bool:
+    """True when every generated output already exists: --if-missing then leaves the tree untouched, so a
+    real capture is never overwritten and a repeat ctest run costs four stats."""
+    return all((p := root / rel).is_file() and p.stat().st_size > 0 for rel in GENERATED_OUTPUTS)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo-root", default=str(pathlib.Path(__file__).resolve().parent.parent))
+    ap.add_argument("--if-missing", action="store_true",
+                    help="exit 0 without writing anything when all four outputs already exist")
     args = ap.parse_args()
     root = pathlib.Path(args.repo_root).resolve()
+    if args.if_missing and fixtures_present(root):
+        print("local parity fixtures already present; nothing generated (--if-missing)")
+        return 0
     generate_experts(root)
     generate_ple_fixtures(root)
     return 0
