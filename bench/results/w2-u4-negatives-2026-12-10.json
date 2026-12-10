@@ -1,0 +1,75 @@
+{
+  "generated": "2026-12-10 (exclusive gfx1151 ABBA window, U4 wave-2)",
+  "protocol": "ABBA 4 rounds interleaved, T=0 greedy, salted prompts, client-side metrics; medians reported; raw per-round records retained in the operator-side private bench ledger",
+  "tracks": {
+    "u_a_retained_pm4_libhsa": {
+      "verdict": "FALSIFIED (no merge)",
+      "gate": "tg median >= +1.5% on short_mixed AND medium_16k, deep >= -1.0%, pp within +/-1%; hard parity: T=0 SHA identical",
+      "parity": "bitwise identical: 12/12 arm pairs share one output SHA per workload (24 runs)",
+      "tg_median_pct_delta_pm4_vs_prod": {
+        "short_mixed_T0": 4.75,
+        "medium_16k_T0": 0.31,
+        "deep_context_T0": -0.75
+      },
+      "pp_median_pct_delta_pm4_vs_prod": {
+        "short_mixed_T0": -1.73,
+        "medium_16k_T0": 0.14,
+        "deep_context_T0": -0.5
+      },
+      "tg_median_values_prod_vs_pm4": {
+        "short_mixed_T0": [
+          48.16,
+          50.45
+        ],
+        "medium_16k_T0": [
+          49.04,
+          49.19
+        ],
+        "deep_context_T0": [
+          55.67,
+          55.25
+        ]
+      },
+      "caveats": "medium_16k +0.31% inside noise band; short_mixed rounds noisy (pm4 r2 tg 33.25 vs other rounds 49.3+); soak and HIP_LAUNCH_BLOCKING canary arms not run; peak_gtt not recorded for this track"
+    },
+    "u_b_dflash2_fixed_depth": {
+      "verdict": "FALSIFIED (no merge)",
+      "gate": "tg median >= +5% vs MTP-on baseline on short_mixed AND medium_16k, deep >= -1.0%; hard parity: T=0 output identical",
+      "tg_pct_delta_dfl_vs_off": {
+        "short_mixed": -28.08,
+        "medium_16k": -26.36,
+        "deep_context": -33.53
+      },
+      "accept_rate": [
+        0.206,
+        0.22
+      ],
+      "mtp_baseline_accept_rate": [
+        0.661,
+        0.726
+      ],
+      "draft_shape": "full 8-token blocks nearly every round (T8:50-52 of 51-53 rounds); deep_context drafts 364 to accept the same 75 tokens MTP took from 110",
+      "parity": "generated text byte-identical to baseline on all 3 workloads (stdout diff only in spec-stats lines); teacher-forced KLD and T=1 sampled arms not run (perf gate failed first)",
+      "device_tests": "dflash2_q4_parity 96/96 bitwise PASS; attention_mode + clear_deferred PASS; dflash2_parity and dflash2_ring_test never executed (usage error, RC=2)",
+      "spill": "dflash2.cu.o: 92 kernels, 0 sgpr/vgpr spills (delta vs empty baseline, tamper control killed)"
+    },
+    "u_c_halo_q4_thread_scorer": {
+      "verdict": "FALSIFIED (no merge; branch retained for future silicon)",
+      "gate": "pp >= +1.5% on >= 4096-token prefill, no workload < -1%, tg within +/-1%; hard: KLD 0.0 / T=0 SHA parity",
+      "parity": "T=0 served SHAs bit-identical across q4-prod / q4-cand-off / q4-cand-on on all workloads; qsa_scores_halo_parity QUALIFIED 38/38, bitwise_scores=true, bitwise_ids=true, must-engage guard ok (expected_thread_cases=29)",
+      "pp_median_pct_delta_on_vs_prod": {
+        "deep_context_T0": -0.35,
+        "medium_16k_T0": -0.22,
+        "short_mixed_T0": 0.0
+      },
+      "tg_median_pct_delta_on_vs_prod": {
+        "deep_context_T0": -0.02,
+        "medium_16k_T0": -0.14,
+        "short_mixed_T0": -0.28
+      },
+      "spill": "qsa_select.cu.o delta vs c4cc1ca: 0 new, 0 grown (20/20 kernels, rebase + q4 shapes; reviewer cold re-run, tamper controls 3/3 killed)",
+      "caveats": "qsa_scores_gfx1100_parity SKIP-77 in-window (env not exported); full ctest -j1 144/145 with ab_run_test failing only in-window - cold re-run on the same worktree after restore passes (RC=0)"
+    }
+  },
+  "integration": "No track met its perf gate, so no engine code is merged. Release candidate rc/wave2-2026-12-10 = main c4cc1ca + fd6e572 hygiene pin refresh (row-33 gate FAIL on clean main, PASS after cherry-pick) + these ENGINEERING_NOTES section-2 entries."
+}
