@@ -147,7 +147,7 @@ def main() -> int:
         bad.append("FAIL: row-33 basis is false - src/kernels/cuda/sampler.cu is NOT a strata_kernels "
                    "source, so the wave64 (gfx906) build does not compile the sampler and the doc's "
                    "'it is built at wave64' premise no longer holds")
-    line(cmake, 444, "src/kernels/cuda/sampler.cu", bad)
+    line(cmake, 469, "src/kernels/cuda/sampler.cu", bad)
 
     # 2. gfx906 is a wave64 build OF the same .cu set: it forces STRATA_ENABLE_CUDA on.
     gfx_block = blocks_of(cmake, "if(STRATA_HIP_GFX906)", "gfx906")
@@ -157,7 +157,7 @@ def main() -> int:
     line(cmake, 60, "set(STRATA_ENABLE_CUDA ON CACHE BOOL", bad)
 
     # 3. the platform shim is first on that build's include path (so <cuda_runtime.h> is the shim).
-    for n in (167, 170, 171):
+    for n in (192, 195, 196):
         line(cmake, n, "include/strata/platform/hip_compat", bad)
     if "platform/hip_compat" not in gfx_block:
         bad.append("FAIL: the gfx906 block no longer puts include/strata/platform/hip_compat first on "
