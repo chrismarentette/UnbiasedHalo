@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.9 — 2026-12-12
+
+`gfx1151` (Strix Halo 128 GB UMA) `strata-poly` MMQ tile-bounds hardening and `strata-q4` `--mtp-hnorm` CLI parity/throughput fix.
+
+### Highlights
+- **`strata-poly` `iota_` Tile-Read Padding (`src/poly/engine.cpp`, `8f8c8a2`):**
+  - Padded the shared `iota_` index vector by `32` elements (`std::max<size_t>(..., 32)`) so widest MMQ tile loads never overrun tail bounds on narrow projections.
+- **`strata-q4` Explicit `--mtp-hnorm pooled|stream` Support (`src/program/generate.cpp`, `a95856f`):**
+  - Honored explicit `--mtp-hnorm pooled|stream` on `q4_lite` (`strata-q4`) rather than unconditionally overriding to `stream`, while keeping `stream` as the default when unspecified.
+- **Documentation Citation Hygiene (`4494418`):**
+  - Refreshed `STRATA_SUFFIX_HYST` source line citations in `README.md`, `docs/ENGINEERING_NOTES.md`, and `tools/check_doc_citations.py`.
+
+### Verified (`gfx1151`, 128 GB UMA, ROCm `7.14.1`, exclusive GPU window)
+- **`ctest -j1` (`build-hip-tests`):** `100%` passed (`135/135` run, `0` failed out of `139`; 4 expected hardware/env skips).
+- **Static & Spill Gates:** `check_doc_citations.py`, `check_win_shim_guard.py`, `check_row33_basis.py`, `check_wave32_tripwire.py`, `test_source_nul_bytes.py`, and `.hip_fatbin` spill audit (`0` new/grown spills across `strata`, `strata-q4`, and `strata-poly`).
+- **`QFN` (`Qwen3.8-Flash-Next-256k`, `T=1`) Parity:** `3/3` bit-exact SHA-256 parity vs `v0.4.8`.
+- **`strata-q4` (`Qwen4-35B-A3B` `UD-IQ3_XXS`, `--spec 4`, `--kv int8`) `--mtp-hnorm` ABBA (`stream` vs `pooled`):**
+  - Greedy parity: `bit_exact=True` (`stream == pooled`).
+  - Warm ABBA legs: `pooled` **`76.03 tok/s`** (`70.06%` MTP accept; code prompt `78.93 tok/s` / `75.00%`) vs `stream` `74.68 tok/s` (`67.10%` MTP accept; code prompt `76.46 tok/s` / `69.71%`) — **`+1.8%` mean warm decode (`+3.2%` code, `+2.96 pp` accept)**.
+- **`strata-q4` `64k C -> W` Retention Probe (`bench/retention_64k_probe.py`, `65536` ctx, `--mtp-hnorm pooled`):** `4/4 PASS` (`sys_json_injection_25pct`, `sys_multi_constraint_50pct_contradiction`, `sys_tool_output_injection_75pct`, `sys_boundary_sink_end_pressure`).
+
 ## v0.4.8 — 2026-12-06
 
 `gfx1151` (Strix Halo 128 GB UMA) `gr_down_v3` `0`-spill cleanup, sanitized benchmark archive, and documentation/citation freshness gate release.
