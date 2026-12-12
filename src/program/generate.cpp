@@ -767,9 +767,11 @@ struct Options {
     /// verify window (the window grows to at most 8).  Greedy verification keeps the output; its own counts are kept.
     int lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
-    /// --mtp-hnorm stream (opt-in): the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
-    /// its own (llama.cpp's qwen4exp MTP graph) instead of one RMS over all four (the default, tools/mtp_probe.py).
+    /// --mtp-hnorm pooled|stream: the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
+    /// its own (stream) or one RMS over all four streams (pooled).  Defaults to pooled on QFN and stream on in-file
+    /// MTP geometries (q4_lite, n_mtp_layers > 0) unless explicitly overridden on the CLI.
     bool mtp_hnorm_stream = false;
+    bool mtp_hnorm_explicit = false;
     /// --mtp-q4 (opt-in): the draft layer's projections and draft head from 4-bit copies (fewer bytes per draft step)
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
@@ -2560,6 +2562,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.mtp_hnorm_stream = v == "stream";
+            o.mtp_hnorm_explicit = true;
         }
         else if (a == "--mtp-q4") {
             o.mtp_q4 = next("--mtp-q4");
@@ -5345,7 +5348,10 @@ int main(int argc, char** argv) {
             o.mtp.clear();
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
-        if constexpr (strata::core::kCompiledGeometry.n_mtp_layers > 0) o.mtp_hnorm_stream = true; mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream, before any capture
+        if constexpr (strata::core::kCompiledGeometry.n_mtp_layers > 0) {
+            if (!o.mtp_hnorm_explicit) o.mtp_hnorm_stream = true;
+        }
+        mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm pooled|stream, before any capture
         mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
         if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
