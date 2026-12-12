@@ -85,7 +85,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/core/arch_defaults.cpp", 51, 51, r"STRATA_QSA_DECODE_WMMA"),
     ("src/core/arch_defaults.cpp", 58, 58, r"STRATA_SH_STREAM"),
     ("src/prefill/gdn_chunk_wmma.cuh", 14, 14, r"#define STRATA_GDN64_WMMA 1"),
-    ("src/program/generate.cpp", 14808, 14808, r"STRATA_SUFFIX_HYST"),
+    ("src/program/generate.cpp", 14814, 14814, r"STRATA_SUFFIX_HYST"),
     ("src/core/mtp.cpp", 1220, 1220, r"native_expert_grouped\("),
     ("src/core/mtp.cpp", 1709, 1709, r"sfx_tok0 < 0"),
     ("include/strata/core/geometry.hpp", 23, 23, r"struct ModelGeometry"),
