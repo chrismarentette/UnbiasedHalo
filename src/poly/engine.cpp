@@ -1903,10 +1903,15 @@ void Engine::alloc() {
         d_slots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
-        iota_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
-        std::vector<int32_t> ramp(rr);
-        std::iota(ramp.begin(), ramp.end(), 0);
-        ck(cudaMemcpy(iota_, ramp.data(), rr * sizeof(int32_t), cudaMemcpyHostToDevice), "scratch");
+        // Padded: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally, and the stream-k fixup
+        // does so for every tile an expert has up to the widest expert's (ntx = ceil(most / J)), so an expert with few
+        // rows late in a call reads up to roundup(most, 128) + 127 ids past its own rows.  No expert has more than n
+        // rows (a token picks an expert at most once), so n rounded up to 128 plus one more tile covers it.
+        const size_t iota_n = rr + (n + 127) / 128 * 128 + 128;
+        iota_ = (int32_t*) dmalloc(iota_n * sizeof(int32_t), "scratch");
+        std::vector<int32_t> ramp(iota_n, 0);
+        std::iota(ramp.begin(), ramp.begin() + (ptrdiff_t) rr, 0);
+        ck(cudaMemcpy(iota_, ramp.data(), iota_n * sizeof(int32_t), cudaMemcpyHostToDevice), "scratch");
 
         // One layer's experts pass through it at a time, so it never holds more than a layer has.  A model of
         // small experts has a few hundred MiB a layer, and the rest of the default would be VRAM that the
