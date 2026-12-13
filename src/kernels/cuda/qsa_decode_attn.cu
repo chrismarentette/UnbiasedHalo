@@ -671,6 +671,369 @@ bool decode_wmma_attn() {
 bool decode_wmma_attn() { return false; }
 #endif
 
+// ---- Wave 2 PR 2 (libosmos 562a0b3 fa256_d4): 4-wave D-split Q8_0 WMMA decode attention ----
+// 4 waves (128 threads), each owning 64 dims (= 1 KV_Q8_GROUP scale!) for both QK^T and PV:
+// Q and K stay in registers (packed v_perm + (-1152) + hmul2 f16 dequant, 0-ULP exact);
+// 1 __syncthreads() per 32 keys (6x fewer barriers than attn_chunk_wmma_i8_body);
+// interleaved PV keeps pb0/pb1 disjoint for 0-spill occupancy.
+// Opt-out: STRATA_QSA_DECODE_D4=0 falls back to attn_chunk_wmma_i8_* for 1-knob A/B against STRATA_QSA_DECODE_WMMA=1.
+#if defined(STRATA_QSA_DECODE_WMMA_BUILT) && defined(__HIPCC__)
+constexpr int kD4Waves = 4;
+constexpr int kD4Step = 32;
+constexpr int kD4VtStride = 16;
+constexpr int kD4GMax = (G <= 4) ? 4 : ((G <= 8) ? 8 : 16);
+static_assert(CHUNK % kD4Step == 0 && HD == kD4Waves * KV_Q8_GROUP && KV_Q8_GROUP == 64,
+              "attn_chunk_wmma_d4 requires HD=256 and KV_Q8_GROUP=64 (1 scale/wave)");
+
+typedef uint32_t d4_u32x8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint32_t d4_other_half_u(uint32_t v) {
+    return (uint32_t) __builtin_amdgcn_permlanex16(0, (int) v, 0x76543210u, 0xfedcba98u, false, false);
+}
+__device__ __forceinline__ float d4_other_half(float v) {
+    return __builtin_bit_cast(float, d4_other_half_u(__builtin_bit_cast(uint32_t, v)));
+}
+__device__ __forceinline__ uint32_t d4_xor1_u32(uint32_t v) {
+    return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x161, 0xf, 0xf, false);
+}
+__device__ __forceinline__ void d4_dequant4_u32(uint32_t q4, uint32_t d2_bits, uint32_t& lo, uint32_t& hi) {
+    const __half2 d2 = __builtin_bit_cast(__half2, d2_bits);
+    const __half2 bias = __halves2half2(__float2half(-1152.0f), __float2half(-1152.0f));
+    const uint32_t ux = q4 ^ 0x80808080u;
+    const uint32_t h0 = __builtin_amdgcn_perm(0x64006400u, ux, 0x05010500u);
+    const uint32_t h1 = __builtin_amdgcn_perm(0x64006400u, ux, 0x05030502u);
+    lo = __builtin_bit_cast(uint32_t, __hmul2(__hadd2(__builtin_bit_cast(__half2, h0), bias), d2));
+    hi = __builtin_bit_cast(uint32_t, __hmul2(__hadd2(__builtin_bit_cast(__half2, h1), bias), d2));
+}
+__device__ __forceinline__ void d4_load_blk(const int8_t* base, const uint16_t* sc_base, long long rr,
+                                            int wave, int hf, uint64_t q[4], uint16_t& sc) {
+    if (rr >= 0) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(base + rr * HD + wave * 64 + hf * 32);
+        __builtin_memcpy(q, p, 32);
+        sc = __ldg(sc_base + rr * (HD / KV_Q8_GROUP) + wave);
+    } else {
+        sc = 0;
+        q[0] = 0; q[1] = 0; q[2] = 0; q[3] = 0;
+    }
+}
+__device__ __forceinline__ d4_u32x8 d4_dequant16(uint64_t q0, uint64_t q1, uint32_t d2) {
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    d4_dequant4_u32((uint32_t) q0, d2, w0, w1);
+    d4_dequant4_u32((uint32_t) (q0 >> 32), d2, w2, w3);
+    d4_dequant4_u32((uint32_t) q1, d2, w4, w5);
+    d4_dequant4_u32((uint32_t) (q1 >> 32), d2, w6, w7);
+    return d4_u32x8{w0, w1, w2, w3, w4, w5, w6, w7};
+}
+__device__ __forceinline__ qdw_f8 d4_qk16(const uint64_t kq[4], uint16_t ksc, const qdw_h16 qa[4], uint32_t hf) {
+    const uint32_t d2 = __builtin_bit_cast(uint32_t, __half2half2(__builtin_bit_cast(__half, ksc)));
+    qdw_f8 s = {};
+    {
+        const d4_u32x8 own = d4_dequant16(kq[0], kq[1], d2);
+        d4_u32x8 oth;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) oth[i] = d4_other_half_u(own[i]);
+        s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(qdw_h16, hf ? oth : own), qa[0], s);
+        s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(qdw_h16, hf ? own : oth), qa[2], s);
+    }
+    {
+        const d4_u32x8 own = d4_dequant16(kq[2], kq[3], d2);
+        d4_u32x8 oth;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) oth[i] = d4_other_half_u(own[i]);
+        s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(qdw_h16, hf ? oth : own), qa[1], s);
+        s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(qdw_h16, hf ? own : oth), qa[3], s);
+    }
+    return s;
+}
+__device__ __forceinline__ void d4_store_vt16(const uint64_t vq[4], uint16_t vsc, uint16_t* vtw,
+                                              uint32_t hf, uint32_t hrow) {
+    const uint32_t d2 = __builtin_bit_cast(uint32_t, __half2half2(__builtin_bit_cast(__half, vsc)));
+    const uint32_t odd = hrow & 1u, col2 = hrow & ~1u;
+    const uint32_t sel = odd ? 0x07060302u : 0x05040100u;
+    const uint32_t d_base = hf * 32u;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        uint32_t w0, w1, w2, w3;
+        d4_dequant4_u32((uint32_t) vq[q], d2, w0, w1);
+        d4_dequant4_u32((uint32_t) (vq[q] >> 32), d2, w2, w3);
+        auto pair_v = [&](uint32_t v) -> uint32_t {
+            const uint32_t oth = d4_xor1_u32(v);
+            return odd ? __builtin_amdgcn_perm(v, oth, sel) : __builtin_amdgcn_perm(oth, v, sel);
+        };
+        const uint32_t p0 = pair_v(w0), p1 = pair_v(w1), p2 = pair_v(w2), p3 = pair_v(w3);
+        uint16_t* vp = vtw + (d_base + (uint32_t) q * 8u + odd) * kD4VtStride + col2;
+        if (!hf) {
+            *reinterpret_cast<uint32_t*>(vp + 0 * kD4VtStride) = p0;
+            *reinterpret_cast<uint32_t*>(vp + 2 * kD4VtStride) = p1;
+            *reinterpret_cast<uint32_t*>(vp + 4 * kD4VtStride) = p2;
+            *reinterpret_cast<uint32_t*>(vp + 6 * kD4VtStride) = p3;
+        } else {
+            *reinterpret_cast<uint32_t*>(vp + 2 * kD4VtStride) = p1;
+            *reinterpret_cast<uint32_t*>(vp + 0 * kD4VtStride) = p0;
+            *reinterpret_cast<uint32_t*>(vp + 6 * kD4VtStride) = p3;
+            *reinterpret_cast<uint32_t*>(vp + 4 * kD4VtStride) = p2;
+        }
+    }
+}
+__device__ __forceinline__ qdw_h16 d4_load_vt16(const uint16_t* vtw, uint32_t row_idx) {
+    const uint4* r16 = reinterpret_cast<const uint4*>(vtw + row_idx * kD4VtStride);
+    const uint4 a0 = r16[0], a1 = r16[1];
+    const d4_u32x8 av = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+    return __builtin_bit_cast(qdw_h16, av);
+}
+
+__device__ __forceinline__ void attn_chunk_wmma_d4_body(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) blockIdx.z * (size_t) cap;
+    step += (size_t) blockIdx.z * kStepCount;
+    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+
+    const int n_ids = __ldg(step + kStepWidth);
+    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int t = threadIdx.x, lane = t & 31, wave = (int) __builtin_amdgcn_readfirstlane(t >> 5);
+    const uint32_t hf = (uint32_t) (lane >> 4), hrow = (uint32_t) (lane & 15);
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = kvh * n_chunks + chunk;
+    if (n_here <= 0) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+
+    constexpr int kSLanes = kD4GMax * 2;
+    __shared__ long long srow[CHUNK];
+    __shared__ __align__(32) union {
+        struct {
+            float s[2][kD4Waves][16][kSLanes];
+            uint16_t vt[kD4Waves][64][kD4VtStride];
+        } work;
+        float epi[kD4Waves][kD4GMax][16];
+    } smem;
+
+    if (t < CHUNK) {
+        long long rr = -1;
+        if (t < n_here) {
+            const int cell = __ldg(ids + c0 + t);
+            const long long page = (long long) __ldg(p.page_table + cell / page_size);
+            if (page >= 0) rr = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = rr;
+    }
+
+    const int d0 = wave * 64;
+    qdw_h16 qa[4] = {};
+    if ((int) hrow < G) {
+        const float* qr = q + (size_t) (kvh * G + (int) hrow) * HD + d0;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float* qp = qr + g * 16;
+            qa[g] = {(_Float16) qp[0],  (_Float16) qp[1],  (_Float16) qp[2],  (_Float16) qp[3],
+                     (_Float16) qp[4],  (_Float16) qp[5],  (_Float16) qp[6],  (_Float16) qp[7],
+                     (_Float16) qp[8],  (_Float16) qp[9],  (_Float16) qp[10], (_Float16) qp[11],
+                     (_Float16) qp[12], (_Float16) qp[13], (_Float16) qp[14], (_Float16) qp[15]};
+        }
+    }
+    __syncthreads();
+
+    uint64_t kq0[4], kq1[4], vq0[4], vq1[4];
+    uint16_t ksc0 = 0, ksc1 = 0, vsc0 = 0, vsc1 = 0;
+    {
+        const long long rr0 = ((int) hrow < n_here) ? srow[hrow] : -1;
+        const long long rr1 = ((int) (16 + hrow) < n_here) ? srow[16 + hrow] : -1;
+        d4_load_blk(p.k_q, p.k_scale, rr0, wave, (int) hf, kq0, ksc0);
+        d4_load_blk(p.k_q, p.k_scale, rr1, wave, (int) hf, kq1, ksc1);
+        d4_load_blk(p.v_q, p.v_scale, rr0, wave, (int) hf, vq0, vsc0);
+        d4_load_blk(p.v_q, p.v_scale, rr1, wave, (int) hf, vq1, vsc1);
+    }
+
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float scale_log2 = scale * kLog2E;
+    const uint32_t s_idx = hf * (uint32_t) kD4GMax + hrow;
+    const uint32_t sel0 = hf ? 0x01000504u : 0x05040100u;
+    const uint32_t sel1 = hf ? 0x03020706u : 0x07060302u;
+
+    float m = -INFINITY, l = 0.0f;
+    qdw_f8 o[4] = {};
+    int cur = 0;
+
+    for (int t0 = 0; t0 < n_here; t0 += kD4Step) {
+        const bool has_nxt = (t0 + kD4Step < n_here);
+        {
+            const qdw_f8 s0 = d4_qk16(kq0, ksc0, qa, hf);
+            if ((int) hrow < G) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) smem.work.s[cur][wave][j][s_idx] = s0[j];
+            }
+        }
+        {
+            const qdw_f8 s1 = d4_qk16(kq1, ksc1, qa, hf);
+            if ((int) hrow < G) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) smem.work.s[cur][wave][8 + j][s_idx] = s1[j];
+            }
+        }
+        long long nrr0 = -1, nrr1 = -1;
+        if (has_nxt) {
+            nrr0 = (t0 + kD4Step + (int) hrow < n_here) ? srow[t0 + kD4Step + hrow] : -1;
+            nrr1 = (t0 + kD4Step + 16 + (int) hrow < n_here) ? srow[t0 + kD4Step + 16 + hrow] : -1;
+            d4_load_blk(p.k_q, p.k_scale, nrr0, wave, (int) hf, kq0, ksc0);
+            d4_load_blk(p.k_q, p.k_scale, nrr1, wave, (int) hf, kq1, ksc1);
+        }
+        __syncthreads();
+
+        qdw_f8 s0 = {}, s1 = {};
+        float alpha = 1.0f, neg_mn = 0.0f, sum = 0.0f;
+        bool none = true;
+        if ((int) hrow < G) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s0[j] = (smem.work.s[cur][0][j][s_idx] + smem.work.s[cur][1][j][s_idx]) +
+                        (smem.work.s[cur][2][j][s_idx] + smem.work.s[cur][3][j][s_idx]);
+                s1[j] = (smem.work.s[cur][0][8 + j][s_idx] + smem.work.s[cur][1][8 + j][s_idx]) +
+                        (smem.work.s[cur][2][8 + j][s_idx] + smem.work.s[cur][3][8 + j][s_idx]);
+            }
+            float mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int k0_i = t0 + 2 * j + (int) hf;
+                if (k0_i >= n_here || srow[k0_i] < 0) s0[j] = -INFINITY;
+                if (k0_i + 16 >= n_here || srow[k0_i + 16] < 0) s1[j] = -INFINITY;
+                mx = fmaxf(mx, fmaxf(s0[j], s1[j]));
+            }
+            mx = fmaxf(mx, d4_other_half(mx));
+            const float mn = fmaxf(m, mx * scale_log2);
+            none = (mn == -INFINITY);
+            alpha = none ? 1.0f : __builtin_amdgcn_exp2f(m - mn);
+            neg_mn = -mn;
+            m = mn;
+        }
+
+        auto pack_p = [&](const qdw_f8& sv) -> qdw_h16 {
+            typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
+            d4_u32x8 pw;
+            uint32_t own[4];
+#pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                const float a = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(sv[j], scale_log2, neg_mn));
+                const float b = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(sv[j + 1], scale_log2, neg_mn));
+                sum += a;
+                sum += b;
+                own[j / 2] = __builtin_bit_cast(uint32_t, h2_t{(_Float16) a, (_Float16) b});
+            }
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t oth = d4_other_half_u(own[w]);
+                pw[2 * w] = __builtin_amdgcn_perm(oth, own[w], sel0);
+                pw[2 * w + 1] = __builtin_amdgcn_perm(oth, own[w], sel1);
+            }
+            return __builtin_bit_cast(qdw_h16, pw);
+        };
+
+        if (__builtin_amdgcn_readfirstlane((int) __any(alpha != 1.0f))) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[c][j] = o[c][j] * alpha;
+        }
+        uint16_t* vtw = &smem.work.vt[wave][0][0];
+        {
+            const qdw_h16 pb0 = pack_p(s0);
+            d4_store_vt16(vq0, vsc0, vtw, hf, hrow);
+            if (has_nxt) d4_load_blk(p.v_q, p.v_scale, nrr0, wave, (int) hf, vq0, vsc0);
+            __builtin_amdgcn_wave_barrier();
+#pragma unroll
+            for (int c = 0; c < 4; ++c) o[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb0, o[c]);
+            __builtin_amdgcn_wave_barrier();
+        }
+        {
+            const qdw_h16 pb1 = pack_p(s1);
+            d4_store_vt16(vq1, vsc1, vtw, hf, hrow);
+            if (has_nxt) d4_load_blk(p.v_q, p.v_scale, nrr1, wave, (int) hf, vq1, vsc1);
+            __builtin_amdgcn_wave_barrier();
+#pragma unroll
+            for (int c = 0; c < 4; ++c) o[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb1, o[c]);
+            __builtin_amdgcn_wave_barrier();
+        }
+        if ((int) hrow < G) {
+            sum += d4_other_half(sum);
+            l = l * alpha + sum;
+        }
+        cur ^= 1;
+    }
+
+    __syncthreads();
+    const int out_h0 = lane >> 2, out_f4 = lane & 3;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if ((int) hrow < G) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) smem.epi[wave][hrow][2 * j + hf] = o[c][j];
+        }
+        __builtin_amdgcn_wave_barrier();
+#pragma unroll
+        for (int hh = 0; hh < kD4GMax / 8; ++hh) {
+            const int hl = out_h0 + hh * 8;
+            if (hl < G) {
+                const float4 ov0 = *reinterpret_cast<const float4*>(&smem.epi[wave][hl][out_f4 * 4]);
+                *reinterpret_cast<float4*>(&part_acc[((size_t) slot * G + hl) * HD + d0 + c * 16 + out_f4 * 4]) = ov0;
+            }
+        }
+        __builtin_amdgcn_wave_barrier();
+    }
+    if (wave == 0 && hf == 0 && (int) hrow < G) {
+        part_m[slot * G + (int) hrow] = (m == -INFINITY) ? -FLT_MAX : (m * kLn2);
+        part_l[slot * G + (int) hrow] = l;
+    }
+#else
+    (void) q; (void) p; (void) ids; (void) step; (void) n_kv_heads; (void) page_size; (void) scale;
+    (void) part_acc; (void) part_m; (void) part_l; (void) n_chunks; (void) cap; (void) scratch_stride;
+    __builtin_trap();
+#endif
+}
+
+__global__ void __launch_bounds__(128) attn_chunk_wmma_d4_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    attn_chunk_wmma_d4_body(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+                            scratch_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_chunk_wmma_d4_slots_kernel(
+    const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_wmma_d4_body(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                            n_chunks, cap, scratch_stride);
+}
+
+__global__ void __launch_bounds__(128) attn_chunk_wmma_d4_rows_kernel(
+    const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
+    float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_wmma_d4_body(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                            n_chunks, cap, scratch_stride);
+}
+
+bool decode_wmma_d4_attn() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_QSA_DECODE_D4");
+        if (v != nullptr && *v != '\0') return std::atoi(v) != 0 ? 1 : 0;
+        return 1;
+    }();
+    return env == 1;
+}
+#else
+inline bool decode_wmma_d4_attn() { return false; }
+#endif
+
 // Batch windows: query blockIdx.z attends over its own slot's pools (rows.p[z]); the default kernel otherwise.
 template <int KV_MODE>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows,
@@ -1319,6 +1682,13 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #endif
 #if defined(STRATA_QSA_DECODE_WMMA_BUILT)
     if (kernel < 0 && kv_mode == 1 && decode_wmma_attn()) {
+#if defined(__HIPCC__)
+        if (decode_wmma_d4_attn())
+            attn_chunk_wmma_d4_kernel<<<grid, 128, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                            scale, part_acc, part_m, part_l, n_chunks, (int) cap,
+                                                            stride);
+        else
+#endif
         attn_chunk_wmma_i8_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                             scale, part_acc, part_m, part_l, n_chunks, (int) cap,
                                                             stride);
@@ -1513,6 +1883,13 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #endif
 #if defined(STRATA_QSA_DECODE_WMMA_BUILT)
     if (kv_mode == 1 && decode_wmma_attn()) {
+#if defined(__HIPCC__)
+        if (decode_wmma_d4_attn())
+            attn_chunk_wmma_d4_rows_kernel<<<grid, 128, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv,
+                                                                 (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                                 n_chunks, (int) cap, stride);
+        else
+#endif
         attn_chunk_wmma_i8_rows_kernel<<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv,
                                                                  (int) s.page_size, scale, part_acc, part_m, part_l,
                                                                  n_chunks, (int) cap, stride);
@@ -1578,6 +1955,12 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(STRATA_QSA_DECODE_WMMA_BUILT)
     if (kv_mode == 1 && decode_wmma_attn())
+#if defined(__HIPCC__)
+        if (decode_wmma_d4_attn())
+            attn_chunk_wmma_d4_kernel<<<grid, 128, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                            scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+        else
+#endif
         attn_chunk_wmma_i8_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                             scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else
