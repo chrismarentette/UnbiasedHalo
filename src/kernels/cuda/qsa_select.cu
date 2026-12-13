@@ -1706,6 +1706,104 @@ bool scores_halve_on() {
     return ok[dev] == 1;
 }
 
+#if defined(__HIPCC__)
+// ---- PolyStrata #563 (0e9f8b60) tiled exact QSA indexer scorer (gfx1151/gfx1100 wave32):
+// Scores 32 queries x 64 pooled blocks per CTA from 48 KiB XOR-swizzled LDS; each thread computes 2 queries x 4 blocks.
+// Partials are traversed in bit-reversed lane order and merged with a 5-level binary counter so every sum pairs
+// the exact same two values in the exact same order as block_scores_kernel's xor-shuffle warp_sum (bitwise identical,
+// including NaN/Inf/-0.0f).  Tail block n_bid is scored separately by block_scores_tail_kernel.
+constexpr int kScT = 32, kScB = 64;
+__device__ __forceinline__ int sc_swz(int r, int l) { return ((l ^ r) & 31) * 4; }
+
+__global__ void __launch_bounds__(256)
+block_scores_tiled_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
+                          const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
+                          float* __restrict__ out) {
+    __shared__ __align__(16) float sk[kScB][IDX_DIM];
+    __shared__ __align__(16) float sq[kScT][IDX_DIM];
+    __shared__ int64_t s_nbid[kScT];
+    const int tid = threadIdx.x;
+    const int tx = tid & 15, ty = tid >> 4;
+    const int64_t b0 = (int64_t) blockIdx.x * kScB, t0 = (int64_t) blockIdx.y * kScT;
+    if (tid < kScT) s_nbid[tid] = (t0 + tid < nq) ? (int64_t) steps[(t0 + tid) * kStepCount + kStepNBid] : -1;
+    __syncthreads();
+    int64_t top = -1;
+    for (int i = 0; i < kScT; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
+    if (b0 >= top || b0 >= reach || b0 >= max_blocks) return;
+    const int64_t key_lim = min(top, min(reach, max_blocks));
+    for (int i = tid; i < kScB * 32; i += 256) {
+        const int r = i >> 5, l = i & 31;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (b0 + r < key_lim)
+            v = *reinterpret_cast<const float4*>(pooled + (size_t) (b0 + r) * IDX_DIM + l * 4);
+        *reinterpret_cast<float4*>(&sk[r][sc_swz(r, l)]) = v;
+    }
+    float total[2][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) total[a][c] = 0.0f;
+
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        __syncthreads();
+        for (int i = tid; i < kScT * 32; i += 256) {
+            const int r = i >> 5, l = i & 31;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t0 + r < nq)
+                v = *reinterpret_cast<const float4*>(q_idx + ((size_t) (t0 + r) * IDX_HEADS + h) * IDX_DIM + l * 4);
+            *reinterpret_cast<float4*>(&sq[r][sc_swz(r, l)]) = v;
+        }
+        __syncthreads();
+        float st[2][4][5];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int l = ((j & 1) << 4) | ((j & 2) << 2) | (j & 4) | ((j & 8) >> 2) | ((j & 16) >> 4);
+            float4 qv[2], kv[4];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) qv[a] = *reinterpret_cast<const float4*>(&sq[ty + 16 * a][sc_swz(ty + 16 * a, l)]);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) kv[c] = *reinterpret_cast<const float4*>(&sk[tx + 16 * c][sc_swz(tx + 16 * c, l)]);
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float4 k4 = kv[c], q4 = qv[a];
+                    float v = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                    int lvl = 0;
+#pragma unroll
+                    for (; lvl < 5 && ((j >> lvl) & 1); ++lvl) v = st[a][c][lvl] + v;
+                    if (lvl < 5) st[a][c][lvl] = v;
+                    else total[a][c] += (v > 0.0f ? v : 0.0f);
+                }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        const int64_t t = t0 + ty + 16 * a;
+        if (t >= nq) continue;
+        const int64_t nv = s_nbid[ty + 16 * a];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int64_t b = b0 + tx + 16 * c;
+            if (b < nv && b < max_blocks) out[t * max_blocks + b] = total[a][c];
+        }
+    }
+}
+
+static bool scores_tiled_device() {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    static int ok[64] = {};
+    if (ok[dev] == 0) {
+        cudaDeviceProp prop{};
+        ok[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                   (gfx_arch_is_gfx1151(prop.gcnArchName) || gfx_arch_is(prop.gcnArchName, "gfx1100"))) ? 1 : 2;
+        cudaGetLastError();
+    }
+    return ok[dev] == 1;
+}
+#endif  // __HIPCC__
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
@@ -1782,6 +1880,20 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores thread: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
+#if defined(__HIPCC__)
+    static const bool tiled_on = [] {
+        const char* v = std::getenv("STRATA_QSA_TILED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (tiled_on && active_blocks > 0 && nq >= 16 && scores_tiled_device()) {
+        const dim3 tgrid((unsigned) ((reach + kScB - 1) / kScB), (unsigned) ((nq + kScT - 1) / kScT));
+        block_scores_tiled_kernel<<<tgrid, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+        const cudaError_t te = cudaGetLastError();
+        if (te != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (tiled): %s\n", cudaGetErrorString(te)); std::exit(1); }
         return;
     }
 #endif
