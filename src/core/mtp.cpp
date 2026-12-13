@@ -259,6 +259,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         native_exp_L_ = shared->native_exp_L_;
         owns_weights_ = false;
         owns_draft_head_ = false;
+        hnorm_stream_ = shared->hnorm_stream_;
     }
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.

@@ -64,7 +64,7 @@
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphExec_t hipGraphExec_t
 #define cudaGraphGetNodes hipGraphGetNodes
-#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
+// wrapped below with hipStreamQuery(nullptr) fence flush (gufo #1935)
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphUpload hipGraphUpload
 #define cudaGraph_t hipGraph_t
@@ -191,12 +191,19 @@ template <typename Kernel>
 inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute, int value) {
     return hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), attribute, value);
 }
+inline hipError_t cudaGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
+    const hipError_t status = hipGraphInstantiateWithFlags(exec, graph, flags);
+    (void) hipStreamQuery(nullptr);
+    return status;
+}
 inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
-    return hipGraphInstantiateWithFlags(exec, graph, flags);
+    return cudaGraphInstantiateWithFlags(exec, graph, flags);
 }
 inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
                                      hipGraphNode_t* error, char* log, size_t size) {
-    return hipGraphInstantiate(exec, graph, error, log, size);
+    const hipError_t status = hipGraphInstantiate(exec, graph, error, log, size);
+    (void) hipStreamQuery(nullptr);
+    return status;
 }
 #define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
 #define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__)

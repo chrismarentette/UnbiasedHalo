@@ -1186,11 +1186,11 @@ void Engine::fill_expert_cache() {
             !kernels::native_mmvq_supported((int) L.d_type))
             continue;
         // A slot is a whole number of blocks of both of the experts' types, so the slots of a layer that lie one
-        // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
-        // where its type may be read.
+        // behind the other are the matrices of one launch (moe_rows()), and of 16 bytes, which keeps every slot
+        // aligned for 16-byte cp.async / vectorized global loads across all layers (#495, #507).
         const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type),
                                               ggml_type_size((ggml_type) L.d_type)),
-                                     size_t(8));
+                                     size_t(16));
         const size_t bytes = (2 * L.gu_bytes + L.d_bytes + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
@@ -1283,15 +1283,15 @@ void Engine::resize_card_cache(int mib) {
     if (freeze_experts_) return;
     OnCard here(device_, split_);
     ck(cudaStreamSynchronize(cs(st_)), "resize");
-    const auto failed = [&] {
-        std::lock_guard<std::mutex> l(swap_m_);
-        return !swap_error_.empty();
-    };
-    for (int j = 0; j < n_swap_; ++j)   // one that is asked for is the follower's, now or in a moment
-        while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
-    if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
-    if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "resize");
-    for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].at.store(Swap::kFree);
+    // Drain in-flight swaps via settle_swaps() and reset Swap slot metadata before refill.
+    settle_swaps();
+    for (int j = 0; j < n_swap_; ++j) {
+        Swap& s = swap_[(size_t) j];
+        s.at.store(Swap::kFree);
+        s.il = 0;
+        s.e = 0;
+        s.slot = nullptr;
+    }
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     staged_il_ = -1;

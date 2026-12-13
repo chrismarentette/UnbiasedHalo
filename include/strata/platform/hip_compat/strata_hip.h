@@ -169,13 +169,13 @@ inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute
 #define cudaMemcpyFromSymbol(dst, sym, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(sym), __VA_ARGS__)
 
 // CUDA 12 has a 3-argument cudaGraphInstantiate(exec, graph, flags) and the older 5-argument one; HIP spells
-// the first hipGraphInstantiateWithFlags.  Both are used in the tree.
+// the first hipGraphInstantiateWithFlags.  Both are used in the tree (flushed via hipStreamQuery(nullptr), gufo #1935).
 inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
-    return hipGraphInstantiateWithFlags(exec, graph, flags);
+    const hipError_t st = hipGraphInstantiateWithFlags(exec, graph, flags); (void) hipStreamQuery(nullptr); return st;
 }
 inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, hipGraphNode_t* err_node,
                                        char* log, size_t log_size) {
-    return hipGraphInstantiate(exec, graph, err_node, log, log_size);
+    const hipError_t st = hipGraphInstantiate(exec, graph, err_node, log, log_size); (void) hipStreamQuery(nullptr); return st;
 }
 // cudaInitDevice(dev, deviceFlags, flags): initialise a device and its scheduling flags WITHOUT making it the
 // current device (CUDA's contract; the layer split relies on it - a changed current device put GPU 0's expert
@@ -307,3 +307,6 @@ static __device__ __forceinline__ unsigned int strata_byte_perm(unsigned int x, 
 #define __byte_perm(x, y, s) strata_byte_perm((unsigned int) (x), (unsigned int) (y), (unsigned int) (s))
 
 #endif  // device side
+inline hipError_t cudaGraphInstantiateWithFlags(hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
+    return cudaGraphInstantiate(exec, graph, flags);
+}

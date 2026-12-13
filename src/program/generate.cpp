@@ -767,11 +767,10 @@ struct Options {
     /// verify window (the window grows to at most 8).  Greedy verification keeps the output; its own counts are kept.
     int lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
-    /// --mtp-hnorm pooled|stream: the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
-    /// its own (stream) or one RMS over all four streams (pooled).  Defaults to pooled on QFN and stream on in-file
-    /// MTP geometries (q4_lite, n_mtp_layers > 0) unless explicitly overridden on the CLI.
-    bool mtp_hnorm_stream = false;
-    bool mtp_hnorm_explicit = false;
+    /// --mtp-hnorm pooled|stream: pre_fc_norm_hidden per-stream vs pooled (auto: qwen4 -> pooled, else stream on
+    /// n_mtp_layers > 0; explicit --mtp-hnorm always wins; ecfe17dd / v0.4.9).
+    bool mtp_hnorm_stream = false, mtp_hnorm_explicit = false;
+    std::string model_tokenizer_pre;
     /// --mtp-q4 (opt-in): the draft layer's projections and draft head from 4-bit copies (fewer bytes per draft step)
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
@@ -3453,11 +3452,10 @@ int main(int argc, char** argv) {
         std::string gguf_rope_type;
         double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
         if (!o.native_preset.empty()) {
-            // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
-            // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
-            // sizes: a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10.
+            // Model geometry & tokenizer.ggml.pre from native GGUF metadata (pruned variants may ship fewer experts).
             try {
                 strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
+                if (const strata::MetaValue* tp = model_gguf.get("tokenizer.ggml.pre")) o.model_tokenizer_pre = tp->s;
                 std::string gerr;
                 if (!strata::core::geometry_from_gguf(model_gguf, g, K, gerr)) {
                     std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
@@ -5349,7 +5347,7 @@ int main(int argc, char** argv) {
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if constexpr (strata::core::kCompiledGeometry.n_mtp_layers > 0) {
-            if (!o.mtp_hnorm_explicit) o.mtp_hnorm_stream = true;
+            if (!o.mtp_hnorm_explicit) o.mtp_hnorm_stream = (o.model_tokenizer_pre != "qwen4");
         }
         mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm pooled|stream, before any capture
         mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load

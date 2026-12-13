@@ -7,8 +7,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -75,6 +77,101 @@ inline void ck(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return;
     cudaGetLastError();
     throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+// 2D row copy avoiding cross-VMM-piece hipMemcpy2D (ROCm/clr#301, PolyStrata #554): 1D hipMemcpy succeeds across
+// hipMemMap piece boundaries where hipMemcpy2D returns hipErrorInvalidValue.
+inline void copy_rows_2d_staged_1d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n,
+                                   cudaMemcpyKind kind, const char* what, size_t stage_max = size_t(8) << 20) {
+    if (n == 0 || width == 0) return;
+    if (dpitch == width && spitch == width) {
+        ck(cudaMemcpy(dst, src, n * width, kind), what);
+        return;
+    }
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    if (kind == cudaMemcpyDeviceToHost && spitch == width) {
+        const size_t chunk = std::max<size_t>(1, std::min(n, stage_max / width));
+        std::vector<uint8_t> tmp(chunk * width);
+        for (size_t done = 0; done < n;) {
+            const size_t m = std::min(chunk, n - done);
+            ck(cudaMemcpy(tmp.data(), s + done * width, m * width, cudaMemcpyDeviceToHost), what);
+            for (size_t i = 0; i < m; ++i) std::memcpy(d + (done + i) * dpitch, tmp.data() + i * width, width);
+            done += m;
+        }
+        return;
+    }
+    if (kind == cudaMemcpyHostToDevice && dpitch == width) {
+        const size_t chunk = std::max<size_t>(1, std::min(n, stage_max / width));
+        std::vector<uint8_t> tmp(chunk * width);
+        for (size_t done = 0; done < n;) {
+            const size_t m = std::min(chunk, n - done);
+            for (size_t i = 0; i < m; ++i) std::memcpy(tmp.data() + i * width, s + (done + i) * spitch, width);
+            ck(cudaMemcpy(d + done * width, tmp.data(), m * width, cudaMemcpyHostToDevice), what);
+            done += m;
+        }
+        return;
+    }
+    if (kind == cudaMemcpyDeviceToHost && spitch > width) {
+        const size_t chunk = std::max<size_t>(1, std::min(n, stage_max / spitch));
+        std::vector<uint8_t> tmp((chunk - 1) * spitch + width);
+        for (size_t done = 0; done < n;) {
+            const size_t m = std::min(chunk, n - done);
+            const size_t span = (m - 1) * spitch + width;
+            ck(cudaMemcpy(tmp.data(), s + done * spitch, span, cudaMemcpyDeviceToHost), what);
+            for (size_t i = 0; i < m; ++i) std::memcpy(d + (done + i) * dpitch, tmp.data() + i * spitch, width);
+            done += m;
+        }
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    if (kind == cudaMemcpyHostToDevice && dpitch > width) {
+        for (size_t done = 0; done < n;) {
+            uint8_t* cur = d + done * dpitch;
+            hipDeviceptr_t base = nullptr;
+            size_t psize = 0;
+            const hipError_t qe = hipMemGetAddressRange(&base, &psize, static_cast<hipDeviceptr_t>(cur));
+            if (qe != hipSuccess) {
+                (void) cudaGetLastError();
+            } else if (psize > 0) {
+                const uintptr_t b_addr = reinterpret_cast<uintptr_t>(base);
+                const uintptr_t c_addr = reinterpret_cast<uintptr_t>(cur);
+                if (c_addr >= b_addr && c_addr - b_addr < psize && width <= psize - (c_addr - b_addr)) {
+                    const size_t avail = psize - (c_addr - b_addr);
+                    const size_t fit = 1 + (avail - width) / dpitch;
+                    const size_t m = std::min(fit, n - done);
+                    if (m == 1) {
+                        ck(cudaMemcpy(cur, s + done * spitch, width, kind), what);
+                    } else {
+                        ck(cudaMemcpy2D(cur, dpitch, s + done * spitch, spitch, width, m, kind), what);
+                    }
+                    done += m;
+                    continue;
+                }
+            }
+            ck(cudaMemcpy(cur, s + done * spitch, width, kind), what);
+            ++done;
+        }
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        ck(cudaMemcpy(d + i * dpitch, s + i * spitch, width, kind), what);
+    }
+}
+
+inline void copy_rows_2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n,
+                         cudaMemcpyKind kind, const char* what) {
+    if (n == 0 || width == 0) return;
+    if (dpitch == width && spitch == width) {
+        ck(cudaMemcpy(dst, src, n * width, kind), what);
+        return;
+    }
+#if defined(STRATA_USE_HIP)
+    copy_rows_2d_staged_1d(dst, dpitch, src, spitch, width, n, kind, what);
+#else
+    ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
+#endif
 }
 
 inline size_t pad(size_t n) { return (n + 255) & ~size_t(255); }
