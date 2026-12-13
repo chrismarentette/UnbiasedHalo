@@ -623,6 +623,10 @@ private:
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    int deferred_commit_n_ = 0;
+    int deferred_commit_slot_ = 0;
+    int64_t deferred_commit_pos0_ = 0;
+    bool flush_deferred_commit(bool sync, std::string& err);
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };
     FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)

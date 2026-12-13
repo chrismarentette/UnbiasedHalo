@@ -2872,7 +2872,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     const OnDevice on_device(device_);
     prelaunched_ = 0;
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[pass_slot()][T][head_slot()] : exec_[pass_slot()][T][head_slot()];   // #871: the variant the previous stage refreshed
-    if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; } if (!flush_deferred_commit(false, err)) return false;
     last_head_vocab_subset_ = head_slot() != 0;   // the graph launched here is the current slot's
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
@@ -2946,7 +2946,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_host += ms_since(t0);
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-        if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0; if (!flush_deferred_commit(false, err)) return false;
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
@@ -3390,7 +3390,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     return true;
 }
 
-namespace { bool g_commit_async = false; }
+namespace { bool g_commit_async = false; } static bool defer_commit_enabled();
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
 bool Verifier::commit(int n_keep, std::string& err) {
@@ -3423,22 +3423,22 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 std::fprintf(stderr, "strata verify: commit graph %.3f ms GPU on average over %lld commits\n", ct.ms / (double) ct.n,
                              (long long) ct.n);
         }
-        if (ct.on) cudaEventRecord(ct.b, cs_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_[pass_slot()], cs_);
-        if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
-        if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-        // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
-        // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
-        // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
-        } else {
-            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-            if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
-            (void) cudaStreamQuery(cs_);
-            commit_pending_ = true;
-        }
+        if (g_commit_async && next_ == nullptr && defer_commit_enabled()) {
+            deferred_commit_n_ = n_keep;
+            deferred_commit_slot_ = pass_slot();
+            deferred_commit_pos0_ = last_pos0_; } else {
+            if (ct.on) cudaEventRecord(ct.b, cs_);
+            const cudaError_t le = cudaGraphLaunch(commit_exec_[pass_slot()], cs_);
+            if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
+            if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+            if (!g_commit_async || next_ != nullptr) {
+                const cudaError_t se = cudaStreamSynchronize(cs_);
+                if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+            } else {
+                const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+                if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+                (void) cudaStreamQuery(cs_); commit_pending_ = true;
+        }   }
     }
     if (ple_stage())   // stages that share one session must advance it once
         for (int t = 0; t < n_keep; ++t) {
@@ -3450,7 +3450,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
 }
 
 bool Verifier::wait_commit(std::string& err) {
-    if (commit_pending_) {
+    if (!flush_deferred_commit(true, err)) return false; if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
         const cudaError_t se = cudaEventSynchronize(commit_done_);
@@ -3789,7 +3789,7 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
     using namespace strata::kernels;
-    const OnDevice on_device(device_);
+    const OnDevice on_device(device_); if (!flush_deferred_commit(false, err)) return false;
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
@@ -3900,7 +3900,7 @@ bool Verifier::commit_slots(std::string& err) {
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     const OnDevice on_device(device_);
-    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; } if (!flush_deferred_commit(false, err)) return false;
     const int S = last_t_;
     const Clock::time_point t0 = Clock::now();
     const int64_t CB = 2 + max_t_;
@@ -3961,7 +3961,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
+    if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; } if (!flush_deferred_commit(false, err)) return false;
     int rows[8] = {};
     for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
@@ -4266,7 +4266,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
-    if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
+    if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; } if (!flush_deferred_commit(false, err)) return false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
@@ -4487,6 +4487,40 @@ void Verifier::absorb_stats(Verifier& o) {
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }
     prof_windows_ += o.prof_windows_;
     o.prof_windows_ = 0;
+}
+
+static bool defer_commit_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DEFER_COMMIT");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+bool Verifier::flush_deferred_commit(bool sync, std::string& err) {
+    if (deferred_commit_n_ <= 0) return true;
+    const int n_keep = deferred_commit_n_;
+    const int slot = deferred_commit_slot_;
+    const int64_t pos0 = deferred_commit_pos0_;
+    deferred_commit_n_ = 0;
+    h_commit_[0] = n_keep;
+    h_commit_[1] = n_keep - 1;
+    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (pos0 + t) : -1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const OnDevice on_device(device_);
+    const cudaError_t le = cudaGraphLaunch(commit_exec_[slot], cs_);
+    if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
+    if (sync) {
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        commit_pending_ = false;
+        if (se != cudaSuccess) { err = std::string("verify: deferred commit: ") + cudaGetErrorString(se); return false; }
+    } else {
+        const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+        if (re != cudaSuccess) { err = std::string("verify: deferred commit event: ") + cudaGetErrorString(re); return false; }
+        (void) cudaStreamQuery(cs_);
+        commit_pending_ = true;
+    }
+    return true;
 }
 
 }  // namespace strata::core
