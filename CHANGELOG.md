@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.4.10 — 2026-12-13
+
+`gfx1151` (Strix Halo 128 GB UMA) correctness hardening (`Wave 1`), `2.0–2.4×` tiled QSA indexer (`PR 1`), 4-wave D-split Q8_0 WMMA decode attention (`PR 2`), and deferred verify commit graph chaining (`PR 3a`).
+
+### Highlights
+- **Wave 1 Correctness & Hygiene (`874068b`):**
+  - Fixed `strata-poly` `16 B` expert-slot alignment and VMM `copy_rows_2d`, added `hipStreamQuery` fence in `GraphRegistry` teardown, fixed GGUF endianness and `IQ1_M` (ggml type `29`) metadata handling, added `POSIX_FADV_DONTNEED` madvise hygiene for `PLE` mmap, and auto-selected `--mtp-hnorm pooled` from `tokenizer.ggml.pre == "qwen4"` (`stream` for `QFN`).
+- **PR 1 — Bitwise-Exact 32×64 LDS Tiled QSA Indexer (`20b9449`, `STRATA_QSA_TILED=1`):**
+  - Ported `PolyStrata #563` (`0e9f8b60`) tiled scorer for `gfx1151`, cutting `qsa_select_bench` latency **`1.99×`** at `32k` (`2.910 -> 1.461 ms`) and **`2.42×`** at `131k` (`11.609 -> 4.802 ms`) with **`512/512` identical selections (`KL = 0.0`)**.
+- **PR 2 — 4-Wave D-Split Q8_0 WMMA QSA Decode Attention (`2e883b0`, `STRATA_QSA_DECODE_D4=1`):**
+  - Ported `libosmos` `562a0b3` `attn_chunk_wmma_d4` (`STRATA_QSA_DECODE_D4=0` opt-out preserved), cutting `hip_qsa_decode_wmma_parity` (`cap=2051`) latency by **`-21%` to `-42%`** across `flash_next` (`G=12`: `26.65 -> 20.03 µs` @ `n_q=1`, `107.29 -> 68.83 µs` @ `n_q=16`) and `q4_lite` (`G=8`: `25.85 -> 18.60 µs` @ `n_q=1`, `95.59 -> 55.75 µs` @ `n_q=16`), and `-33.9%/row` at `131k` in `qsa_rows_bench`.
+- **PR 3a — Deferred Async Verify Commit (`62a1d7d`, `STRATA_DEFER_COMMIT=1`):**
+  - Chained async verify `commit()` into the next window launch (`STRATA_DEFER_COMMIT=0` opt-out), trimming GTT footprint by `-6.1` to `-8.5 MiB` and improving `Qwen4` `58.3k` decode (`+0.73%`) and `QFN` `3.2k` latency variance.
+
+### Verified (`gfx1151`, 128 GB UMA, ROCm `7.14.1`, `PORTABLE=1`, `--kv int8`, exclusive GPU window, [`v0410-wave1-wave2-abba.json`](bench/results/v0410-wave1-wave2-abba.json))
+- **Parity & Microbenchmarks:**
+  - `ctest -j1` (`build-hip-tests`): `135/136` runnable pass (`6` expected skips; `#11 ab_run_test` fails only while `:8086` service is stopped).
+  - `QFN` `3.2k` full-vocab logits vs `FP32` oracle (`STRATA_QSA_DECODE_WMMA=0`): `D4=1` **`KL = 4.28e-05`** (closer than `D4=0` `7.75e-05`, `Top-1 = True`); `TILED=1` vs `0`: **`KL = 0.0`**, `max_abs = 0.0`.
+  - `--mtp-hnorm` auto-select on `Qwen4-35B-A3B`: `sha16` (`490c0ee1c5d854db`) and MTP acceptance (`88/112` = `78.6%`) match explicit `--mtp-hnorm pooled`.
+- **1-Knob Palindromic ABBA (`QFN` + `Qwen4-35B-A3B`, `3.2k` & `58.3k`):**
+  - `Wave 1`: bit-identical `sha16` (`8/8`) vs `v0.4.8`; `QFN 3.2k` **`+11.4% pp` (`974.6 -> 1085.7 tok/s`) / `+3.18% tg` (`38.70 -> 39.94 tok/s`)**.
+  - `+PR 1`: bit-identical `sha16` (`8/8`), neutral end-to-end `pp`/`tg`.
+  - `+PR 2`: `QFN 58.3k` **`+2.66% tg` (`40.67 -> 41.75 tok/s`)**; `Qwen4 3.2k` shifted a `0.032`-logit tie (`66.2% -> 55.9%` draft acc).
+  - `+PR 3a`: bit-identical `sha16` (`8/8`) vs `+PR 2`, `-6.1` to `-8.5 MiB` GTT, `Qwen4 58.3k` `+0.73% tg` (`64.97 -> 65.44 tok/s`, `1,811.3 pp`).
+- **Rejected Experiment Recorded as Negative Result (`docs/ENGINEERING_NOTES.md`):**
+  - `MtpCostDepth` (`PR 3b`) raised acceptance (`+0.2` to `+6.9 pp`) by shrinking draft depth, but increased verify passes (`86 -> 119` on `Qwen4 58.3k`) under bandwidth-bound `gfx1151` verification and regressed decode on all workloads (up to **`-5.27%`**). Dropped prior to merge.
+
 ## v0.4.9 — 2026-12-12
 
 `gfx1151` (Strix Halo 128 GB UMA) `strata-poly` MMQ tile-bounds hardening and `strata-q4` `--mtp-hnorm` CLI parity/throughput fix.

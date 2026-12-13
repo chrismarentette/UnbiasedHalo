@@ -53,6 +53,8 @@ Hardware stamp: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`)**, **128 GB U
 - **`v0.4.7` (UMA hygiene, [`v047-uma-hygiene.json`](bench/results/v047-uma-hygiene.json)):** `43.65s` cold service load, `0` incremental major faults, `15–16 GiB` Linux `buff/cache`, `0` swap-out, `52/54` CPU `ctest` (`gguf_reader_test` PASS), `0` `isa_guard` violations.
 - **`v0.4.8` (`gr_down_v3` `0`-spill, [`v048-qfn-abba.json`](bench/results/v048-qfn-abba.json)):** `.hip_fatbin` spills **`38 -> 35`** (`0` `gr_down_v3` spills), `2/2` `T=1` bit-exact SHA parity, `75.6%–76.8%` MTP acceptance; side-stream LLC prefetch rejected (`-9.8%` `64k T=1`).
 
+- **`v0.4.10` (`Wave 1 + PR 1/2/3a`, [`v0410-wave1-wave2-abba.json`](bench/results/v0410-wave1-wave2-abba.json)):** `2.0–2.4×` tiled QSA indexer (`KL=0.0`), `4-wave D4` QSA decode (`-21%` to `-42%` microbench, `KL=4.28e-5` vs `FP32` on `QFN`), deferred async commit (`-6.1` to `-8.5 MiB` GTT); adaptive `MtpCostDepth` rejected (`-5.27%` `Qwen4 58.3k`).
+
 ## Engineering Highlights
 
 1. **Zero-reload per-request cache-safe `loop_passes=1|2|3` (`v0.4.2`):** Pre-folds per-pass `PassPlan` tables and `Verifier::capture_all()` HIP Graph banks (`src/kernels/cuda/loop_adapter.cu:1023`, `src/core/verify.cpp:4210`), parses `"loop_passes"` in `frontend/strata_context.cpp:1535`, and isolates `ConversationCache` / `RESUME` keys so `T=1`, `T=2`, and `T=3` never collide.
@@ -152,7 +154,7 @@ cp data/draft_vocab.bin <mtp>/rt/draft_vocab.bin
 - [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) — 6 architectural differentiators, CI tripwire contract, and `gfx1151` negative results
 - [docs/RELEASE_SOP.md](docs/RELEASE_SOP.md) — 4-step release, citation, and sanitization checklist
 - [docs/REPORTING_ETHIC.md](docs/REPORTING_ETHIC.md) — evaluation, parity-class, and reproducible-artifact reporting standard
-- [bench/results/](bench/results/) — archived sanitized gate artifacts (`v0.4.2`, `v0.4.6`, `v0.4.7`, `v0.4.8`)
+- [bench/results/](bench/results/) — archived sanitized gate artifacts (`v0.4.2`, `v0.4.6`, `v0.4.7`, `v0.4.8`, `v0.4.10`)
 - [docs/HEAD_VOCAB.md](docs/HEAD_VOCAB.md) & [docs/HEAD_VOCAB_STAGING.md](docs/HEAD_VOCAB_STAGING.md) — runtime `lm_head` subsetting, fallback protocol, `/metrics`, and staging pre-flight
 - [docs/STRIX_HALO.md](docs/STRIX_HALO.md) — Strix Halo (`gfx1151`) architecture, kernel/UMA notes
 - [docs/AMD_HIP.md](docs/AMD_HIP.md) & [docs/AMD_HIP_PERFORMANCE.md](docs/AMD_HIP_PERFORMANCE.md) — ROCm/HIP backend details & tuning
