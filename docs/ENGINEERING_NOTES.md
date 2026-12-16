@@ -7,7 +7,7 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 ## 1. Core Techniques
 
 ### 1.1 Zero-Reload Per-Request Cache-Safe `loop_passes=1|2|3` (`v0.4.2`)
-- **Pre-folded execution plans:** When a looped adapter is loaded (`--loop-adapter`, `--loop-max-passes 3`), the runtime pre-folds `PassPlan` tables (`WorkspaceEntry`, `CrossPassMixer`, and per-pass LoRA `b_eff` with shared `lora_a` pointers) for `T = 2..max_passes` (`rem_idx = T - 1 - p`), and `loop_adapter_set_passes()` (`src/kernels/cuda/loop_adapter.cu:1023`) switches the active pass count between requests with zero weight reload.
+- **Pre-folded execution plans:** When a looped adapter is loaded (`--loop-adapter`, `--loop-max-passes 3`), the runtime pre-folds `PassPlan` tables (`WorkspaceEntry`, `CrossPassMixer`, and per-pass LoRA `b_eff` with shared `lora_a` pointers) for `T = 2..max_passes` (`rem_idx = T - 1 - p`), and `loop_adapter_set_passes()` (`src/kernels/cuda/loop_adapter.cu:1247`) switches the active pass count between requests with zero weight reload.
 - **HIP Graph and `ConvCache` isolation:** `Verifier::capture_all()` (`src/core/verify.cpp:4210`) captures separate graph banks keyed by `pass_slot()`, and `ConversationCache` / `RESUME` / `session_config_fingerprint` isolate state by `loop_passes` so `T=1`, `T=2`, and `T=3` prefixes never cross-hit.
 - **HTTP boundary validation:** `unbiased-strata` parses `"loop_passes": 1|2|3` per request (`frontend/strata_context.cpp:1535`), returning `HTTP 400` on out-of-range values and preserving bit-exact `T=1` parity (`sha256: a365a162d9aadd1b` before and after `T=2`/`T=3` runs on the same PID).
 

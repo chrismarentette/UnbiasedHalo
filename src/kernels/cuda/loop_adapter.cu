@@ -3,15 +3,20 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
+#if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -43,11 +48,50 @@ struct JsonVal {
 };
 
 struct JsonParser {
+    static constexpr int kMaxDepth = 64;
     const char* p = nullptr;
     const char* end = nullptr;
+    int depth = 0;
 
     void skip_ws() {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    }
+
+    static bool hex_val(char c, uint32_t& v) {
+        if (c >= '0' && c <= '9') { v = static_cast<uint32_t>(c - '0'); return true; }
+        if (c >= 'a' && c <= 'f') { v = static_cast<uint32_t>(c - 'a' + 10); return true; }
+        if (c >= 'A' && c <= 'F') { v = static_cast<uint32_t>(c - 'A' + 10); return true; }
+        return false;
+    }
+
+    bool parse_hex4(uint32_t& cp) {
+        if (end - p < 4) return false;
+        cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t d = 0;
+            if (!hex_val(p[i], d)) return false;
+            cp = (cp << 4) | d;
+        }
+        p += 4;
+        return true;
+    }
+
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
     }
 
     bool parse_str(std::string& out) {
@@ -59,16 +103,33 @@ struct JsonParser {
             if (*p == '\\') {
                 ++p;
                 if (p >= end) return false;
-                switch (*p) {
+                const char esc = *p++;
+                switch (esc) {
                     case '"': out.push_back('"'); break;
                     case '\\': out.push_back('\\'); break;
                     case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
                     case 'n': out.push_back('\n'); break;
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
-                    default: out.push_back(*p); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) return false;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (end - p < 2 || p[0] != '\\' || p[1] != 'u') return false;
+                            p += 2;
+                            uint32_t lo = 0;
+                            if (!parse_hex4(lo) || lo < 0xDC00u || lo > 0xDFFFu) return false;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            return false;
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: return false;
                 }
-                ++p;
             } else {
                 out.push_back(*p++);
             }
@@ -81,15 +142,17 @@ struct JsonParser {
     bool parse_val(JsonVal& out) {
         skip_ws();
         if (p >= end) return false;
+        out = JsonVal{};
         if (*p == '"') {
             out.type = JsonVal::kStr;
             return parse_str(out.str);
         }
         if (*p == '{') {
+            if (++depth > kMaxDepth) return false;
             out.type = JsonVal::kObj;
             ++p;
             skip_ws();
-            if (p < end && *p == '}') { ++p; return true; }
+            if (p < end && *p == '}') { ++p; --depth; return true; }
             for (;;) {
                 std::string k;
                 if (!parse_str(k)) return false;
@@ -98,25 +161,26 @@ struct JsonParser {
                 ++p;
                 JsonVal v;
                 if (!parse_val(v)) return false;
-                out.obj.emplace(std::move(k), std::move(v));
+                if (!out.obj.emplace(std::move(k), std::move(v)).second) return false;
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == '}') { ++p; return true; }
+                if (p < end && *p == '}') { ++p; --depth; return true; }
                 return false;
             }
         }
         if (*p == '[') {
+            if (++depth > kMaxDepth) return false;
             out.type = JsonVal::kArr;
             ++p;
             skip_ws();
-            if (p < end && *p == ']') { ++p; return true; }
+            if (p < end && *p == ']') { ++p; --depth; return true; }
             for (;;) {
                 JsonVal v;
                 if (!parse_val(v)) return false;
                 out.arr.push_back(std::move(v));
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == ']') { ++p; return true; }
+                if (p < end && *p == ']') { ++p; --depth; return true; }
                 return false;
             }
         }
@@ -129,31 +193,53 @@ struct JsonParser {
         if (end - p >= 4 && std::memcmp(p, "null", 4) == 0) {
             out.type = JsonVal::kNull; p += 4; return true;
         }
+        if (*p != '-' && (*p < '0' || *p > '9')) return false;
+        const char* q = (*p == '-') ? (p + 1) : p;
+        if (q >= end || *q < '0' || *q > '9') return false;
+        if (q[0] == '0' && q + 1 < end && (q[1] == 'x' || q[1] == 'X')) return false;
         char* ep = nullptr;
         out.type = JsonVal::kNum;
         out.num = std::strtod(p, &ep);
-        if (ep == p) return false;
+        if (ep == p || ep > end || !std::isfinite(out.num)) return false;
         p = ep;
         return true;
     }
 };
 
 bool parse_json(const std::string& text, JsonVal& root) {
-    JsonParser jp{text.data(), text.data() + text.size()};
-    return jp.parse_val(root);
+    JsonParser jp{text.data(), text.data() + text.size(), 0};
+    if (!jp.parse_val(root)) return false;
+    jp.skip_ws();
+    return jp.p == jp.end;
+}
+
+bool as_u64(const JsonVal& v, uint64_t& out) {
+    if (v.type != JsonVal::kNum || !std::isfinite(v.num)) return false;
+    if (v.num < 0.0 || v.num > 9007199254740992.0) return false;  // 2^53
+    if (v.num != std::floor(v.num)) return false;
+    out = static_cast<uint64_t>(v.num);
+    return true;
 }
 
 bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "loop_adapter: cannot open " + path; return false; }
+    f.seekg(0, std::ios::end);
+    const std::streamoff fsize_off = f.tellg();
+    if (!f || fsize_off < 8) {
+        err = "loop_adapter: invalid safetensors file size in " + path;
+        return false;
+    }
+    const uint64_t fsize = static_cast<uint64_t>(fsize_off);
+    f.seekg(0, std::ios::beg);
     uint64_t hdr_len = 0;
     f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || hdr_len == 0 || hdr_len > (128ull << 20)) {
+    if (!f || hdr_len == 0 || hdr_len > (128ull << 20) || hdr_len > fsize - 8ull) {
         err = "loop_adapter: invalid safetensors header length in " + path;
         return false;
     }
-    std::string hdr((size_t) hdr_len, '\0');
-    f.read(hdr.data(), (std::streamsize) hdr_len);
+    std::string hdr(static_cast<size_t>(hdr_len), '\0');
+    f.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
     if (!f) { err = "loop_adapter: truncated safetensors header in " + path; return false; }
     JsonVal root;
     if (!parse_json(hdr, root) || root.type != JsonVal::kObj) {
@@ -161,56 +247,129 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
         return false;
     }
     const uint64_t data_base = 8ull + hdr_len;
-    std::vector<uint8_t> raw;
+
+    struct TensorSpec {
+        std::string name;
+        std::string dtype;
+        uint64_t off0 = 0;
+        uint64_t off1 = 0;
+        uint64_t nelem = 0;
+        std::vector<int64_t> shape;
+    };
+    std::vector<TensorSpec> specs;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    specs.reserve(root.obj.size());
+    ranges.reserve(root.obj.size());
+
     for (const auto& [name, val] : root.obj) {
         if (name == "__metadata__") continue;
-        if (val.type != JsonVal::kObj) continue;
+        if (val.type != JsonVal::kObj) {
+            err = "loop_adapter: malformed tensor entry '" + name + "'";
+            return false;
+        }
         auto it_dt = val.obj.find("dtype");
         auto it_sh = val.obj.find("shape");
         auto it_of = val.obj.find("data_offsets");
-        if (it_dt == val.obj.end() || it_sh == val.obj.end() || it_of == val.obj.end() ||
+        if (it_dt == val.obj.end() || it_dt->second.type != JsonVal::kStr ||
+            it_sh == val.obj.end() || it_sh->second.type != JsonVal::kArr ||
+            it_of == val.obj.end() || it_of->second.type != JsonVal::kArr ||
             it_of->second.arr.size() != 2) {
             err = "loop_adapter: malformed tensor entry '" + name + "'";
             return false;
         }
-        const std::string& dtype = it_dt->second.str;
-        const uint64_t off0 = (uint64_t) it_of->second.arr[0].num;
-        const uint64_t off1 = (uint64_t) it_of->second.arr[1].num;
-        if (off1 < off0) { err = "loop_adapter: invalid offsets for " + name; return false; }
-        const uint64_t nbytes = off1 - off0;
-        HostTensor ht;
-        uint64_t nelem = 1;
-        for (const auto& d : it_sh->second.arr) {
-            const int64_t dim = (int64_t) d.num;
-            ht.shape.push_back(dim);
-            nelem *= (uint64_t) dim;
+        uint64_t off0 = 0, off1 = 0;
+        if (!as_u64(it_of->second.arr[0], off0) || !as_u64(it_of->second.arr[1], off1) || off1 < off0) {
+            err = "loop_adapter: invalid offsets for " + name;
+            return false;
         }
-        raw.resize((size_t) nbytes);
-        f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
-        f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
-        if (!f) { err = "loop_adapter: truncated tensor data for " + name; return false; }
+        if (off1 > fsize - data_base) {
+            err = "loop_adapter: tensor offsets exceed file size for " + name;
+            return false;
+        }
+        const uint64_t nbytes = off1 - off0;
 
-        ht.data.resize((size_t) nelem);
-        if (dtype == "F32") {
-            if (nbytes != nelem * 4) { err = "loop_adapter: F32 byte size mismatch for " + name; return false; }
-            std::memcpy(ht.data.data(), raw.data(), (size_t) nbytes);
-        } else if (dtype == "BF16") {
-            if (nbytes != nelem * 2) { err = "loop_adapter: BF16 byte size mismatch for " + name; return false; }
-            const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
-            for (uint64_t i = 0; i < nelem; ++i) ht.data[i] = f32_from_bf16(src[i]);
-        } else if (dtype == "F16") {
-            if (nbytes != nelem * 2) { err = "loop_adapter: F16 byte size mismatch for " + name; return false; }
-            const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
-            for (uint64_t i = 0; i < nelem; ++i) ht.data[i] = __half2float(*reinterpret_cast<const __half*>(&src[i]));
-        } else {
+        if (it_sh->second.arr.size() > 8) {
+            err = "loop_adapter: too many dimensions for " + name;
+            return false;
+        }
+        uint64_t nelem = 1;
+        std::vector<int64_t> shape;
+        shape.reserve(it_sh->second.arr.size());
+        for (const auto& d : it_sh->second.arr) {
+            uint64_t dim_u = 0;
+            if (!as_u64(d, dim_u) || dim_u >= (1ull << 31)) {
+                err = "loop_adapter: invalid shape dimension for " + name;
+                return false;
+            }
+            shape.push_back(static_cast<int64_t>(dim_u));
+            if (__builtin_mul_overflow(nelem, dim_u, &nelem)) {
+                err = "loop_adapter: shape element count overflow for " + name;
+                return false;
+            }
+        }
+
+        const std::string& dtype = it_dt->second.str;
+        uint64_t esz = 0;
+        if (dtype == "F32") esz = 4;
+        else if (dtype == "BF16" || dtype == "F16") esz = 2;
+        else {
             err = "loop_adapter: unsupported dtype '" + dtype + "' for " + name;
             return false;
         }
-        out.emplace(name, std::move(ht));
+        uint64_t expected_bytes = 0;
+        if (__builtin_mul_overflow(nelem, esz, &expected_bytes) || nbytes != expected_bytes) {
+            err = "loop_adapter: " + dtype + " byte size mismatch for " + name;
+            return false;
+        }
+        if (nelem > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            err = "loop_adapter: tensor element count exceeds host size_t for " + name;
+            return false;
+        }
+
+        ranges.emplace_back(off0, off1);
+        specs.push_back(TensorSpec{name, dtype, off0, off1, nelem, std::move(shape)});
+    }
+
+    std::sort(ranges.begin(), ranges.end());
+    uint64_t prev_end = 0;
+    for (const auto& r : ranges) {
+        if (r.first < prev_end) {
+            err = "loop_adapter: overlapping tensor data_offsets in " + path;
+            return false;
+        }
+        if (r.second > prev_end) prev_end = r.second;
+    }
+
+    std::vector<uint8_t> raw;
+    for (auto& spec : specs) {
+        const uint64_t nbytes = spec.off1 - spec.off0;
+        raw.resize(static_cast<size_t>(nbytes));
+        if (nbytes > 0) {
+            f.seekg(static_cast<std::streamoff>(data_base + spec.off0), std::ios::beg);
+            f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
+            if (!f) { err = "loop_adapter: truncated tensor data for " + spec.name; return false; }
+        }
+        HostTensor ht;
+        ht.shape = std::move(spec.shape);
+        ht.data.resize(static_cast<size_t>(spec.nelem));
+        if (spec.dtype == "F32") {
+            if (nbytes > 0) std::memcpy(ht.data.data(), raw.data(), static_cast<size_t>(nbytes));
+        } else if (spec.dtype == "BF16") {
+            const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
+            for (uint64_t i = 0; i < spec.nelem; ++i) ht.data[i] = f32_from_bf16(src[i]);
+        } else {
+            const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
+            for (uint64_t i = 0; i < spec.nelem; ++i) ht.data[i] = f32_from_f16(src[i]);
+        }
+        if (!out.emplace(spec.name, std::move(ht)).second) {
+            err = "loop_adapter: duplicate tensor '" + spec.name + "'";
+            return false;
+        }
     }
     return true;
 }
 
+#if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
 int clamp_slot(int idx, int n_slots, int max_slot) {
     int cap = n_slots - 1;
     if (max_slot >= 0) cap = std::min(cap, max_slot);
@@ -315,8 +474,12 @@ struct LoopAdapterStore {
     }
 };
 
+#endif  // !STRATA_LOOP_ADAPTER_CPU_ONLY
+
 LoopAdapter g_pub;
 bool g_per_pass_cond = true;
+
+#if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
 LoopAdapterStore g_stores[kMaxDevices];
 
 int current_dev() {
@@ -882,12 +1045,19 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     st.ready = true;
     return true;
 }
+#endif  // !STRATA_LOOP_ADAPTER_CPU_ONLY
 
 }  // namespace
 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
+#if defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
+    (void) pass;
+    (void) layer;
+    (void) target;
+    return nullptr;
+#else
     if (!loaded()) return nullptr;
     const LoopAdapterStore& st = current_store();
     if (!st.ready) return nullptr;
@@ -908,10 +1078,13 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
         return nullptr;
     }
     return nullptr;
+#endif
 }
 
 void loop_adapter_free() {
+#if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
+#endif
     g_pub = LoopAdapter{};
 }
 
@@ -943,43 +1116,81 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
-        if (dot != std::string::npos && dot + 12 == jpath.size()) jpath.replace(dot, 12, ".json");
-        std::ifstream jf(jpath);
-        if (jf) {
-            std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
-            JsonVal jroot;
-            if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
-                auto read_cfg_obj = [&](const JsonVal& obj_val) {
-                    if (obj_val.type != JsonVal::kObj) return;
-                    auto get_int = [&](const char* k, int& dst) {
+        if (dot != std::string::npos && dot + 12 == jpath.size()) {
+            jpath.replace(dot, 12, ".json");
+            std::ifstream jf(jpath);
+            if (jf) {
+                std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+                if (jf.bad()) {
+                    err = "loop_adapter: failed to read sidecar " + jpath;
+                    return false;
+                }
+                JsonVal jroot;
+                if (!parse_json(jtxt, jroot) || jroot.type != JsonVal::kObj) {
+                    err = "loop_adapter: malformed sidecar " + jpath;
+                    return false;
+                }
+                auto read_cfg_obj = [&](const JsonVal& obj_val) -> bool {
+                    if (obj_val.type != JsonVal::kObj) {
+                        err = "loop_adapter: malformed sidecar " + jpath;
+                        return false;
+                    }
+                    auto get_int = [&](const char* k, int& dst) -> bool {
                         auto it = obj_val.obj.find(k);
-                        if (it != obj_val.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
+                        if (it == obj_val.obj.end()) return true;
+                        const JsonVal& v = it->second;
+                        if (v.type != JsonVal::kNum || !std::isfinite(v.num) || v.num != std::floor(v.num) ||
+                            v.num < static_cast<double>(std::numeric_limits<int>::min()) ||
+                            v.num > static_cast<double>(std::numeric_limits<int>::max())) {
+                            err = "loop_adapter: invalid integer '" + std::string(k) + "' in sidecar " + jpath;
+                            return false;
+                        }
+                        dst = static_cast<int>(v.num);
+                        return true;
                     };
-                    auto get_flt = [&](const char* k, float& dst) {
+                    auto get_flt = [&](const char* k, float& dst) -> bool {
                         auto it = obj_val.obj.find(k);
-                        if (it != obj_val.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
+                        if (it == obj_val.obj.end()) return true;
+                        const JsonVal& v = it->second;
+                        if (v.type != JsonVal::kNum || !std::isfinite(v.num) ||
+                            !std::isfinite(static_cast<float>(v.num))) {
+                            err = "loop_adapter: invalid float '" + std::string(k) + "' in sidecar " + jpath;
+                            return false;
+                        }
+                        dst = static_cast<float>(v.num);
+                        return true;
                     };
-                    auto get_bool = [&](const char* k, bool& dst) {
+                    auto get_bool = [&](const char* k, bool& dst) -> bool {
                         auto it = obj_val.obj.find(k);
-                        if (it != obj_val.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
+                        if (it == obj_val.obj.end()) return true;
+                        if (it->second.type != JsonVal::kBool) {
+                            err = "loop_adapter: invalid boolean '" + std::string(k) + "' in sidecar " + jpath;
+                            return false;
+                        }
+                        dst = it->second.b;
+                        return true;
                     };
-                    auto get_str = [&](const char* k, std::string& dst) {
+                    auto get_str = [&](const char* k, std::string& dst) -> bool {
                         auto it = obj_val.obj.find(k);
-                        if (it != obj_val.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
+                        if (it == obj_val.obj.end()) return true;
+                        if (it->second.type != JsonVal::kStr) {
+                            err = "loop_adapter: invalid string '" + std::string(k) + "' in sidecar " + jpath;
+                            return false;
+                        }
+                        dst = it->second.str;
+                        return true;
                     };
-                    get_int("core_start", cfg.core_start);
-                    get_int("core_end", cfg.core_end);
-                    get_int("coda_lora_layers", cfg.coda_lora_layers);
-                    get_int("t_max", cfg.t_max);
-                    get_int("T_max", cfg.t_max);
-                    get_int("max_trained_passes", cfg.t_max);
-                    get_flt("lora_alpha", cfg.lora_alpha);
-                    get_bool("per_pass_conditioning", per_pass_cond);
-                    get_str("mode", cfg.mode);
+                    return get_int("core_start", cfg.core_start) && get_int("core_end", cfg.core_end) &&
+                           get_int("coda_lora_layers", cfg.coda_lora_layers) && get_int("t_max", cfg.t_max) &&
+                           get_int("T_max", cfg.t_max) && get_int("max_trained_passes", cfg.t_max) &&
+                           get_flt("lora_alpha", cfg.lora_alpha) &&
+                           get_bool("per_pass_conditioning", per_pass_cond) && get_str("mode", cfg.mode);
                 };
-                read_cfg_obj(jroot);
+                if (!read_cfg_obj(jroot)) return false;
                 auto it_lc = jroot.obj.find("loop_config");
-                if (it_lc != jroot.obj.end()) read_cfg_obj(it_lc->second);
+                if (it_lc != jroot.obj.end()) {
+                    if (!read_cfg_obj(it_lc->second)) return false;
+                }
             }
         }
     }
@@ -987,6 +1198,14 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
     if (cfg.core_start < 0 || cfg.core_end <= cfg.core_start || cfg.core_end > n_layers) {
         err = "loop_adapter: invalid core range [" + std::to_string(cfg.core_start) + ", " +
               std::to_string(cfg.core_end) + ") for n_layers=" + std::to_string(n_layers);
+        return false;
+    }
+    if (cfg.t_max < 1 || cfg.t_max > 8) {
+        err = "loop_adapter: invalid t_max=" + std::to_string(cfg.t_max) + " (expected [1, 8])";
+        return false;
+    }
+    if (cfg.coda_lora_layers < 0) {
+        err = "loop_adapter: invalid coda_lora_layers=" + std::to_string(cfg.coda_lora_layers) + " (expected >= 0)";
         return false;
     }
     if (cfg.mode != "gated_workspace") {
@@ -1005,8 +1224,13 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
         return true;
     }
 
+#if defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
+    err = "loop_adapter: GPU upload disabled in CPU-only build";
+    return false;
+#else
     const int dev = current_dev();
     if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+#endif
 
     cfg.is_loaded = true;
     g_pub = cfg;
@@ -1041,6 +1265,10 @@ bool loop_adapter_set_passes(int num_passes, std::string& err) {
 }
 
 bool loop_adapter_replicate(std::string& err) {
+#if defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
+    err = "loop_adapter: GPU replicate disabled in CPU-only build";
+    return false;
+#else
     if (!g_pub.capable()) return true;
     const int dev = current_dev();
     if (g_stores[dev].ready) return true;
@@ -1048,6 +1276,7 @@ bool loop_adapter_replicate(std::string& err) {
     if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
     LoopAdapter cfg_copy = g_pub;
     return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, err);
+#endif
 }
 
 int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
@@ -1265,6 +1494,7 @@ std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interv
     return visits;
 }
 
+#if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
 void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out, int pass_idx, int n_tok,
                           void* stream) {
     const LoopAdapter& la = g_pub;
@@ -1437,5 +1667,7 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
     loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc);
 }
+
+#endif  // !STRATA_LOOP_ADAPTER_CPU_ONLY
 
 }  // namespace strata::kernels

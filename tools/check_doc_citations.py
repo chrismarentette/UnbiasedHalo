@@ -76,7 +76,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     # the isa_guard registration: the library, not the binary
     ("CMakeLists.txt", 2079, 2080, r"strata_kernels_cpu"),
     # README.md and docs/ENGINEERING_NOTES.md technical citations
-    ("src/kernels/cuda/loop_adapter.cu", 1023, 1023, r"bool loop_adapter_set_passes\("),
+    ("src/kernels/cuda/loop_adapter.cu", 1247, 1247, r"bool loop_adapter_set_passes\("),
     ("src/core/verify.cpp", 4210, 4210, r"loop_adapter_set_passes\("),
     ("frontend/strata_context.cpp", 1535, 1535, r"loop_passes"),
     ("include/strata/artifact/gguf_reader.hpp", 406, 406, r"void release_uploaded_pages\(\) const"),
