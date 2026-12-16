@@ -74,7 +74,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/poly/engine.cpp", 1168, 1168, r"ram_tight_"),
     ("src/ik2/ik2_main.cu", 6375, 6375, r"8 << 30"),
     # the isa_guard registration: the library, not the binary
-    ("CMakeLists.txt", 2076, 2077, r"strata_kernels_cpu"),
+    ("CMakeLists.txt", 2079, 2080, r"strata_kernels_cpu"),
     # README.md and docs/ENGINEERING_NOTES.md technical citations
     ("src/kernels/cuda/loop_adapter.cu", 1023, 1023, r"bool loop_adapter_set_passes\("),
     ("src/core/verify.cpp", 4210, 4210, r"loop_adapter_set_passes\("),
@@ -85,7 +85,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/core/arch_defaults.cpp", 51, 51, r"STRATA_QSA_DECODE_WMMA"),
     ("src/core/arch_defaults.cpp", 58, 58, r"STRATA_SH_STREAM"),
     ("src/prefill/gdn_chunk_wmma.cuh", 14, 14, r"#define STRATA_GDN64_WMMA 1"),
-    ("src/program/generate.cpp", 14812, 14812, r"STRATA_SUFFIX_HYST"),
+    ("src/program/generate.cpp", 15172, 15172, r"STRATA_SUFFIX_HYST"),
     ("src/core/mtp.cpp", 1221, 1221, r"native_expert_grouped\("),
     ("src/core/mtp.cpp", 1710, 1710, r"sfx_tok0 < 0"),
     ("include/strata/core/geometry.hpp", 23, 23, r"struct ModelGeometry"),

@@ -27,6 +27,7 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/conversation_spill.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -728,6 +729,15 @@ struct Options {
     int64_t memory_limit_mib = -1;
     /// --serve SAVE: disk space a session file must leave free where it is written (MiB; 0 = no check)
     int64_t session_min_free_mib = 4096;
+    /// --serve NVMe spill tier (--conversation-spill-*): a conversation that RAM eviction drops, or that the
+    /// physical-RAM admission refuses to park, is written to disk and fast-resumed later instead of being
+    /// lost.  Empty dir = off.  Spill files are bound to this engine launch (identity fingerprints) and
+    /// reconstructible by cold prefill, so they are written without synchronous flushes by default.
+    std::string conversation_spill_dir;
+    int64_t conversation_spill_mib = 32768;          // total bytes of spilled files (0 with a dir = off)
+    int conversation_spill_slots = 16;
+    int64_t conversation_spill_min_free_mib = 16384; // free space to leave on the spill disk
+    int conversation_spill_durable = 0;              // 1: flush file and folder before each spill publish
     bool session_save_reclaim = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
@@ -894,6 +904,14 @@ void usage() {
                  "                       the copy it would supersede, so a turn that grew by a few hundred tokens does not\n"
                  "                       write a whole snapshot that the next turn drops (default 0 = park every turn)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
+                 "  --conversation-spill-dir PATH  --serve: NVMe spill tier under the conversation cache: conversations\n"
+                 "                       evicted from RAM or refused by the RAM admission are written there and\n"
+                 "                       fast-resumed (bound to this engine launch; off when unset)\n"
+                 "  --conversation-spill-mib N  --serve: total spill-file budget (default 32768; 0 with a dir = off)\n"
+                 "  --conversation-spill-slots N  --serve: at most N spilled conversations (default 16)\n"
+                 "  --conversation-spill-min-free-mib N  --serve: free disk space a spill write must leave (default 16384)\n"
+                 "  --conversation-spill-durable 0|1  --serve: 1 flushes each spill file and folder before publishing\n"
+                 "                       (default 0: spill entries are reconstructible by cold prefill)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
@@ -2519,15 +2537,19 @@ int main(int argc, char** argv) {
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" ||
+                 a == "--conversation-spill-mib" || a == "--conversation-spill-slots" ||
+                 a == "--conversation-spill-min-free-mib" || a == "--conversation-spill-durable" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
             const int64_t limit = (a == "--conversation-cache-slots" || a == "--conversation-cache-min-tokens" ||
-                                   a == "--conversation-cache-park-gain")
+                                   a == "--conversation-cache-park-gain" || a == "--conversation-spill-slots" ||
+                                   a == "--conversation-spill-durable")
                                       ? INT32_MAX : INT64_MAX / (1024 * 1024);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 || number > limit) {
                 std::fprintf(stderr, "%s needs a nonnegative integer within range\n", a.c_str());
@@ -2537,8 +2559,12 @@ int main(int argc, char** argv) {
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = number;
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
+            else if (a == "--conversation-spill-mib") o.conversation_spill_mib = number;
+            else if (a == "--conversation-spill-min-free-mib") o.conversation_spill_min_free_mib = number;
+            else if (a == "--conversation-spill-durable") o.conversation_spill_durable = number != 0 ? 1 : 0;
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
             else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
+            else if (a == "--conversation-spill-slots") o.conversation_spill_slots = (int) number;
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
@@ -9005,6 +9031,27 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        // The NVMe tier under the RAM cache.  Whole-session parking and session files need a single GPU, no
+        // batch and a checkpoint chain: with a layer split or --batch the store disables itself at startup
+        // with a clear line rather than half-spilling.
+        strata::core::SpillOptions spill_opt;
+        spill_opt.dir = o.conversation_spill_dir;
+        spill_opt.budget_bytes = (uint64_t) std::max<int64_t>(o.conversation_spill_mib, 0) << 20;
+        spill_opt.slots = (size_t) std::max(0, o.conversation_spill_slots);
+        spill_opt.min_free_bytes = (uint64_t) std::max<int64_t>(o.conversation_spill_min_free_mib, 0) << 20;
+        spill_opt.durable = o.conversation_spill_durable != 0;
+        if (!spill_opt.dir.empty() &&
+            (!stages.empty() || multi_gpu || o.batch > 0 || o.peer_device >= 1 || o.prompt_cache <= 0)) {
+            std::fprintf(stderr, "strata serve: conversation spill: --conversation-spill-dir is not supported with "
+                                 "--layer-split, --peer-device or --batch, or with --prompt-cache 0; spill disabled\n");
+            spill_opt.dir.clear();
+        }
+        strata::core::ConversationSpillStore spill_store{spill_opt};
+        if (spill_store.enabled())
+            std::fprintf(stderr, "strata serve: conversation spill: %s, budget %lld MiB, %d slots, leave %lld MiB "
+                                 "free on the disk, durable=%d\n",
+                         spill_opt.dir.c_str(), (long long) (spill_opt.budget_bytes >> 20), (int) spill_opt.slots,
+                         (long long) (spill_opt.min_free_bytes >> 20), spill_opt.durable ? 1 : 0);
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -9085,6 +9132,91 @@ int main(int argc, char** argv) {
             id.config = *config_fp;
             return true;
         };
+        // Spill-tier helpers.  The identity is sampled once and cached; a failure leaves it uncached so a
+        // later attempt retries (non-fatal: without an identity the store simply stays unused).
+        std::optional<strata::core::SessionFileIdentity> spill_id;
+        auto spill_identity = [&]() -> const strata::core::SessionFileIdentity* {
+            if (!spill_store.enabled()) return nullptr;
+            if (!spill_id) {
+                strata::core::SessionFileIdentity id;
+                std::string e;
+                if (!session_identity(id, e, {})) return nullptr;
+                spill_id = id;
+            }
+            return &*spill_id;
+        };
+        // Path A: keep an evicted RAM entry on NVMe before its memory returns (best-effort: on refusal or
+        // failure the entry is simply gone, as it was before the spill tier existed).
+        auto spill_evicted = [&](strata::core::SavedConversation& victim, uint64_t protect_serial = 0) {
+            const strata::core::SessionFileIdentity* id = spill_identity();
+            if (id == nullptr) return;
+            std::string serr;
+            if (spill_store.spill_image(victim, *id, serr, protect_serial))
+                std::fprintf(stderr, "strata serve: conversation spill: spilled %zu evicted tokens to NVMe; "
+                                     "spilled=%zu bytes=%zu\n",
+                             victim.live.ids.size(), spill_store.size(), spill_store.bytes());
+            else
+                std::fprintf(stderr, "strata serve: conversation spill: evicted conversation not kept on NVMe"
+                                     "%s: %s\n", serr.empty() ? "" : ": ", serr.c_str());
+        };
+        // Path B: RAM admission refused the park: stream the outgoing conversation straight to NVMe (the
+        // deepest checkpoint only; the K/V streams from the authoritative pools, so the host peak is the
+        // writer's staging buffer plus the copied running state, not a whole snapshot).  Returns whether
+        // the conversation is now on disk.  Same RAM preflight as a manual SAVE.
+        auto spill_direct_from = [&](const strata::core::ConversationView& view) -> bool {
+            const strata::core::SessionFileIdentity* id = spill_identity();
+            if (id == nullptr || !live_ok || view.ids.empty()) return false;
+            const strata::core::QsaState* draft = use_mtp ? &mtp.kv_state() : nullptr;   // no layers here: a split never spills
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+            strata::core::SessionSaveLive sl;
+            {
+                strata::core::ConversationStateSizes z;
+                std::string why;
+                uint64_t state = UINT64_MAX;   // unknown sizes: the preflight refuses rather than guesses
+                if (strata::core::conversation_session_sizes(g, ss, z, why)) {
+                    const uint64_t q = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0);
+                    const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
+                    if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
+                }
+                sl.state_bytes = state;
+                sl.tokens = view.ids.size();
+                sl.images = view.images.size();
+                sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + (draft ? 1 : 0);
+            }
+            auto admit = [&](uint64_t need, std::string& why) {
+                const auto mem = strata::core::sample_host_memory();
+                const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                why = "not enough RAM to spill the session (" +
+                      (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) + " MiB plus a floor";
+                return false;
+            };
+            std::vector<ConvCheckpoint> disk_checks;
+            std::string why;
+            if (!strata::core::session_save_checkpoints(view.checkpoints, sl, admit, disk_checks, why)) {
+                std::fprintf(stderr, "strata serve: conversation spill: direct spill refused: %s\n", why.c_str());
+                return false;
+            }
+            const strata::core::ConversationView view1{view.ids, view.images, disk_checks, view.cvec,
+                                                       view.loop_passes};
+            strata::core::SavedConversation meta;
+            std::vector<strata::core::SessionKvSource> sources;
+            std::string serr;
+            if (!strata::core::conversation_snapshot_sources(meta, sources, view1, ss, g, draft, serr)) {
+                std::fprintf(stderr, "strata serve: conversation spill: direct spill capture failed: %s\n",
+                             serr.c_str());
+                serr.clear();
+                return false;
+            }
+            if (!spill_store.spill_direct(meta, sources, *id, serr)) {
+                std::fprintf(stderr, "strata serve: conversation spill: %s\n", serr.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "strata serve: conversation spill: parked %zu tokens directly on NVMe (deepest "
+                                 "checkpoint only); spilled=%zu bytes=%zu\n",
+                         view.ids.size(), spill_store.size(), spill_store.bytes());
+            return true;
+        };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         auto park_current_body = [&](size_t held) -> bool {
@@ -9112,7 +9244,9 @@ int main(int argc, char** argv) {
             if (const size_t dropped =
                     conversations.drop_superseded(live, live_imgs, checks, cvec_cached, loop_passes_cached))
                 std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
-                             "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
+                                     "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
+            if (spill_store.enabled())   // the same rule on the NVMe tier: a spilled copy of this conversation a
+                spill_store.drop_superseded(live, live_imgs, checks, cvec_cached, loop_passes_cached);   // turn back holds nothing newer
             // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
             // later stage (without it - the draft ring is saved once).  The checkpoints are MOVED apart into their
             // stage parts for the capture and put back together whichever way this ends (no running state copied).
@@ -9180,26 +9314,76 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
+            // Hoisted above make_room(): the RAM floor and the RAM this capture adds beyond the retained
+            // K/V.  The pre-evict physical-RAM admission guard below must be able to bound what evicting
+            // could free BEFORE make_room() or the eviction loop destroys a parked conversation.
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+            const size_t retained = reuse.bytes() + stage_retained;
+            const size_t additional = estimate > retained ? estimate - retained : 0;
+            // The pre-evict physical-RAM admission guard: freeing every evictable entry can raise the
+            // guard's reading of available RAM (MemAvailable, the cgroup limits above the engine,
+            // --memory-limit-mib) by at most evictable_bytes().  If even that ceiling cannot pay
+            // `additional` plus the floor, refuse NOW and evict nothing: no warm parked conversation is
+            // ever destroyed for a near-miss park that would be refused anyway (2026-12-15 18:34: a warm
+            // 3,209 MiB entry was evicted 28 MiB short of the admission, and both conversations ended
+            // gone).  When RAM admission refuses, the outgoing conversation goes straight to NVMe instead
+            // (Path B), with neither the warm RAM entries nor the prompt read lost.  Evictions do not
+            // return every byte (the sub-mmap checkpoint vectors stay in the heap): the evictable credit
+            // carries a 64 MiB reclaim slack.
+            {
+                const auto mem0 = strata::core::sample_host_memory();
+                if (!strata::core::conversation_memory_admit(
+                        mem0 ? std::optional<uint64_t>(mem0->available) : std::nullopt, additional, floor)) {
+                    const uint64_t evictable = conversations.evictable_bytes();
+                    const uint64_t slack = evictable >= ((uint64_t) 64 << 20) ? ((uint64_t) 64 << 20) : evictable;
+                    const uint64_t credit = evictable - slack;   // the most an eviction wave can return
+                    const std::optional<uint64_t> ceiling = mem0
+                        ? std::optional<uint64_t>(mem0->available > UINT64_MAX - credit ? UINT64_MAX
+                                                                                        : mem0->available + credit)
+                        : std::nullopt;
+                    if (!strata::core::conversation_memory_admit(ceiling, additional, floor)) {
+                        // Keep the guard_blocked() semantics the borrow-donor takeover at the request
+                        // switch relies on: make_room() now runs the non-mutating feasibility check itself,
+                        // so calling it here sets the flag without evicting anything.
+                        if (conversations.has_guard() && !conversations.can_make_room(estimate, held))
+                            (void) conversations.make_room(estimate, held);
+                        bool on_disk = false;
+                        if (!conversations.guard_blocked())
+                            on_disk = spill_direct_from(view);
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (pre-evict RAM guard; "
+                                             "need %zu MiB plus %lld MiB floor, %s, evictable %zu MiB; %zu still "
+                                             "parked%s)\n",
+                                     additional >> 20, (long long) o.conversation_cache_min_free_mib,
+                                     ram_note(mem0).c_str(), evictable >> 20, conversations.size(),
+                                     spill_store.enabled()
+                                         ? (on_disk ? ", outgoing spilled to NVMe" : ", outgoing not spilled")
+                                         : "");
+                        return true;
+                    }
+                }
+            }
             if (!conversations.make_room(estimate, held)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
+                if (!conversations.guard_blocked()) (void) spill_direct_from(view);   // capacity refusal: NVMe instead
                 return true;
             }
             const auto t0 = Clock::now();
             try {
-                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                const size_t retained = reuse.bytes() + stage_retained;
-                const size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
                 // above only balanced the cache's own budget, so a full cache leaves this one short even
                 // though every parked conversation could give its RAM back - and refusing here throws
                 // away the whole prompt read that produced this snapshot (measured: 270k tokens, 96 s).
-                // Evict the least recently active parked conversations until it fits, or until none are
-                // left.  Each ConversationBuffer is a list of 16 MiB segments, each segment its own
-                // allocation, so an evicted entry is back with the kernel before the next check reads
-                // /proc/meminfo; no waiting is needed.  slots() bounds the loop, and the two lines
-                // below say what it did either way.  The reading is the guard's (MemAvailable, the cgroup
-                // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
+                // The pre-evict guard above already bounded what freeing all of them can return, and it
+                // admitted this park, so evicting here is expected to pay.  Evict the least recently
+                // active parked conversations until it fits, or until none are left: each victim goes to
+                // NVMe before its memory returns (spill-on-eviction), so even a glibc-fragmented
+                // borderline eviction keeps the conversation fast-resumable instead of losing it.  Each
+                // ConversationBuffer is a list of 16 MiB segments, each segment its own allocation, so an
+                // evicted entry is back with the kernel before the next check reads /proc/meminfo; no
+                // waiting is needed.  slots() bounds the loop, and the two lines below say what it did
+                // either way.  The reading is the guard's (MemAvailable, the cgroup limits above the
+                // engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
                 size_t evicted = 0;
                 std::optional<strata::core::HostMemoryReading> mem;
                 auto admit = [&] {
@@ -9207,13 +9391,17 @@ int main(int argc, char** argv) {
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
-                while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
-                       conversations.evict_oldest())
+                while (!admit() && conversations.size() > 0 && evicted < conversations.slots()) {
+                    auto victim = conversations.pop_oldest_evictable();
+                    if (!victim) break;
+                    spill_evicted(*victim);   // NVMe first, then its 16 MiB segments return to the kernel
                     ++evicted;
+                }
                 if (!admit()) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());
+                    if (!conversations.guard_blocked()) (void) spill_direct_from(view);
                     return true;
                 }
                 if (evicted)
@@ -9241,6 +9429,15 @@ int main(int argc, char** argv) {
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
+                    // the snapshot is already in RAM: hand it to NVMe rather than drop it with the floor breach
+                    std::string serr;
+                    const strata::core::SessionFileIdentity* sid = spill_identity();
+                    if (sid != nullptr && spill_store.spill_image(image, *sid, serr))
+                        std::fprintf(stderr, "strata serve: conversation cache: captured snapshot spilled to NVMe; "
+                                             "spilled=%zu bytes=%zu\n", spill_store.size(), spill_store.bytes());
+                    else if (sid != nullptr && !serr.empty())
+                        std::fprintf(stderr, "strata serve: conversation spill: captured snapshot not kept: %s\n",
+                                     serr.c_str());
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
@@ -11733,7 +11930,7 @@ int main(int argc, char** argv) {
                             sl.state_bytes = state;
                             sl.tokens = live.size();
                             sl.images = live_imgs.size();
-                            sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + 1;
+                            sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + (use_mtp ? 1 : 0);
                         }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         if (o.session_save_reclaim) {
@@ -11766,13 +11963,14 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         kept = disk_checks.size();
-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
+                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached,
+                                                                  loop_passes_cached};
                         strata::core::SavedConversation meta;
                         std::vector<strata::core::SessionKvSource> sources;
                         // the live running state comes off the device in one synchronous copy
                         blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
-                                                                         err)) {
+                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g,
+                                                                         use_mtp ? &mtp.kv_state() : nullptr, err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -11817,7 +12015,7 @@ int main(int argc, char** argv) {
                             return false;
                         };
                         if (!strata::core::conversation_session_read_limits(
-                                limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
+                                limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr, (uint64_t) o.max_context,
                                 (uint64_t) std::max(o.prompt_cache, 1), err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
@@ -11834,7 +12032,8 @@ int main(int argc, char** argv) {
                     const double read_ms = ms();
                     // the whole image against this engine, still without any device write
                     blocking("validate", bytes);
-                    if (!strata::core::conversation_snapshot_validate(image, ss, g, mtp.kv_state(), err)) {
+                    if (!strata::core::conversation_snapshot_validate(image, ss, g,
+                                                                       use_mtp ? &mtp.kv_state() : nullptr, err)) {
                         refuse(err);
                         continue;
                     }
@@ -11847,7 +12046,8 @@ int main(int argc, char** argv) {
                     live_ok = false;
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
-                    if (strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) !=
+                    if (strata::core::conversation_snapshot_restore(image, ss, g,
+                            use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
                         // decode from a partial state; the server starts the engine again
@@ -11863,13 +12063,16 @@ int main(int argc, char** argv) {
                     checks = std::move(image.checkpoints);
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
+                    loop_passes_cached = image.loop_passes;   // a file saved with T=2 must not invalidate the live session
                     live_ok = true;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear();
+                        const size_t n_spilled = spill_store.clear();   // the poison may sit in a spilled copy too
                         std::fprintf(stderr, "strata serve: after non-finite logits (#879): the restored session "
-                                             "replaces the live one; dropped %zu parked conversation%s\n", n_parked,
-                                     n_parked == 1 ? "" : "s");
+                                             "replaces the live one; dropped %zu parked conversation%s%s\n", n_parked,
+                                     n_parked == 1 ? "" : "s",
+                                     n_spilled ? ", and every spilled copy" : "");
                     }
                     std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                  "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
@@ -12216,6 +12419,10 @@ int main(int argc, char** argv) {
                 checks.clear();
                 tail_ckpt_len = -1;
                 const size_t n_parked = conversations.clear();
+                const size_t n_spilled = spill_store.clear();   // the poison may sit in a spilled copy too
+                if (n_spilled)
+                    std::fprintf(stderr, "strata serve: conversation spill: dropped %zu spilled conversation%s "
+                                         "after non-finite logits (#879)\n", n_spilled, n_spilled == 1 ? "" : "s");
                 size_t n_slots = 0, n_running = 0;
                 for (BSlot& sl : bs)
                     if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
@@ -12340,15 +12547,108 @@ int main(int argc, char** argv) {
                 }
             }
             const auto parked = conversations.best(ids, req_imgs, want_cvec, req_loop_passes);
+            // NVMe spill tier: a spilled conversation that beats every RAM match fast-resumes from disk.
+            // Everything here is read-before-commit: at any failure the load is discarded and the ordinary
+            // prefix / cold-prefill path below runs, with the live session, the parked conversations and
+            // the GPU state untouched.
+            std::optional<strata::core::SavedConversation> spilled;
+            strata::core::ConversationSpillStore::Match disk_match;
+            bool disk_better = false, spill_borrow = false;
+            if (spill_store.enabled() && stages.empty()) {
+                disk_match = spill_store.best(ids, req_imgs, want_cvec, req_loop_passes);
+                disk_better = disk_match.tokens > std::max<int64_t>({resume, slot_tokens, parked.tokens});
+                while (disk_better) {   // break to the fallback on any refusal; every step is non-destructive
+                    spill_borrow = spill_store.borrows(disk_match);
+                    const strata::core::SpillEntry* entry = spill_store.find(disk_match.serial);
+                    if (entry == nullptr) { disk_better = false; break; }
+                    strata::core::SessionFileIdentity sid;
+                    if (!session_identity(sid, err, {})) { err.clear(); disk_better = false; break; }
+                    const uint64_t floor2 = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    const uint64_t need = strata::core::session_read_peak_bytes(entry->file_bytes);
+                    {   // the same pre-evict rule as parking: evict RAM entries for the parse only if
+                        // freeing every one of them could admit it; a spill restore must not empty the cache for a loss
+                        const auto mem0 = strata::core::sample_host_memory();
+                        const uint64_t evictable = conversations.evictable_bytes();
+                        const uint64_t slack = evictable >= ((uint64_t) 64 << 20) ? ((uint64_t) 64 << 20) : evictable;
+                        const uint64_t credit = evictable - slack;
+                        const std::optional<uint64_t> ceiling = mem0
+                            ? std::optional<uint64_t>(mem0->available > UINT64_MAX - credit ? UINT64_MAX
+                                                                                            : mem0->available + credit)
+                            : std::nullopt;
+                        if (!strata::core::conversation_memory_admit(ceiling, need, floor2)) {
+                            std::fprintf(stderr, "strata serve: conversation spill: cannot read %s back into RAM "
+                                                 "(%llu MiB plus %lld MiB floor, %s); falling back to prefix/cold "
+                                                 "prefill\n", entry->path.c_str(),
+                                         (unsigned long long) (need >> 20),
+                                         (long long) o.conversation_cache_min_free_mib, ram_note(mem0).c_str());
+                            disk_better = false; break;
+                        }
+                    }
+                    strata::core::SessionReadLimits limits;
+                    std::string awhy;
+                    limits.admit = [floor2, &o](uint64_t need2, std::string& why) {
+                        const auto mem = strata::core::sample_host_memory();
+                        const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                        if (strata::core::conversation_memory_admit(avail, need2, floor2)) return true;
+                        why = "not enough RAM to read the spilled conversation back";
+                        return false;
+                    };
+                    if (!strata::core::conversation_session_read_limits(
+                            limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr, (uint64_t) o.max_context,
+                            (uint64_t) std::max(o.prompt_cache, 1), err)) {
+                        std::fprintf(stderr, "strata serve: conversation spill: %s; falling back to prefix/cold "
+                                             "prefill\n", err.c_str());
+                        err.clear(); disk_better = false; break;
+                    }
+                    // free RAM for the parse: evict and spill least-active entries until the read's own preflight
+                    // passes; the entry being read is protected from the spill store's own disk LRU
+                    while (!limits.admit(need, awhy)) {
+                        awhy.clear();
+                        auto victim = conversations.pop_oldest_evictable();
+                        if (!victim) break;
+                        spill_evicted(*victim, disk_match.serial);
+                    }
+                    if (!limits.admit(need, awhy)) {
+                        std::fprintf(stderr, "strata serve: conversation spill: %s; falling back to prefix/cold "
+                                             "prefill\n", awhy.c_str());
+                        disk_better = false; break;
+                    }
+                    strata::core::SavedConversation img;
+                    size_t fbytes = 0;
+                    std::string rerr;
+                    if (!strata::core::session_file_read(entry->path, sid, img, fbytes, rerr, limits)) {
+                        std::fprintf(stderr, "strata serve: conversation spill: spilled conversation unreadable "
+                                             "(%s): unlinking and falling back to prefix/cold prefill\n", rerr.c_str());
+                        spill_store.drop(disk_match.serial);
+                        disk_better = false; break;
+                    }
+                    if (!strata::core::conversation_snapshot_validate(img, ss, g,
+                            use_mtp ? &mtp.kv_state() : nullptr, err)) {
+                        std::fprintf(stderr, "strata serve: conversation spill: spilled conversation invalid "
+                                             "(%s): unlinking and falling back to prefix/cold prefill\n", err.c_str());
+                        err.clear();
+                        spill_store.drop(disk_match.serial);
+                        disk_better = false; break;
+                    }
+                    if (!spill_borrow && !kvg_ensure((int64_t) img.live.ids.size() + 256, kv_quiesce)) {
+                        std::fprintf(stderr, "strata serve: conversation spill: the K/V cannot grow to the spilled "
+                                             "conversation: no VRAM is left; falling back to prefix/cold prefill\n");
+                        disk_better = false; break;
+                    }
+                    spilled.emplace(std::move(img));
+                    break;
+                }
+                if (disk_better) slot_source = -1;   // (no batch slot holds a longer start: disk_match beat them all)
+            }
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
             // (a layer split restores whole stage images only, so it never borrows; a batch slot that holds a longer
             // start of this prompt wins as before)
-            bool borrow = stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
+            bool borrow = !disk_better && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
-            if (parked.tokens > std::max(resume, slot_tokens) && !borrow)
+            if (parked.tokens > std::max(resume, slot_tokens) && !borrow && !disk_better)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
@@ -12392,8 +12692,8 @@ int main(int argc, char** argv) {
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
-                resume == req_pin && live_ok)
+            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && !disk_better &&
+                slot_source < 0 && resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
             // --conversation-cache-park-gain N: a park now would supersede the entry parked_prefix_tokens() reports (the copy
@@ -12428,8 +12728,10 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && park_worth &&
-                       !park_current(incoming ? incoming->bytes() : 0)) {
+            } else if ((!from_live || incoming || slot_source >= 0 || (disk_better && spilled)) &&
+                       !pin_sibling && park_worth &&
+                       !park_current(incoming ? incoming->bytes()
+                                               : (disk_better && spilled ? spilled->bytes() : 0))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -12580,6 +12882,64 @@ int main(int argc, char** argv) {
                              (long long) resume, from_live ? "live" : "checkpoint",
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
+            }
+            if (disk_better && spilled) {
+                // the file was read and validated whole BEFORE parking or any device write above
+                const auto t0s = Clock::now();
+                strata::core::SavedConversation& img = *spilled;
+                const strata::core::QsaState* const spill_draft = use_mtp ? &mtp.kv_state() : nullptr;
+                if (spill_borrow &&
+                    strata::core::conversation_snapshot_restore_prefix(img, disk_match.tokens, ss, g, spill_draft,
+                                                                       err) !=
+                        strata::core::ConversationRestore::restored) {
+                    // prevalidated above: like the RAM borrow, a failure here is a transfer failure -
+                    // never decode from a partially restored session
+                    std::printf("ERR restoring a borrowed spilled conversation: %s\n", err.c_str());
+                    return 1;
+                }
+                if (!spill_borrow &&
+                    strata::core::conversation_snapshot_restore(img, ss, g, spill_draft, err) !=
+                        strata::core::ConversationRestore::restored) {
+                    std::printf("ERR restoring spilled conversation: %s\n", err.c_str());
+                    return 1;
+                }
+                if (spill_borrow) {
+                    checks.clear();
+                    for (const ConvCheckpoint& c : img.checkpoints)
+                        if ((int64_t) c.ids.size() <= disk_match.tokens && starts_with(c.ids, c.imgs))
+                            checks.push_back(c);
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() == disk_match.tokens) { live = c.ids; live_imgs = c.imgs; }
+                    cvec_cached = img.cvec;
+                    loop_passes_cached = img.loop_passes;
+                    resume = disk_match.tokens;
+                    from_live = false;
+                    // the borrowed spill file stays: the spilled conversation keeps its place on NVMe
+                    std::fprintf(stderr, "strata serve: conversation spill: borrowed %lld tokens from NVMe in "
+                                         "%.1f ms, the spill stays; spilled=%zu bytes=%zu\n",
+                                 (long long) resume,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0s).count(),
+                                 spill_store.size(), spill_store.bytes());
+                } else {
+                    live = std::move(img.live.ids);
+                    live_imgs = std::move(img.live.imgs);
+                    checks = std::move(img.checkpoints);
+                    for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
+                    cvec_cached = img.cvec;
+                    loop_passes_cached = img.loop_passes;
+                    resume = disk_match.tokens;
+                    from_live = disk_match.live;
+                    if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr)
+                        conversations.retain(std::move(img.kv), (int64_t) live.size());
+                    spilled.reset();
+                    spill_store.consume(disk_match.serial);   // taken whole: the file goes
+                    std::fprintf(stderr, "strata serve: conversation spill: restored %lld tokens (%s) from NVMe "
+                                         "in %.1f ms; spilled=%zu bytes=%zu parked=%zu\n",
+                                 (long long) resume, from_live ? "live" : "checkpoint",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0s).count(),
+                                 spill_store.size(), spill_store.bytes(), conversations.size());
+                }
+                spilled.reset();
             }
             if (want_cvec != cvec_cached || req_loop_passes != loop_passes_cached) {
                 live_ok = false;

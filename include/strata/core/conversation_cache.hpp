@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -312,45 +313,77 @@ public:
     size_t borrowed() const { return borrowed_; }
     void count_borrow() { ++borrowed_; }
 
+    // True while a real entry is guarded (the borrow donor being restored, see guard()).  The caller uses
+    // this to know when guard_blocked() semantics apply after a non-evicting refusal of its own.
+    bool has_guard() const { return guarded_ != 0 && index_of(guarded_) != SIZE_MAX; }
+
+    // The RAM that dropping every entry evict_oldest() could drop would return: unpinned, unguarded entries
+    // only (a pinned shared prefix and the guarded donor never leave).  Evicting them raises MemAvailable
+    // (or lowers memory.current) by at most this many bytes, which is what the pre-evict physical-RAM
+    // admission guard in generate.cpp adds to the current reading BEFORE destroying any entry.
+    size_t evictable_bytes() const {
+        size_t n = 0;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!stays(i)) n += entries_[i].bytes();
+        return n;
+    }
+
+    // Non-mutating make_room(): could parking `incoming` (beside `held` alive RAM) ever succeed once every
+    // evictable entry is gone?  Mirrors make_room()'s loop invariant: the entries that stay (pinned ones and
+    // the guarded donor) must fit beside the incoming image within the slots and the budget.  The pre-evict
+    // RAM guard uses it to keep guard_blocked() semantics while refusing a park without evicting.
+    bool can_make_room(size_t incoming, size_t held = 0) const {
+        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        size_t kept = 0, kept_bytes = 0;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+        return kept < slots_ && kept_bytes <= budget_ - held - incoming;
+    }
+
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
+    // The stays() feasibility check runs UNCONDITIONALLY, before reuse_ is cleared or any entry is evicted:
+    // when the entries that can never leave (a pinned shared prefix, the guarded donor) already crowd out
+    // the incoming image, nothing is destroyed for a refusal that was certain from the start - a caller
+    // that goes on to refuse on physical RAM (generate.cpp's admission gate) must not have paid for it
+    // with warm parked conversations.  guard_blocked() says when the guarded donor caused the refusal.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
-        if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
-            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
-            // shared prefix)?  If not, evict nothing
-            size_t kept = 0, kept_bytes = 0;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
+        if (!can_make_room(incoming, held)) {
+            if (has_guard()) guard_blocked_ = true;
+            return false;
         }
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
-            // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
-            // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!evict_oldest()) return false;
+            // the oldest entry that does not hold a pinned shared prefix leaves; can_make_room checked above
+            // that enough can go, so this cannot strand the incoming image behind entries that never leave
+            if (!pop_oldest_evictable()) return false;
         }
         return true;
     }
 
-    // The parked conversation that has gone unused the longest.  This is make_room()'s loop body, so
-    // the parking path can also free RAM one entry at a time on demand (see the physical-RAM admission
-    // gate in generate.cpp).  A ConversationBuffer is a list of 16 MiB segments and each segment is its
-    // own allocation, far above glibc's mmap threshold, so dropping an entry returns the whole footprint
-    // to the kernel at once - the next admission check reads it back from /proc/meminfo.
-    // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
-    bool evict_oldest() {
+    // The parked conversation that has gone unused the longest, MOVED out instead of dropped: the parking
+    // path hands it to the NVMe spill store before its RAM returns (spill-on-eviction).  This is
+    // make_room()'s loop body, so the parking path can also free RAM one entry at a time on demand (see
+    // the physical-RAM admission gate in generate.cpp).  A ConversationBuffer is a list of 16 MiB segments
+    // and each segment is its own allocation, far above glibc's mmap threshold, so dropping an entry
+    // returns the whole footprint to the kernel at once - the next admission check reads it back from
+    // /proc/meminfo.  nullopt when none can go (empty, or only pinned / guarded entries are left).
+    std::optional<SavedConversation> pop_oldest_evictable() {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
+            if (stays(i)) continue;
+            SavedConversation out = std::move(entries_[i]);
+            bytes_ -= out.bytes();
             erase(i);
             ++evictions_;
-            return true;
+            return out;
         }
-        return false;
+        return std::nullopt;
     }
+
+    // The same eviction, discarding the entry: False when none can go.
+    bool evict_oldest() { return pop_oldest_evictable().has_value(); }
 
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
@@ -435,6 +468,10 @@ public:
     }
 
 private:
+    // entries_[i] never leaves on its own: it holds a pinned shared prefix or is the guarded borrow donor.
+    bool stays(size_t i) const {
+        return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_);
+    }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);

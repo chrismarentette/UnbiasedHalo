@@ -1,7 +1,9 @@
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_memory.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <vector>
 
 using namespace strata::core;
@@ -576,6 +578,80 @@ int main() {
               "best(..., loop_passes=2) matches only T=2");
         check(cache.best(std::vector<int32_t>{1,2,3,4,5,9}, {}, true, 3).tokens == 0,
               "best(..., loop_passes=3) does not match T=1 or T=2");
+    }
+    {   // pre-evict admission support: evictable_bytes() counts exactly what evict_oldest() could drop
+        const size_t one = image({1,2,3}).bytes();
+        ConversationCache cache(one * 4 + 4096, 4);
+        check(cache.evictable_bytes() == 0 && !cache.has_guard(), "an empty cache has nothing to evict and no guard");
+        check(cache.put(image({1,2,3})) && cache.put(image({4,5,6})), "two conversations are parked");
+        check(cache.evictable_bytes() == one * 2, "evictable_bytes sums every unpinned entry");
+        auto p = image({7,8,9});
+        p.checkpoints.push_back(ConversationCheckpoint{});
+        p.checkpoints.back().ids = {7,8};
+        p.checkpoints.back().pinned = true;
+        p.checkpoints.back().gdn.resize(64, 1);
+        check(cache.put(std::move(p)), "a pinned one is parked too");
+        check(cache.evictable_bytes() == one * 2, "evictable_bytes never counts a pinned shared prefix");
+        const uint64_t donor = cache.best(std::vector<int32_t>{1,2,3,9}, {}, true).serial;
+        cache.guard(donor);
+        check(cache.has_guard(), "the donor is guarded");
+        check(cache.evictable_bytes() == one, "and the guarded donor is not evictable either");
+        auto out = cache.pop_oldest_evictable();
+        check(out && out->live.ids == std::vector<int32_t>({4,5,6}), "pop moves the oldest evictable entry out");
+        check(cache.evictable_bytes() == 0, "only pinned and guarded entries remain");
+        check(!cache.pop_oldest_evictable().has_value(), "a pinned prefix or guarded donor is never popped");
+        cache.unguard();
+        check(!cache.has_guard(), "unguarded again");
+    }
+    {   // make_room refuses without evicting anything: the stays() feasibility check runs unconditionally
+        const size_t one = image({1,2,3}).bytes();
+        auto pinned = image({20,21});
+        pinned.checkpoints.push_back(ConversationCheckpoint{});
+        pinned.checkpoints.back().ids = {20};
+        pinned.checkpoints.back().pinned = true;
+        pinned.checkpoints.back().gdn.resize(4 << 20, 1);
+        const size_t big = pinned.bytes();
+        ConversationCache cache(big + one + 64, 3);
+        check(cache.put(image({1,2,3})), "an unpinned one parks first (the older)");
+        check(cache.put(std::move(pinned)), "and the pinned one above it");
+        check(cache.evictable_bytes() == one, "only the old unpinned entry could leave");
+        check(!cache.can_make_room(one * 2), "can_make_room: the pinned prefix rules the incoming out");
+        check(!cache.make_room(one * 2), "make_room refuses");
+        check(cache.evictions() == 0 && cache.size() == 2,
+              "and evicted NOTHING: a certain-from-the-start refusal destroys no entry");
+        auto bigger = image({9,10});
+        bigger.live.gdn.resize(one * 2, 3);
+        check(!cache.put(std::move(bigger)), "put says the same refusal");
+        check(cache.size() == 2 && cache.evictions() == 0, "put destroyed no old entry for a refused park");
+        check(cache.best(std::vector<int32_t>{1,2,3,9}, {}, true).tokens == 3, "the survivor is still found");
+    }
+    {   // a guarded donor that crowds out the incoming: refusal, zero evictions, guard_blocked set
+        const size_t one = image({1,2,3}).bytes();
+        ConversationCache cache(one + 64, 1);
+        check(cache.put(image({1,2,3})), "the donor is parked");
+        cache.guard(cache.best(std::vector<int32_t>{1,2,3,9}, {}, true).serial);
+        check(!cache.make_room(one), "no room beside the guarded donor");
+        check(cache.guard_blocked(), "guard_blocked says the donor caused it");
+        check(cache.size() == 1 && cache.evictions() == 0, "nothing was evicted for the refusal");
+    }
+    {   // the generate.cpp pre-evict RAM guard, mirrored: when available + (evictable - slack) cannot pay
+        // additional + floor, the guard refuses BEFORE evicting: every warm parked conversation survives
+        const size_t one = image({1,2,3}).bytes();
+        ConversationCache cache(one * 2 + 64, 2);
+        check(cache.put(image({1,2,3})) && cache.put(image({4,5,6})), "two warm conversations are parked");
+        const uint64_t floor = one * 4;
+        const uint64_t available = floor;            // exactly the floor: nothing at all above it
+        const uint64_t additional = one * 3;         // more than freeing every warm entry could return
+        const uint64_t evictable = cache.evictable_bytes();
+        const uint64_t slack = evictable >= (64u << 20) ? (64u << 20) : evictable;
+        const std::optional<uint64_t> ceiling(available + (evictable - slack));
+        check(evictable == one * 2, "both warm entries count as evictable");
+        check(!conversation_memory_admit(ceiling, additional, floor),
+              "even freeing everything cannot admit this park: the guard must refuse before evicting");
+        check(conversation_memory_admit(std::optional<uint64_t>(available + evictable), one, floor),
+              "a park freeing them CAN serve would not be refused: the guard only blocks the hopeless");
+        check(cache.size() == 2 && cache.evictions() == 0,
+              "the refusal needs no eviction: both warm parked conversations survive the near-miss");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
