@@ -348,6 +348,17 @@ public:
     // that goes on to refuse on physical RAM (generate.cpp's admission gate) must not have paid for it
     // with warm parked conversations.  guard_blocked() says when the guarded donor caused the refusal.
     bool make_room(size_t incoming, size_t held = 0) {
+        return make_room(incoming, held, [](SavedConversation&) {});
+    }
+
+    // The same reservation, handing every slot/budget victim to `on_evict` while its RAM is still intact,
+    // immediately after it is popped and BEFORE the next pop: the parking path passes the NVMe spill here,
+    // so each victim is on disk and its 16 MiB segments are back with the kernel before the eviction loop
+    // touches the next entry - a wave of evictions never stacks its peak in RAM. Without the callback (the
+    // overload above) victims are simply dropped, as they were before the spill tier existed.
+    // A refusal at the can_make_room check above evicts nothing, so on_evict cannot fire on a refusal.
+    template<class OnEvict>
+    bool make_room(size_t incoming, size_t held, OnEvict&& on_evict) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         if (!can_make_room(incoming, held)) {
             if (has_guard()) guard_blocked_ = true;
@@ -357,7 +368,9 @@ public:
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; can_make_room checked above
             // that enough can go, so this cannot strand the incoming image behind entries that never leave
-            if (!pop_oldest_evictable()) return false;
+            auto victim = pop_oldest_evictable();
+            if (!victim) return false;
+            on_evict(*victim);   // victim still owns its bytes here; it dies at the end of this iteration
         }
         return true;
     }
@@ -457,10 +470,19 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
+        return put(std::move(image), held, [](SavedConversation&) {});
+    }
+
+    // The same park, forwarding `on_evict` to make_room()'s slot/budget eviction (see its callback
+    // overload): every conversation this park evicts is spilled before its RAM returns.  The victims of
+    // drop_superseded() are NOT passed to on_evict: they are stale copies of the incoming conversation
+    // itself, whose content the image being parked still carries.
+    template<class OnEvict>
+    bool put(SavedConversation&& image, size_t held, OnEvict&& on_evict) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_passes);
-        if (!make_room(n, held)) return false;
+        if (!make_room(n, held, std::forward<OnEvict>(on_evict))) return false;
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
         bytes_ += n;

@@ -9362,7 +9362,11 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!conversations.make_room(estimate, held)) {
+            // L303: slot/budget evictions go to NVMe one victim at a time inside make_room (its callback
+            // overload): each victim is spilled while its tokens are intact, and its 16 MiB segments return
+            // to the kernel before the next pop - the eviction wave never stacks its peak in RAM.
+            if (!conversations.make_room(estimate, held,
+                    [&](strata::core::SavedConversation& victim) { spill_evicted(victim); })) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 if (!conversations.guard_blocked()) (void) spill_direct_from(view);   // capacity refusal: NVMe instead
@@ -9441,7 +9445,10 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 const size_t snapshot_bytes = image.bytes();
-                const bool stored = conversations.put(std::move(image), held);
+                // L303: same wiring at the park itself: whatever this put() evicts on slot/budget pressure
+                // is spilled to NVMe before its RAM returns (the RAM-floor loop above already did per victim).
+                const bool stored = conversations.put(std::move(image), held,
+                    [&](strata::core::SavedConversation& victim) { spill_evicted(victim); });
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
                              stored ? "parked" : "skipped", live.size(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),

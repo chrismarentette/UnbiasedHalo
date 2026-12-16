@@ -653,5 +653,88 @@ int main() {
         check(cache.size() == 2 && cache.evictions() == 0,
               "the refusal needs no eviction: both warm parked conversations survive the near-miss");
     }
+    {   // spill-on-eviction wiring (L303): the callback overloads of make_room()/put() hand every
+        // slot/budget victim to the NVMe spill while its tokens and bytes are still intact, and a
+        // can_make_room refusal fires the callback 0 times (nothing was evicted, so nothing spills).
+        const size_t one = image({1, 2, 3}).bytes();
+        {   // (a) slot-limit eviction: slots bind, the budget does not
+            ConversationCache cache(1u << 20, 2);
+            check(cache.put(image({1, 2, 3})), "spill-callback: park A for slot eviction");
+            check(cache.put(image({9, 8, 7})), "spill-callback: park B for slot eviction");
+            std::vector<std::vector<int32_t>> victims;
+            size_t victim_bytes = 0;
+            check(cache.make_room(one, 0, [&](SavedConversation& v) {
+                      victims.push_back(v.live.ids);
+                      victim_bytes += v.bytes();
+                  }),
+                  "spill-callback: make_room with on_evict succeeds");
+            check(victims.size() == 1 && victims[0] == std::vector<int32_t>({1, 2, 3}),
+                  "slot-limit eviction calls on_evict exactly once, oldest first");
+            check(victim_bytes == image({1, 2, 3}).bytes(), "the victim reaches on_evict with intact bytes");
+            check(cache.size() == 1 && cache.evictions() == 1, "the spilled victim left the cache and was counted");
+            // the no-callback overload keeps evicting silently for callers that do not spill
+            check(cache.put(image({5, 6})), "refill the slot after the spilled eviction");
+            check(cache.make_room(one), "make_room keeps its no-callback signature and still evicts");
+            check(cache.evictions() == 2, "the no-callback eviction is counted the same");
+        }
+        {   // (b) byte-budget eviction: slots are plentiful, only the budget forces the pop
+            ConversationCache cache(3 * one, 8);
+            check(cache.put(image({1, 2, 3})) && cache.put(image({4, 5, 6})) && cache.put(image({7, 8, 9})),
+                  "spill-callback: park three under a budget of exactly three");
+            std::vector<std::vector<int32_t>> victims;
+            size_t victim_bytes = 0;
+            check(cache.make_room(one, 0, [&](SavedConversation& v) {
+                      victims.push_back(v.live.ids);
+                      victim_bytes += v.bytes();
+                  }),
+                  "spill-callback: budget-bound make_room with on_evict succeeds");
+            check(victims.size() == 1 && victims[0] == std::vector<int32_t>({1, 2, 3}),
+                  "byte-budget eviction calls on_evict with the oldest victim's intact tokens");
+            check(victim_bytes == image({1, 2, 3}).bytes(), "the budget victim reaches on_evict with intact bytes");
+            check(cache.size() == 2 && cache.evictions() == 1, "one budget eviction freed exactly the oldest entry");
+        }
+        {   // put() forwards the callback to its slot/budget eviction
+            ConversationCache cache(1u << 20, 1);
+            check(cache.put(image({1, 2, 3})), "put-callback: park the first conversation");
+            std::vector<std::vector<int32_t>> victims;
+            size_t victim_bytes = 0;
+            check(cache.put(image({9, 8, 7}), 0, [&](SavedConversation& v) {
+                      victims.push_back(v.live.ids);
+                      victim_bytes += v.bytes();
+                  }),
+                  "put-callback: parking with an eviction succeeds");
+            check(victims.size() == 1 && victims[0] == std::vector<int32_t>({1, 2, 3}),
+                  "put forwards its slot-eviction victim to on_evict");
+            check(victim_bytes == image({1, 2, 3}).bytes(), "put's victim reaches on_evict with intact bytes");
+            check(cache.size() == 1 && cache.best(a, {}, true).tokens == 0 &&
+                      cache.best(b, {}, true).tokens == 3,
+                  "the spilled victim is gone and the newly parked image answers");
+        }
+        {   // (c) refusal: a pinned entry the incoming image cannot fit beside - can_make_room says no
+            // before anything pops, so the spill callback must see ZERO calls, not a partial wave.
+            const size_t pinned_bytes = [&] {
+                auto p = image({1, 2, 3});
+                p.checkpoints.push_back(ConversationCheckpoint{});
+                p.checkpoints.back().ids = {1, 2};
+                p.checkpoints.back().pinned = true;
+                p.checkpoints.back().gdn.resize(64, 1);
+                return p.bytes();
+            }();
+            ConversationCache cache(pinned_bytes + one, 8);
+            auto pinned = image({1, 2, 3});
+            pinned.checkpoints.push_back(ConversationCheckpoint{});
+            pinned.checkpoints.back().ids = {1, 2};
+            pinned.checkpoints.back().pinned = true;
+            pinned.checkpoints.back().gdn.resize(64, 1);
+            check(cache.put(std::move(pinned)), "spill-callback: park the pinned prefix");
+            check(cache.put(image({4, 5, 6})), "spill-callback: park an evictable entry beside it");
+            size_t calls = 0;
+            check(!cache.make_room(2 * one, 0, [&](SavedConversation&) { ++calls; }),
+                  "spill-callback: an infeasible make_room refuses");
+            check(calls == 0, "a can_make_room refusal invokes on_evict 0 times");
+            check(cache.size() == 2 && cache.evictions() == 0,
+                  "the refusal evicted nothing: both entries are still parked");
+        }
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
