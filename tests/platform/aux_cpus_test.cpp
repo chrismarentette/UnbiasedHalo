@@ -204,9 +204,46 @@ void test_live() { std::printf("aux_cpus_test: live placement is Linux only\n");
 
 }  // namespace
 
+// halo-opt-6 rank 3: the dual-CCD (multi-L3) rule.  Strix Halo's shape: CCD 0 = cores 0-7 (CPUs 0-7 + 16-23),
+// CCD 1 = cores 8-15 (CPUs 8-15 + 24-31), the host on CPU 0.
+void test_derive_ccd() {
+    auto strix = []() {
+        std::vector<LogicalCpu> v;
+        for (int c = 0; c < 8; ++c) v.push_back({c, 0, c, 0});
+        for (int c = 8; c < 16; ++c) v.push_back({c, 0, c, 1});
+        for (int c = 16; c < 24; ++c) v.push_back({c, 0, c - 16, 0});
+        for (int c = 24; c < 32; ++c) v.push_back({c, 0, c - 16, 1});   // CPUs 24-31 are the siblings of cores 8-15
+        return v;
+    };
+    // the all-resident UMA profile: 2 fallback workers on the far CCD, the host on CPU 0.  The plan is the host
+    // CCD's spare cores - primaries 1-7, their SMT siblings - and NEVER the host's sibling CPU 16.
+    CHECK(derive(strix(), 0, V{8, 9}) == (V{1, 2, 3, 4, 5, 6, 7, 17, 18, 19, 20, 21, 22, 23}));
+    // a full pool on both CCDs: every spare CPU shares a core with a worker and the host's sibling stays idle
+    {
+        V workers;
+        for (int c = 1; c < 16; ++c) workers.push_back(c);
+        CHECK(derive(strix(), 0, workers).empty());
+    }
+    // the host CCD holds nothing spare: the far domain's spare primaries then siblings, still not CPU 16
+    CHECK(derive(strix(), 0, V{1, 2, 3, 4, 5, 6, 7}) == (V{8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31}));
+    // no L3 information, or a single domain: the historical rule (the host's sibling first)
+    {
+        V workers;
+        for (int c = 1; c < 16; ++c) workers.push_back(c);
+        auto no_l3 = strix();
+        for (auto& c : no_l3) c.l3 = -1;
+        CHECK(derive(no_l3, 0, workers) == V{16});
+        auto one_dom = strix();
+        for (auto& c : one_dom) c.l3 = 0;
+        CHECK(derive(one_dom, 0, workers) == V{16});
+    }
+}
+
 int main() {
     test_parse();
     test_derive();
+    test_derive_ccd();
+
     test_live();
     if (failures) {
         std::fprintf(stderr, "aux_cpus_test: %d check(s) failed\n", failures);

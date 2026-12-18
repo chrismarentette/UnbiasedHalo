@@ -144,6 +144,41 @@ inline bool force_pageable() {
     static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
+// halo-opt-6 rank 2 (docs/HALO-OPT6-STRIX-AUDIT.md 4.2): the PLE rows of a chunk are a READ-ONCE payload - the
+// layer-1 block consumes each row exactly once.  On a coherent UMA part (gfx1151) the pinned host buffer and the
+// device duplicate sit on the SAME LPDDR5X behind one coherent interconnect: the copy costs a full DRAM read+write
+// per chunk (up to 320 MiB at T=16k) AND the duplicate's 160 MiB of GTT for nothing.  hipHostMalloc(Mapped|Coherent)
+// lets the kernels read the host rows directly (the same shape as gufo's zero-copy ple_emb, executor.cpp:795-805).
+// HIP only: on a discrete part the uncached read-once stream over PCIe is slower than the pinned upload.
+inline bool ple_zerocopy_wanted() {
+#if defined(STRATA_USE_HIP)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_ZEROCOPY");
+        return v == nullptr || (v[0] != 0 && v[0] != '0');
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool ple_coherent_alloc(size_t bytes, void** h, void** d) {
+#if defined(STRATA_USE_HIP)
+    if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
+                                    (core::peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess) {
+        *h = nullptr;
+        return false;
+    }
+    std::memset(*h, 0, bytes);
+    if (cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess) return true;
+    cudaFreeHost(*h);
+    *h = nullptr;
+    (void) cudaGetLastError();
+    return false;
+#else
+    (void) bytes; (void) h; (void) d;
+    return false;
+#endif
+}
 // #1057: the Stager threads wait by sleeping (atomic wait, blocking-sync events) instead of a yield spin.  On Linux the
 // spinners starved a pinned host thread (DGX Spark IQ3_S 8K prompt 91 -> 1,222 tok/s with sleeping waits); on Windows
 // the 5070 read an 8K Q2_0 prompt 1.2% slower with them (1,469.5 -> 1,452 tok/s, 10 pairs), so they stay spinning
@@ -955,6 +990,8 @@ struct Prefill::Impl {
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
+    float* ple_zero[2] = {};                   // halo-opt-6 rank 2: the coherent window's device pointers (zc mode)
+    bool ple_zerocopy = false;                 // the kernels read ple_emb_host directly; no upload, no duplicate
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
     float* ple_norm = nullptr;
@@ -1334,6 +1371,23 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
+    // halo-opt-6 rank 2: on a coherent UMA part, try the zero-copy window first (both buffers or neither); on any
+    // failure the pinned+copy path below runs exactly as before.  STRATA_PLE_ZEROCOPY=0 forces the old path.
+    if (!m.ple_zerocopy && !m.ple_emb_host[0] && !m.ple_emb_host[1] && !force_pageable() && ple_zerocopy_wanted()) {
+        bool ok_zc = true;
+        for (int b = 0; b < 2 && ok_zc; ++b) {
+            void* h = nullptr;
+            void* d = nullptr;
+            ok_zc = ple_coherent_alloc((size_t) T * N * 4, &h, &d);
+            if (ok_zc) { m.ple_emb_host[b] = (float*) h; m.ple_zero[b] = (float*) d; }
+        }
+        if (ok_zc) m.ple_zerocopy = true;
+        else {
+            for (int b = 0; b < 2; ++b)
+                if (m.ple_emb_host[b]) { cudaFreeHost(m.ple_emb_host[b]); m.ple_emb_host[b] = nullptr; m.ple_zero[b] = nullptr; }
+            (void) cudaGetLastError();
+        }
+    }
     for (int b = 0; b < 2; ++b) {
         if (!m.ple_emb_host[b] &&
             (force_pageable() || cudaHostAlloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess)) {
@@ -1496,7 +1550,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.used_of[i] = i;
         }
     }
-    m.ple_emb = o.take<float>(T * N, ok);
+    // halo-opt-6 rank 2: in the zero-copy mode the device duplicate is not allocated at all - ple_land points
+    // m.ple_emb into the coherent host window per chunk, and the freed T*N floats stay in the scratch region.
+    m.ple_emb = m.ple_zerocopy ? nullptr : o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
@@ -2470,6 +2526,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    int ple_cur = -1;                       // halo-opt-6 rank 2: the buffer the current chunk's kernels read (zc)
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
     for (int64_t c0 = 0; c0 < n; c0 += C) {
@@ -2597,8 +2654,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = ple_next_err;
                 return false;
             }
-            // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
-            if ((m.ple_pageable[ple_buf].empty()
+            // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before.
+            // halo-opt-6 rank 2: in the coherent zero-copy mode there is no upload - the kernels read the host rows
+            // through the mapped window, and the per-buffer event is recorded once the layer-1 block has CONSUMED
+            // them (below), which is what keeps the next gather from refilling a buffer the GPU is still reading.
+            ple_cur = ple_buf;
+            if (m.ple_zerocopy) {
+                m.ple_emb = m.ple_zero[ple_buf];
+            } else if ((m.ple_pageable[ple_buf].empty()
                      ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs)
                      : m.up_ring.h2d(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs)) !=
                     cudaSuccess ||
@@ -2937,6 +3000,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
                 }
                 stats_.ms_ple += ms_since(tp);
+            }
+            // halo-opt-6 rank 2: in the zero-copy mode the per-buffer event marks the GPU's READING done instead of
+            // an upload: record it here, right after the block that consumed the rows, so the next chunk's gather
+            // (which waits on this event in ple_land) cannot refill this buffer mid-read.  The host writes of the
+            // gather happened-before this launch on the same thread and hipHostMallocCoherent keeps them visible.
+            if (m.ple_zerocopy && ple_cur >= 0) {
+                const int ple_done = ple_cur;
+                ple_cur = -1;
+                if (cudaEventRecord(m.ple_copied[ple_done], m.cs) != cudaSuccess) {
+                    err = std::string("prefill: the PLE rows' read event failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             }
             if (stp.run_workspace_entry) {
                 strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
