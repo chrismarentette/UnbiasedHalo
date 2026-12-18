@@ -331,7 +331,11 @@ move on a Threadripper PRO 3975WX + R9700 (14.5 ms, +0.4%, 5 pairs); no case rea
 - `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off): the K/V takes VRAM only for the cells the requests
   reach, and the expert cache holds the rest, giving slots back as the context grows. It needs one GPU, an expert
   profile, the whole K/V in VRAM (no KV streaming) and every expert in RAM (not the resident low-RAM mode); otherwise,
-  and with `--batch`, `--vram-elastic` or `--peer-device`, the engine says so and stays off.
+  and with `--batch`, `--vram-elastic` or `--peer-device`, the engine says so and stays off. The virtual memory behind
+  it is probed once at start on both backends (CUDA driver entry points; on HIP a reserve/map/access round-trip), and
+  a driver that regresses just keeps it off.  HIP chunks the pools at 16 MiB by default (`STRATA_VMM_CHUNK_MIB`): its
+  4 KiB granularity is fine-grained, but the driver caps a process at ~1018 live VMM mappings, so the chunk size is
+  the elastic budget (chunk x ~1018 bytes).
 - `--host-core last` (or `STRATA_HOST_CORE=last`, Windows): the host thread runs on the last physical core and the
   workers take the first. Windows sends a GPU's interrupts to the first core, where a host spinning on the GPU's flags
   waits for them (`--host-core first` is the default; the startup log names the cores). It leaves a hybrid CPU as it
