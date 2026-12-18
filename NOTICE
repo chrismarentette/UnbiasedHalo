@@ -43,3 +43,9 @@ projects and contributors (MIT / respective licenses preserved in-tree):
    - `ggml`, `llama`, `common`, `mtmd`, and `tools/server` components in
      `third_party/llama.cpp` (forked at `chrismarentette/llama.cpp`).
    - https://github.com/ggml-org/llama.cpp
+7. hyukudan/strix-halo-engine-lab
+   - `include/strix/hip_wave32_dpp.hpp` (vendored verbatim, Apache-2.0): the
+     Wave32 register DPP lane exchange (`xor32`) behind the RDNA prefill
+     attention softmax reductions in `src/ik2/ik2_rdna.inc` (upstream P4,
+     commit 28c5122).
+   - https://github.com/hyukudan/strix-halo-engine-lab

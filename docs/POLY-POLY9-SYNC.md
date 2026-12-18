@@ -82,7 +82,7 @@ same 300 checks pass from the `gfx1151` build tree.
 **2. The Windows HIP legacy-macro fix** — upstream `7f19930d4e349ca2a1c86ea34985940177295327` (2026-12-01, four
 files) undefines `far`, `near`, `OUT` and `IN` after the Windows headers. `<minwindef.h>` defines all four as *empty*
 macros, and our own sources use those identifiers: seven declarations of `far`/`near` — `src/poly/main.cpp:1245`,
-`src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1421`, `:1973` and `:5509`, `src/ik2/ik2_rdna.inc:560`,
+`src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1422`, `:1974` and `:5510`, `src/ik2/ik2_rdna.inc:572`,
 `src/kernels/sampler_parity.cpp:870` — and two uses of `OUT` as an identifier, a macro parameter at
 `src/prefill/moe_fused_iq.cu:1460` and a template parameter at `src/kernels/cuda/verify_kernels.cu:395`. `[7]` counts
 **120** textual `\bIN\b`/`\bOUT\b` hits across `src/` and `include/` and **116** of them on a comment or licence line;

@@ -465,6 +465,18 @@ __global__ void moe_rows_combine_kernel(const float* __restrict__ y, const int* 
     }
 }
 
+#if defined(MAYA_RDNA_WMMA)
+// The lane exchange of attn_flash_rdna_kernel's softmax reductions below: register DPP (row_xor) on gfx1151 wave32
+// instead of the LDS ds_bpermute round trip - the port of strix-halo-engine-lab 28c5122 (P4).  The exchange names
+// DppExchange: this build defines no STRIX_DPP_REDUCE, so the default policy would compile the shuffle form here.
+// An exchange of distance 1..8 keeps every lane inside its 16-lane DPP row, so xor32 and __shfl_xor_sync agree bit
+// for bit; the header falls back to __shfl_xor(v, D, 32) on wave64, on other ISAs and on the host pass.
+template <unsigned D>
+__device__ __forceinline__ float rdna_lane_xor(float x) {
+    return strix::hip_wave32_dpp::xor32<D, strix::hip_wave32_dpp::DppExchange>(x);
+}
+#endif
+
 // The prompt's fused attention (attn_flash_f16_kernel's job and outputs: a split's unnormalised rows and (max, sum),
 // merged with the sink by attn_flash_combine_kernel) on the matrix cores.  A block: 64 queries (4 warps x 16) of one
 // head against a split of its keys in tiles of 32; S = Q K^T (Q in the registers, K as it lies), the online softmax
@@ -584,12 +596,20 @@ attn_flash_rdna_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __
                 s[j][i] = v;
                 mxi = fmaxf(mxi, v);
             }
-#pragma unroll
-            for (int sh = 1; sh < 16; sh <<= 1) mxi = fmaxf(mxi, __shfl_xor_sync(0xffffffffu, mxi, sh));
+            mxi = fmaxf(mxi, rdna_lane_xor<1>(mxi));
+            mxi = fmaxf(mxi, rdna_lane_xor<2>(mxi));
+            mxi = fmaxf(mxi, rdna_lane_xor<4>(mxi));
+            mxi = fmaxf(mxi, rdna_lane_xor<8>(mxi));
             const float mn = fmaxf(mx[i], mxi);
             const float cf = mn == -INFINITY ? 1.0f : exp2f(mx[i] - mn);
             u[i] = mn == -INFINITY ? 0.0f : mn;
             mx[i] = mn;
+            // the rescale stays unconditional (every row times cf, which is exactly 1.0f where no maximum moved):
+            // a branch to SKIP it - per-row, or the wave-uniform __any form of strix-halo-engine-lab 28c5122 (P4) -
+            // re-cuts the blocks of the logits above and moves them by a ulp (on long prompts the very row maxima
+            // shift), so the skip is not bit-identical for THIS kernel on this compiler.  Proven bitwise with the
+            // attn_flash dumps of the five ik2_kernels_test shapes (gfx1151): the DPP exchange and a deferred
+            // unbranched rescale both repeat the base's bits, every branch form (skipping anymoved rows) does not.
             ls[i] *= cf;
 #pragma unroll
             for (int j = 0; j < kFaD / 16; ++j) o[j][i] *= cf;
@@ -610,10 +630,14 @@ attn_flash_rdna_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __
             for (int j = 0; j < kFaD / 16; ++j) o[j] = wmma_f16(a, rm_frag(Vt + (16 * j + ln) * kRfVld + kk * 16), o[j]);
         }
     }
+    // the row sums exchanged on the same register DPP route as the maxima (same pairing, same ascending order)
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
-#pragma unroll
-        for (int sh = 1; sh < 16; sh <<= 1) ls[i] += __shfl_xor_sync(0xffffffffu, ls[i], sh);
+    for (int i = 0; i < 8; ++i) {
+        ls[i] += rdna_lane_xor<1>(ls[i]);
+        ls[i] += rdna_lane_xor<2>(ls[i]);
+        ls[i] += rdna_lane_xor<4>(ls[i]);
+        ls[i] += rdna_lane_xor<8>(ls[i]);
+    }
     // the split's partials: o_part [split][Tq][H][D], ml_part [split][Tq][H] = (max in log2 units, sum)
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
