@@ -76,3 +76,7 @@ dist-hip/
 
 # local CodeGraph index (local, untracked)
 /.codegraph/
+
+# scratch build dirs (halo-opt2 gate builds) — build artifacts, never source
+bA/
+bB/

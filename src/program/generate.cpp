@@ -689,6 +689,12 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
+    /// --relaxed-drafting (halo-opt-2): a sampled verify row may also KEEP a draft whose probability under the
+    /// target's post-chain p is at least this fraction of p's top probability (see core/spec_prob.hpp).
+    /// 0 (default) = the exact rejection-sampling rule.  Opt-in speed knob: it trades output-distribution
+    /// exactness for accept length on SAMPLED prose/code only - greedy/T=0, logit-biased (grammar/tool/control)
+    /// requests and every masked token stay exact.
+    double relaxed_drafting = 0.0;
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -948,6 +954,10 @@ void usage() {
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
                  "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
+                 "  --relaxed-drafting A  opt-in (0 = off): a SAMPLED verify row also keeps a draft with\n"
+                 "                       p(d) >= A * p_max, relaxing acceptance within top-p mass for accept length.\n"
+                 "                       Greedy/T=0, logit-biased (grammar/tool/control) requests and masked\n"
+                 "                       tokens stay 100%% exact (needs STRATA_SPEC_PROB=1 sampled drafting).\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
@@ -2527,6 +2537,7 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0;
         else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+        else if (a == "--relaxed-drafting") o.relaxed_drafting = std::clamp(std::atof(next("--relaxed-drafting")), 0.0, 1.0);
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -6881,6 +6892,7 @@ int main(int argc, char** argv) {
 
     strata::kernels::SamplerParams sp;
     sp.greedy = o.greedy;
+    sp.relaxed_alpha = o.greedy || o.temperature <= 0.0f ? 0.0f : (float) o.relaxed_drafting;   // --relaxed-drafting
     sp.seed = o.seed;
     sp.top_k = o.top_k;
     sp.top_p = o.top_p;
@@ -10915,7 +10927,7 @@ int main(int argc, char** argv) {
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
-                        "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
+                        "spec_min_p=%.2f relaxed_drafting=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d head_vocab=%lld head_vocab_fallback=%d "
                         "head_vocab_full_head_requests=%lld "
@@ -10929,7 +10941,7 @@ int main(int argc, char** argv) {
                         o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
                         pool.workers(), o.pcie_frac,
-                        o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
+                        o.spec_min_p, o.relaxed_drafting, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
                         (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
                         // S27: the head's row count this engine keeps (its subset's rows, or the whole vocabulary
@@ -12125,6 +12137,7 @@ int main(int argc, char** argv) {
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
+            double req_relaxed_drafting = o.relaxed_drafting;   // --relaxed-drafting, per-request override below
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
             // head_vocab=auto|subset|full (S27): WHICH head this request reads.  `subset` = the compact rows
@@ -12186,6 +12199,7 @@ int main(int argc, char** argv) {
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
+                    else if (key == "relaxed_drafting") req_relaxed_drafting = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "head_vocab") {
@@ -14010,6 +14024,9 @@ int main(int argc, char** argv) {
             strata::kernels::SamplerParams req_sp;
             req_sp.greedy = req_temperature <= 0.0f;
             req_sp.temperature = req_temperature;
+            // --relaxed-drafting: carried on every request's params; the verifier reads it ONLY on a sampled
+            // row with no logit_bias (verify.cpp/spec_prob.hpp) - a greedy request never reaches the rule.
+            req_sp.relaxed_alpha = req_temperature > 0.0f ? (float) req_relaxed_drafting : 0.0f;
             req_sp.top_p = req_top_p;
             req_sp.top_k = req_top_k;
             req_sp.seed = req_seed ? req_seed

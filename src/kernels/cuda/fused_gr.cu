@@ -2603,6 +2603,10 @@ void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long l
 }
 
 // ===================================== the read as ONE persistent kernel (opt-in STRATA_HC_PERSIST=1, HIP) ==============
+// THE "hc_fused" hyper-connection (halo-opt-2): ONE Wave32 kernel carrying the fused read/mix/RMSNorm AND the
+// previous half's write/residual (`apply`), so the R' round-trip and the down/inject activations never visit
+// LPDDR5X between the two halves.  On gfx11/gfx12 (Strix Halo gfx1151 included) the barrier timeout runs on
+// HW_REG_SHADER_CYCLES instead of s_memrealtime - see grid_sync; the start-up residency check is the gate there.
 // 80 blocks that must all be resident (a start-up run per T decides; larger T keep the default read) and two grid
 // barriers on an atomic counter.  Block b: (A) stages R' * w_norm for columns [128 b, 128 b + 128) (one stream) and writes
 // that slice's sum of squares and the UNSCALED partial dots of the 320 down + 4 inject rows (the v3 identity
@@ -2632,14 +2636,69 @@ struct PArgs {
 // Returns false when the read was aborted: a block waited longer than `ticks` (the 80 blocks were not all resident - the
 // start-up check finds that out by running every T with a short timeout) or another block aborted.  Then every block
 // leaves the kernel; the outputs are not written completely and bar[48] stays set until the host clears the words.
+// The gfx11/gfx12 timed wait keeps everything live 32-bit and scalar.  It is __noinline__ as measured: a leaf.
+__device__ __noinline__ int bar_wait_clock(unsigned* bar, unsigned gen, unsigned long long ticks) {
+    unsigned budget = ticks >= (1ull << 22) ? 0xfffff000u : (unsigned)(ticks * 32ull);
+    unsigned elapsed = 0;
+    unsigned prev;
+    asm volatile("s_getreg_b32 %0, hwreg(HW_REG_SHADER_CYCLES, 0, 20)" : "=s"(prev));
+    while (__hip_atomic_load(&bar[32], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == gen) {
+        if (__hip_atomic_load(&bar[48], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) return 1;
+        __builtin_amdgcn_s_sleep(1);
+        unsigned now;
+        asm volatile("s_getreg_b32 %0, hwreg(HW_REG_SHADER_CYCLES, 0, 20)" : "=s"(now));
+        const unsigned delta = now >= prev ? now - prev : (1u << 20) - (prev - now);   // one wrap per read
+        prev = now;
+        if (budget - elapsed <= delta) {   // elapsed < budget always here: the subtraction cannot wrap
+            __hip_atomic_store(&bar[48], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            return 1;
+        }
+        elapsed += delta;
+    }
+    return __hip_atomic_load(&bar[48], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u;
+}
+template <bool Clock>
 __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long ticks) {
 #if defined(__GFX11__) || defined(__GFX12__)
-    // gfx11 and gfx12 have no s_memrealtime (clang: "needs target feature s-memrealtime"), so no barrier clock: this read is not
-    // offered there (fused_gr_persist_init refuses it; an R9700 measured it neutral to 1% slower in #2226), and a launch that gets
-    // here anyway aborts at once instead of waiting for a barrier it cannot time.
-    (void) ticks;
-    if (threadIdx.x == 0) __hip_atomic_store(&bar[48], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    return false;
+    // gfx11 and gfx12 have no s_memrealtime (clang: "needs target feature s-memrealtime").  They DO have
+    // HW_REG_SHADER_CYCLES - the register `clock64()` reads on this ISA: a per-dispatch 20-bit shader-cycle
+    // counter (probed live on gfx1151, halo-opt-2: per-launch origin, monotonic, wraps at 1<<20 cycles ~ 0.5-2 ms,
+    // clock64() and s_getreg_b32 hwreg(HW_REG_SHADER_CYCLES, 0, 20) agree to the cycle).  The wait keeps everything
+    // it holds live 32-bit and scalar; `ticks` is counted at 100 MHz (gfx10's s_memrealtime), x32 covers shader
+    // clocks up to 3.2 GHz and saturates at ~4.3e9 cycles (~3-4 s on Strix) - over-generous only on the hang path.
+    // A wave descheduled between reads freezes `elapsed` while real time runs on - under-counting only EXTENDS the
+    // timeout, never shortens it: the safe direction, and no false abort of a healthy run any earlier than gfx10's.
+    // A healthy read waits microseconds; the start-up residency check still gives up on a card that cannot hold the
+    // blocks (a few hundred ms here).  (An R9700 measured the persistent read neutral to 1% slower in #2226;
+    // STRATA_HC_PERSIST stays a per-launch opt-in precisely so each card decides.)
+    if constexpr (!Clock) {
+        // The double-accumulation (STRATA_HC_PERSIST=3) reference is not offered on gfx11 / gfx12 and with it no
+        // wait region at all: the DP persist kernels sit EXACTLY at the gfx1151 VGPR budget, and any wait between
+        // the phases - inline asm, clock64(), a bare bounded counter, a __noinline__ call, with or without the
+        // shared abort word, all identical to the byte (five variants measured on the spill gate) - costs the
+        // T >= 6 DP references 45/86/140 bytes of VGPR spill.  kernel_for() never launches them here and
+        // fused_gr_persist_init refuses =3 with a line, so this stub is unreachable at run time.
+        (void)bar; (void)ticks;
+        return false;
+    }
+    // tid 0 waits and broadcasts; the whole wave exits the read together or none of it does - a per-thread wait
+    // would let one wave half-exit while its own later __syncthreads still waits for it.  Same shape as gfx10.
+    __shared__ int s_abort;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned gen = __hip_atomic_load(&bar[32], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __threadfence();
+        const unsigned arrived = __hip_atomic_fetch_add(&bar[0], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        int ab = 0;
+        if (arrived == NB - 1) {
+            __hip_atomic_store(&bar[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_fetch_add(&bar[32], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        } else ab = bar_wait_clock(bar, gen, ticks);
+        s_abort = ab;
+    }
+    __syncthreads();
+    __threadfence();   // acquire side: the wait ended on an ACQUIRE load of the generation word
+    return s_abort == 0;
 #else
     __shared__ int s_abort;
     __syncthreads();
@@ -2740,7 +2799,7 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
                 else f.part[((size_t) k * NR + r) * NB + b] = (float) acc[k];
             }
     }
-    if (!grid_sync(f.bar, f.timeout_ticks)) return;
+    if (!grid_sync<!DP>(f.bar, f.timeout_ticks)) return;
     // (B) rs per stream (every block), then rows (k, r) = b + 80 j reduced to lo / inject by the blocks in turn
     if (tid < T * HC) {
         const int k = tid / HC, c = tid - k * HC;
@@ -2788,7 +2847,7 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
             f.a[k].inject_out[r - LR] = (float) sum;
         }
     }
-    if (!grid_sync(f.bar, f.timeout_ticks)) return;
+    if (!grid_sync<!DP>(f.bar, f.timeout_ticks)) return;
     for (int idx = tid; idx < T * LR; idx += THREADS) {
         const int k = idx / LR, r = idx - k * LR;
         lo[k][r] = f.a[k].lo[r];
@@ -2871,7 +2930,13 @@ bool dp_on() {
     static const bool dp = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) == 3; }();
     return dp;
 }
-KFn kernel_for(int T) { return dp_on() ? kernel_t<true>(T) : kernel_t<false>(T); }
+KFn kernel_for(int T) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    return kernel_t<false>(T);   // the DP reference is refused on these ISAs: see grid_sync and fused_gr_persist_init
+#else
+    return dp_on() ? kernel_t<true>(T) : kernel_t<false>(T);
+#endif
+}
 // s_memrealtime runs at 100 MHz on RDNA: a barrier gives up after 2 s in a read (never in a working run; it only turns a
 // hang into a wrong read) and after 50 ms in the start-up check (where a timeout means "not resident here")
 constexpr unsigned long long kTicksRun = 200000000ULL, kTicksCheck = 5000000ULL;
@@ -2902,11 +2967,16 @@ void fused_gr_persist_init() {
                              "(this card runs %d)\n", dev, prop.warpSize);
         return;
     }
-    if (strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
-        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: gfx11 / gfx12 have no s_memrealtime for the barrier "
-                             "timeout (written and measured for gfx1030; an R9700 saw no gain from it, #2226)\n", dev);
-        return;
-    }
+    // halo-opt-2: gfx11 / gfx12 (Strix Halo gfx1151 included) run the barrier timeout on HW_REG_SHADER_CYCLES
+    // (see grid_sync), so the read is OFFERED there now - residency and the numeric check below remain the gate,
+    // and an R9700 measured the read itself neutral to 1% slower (#2226), which is exactly what the check + the
+    // ABBA gate cards are for.  STRATA_HC_PERSIST=3 (the double-accumulation reference) stays a gfx103x tool:
+    // the DP instantiations sit at the gfx1151 VGPR ceiling and the wait region costs them spill (grid_sync).
+#if defined(__GFX11__) || defined(__GFX12__)
+    if (hcp::dp_on())
+        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=3 (the double-accumulation reference) is gfx103x only "
+                             "on this ISA; running the persistent read with the default FP32 accumulation\n", dev);
+#endif
     const int mp = prop.multiProcessorCount;   // only for the confirmation line (WGPs on RDNA)
     bool ok = cudaMalloc((void**) &st.part, (size_t) kFusedGrMaxT * hcp::NR * hcp::NB * sizeof(float)) == cudaSuccess &&
               cudaMalloc((void**) &st.ssp, (size_t) kFusedGrMaxT * hcp::NB * sizeof(float)) == cudaSuccess &&
