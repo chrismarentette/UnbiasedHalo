@@ -360,6 +360,12 @@ bool one_token_self_commit() {
 }
 
 bool mapped(size_t bytes, void** h, void** d) {
+    // halo-opt-6 rank 6 (hrx-system#3035, libamdf/docs/gpu.md): on gfx115x, separately-populated coherent
+    // host/GPU-readable records share 128-byte L2 lines - fields whose writes are not correlated must own a full
+    // line each.  Round every slot up to a 128-byte granule; the pinned allocations behind them are page-backed,
+    // so each granule is truly its own line.  This enlarges the 64-byte doorbell slots (h_seq_, h_flag_, h_flagA_,
+    // h_flagB_, h_plan_err_) and every staging slot; no consumer reads past the field it was given.
+    bytes = (bytes + 127u) & ~(size_t) 127u;
 #if defined(STRATA_USE_HIP)
     if (g_coherent) {
         if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |

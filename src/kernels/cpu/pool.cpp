@@ -368,6 +368,39 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             topo.worker_cores.erase(topo.worker_cores.begin());
             topo.host_sibling = sibling_of(topo.host_core);
         }
+        // halo-opt-6 rank 3 (docs/HALO-OPT6-STRIX-AUDIT.md 4.1): a dual-CCD Zen 5 part (Strix Halo: two CCDs, one
+        // 32 MiB L3 each) keeps the host's hot lines - the doorbell words, the PLE rows, the token buffers - in its
+        // own CCD's L3, and a worker streaming experts on that same CCD evicts them.  So on a CPU whose workers span
+        // more than one L3 domain the workers are ORDERED with the far domain's cores first: a full pool still covers
+        // every core, and a capped pool (--pool-workers N, or the all-resident UMA profile's two fallback workers)
+        // lands on the far CCD, leaving the host's cores to the host, the PLE reader and the aux threads
+        // (strata/platform/aux_cpus.hpp).  The host's core is taken from the front BEFORE this reorder, so
+        // --host-core first keeps CPU 0; --host-core last takes the last of the NEAR cores on such a CPU.
+        // Placement only: no output depends on where a worker runs.
+        auto l3_read = [](int cpu) -> long {
+            char path[112];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", cpu);
+            long v = -1;
+            if (std::FILE* f = std::fopen(path, "r")) {
+                if (std::fscanf(f, "%ld", &v) != 1) v = -1;
+                std::fclose(f);
+            }
+            return v;
+        };
+        if (topo.host_core >= 0 && topo.worker_cores.size() > 1) {
+            const long host_l3 = l3_read(topo.host_core);
+            bool far_exists = false;
+            for (int c : topo.worker_cores) {
+                const long l = l3_read(c);
+                if (l >= 0 && l != host_l3) far_exists = true;
+            }
+            if (host_l3 >= 0 && far_exists)
+                std::stable_sort(topo.worker_cores.begin(), topo.worker_cores.end(), [&](int x, int y) {
+                    const long lx = l3_read(x), ly = l3_read(y);
+                    const bool fx = lx >= 0 && lx != host_l3, fy = ly >= 0 && ly != host_l3;
+                    return fx != fy ? fx : x < y;
+                });
+        }
         return topo;
     }
 
