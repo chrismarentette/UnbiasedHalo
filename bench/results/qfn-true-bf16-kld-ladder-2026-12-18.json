@@ -12,48 +12,101 @@
   "rungs": [
     {
       "rung": "UD-Q4_K_XL",
+      "family": "ggml-unsloth",
       "size_gb": 111.33,
-      "gpu": "A100-80GB",
-      "score_s": 277.5,
       "ppl": 2.321146,
+      "base_ppl": 2.288271,
+      "ln_ppl_ratio": 0.014265,
       "mean_kld": 0.067271,
       "median_kld": 0.004952,
       "p99_kld": 0.975228,
-      "top1_pct": 93.431
+      "top1_pct": 93.431,
+      "score_s": 277.5,
+      "n_cpu_moe": 20
     },
     {
       "rung": "UD-IQ4_XS",
+      "family": "ggml-unsloth",
       "size_gb": 93.67,
-      "gpu": "A100-40GB",
-      "score_s": 284.5,
       "ppl": 2.249139,
+      "base_ppl": 2.288271,
+      "ln_ppl_ratio": -0.017249,
       "mean_kld": 0.092261,
       "median_kld": 0.009462,
       "p99_kld": 1.206349,
-      "top1_pct": 92.569
+      "top1_pct": 92.569,
+      "score_s": 284.5,
+      "n_cpu_moe": 34
     },
     {
       "rung": "UD-Q3_K_XL",
+      "family": "ggml-unsloth",
       "size_gb": 89.46,
-      "gpu": "A100-40GB",
-      "score_s": 526.5,
       "ppl": 2.267657,
+      "base_ppl": 2.288271,
+      "ln_ppl_ratio": -0.009049,
       "mean_kld": 0.113228,
       "median_kld": 0.011175,
       "p99_kld": 1.513169,
-      "top1_pct": 91.608
+      "top1_pct": 91.608,
+      "score_s": 526.5,
+      "n_cpu_moe": null
     },
     {
       "rung": "UD-IQ3_XXS",
+      "family": "ggml-unsloth",
       "size_gb": 83.63,
-      "gpu": "A100-40GB",
-      "score_s": 592.4,
       "ppl": 2.30173,
+      "base_ppl": 2.288271,
+      "ln_ppl_ratio": 0.005865,
       "mean_kld": 0.137027,
       "median_kld": 0.01492,
       "p99_kld": 1.944075,
-      "top1_pct": 90.588
+      "top1_pct": 90.588,
+      "score_s": 592.4,
+      "n_cpu_moe": null
+    },
+    {
+      "rung": "ISTA-GSQ-RCO-IQ3_S",
+      "family": "ggml-ista",
+      "size_gb": 83.62,
+      "ppl": 2.381645,
+      "base_ppl": 2.288271,
+      "ln_ppl_ratio": 0.039995,
+      "mean_kld": 0.168258,
+      "median_kld": 0.015034,
+      "p99_kld": 2.17828,
+      "top1_pct": 89.02,
+      "score_s": 465.2,
+      "n_cpu_moe": 34
+    },
+    {
+      "rung": "ISTA-GSQ-RCO-IQ3_XXS",
+      "family": "ggml-ista",
+      "size_gb": 75.84,
+      "ppl": 2.534643,
+      "base_ppl": 2.288271,
+      "ln_ppl_ratio": 0.102256,
+      "mean_kld": 0.277985,
+      "median_kld": 0.029587,
+      "p99_kld": 3.645467,
+      "top1_pct": 86.275,
+      "score_s": 179.8,
+      "n_cpu_moe": 30
     }
   ],
-  "verdict": "KEEP UD-Q4_K_XL (111.33 GB) on 128 GB UMA primary host: 0.0673 Mean KLD / 0.0050 Median / 93.43% Top-1 beats UD-IQ4_XS (0.0923, +37% KLD) and halves UD-IQ3_XXS KLD (0.1370). UD-IQ4_XS (93.67 GB) is the cleanest fallback if 18 GB extra UMA headroom is ever required."
+  "verdict": "Unsloth Dynamic 2.0 dominates the entire QFN size frontier against true BF16 logits: UD-Q4_K_XL (111.33 GB) achieves Mean KLD 0.0673 / Top-1 93.43% (+37% tighter KLD than UD-IQ4_XS 0.0923, 2.04x tighter than UD-IQ3_XXS 0.1370, 2.50x tighter than ISTA-GSQ-RCO-IQ3_S 0.1683, and 4.13x tighter than ISTA-GSQ-RCO-IQ3_XXS 0.2780). At identical 83.6 GB size, Unsloth UD-IQ3_XXS (0.1370 KLD) beats ISTA-GSQ-RCO-IQ3_S (0.1683 KLD) by -22.8% KLD / +1.57pp Top-1. Gyro-M-TQ2_0 (91.97 GB) uses non-upstream ggml type 144 and fails to load in standard llama.cpp b13435.",
+  "status": "complete_7_rung_ladder (6 scored vs true BF16 + 1 incompatible custom ggml type 144)",
+  "hardware": [
+    "Colab A100-SXM4-40GB (CUDA 12.8)",
+    "Colab A100-SXM4-80GB (CUDA 12.8)"
+  ],
+  "incompatible_rungs": [
+    {
+      "rung": "Gyro-M-TQ2_0",
+      "family": "ggml-gyro",
+      "size_gb": 91.97,
+      "reason": "llama.cpp b13435 rejected tensor blk.0.ffn_down_exps.weight: invalid ggml type 144 (outside upstream [0, 144) enum; custom fork required)"
+    }
+  ]
 }

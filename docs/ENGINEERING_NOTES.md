@@ -138,12 +138,17 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     keeping the `~5.1 bpw` `QFN` high-bitrate question open only if a dedicated QFN rate ladder is
     ever funded.
 15. **Qwen3.8-Flash-Next (QFN) true-BF16 KLD quant ladder (`bench/results/qfn-true-bf16-kld-ladder-2026-12-18.json`):**
-    Measured all four primary Unsloth UD quants on NVIDIA A100-SXM4 (`llama-perplexity b13435`,
-    `20` chunks x `512` tokens = `5,100` scored rows against pre-computed true-BF16 base
-    `jesdga/basalt-kld-bases/flashnext-bf16-base.kld`, `base PPL = 2.2883`). *Results (Mean KLD /
-    Median KLD / p99 / Same top-1):* `UD-Q4_K_XL` (`111.33 GB`) **`0.0673 / 0.0050 / 0.975 / 93.43%`**,
-    `UD-IQ4_XS` (`93.67 GB`) `0.0923 / 0.0095 / 1.206 / 92.57%`, `UD-Q3_K_XL` (`89.46 GB`)
-    `0.1132 / 0.0112 / 1.513 / 91.61%`, `UD-IQ3_XXS` (`83.63 GB`) `0.1370 / 0.0149 / 1.944 / 90.59%`.
-    *Decision:* **Keep `UD-Q4_K_XL` as the primary 128 GB UMA production quant** (`+37%` tighter KLD
-    than `UD-IQ4_XS` and `2.04x` tighter than `UD-IQ3_XXS`); `UD-IQ4_XS` (`-17.7 GB`) is the clean
-    runner-up if extra UMA headroom is ever required.
+    Measured the complete 7-rung frontier (4 Unsloth UD + 2 ISTA-DASLab GSQ-RCO + 1 Gyro) on NVIDIA
+    A100-SXM4 (`llama-perplexity b13435`, `20` chunks x `512` tokens = `5,100` scored rows against
+    pre-computed true-BF16 base `jesdga/basalt-kld-bases/flashnext-bf16-base.kld`, `base PPL = 2.2883`).
+    *Results (Mean KLD / Median KLD / p99 / Same top-1):* `UD-Q4_K_XL` (`111.33 GB`) **`0.0673 / 0.0050
+    / 0.975 / 93.43%`**, `UD-IQ4_XS` (`93.67 GB`) `0.0923 / 0.0095 / 1.206 / 92.57%`, `UD-Q3_K_XL`
+    (`89.46 GB`) `0.1132 / 0.0112 / 1.513 / 91.61%`, `UD-IQ3_XXS` (`83.63 GB`) `0.1370 / 0.0149 / 1.944
+    / 90.59%`, `ISTA-GSQ-RCO-IQ3_S` (`83.62 GB`) `0.1683 / 0.0150 / 2.178 / 89.02%`,
+    `ISTA-GSQ-RCO-IQ3_XXS` (`75.84 GB`) `0.2780 / 0.0296 / 3.645 / 86.28%`; `Gyro-M-TQ2_0` (`91.97 GB`)
+    failed to load in upstream `llama.cpp b13435` (`blk.0.ffn_down_exps.weight`: invalid ggml type 144,
+    custom fork required). *Decision:* **Unsloth Dynamic 2.0 dominates the entire QFN frontier** (at
+    identical `83.6 GB` size, `UD-IQ3_XXS` beats `ISTA-GSQ-RCO-IQ3_S` by `-22.8%` KLD / `+1.57pp`
+    Top-1). **Keep `UD-Q4_K_XL` as the primary 128 GB UMA production quant** (`+37%` tighter KLD than
+    `UD-IQ4_XS`, `2.04x` tighter than `UD-IQ3_XXS`, `4.13x` tighter than `ISTA-GSQ-RCO-IQ3_XXS`);
+    `UD-IQ4_XS` (`-17.7 GB`) is the clean runner-up if extra UMA headroom is ever required.
