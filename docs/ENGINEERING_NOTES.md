@@ -69,3 +69,54 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
 10. **`MtpCostDepth` cost-aware adaptive MTP draft depth (`bench/results/v0410-wave1-wave2-abba.json`):**
     - *Hypothesis:* Dynamically pruning lower-confidence MTP tail steps when calibrated acceptance probability drops relative to round verify latency would raise accepted/drafted efficiency and net `tok/s`.
     - *Measurement (`QFN` + `Qwen4-35B-A3B`, `gfx1151`, exclusive `ABCCBA` gate):* Raising draft efficiency (`58.0% -> 58.2%` on `QFN 3.2k`, `63.0% -> 64.8%` on `QFN 58.3k`, `55.9% -> 62.8%` on `Qwen4 3.2k`, `63.9% -> 68.7%` on `Qwen4 58.3k`) reduced tokens accepted per verify pass (`2.23 -> 1.61` on `Qwen4 58.3k` r0), forcing **`86 -> 119` (`+38%`) more full-model verify passes** (`2,702.4 -> 2,949.4 ms`) because MoE verification on bandwidth-bound `gfx1151` (`256 GB/s` UMA) has nearly flat step cost across `T=2..4`. Net decode regressed on every workload (`-0.23%`, `-0.07%`, `-0.88%`, and **`-5.27%`** on `Qwen4 58.3k`). Dropped from `v0.4.10`; fixed 4-step MTP + `STRATA_SUFFIX_HYST` remains active.
+
+11. **halo-opt-2 relaxed-drafting + hc_fused Wave32 ABBA gate (`halo-opt2/relaxed-hc` @ 7d3f5a8,
+    exclusive window 2026-12-18, receipt `bench/results/e3a7e7-halo-opt-gate-2026-12-18.json`):**
+    4-round counterbalanced ABBA (u4 harness, T=0, u4 workloads short_mixed/medium_16k/
+    deep_context, production QFN arm config; base = fresh main build, candidate =
+    relaxed-drafting + hc_fused Wave32 barrier build). `--relaxed-drafting` is forced off at
+    T=0/greedy (exactness guard), so the window measures the fused-kernel delta + strictness.
+    *Spill gate:* PASS - zero new/grown spills (per-object continuity diffs vs session
+    baselines + full-binary diff; 0 new kernels). *Parity:* PASS - single T=0 SHA per arm x
+    workload across all 4 rounds, base<->cand identical on all 3 workloads. *Measurement
+    (ABBA medians):* deep_context tg -0.02% (47.15 vs 47.2), medium_16k +4.34% (45.75 vs
+    47.7; base bimodal - cold rounds 41.8/43.6 vs 47.9/47.9), short_mixed +1.0% (46.5 vs
+    46.95; both arms bimodal 43-49); pp neutral (<=0.2%). *Verdict:* **PASS - no regression on
+    any workload, small median wins on medium/short; merge halo-opt2/relaxed-hc recommended.**
+    T>0 relaxed-drafting behavior remains the branch's own harness evidence (id:342022
+    receipt); this gate proves the default path neutral-to-positive and bit-exact.
+12. **halo-opt-3 DFlash2 Qwen4 ABBA gate (`halo-opt3/dflash-q4` @ d0694e7, same exclusive
+    window, same receipt file):** 4-round counterbalanced ABBA, T=0, production Qwen4 arm
+    config; base = MTP drafter (fresh main build-hip-q4), candidate = DFlash2 sole drafter
+    (context-row vocab, block-input tap). *Spill gate:* PASS - all 92 new DFlash2 kernels
+    zero-spill, no grown kernels (full-binary diff). *Parity:* PASS - single T=0 SHA per arm x
+    workload across all 4 rounds, base<->cand identical (the DFlash2 port preserves
+    exactness). *Measurement (ABBA medians):* deep_context tg -9.45% (137.55 vs 124.55),
+    medium_16k +2.93% (123.3 vs 126.9), short_mixed +3.51% (101.2 vs 104.75; base carries one
+    35.7 outlier round); U4-B win bar (tg >= +5% on short_mixed AND medium_16k) not met.
+    *Observation:* candidate stable across rounds (deep 124.4-124.8) vs variable base (deep
+    118.5-144.0; MTP acceptance 87-98% vs DFlash2 78-90%). *Verdict:* **NEGATIVE - do not
+    merge; honest record per the U4-B precedent (entry 8): the port is sound (exact, zero
+    spills) but the drafter does not pay off on this asset at T=0; deep_context -9.45% is the
+    real cost.** A retry with fixed-depth block tuning may be worthwhile given the stability -
+    that is a new card, not a merge.
+13. **halo-opt-4 STQ/trellis gate bundle in the same exclusive window (G1 byte census, G2
+    rate ladder, G3 Wave32 spike - `docs/STQ-TRELLIS-FEASIBILITY.md` sections 4/9):** *G1:*
+    PARTIAL - the T=0 gate-arm census measured tg medians + per-request acceptance (QFN MTP
+    69-78%, Qwen4 MTP 87-98%, DFlash2 78-90%) and derived bus utilization vs the 256 GB/s bus
+    with `a` bracketed 2.2-3.0 per section 4.1: QFN deep 56.6-67.2%, Qwen4 MTP deep
+    63.4-77.8%, DFlash2 57.4-70.4% - both models in the bandwidth-latency regime (section
+    8.2). The section-4 claims (QFN 67-80% vs Qwen4 39-48%) were derived from production T=1
+    measurements (55.97 / 84.7 tok/s) and are not reproducible inside a T=0 parity window;
+    per-window byte accounting is not exposed by the harness. Settling needs a dedicated
+    production-conditions census (follow-up card). *G2:* BLOCKED-ON-FILES - no Q8_0 GGUF
+    reference exists anywhere in the house for either model (verified across nodes + cold
+    pool 2026-12-18) and the QFN IQ4_XS/IQ3_S ladder points are not owned; section 5 forbids
+    mixing rulers, so no substitute-REF run was performed. Owned points: QFN UD-Q4_K_XL +
+    UD-IQ3_XXS, Qwen4 UD-IQ3_XXS + GSQ-RCO-IQ3_XXS-trunk40; the ladder runs in <1 day once
+    the files are staged (follow-up card). *G3:* NOT-RUN - a one-day kernel-dev spike
+    (standalone EXL3-3.18 QFN expert-blob decode jig, fp32 oracle, <=64 VGPR, 0 new spills,
+    falsifiable negative controls), not a benchmark run; no scaffolding beyond the ISA probes.
+    Prereqs: EXL3 blob acquisition + jig dev session on its own card. *GO/NO-GO:* **NO-GO
+    (defer)** - section 9 commits the kernel-build wall-clock only on green gates 1-3; none
+    are green in this window.

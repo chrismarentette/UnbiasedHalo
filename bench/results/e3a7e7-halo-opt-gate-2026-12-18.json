@@ -1,0 +1,211 @@
+{
+  "card": "unbiased-halo id:e3a7e7 (L391) [halo-opt-gate]",
+  "window": "2026-12-18 exclusive bench-server GPU window (07:43-08:48 EST), lane paused per zero-sudo protocol",
+  "protocol": {
+    "abba": "4 counterbalanced rounds per track (r1/r4 base->cand, r2/r3 cand->base), u4 harness, T=0 sampling, production arm configs",
+    "workloads": [
+      "short_mixed_T0 (n_predict 128)",
+      "medium_16k_T0 (128)",
+      "deep_context_T0 (256)"
+    ],
+    "parity": "T=0 greedy output SHA-256 per arm x workload across all rounds; single SHA per arm required and equal across arms",
+    "spill_gate": "u3_spillcount.py: no grown kernels, no new kernels with nonzero spills"
+  },
+  "track_A_halo_opt_2": {
+    "branch": "halo-opt2/relaxed-hc @ 7d3f5a8",
+    "arms": {
+      "base": "main build-hip flash_next (e3473b2-equivalent, fresh)",
+      "cand": "wt-opt2 bA flash_next + relaxed-drafting + hc_fused Wave32"
+    },
+    "note": "--relaxed-drafting forced off at T=0/greedy (exactness guard), so this window measures the hc_fused kernel delta + exactness",
+    "results": {
+      "verdict": "PASS - merge recommended",
+      "parity": "exact: single T=0 SHA per arm x workload across all 4 rounds, identical base<->cand on all 3 workloads (24/24 records)",
+      "spill": "PASS: zero new/grown spills (per-object continuity diffs vs session baselines + full-binary diff, 0 new kernels)",
+      "tg_median_pct_delta": {
+        "deep_context_T0": -0.02,
+        "medium_16k_T0": 4.34,
+        "short_mixed_T0": 1.0
+      },
+      "pp_median_pct_delta": {
+        "deep_context_T0": -0.05,
+        "medium_16k_T0": 0.06,
+        "short_mixed_T0": 0.19
+      },
+      "tg_medians_tps": {
+        "deep_context_T0": {
+          "base": 47.16,
+          "cand": 47.15
+        },
+        "medium_16k_T0": {
+          "base": 45.74,
+          "cand": 47.73
+        },
+        "short_mixed_T0": {
+          "base": 46.49,
+          "cand": 46.95
+        }
+      },
+      "note": "relaxed-drafting forced off at T=0 (exactness guard): window measures hc_fused Wave32 kernel delta + strictness; base medium_16k bimodal (41.8/43.6 cold rounds vs 47.9/47.9); cand low rounds slightly higher"
+    }
+  },
+  "track_B_halo_opt_3": {
+    "branch": "halo-opt3/dflash-q4 @ d0694e7",
+    "arms": {
+      "base": "main build-hip-q4 q4_lite (MTP drafter, rebuilt fresh from 5554824)",
+      "cand": "wt-halo-opt3-dflash build-hip-q4 + DFlash2 sole drafter (context-row vocab, block-input tap)"
+    },
+    "bar": "U4-B precedent: tg median >= +5% on short_mixed AND medium_16k for WIN; hard gates = parity + spill",
+    "results": {
+      "verdict": "NEGATIVE - do not merge",
+      "parity": "exact: single T=0 SHA per arm x workload across all 4 rounds, identical base<->cand (24/24 records) - DFlash2 strictness preserved",
+      "spill": "PASS: 92 new DFlash2 kernels all zero-spill, no grown kernels (full-binary diff)",
+      "tg_median_pct_delta": {
+        "deep_context_T0": -9.45,
+        "medium_16k_T0": 2.93,
+        "short_mixed_T0": 3.51
+      },
+      "pp_median_pct_delta": {
+        "deep_context_T0": -0.07,
+        "medium_16k_T0": 1.92,
+        "short_mixed_T0": -5.81
+      },
+      "tg_medians_tps": {
+        "deep_context_T0": {
+          "base": 137.55,
+          "cand": 124.56
+        },
+        "medium_16k_T0": {
+          "base": 123.3,
+          "cand": 126.91
+        },
+        "short_mixed_T0": {
+          "base": 101.2,
+          "cand": 104.75
+        }
+      },
+      "win_bar": "tg median >= +5% on short_mixed AND medium_16k (U4-B precedent); actual: +3.51% / +2.93% - below bar",
+      "note": "cand remarkably stable across rounds (deep 124.4-124.8) vs variable base (deep 118.5-144.0, one 35.7 short outlier); deep_context regression -9.45% is the honest cost; consistent with entry-8 DFlash2 history but far smaller gap"
+    }
+  },
+  "spill_audit": {
+    "track_A_continuity": {
+      "fused_flash": "PASS (0 new)",
+      "sampler_flash": "PASS (0 new)",
+      "fused_q4": "PASS (0 new)",
+      "sampler_q4": "PASS (0 new)"
+    },
+    "track_A_full_binary": "PASS (0 new kernels, no grown)",
+    "track_B_full_binary": "PASS (92 new DFlash2 kernels all zero-spill, no grown)",
+    "baseline_note": "session .o baselines in operator scratch; production engine spill snapshot 2545 kernels / 35 nonzero"
+  },
+  "g1_byte_census": {
+    "status": "PARTIAL - gate-condition (T=0) data recorded; T=1 production claims not settled in this window",
+    "conditions": "T=0 parity-gate arms (u4 configs); section-4 claims quoted production T=1 measurements (55.97 / 84.7 tok/s) - not reproducible inside a T=0 parity window",
+    "method": "derived GB/s = measured tg median x (routed GB/tok + dense GB/window / a), a bracketed 2.2-3.0 per section 4.1; per-window accounting not exposed by the harness (spec-stats lines not persisted); acceptance stats from per-request engine timings",
+    "results": {
+      "A": {
+        "qfn-base": {
+          "short_mixed_T0": {
+            "tg_med": 46.5,
+            "accept_pct": 77.6
+          },
+          "medium_16k_T0": {
+            "tg_med": 45.7,
+            "accept_pct": 70.4
+          },
+          "deep_context_T0": {
+            "tg_med": 47.2,
+            "accept_pct": 69.2,
+            "gb_s_a2.2": 171.9,
+            "gb_s_a3.0": 145.0,
+            "pct_bus_a2.2": 67.2,
+            "pct_bus_a3.0": 56.6
+          }
+        },
+        "qfn-cand": {
+          "short_mixed_T0": {
+            "tg_med": 47.0,
+            "accept_pct": 77.2
+          },
+          "medium_16k_T0": {
+            "tg_med": 47.7,
+            "accept_pct": 70.7
+          },
+          "deep_context_T0": {
+            "tg_med": 47.2,
+            "accept_pct": 69.3,
+            "gb_s_a2.2": 171.9,
+            "gb_s_a3.0": 145.0,
+            "pct_bus_a2.2": 67.1,
+            "pct_bus_a3.0": 56.6
+          }
+        }
+      },
+      "B": {
+        "q4-base": {
+          "short_mixed_T0": {
+            "tg_med": 101.2,
+            "accept_pct": 87.1
+          },
+          "medium_16k_T0": {
+            "tg_med": 123.3,
+            "accept_pct": 96.3
+          },
+          "deep_context_T0": {
+            "tg_med": 137.6,
+            "accept_pct": 98.2,
+            "gb_s_a2.2": 199.1,
+            "gb_s_a3.0": 162.3,
+            "pct_bus_a2.2": 77.8,
+            "pct_bus_a3.0": 63.4
+          }
+        },
+        "q4-cand": {
+          "short_mixed_T0": {
+            "tg_med": 104.8,
+            "accept_pct": 78.2
+          },
+          "medium_16k_T0": {
+            "tg_med": 126.9,
+            "accept_pct": 90.2
+          },
+          "deep_context_T0": {
+            "tg_med": 124.6,
+            "accept_pct": 89.9,
+            "gb_s_a2.2": 180.3,
+            "gb_s_a3.0": 146.9,
+            "pct_bus_a2.2": 70.4,
+            "pct_bus_a3.0": 57.4
+          }
+        }
+      }
+    },
+    "observation": "under gate conditions both models sit at 57-78% of the 256 GB/s bus (QFN 56.6-67.2%, Qwen4 MTP 63.4-77.8%, DFlash2 57.4-70.4%) - bandwidth-latency regime per section 8.2; settling the T=1 67-80 vs 39-48 question needs a dedicated production-conditions census (follow-up card)"
+  },
+  "g2_rate_ladder": {
+    "status": "BLOCKED-ON-FILES",
+    "missing": [
+      "Q8_0 GGUF reference for Qwen3.8-Flash-Next (none on any node; cold pool checked 2026-12-18)",
+      "Q8_0 GGUF reference for Qwen4-35B-A3B (none)",
+      "QFN IQ4_XS GGUF (not owned)",
+      "QFN IQ3_S GGUF (not owned)"
+    ],
+    "owned_points": {
+      "QFN": [
+        "UD-Q4_K_XL",
+        "UD-IQ3_XXS"
+      ],
+      "Qwen4": [
+        "UD-IQ3_XXS",
+        "GSQ-RCO-IQ3_XXS-trunk40"
+      ]
+    },
+    "note": "section 5 forbids mixing rulers in a gate; no substitute-REF run performed. Staging the missing files is a follow-up card; ladder runs in <1 day once files exist"
+  },
+  "g3_wave32_spike": {
+    "status": "NOT-RUN",
+    "note": "one-day kernel-dev spike (standalone EXL3-3.18 QFN expert blob decode jig, fp32 oracle, <=64 VGPR, 0 new spills, falsifiable negative controls) - not a benchmark run; no scaffolding beyond ISA probes in scratch. Prereqs: EXL3 blob acquisition + jig dev session on its own card"
+  },
+  "go_no_go_trellis_kernel_build": "NO-GO (defer): G2 blocked on missing reference files, G3 not run (dev spike), G1 partial (T=0 only) - section 9 commits the kernel-build wall-clock only on green gates 1-3; defer recommendation stands"
+}
