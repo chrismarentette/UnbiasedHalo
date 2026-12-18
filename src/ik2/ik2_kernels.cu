@@ -8,6 +8,7 @@
 #include <cuda_fp8.h>   // (AMD: the FP8 conversions are the portable ones below)
 #else
 #include "strata/kernels/rdna_wmma.hpp"   // (AMD: the matrix cores - ik2_rdna.inc)
+#include "strix/hip_wave32_dpp.hpp"   // (AMD: register-DPP lane exchange for ik2_rdna.inc's softmax reductions)
 
 #include <string>
 #include <type_traits>

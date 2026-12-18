@@ -263,8 +263,8 @@ its line by `doc_citation_guard`; the rest is prose, not a transcript.
   lets two engines be scored by one implementation. Registered as `poly_sparse_logits_test`.
 - **`include/strata/hip_compat/win_legacy_macros.h`** (upstream `7f19930d`): undefines the Windows legacy macros
   `far`/`near`/`OUT`/`IN` — `<minwindef.h>` defines them empty, and this tree declares `far`/`near` as identifiers in
-  seven places (`src/poly/main.cpp:1245`, `src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1421`,
-  `:1973`, `:5509`, `src/ik2/ik2_rdna.inc:560`, `src/kernels/sampler_parity.cpp:870`) and uses `OUT` as a macro and a
+  seven places (`src/poly/main.cpp:1245`, `src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1422`,
+  `:1974`, `:5510`, `src/ik2/ik2_rdna.inc:572`, `src/kernels/sampler_parity.cpp:870`) and uses `OUT` as a macro and a
   template parameter in two more. Applied to all seven shim
   headers that reach a HIP system header rather than upstream's four files, each `#undef` behind its own `#ifdef` so
   the header is inert — and therefore testable — on Linux (`tools/check_win_shim_guard.py`,
