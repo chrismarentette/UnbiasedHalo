@@ -1,0 +1,59 @@
+{
+  "benchmark": "Qwen3.8-Flash-Next (QFN) True-BF16 KLD Quant Ladder (Unsloth UD series)",
+  "date_utc": "2026-12-18",
+  "reference": {
+    "kld_base": "jesdga/basalt-kld-bases/flashnext-bf16-base.kld (TRUE BF16, 12.66 GB)",
+    "chunks": 20,
+    "n_ctx": 512,
+    "scored_rows": 5100,
+    "base_ppl": 2.288271
+  },
+  "engine": "llama-perplexity (llama.cpp b13435 CUDA 12.8, --load-mode none on A100-SXM4)",
+  "rungs": [
+    {
+      "rung": "UD-Q4_K_XL",
+      "size_gb": 111.33,
+      "gpu": "A100-80GB",
+      "score_s": 277.5,
+      "ppl": 2.321146,
+      "mean_kld": 0.067271,
+      "median_kld": 0.004952,
+      "p99_kld": 0.975228,
+      "top1_pct": 93.431
+    },
+    {
+      "rung": "UD-IQ4_XS",
+      "size_gb": 93.67,
+      "gpu": "A100-40GB",
+      "score_s": 284.5,
+      "ppl": 2.249139,
+      "mean_kld": 0.092261,
+      "median_kld": 0.009462,
+      "p99_kld": 1.206349,
+      "top1_pct": 92.569
+    },
+    {
+      "rung": "UD-Q3_K_XL",
+      "size_gb": 89.46,
+      "gpu": "A100-40GB",
+      "score_s": 526.5,
+      "ppl": 2.267657,
+      "mean_kld": 0.113228,
+      "median_kld": 0.011175,
+      "p99_kld": 1.513169,
+      "top1_pct": 91.608
+    },
+    {
+      "rung": "UD-IQ3_XXS",
+      "size_gb": 83.63,
+      "gpu": "A100-40GB",
+      "score_s": 592.4,
+      "ppl": 2.30173,
+      "mean_kld": 0.137027,
+      "median_kld": 0.01492,
+      "p99_kld": 1.944075,
+      "top1_pct": 90.588
+    }
+  ],
+  "verdict": "KEEP UD-Q4_K_XL (111.33 GB) on 128 GB UMA primary host: 0.0673 Mean KLD / 0.0050 Median / 93.43% Top-1 beats UD-IQ4_XS (0.0923, +37% KLD) and halves UD-IQ3_XXS KLD (0.1370). UD-IQ4_XS (93.67 GB) is the cleanest fallback if 18 GB extra UMA headroom is ever required."
+}

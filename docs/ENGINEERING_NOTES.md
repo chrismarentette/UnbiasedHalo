@@ -137,3 +137,13 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     and crushes `UD-IQ2_XXS` `0.0975` vs `0.1601`) — validating `STQ-2.500bpw` for 8 GB cards while
     keeping the `~5.1 bpw` `QFN` high-bitrate question open only if a dedicated QFN rate ladder is
     ever funded.
+15. **Qwen3.8-Flash-Next (QFN) true-BF16 KLD quant ladder (`bench/results/qfn-true-bf16-kld-ladder-2026-12-18.json`):**
+    Measured all four primary Unsloth UD quants on NVIDIA A100-SXM4 (`llama-perplexity b13435`,
+    `20` chunks x `512` tokens = `5,100` scored rows against pre-computed true-BF16 base
+    `jesdga/basalt-kld-bases/flashnext-bf16-base.kld`, `base PPL = 2.2883`). *Results (Mean KLD /
+    Median KLD / p99 / Same top-1):* `UD-Q4_K_XL` (`111.33 GB`) **`0.0673 / 0.0050 / 0.975 / 93.43%`**,
+    `UD-IQ4_XS` (`93.67 GB`) `0.0923 / 0.0095 / 1.206 / 92.57%`, `UD-Q3_K_XL` (`89.46 GB`)
+    `0.1132 / 0.0112 / 1.513 / 91.61%`, `UD-IQ3_XXS` (`83.63 GB`) `0.1370 / 0.0149 / 1.944 / 90.59%`.
+    *Decision:* **Keep `UD-Q4_K_XL` as the primary 128 GB UMA production quant** (`+37%` tighter KLD
+    than `UD-IQ4_XS` and `2.04x` tighter than `UD-IQ3_XXS`); `UD-IQ4_XS` (`-17.7 GB`) is the clean
+    runner-up if extra UMA headroom is ever required.
