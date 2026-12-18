@@ -16,8 +16,8 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 - **Implementation:** `GgufFile::mark_uploaded()` / `release_uploaded_pages()` (`include/strata/artifact/gguf_reader.hpp:406`) records uploaded dense, embedding, and output-head tensor spans, calls `munmap()`, and issues inward page-aligned `posix_fadvise(..., POSIX_FADV_DONTNEED)` (`src/artifact/gguf_reader_test.cpp`) without disturbing adjacent `--mmap-experts` or `--ple-io mmap` tensors sharing the same GGUF shard. GPU-offloaded `--mmproj` files receive the same post-load eviction.
 
 ### 1.3 0-Spill Wave32 Hybrid-Attention Kernels (GDN + QSA INT8 WMMA)
-- **QSA INT8 decode WMMA (`STRATA_QSA_DECODE_WMMA`):** `attn_chunk_wmma_i8_body` (`src/kernels/cuda/qsa_decode_attn.cu:360`, default on `gfx1151` via `decode_wmma_attn()` at `src/kernels/cuda/qsa_decode_attn.cu:657` and `src/core/arch_defaults.cpp:51`) runs `i8 x i8` matrix cores with `0` VGPR/SGPR spills. On `66k` `Qwen3.8-Flash-Next` (`--kv int8`), cache-hit decode rose `+12.1%` (`50.86 -> 56.99 tok/s`) while lowering KL divergence vs `--kv fp16` (`0.03480 -> 0.03173`).
-- **64-token WY chunked GDN scan (`STRATA_GDN_CHUNKED`):** `STRATA_GDN64_WMMA` (`src/prefill/gdn_chunk_wmma.cuh:14`) executes FP16 Wave32 WMMA matrix-core recurrences with FP32 state accumulation (`0` spills), pairing with `STRATA_PF_F16`, `STRATA_PF_HCDOWN`, `STRATA_PF_GEMM`, `STRATA_PF_FUSED`, `STRATA_PF_FUSED_KQ`, `STRATA_HC_Q8`, `STRATA_SH_STREAM` (`src/core/arch_defaults.cpp:58`), and calibrated `STRATA_HIPBLASLT_TUNING` (`128` rows in `tools/hip/gfx1151-hipblaslt-100401.txt`).
+- **QSA INT8 decode WMMA (`STRATA_QSA_DECODE_WMMA`):** `attn_chunk_wmma_i8_body` (`src/kernels/cuda/qsa_decode_attn.cu:360`, default on `gfx1151` via `decode_wmma_attn()` at `src/kernels/cuda/qsa_decode_attn.cu:657` and `src/core/arch_defaults.cpp:62`) runs `i8 x i8` matrix cores with `0` VGPR/SGPR spills. On `66k` `Qwen3.8-Flash-Next` (`--kv int8`), cache-hit decode rose `+12.1%` (`50.86 -> 56.99 tok/s`) while lowering KL divergence vs `--kv fp16` (`0.03480 -> 0.03173`).
+- **64-token WY chunked GDN scan (`STRATA_GDN_CHUNKED`):** `STRATA_GDN64_WMMA` (`src/prefill/gdn_chunk_wmma.cuh:14`) executes FP16 Wave32 WMMA matrix-core recurrences with FP32 state accumulation (`0` spills), pairing with `STRATA_PF_F16`, `STRATA_PF_HCDOWN`, `STRATA_PF_GEMM`, `STRATA_PF_FUSED`, `STRATA_PF_FUSED_KQ`, `STRATA_HC_Q8`, `STRATA_SH_STREAM` (`src/core/arch_defaults.cpp:69`), and calibrated `STRATA_HIPBLASLT_TUNING` (`128` rows in `tools/hip/gfx1151-hipblaslt-100401.txt`).
 
 ### 1.4 Hysteresis-Gated Suffix Drafting on 4-Stream Native MTP (`STRATA_SUFFIX_HYST`)
 - **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:15196`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1710`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
@@ -54,7 +54,7 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
    - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:15196`) on fixed 4-step native MTP.
 5. **Side-stream LLC decode weight prefetch (`v0.4.8` ABBA evaluation, `bench/results/v048-qfn-abba.json`):**
    - *Hypothesis:* Launching a read-only prefetch kernel on a side stream between MoE blocks would keep small norm/GDN/QSA/HC weights hot in the 32 MB MALL.
-   - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:58`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:622`, `#pragma unroll 1` at `src/kernels/cuda/fused_gr.cu:681`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) shipped in `v0.4.8`.
+   - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:69`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:622`, `#pragma unroll 1` at `src/kernels/cuda/fused_gr.cu:681`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) shipped in `v0.4.8`.
 
 6. **Zero-weights Hybrid `5,23` PHOTON `mean4` (`feat/ik2-photon-523`, `bench/results/ik2_photon_phase_a_970c4cb.json`):**
    - *Observation:* Untrained `B=4` `mean4` + `k_norm=2.50` over `fp8` KV (`L11`/`L17` compressed `4:1`, `L5`/`L23` exact) delivered `+30.4%` decode (`21.41 -> 27.92 tok/s`) and `+41.8%` prefill at `256k` (`15/15` `5-NIAH`, `0` `E4M3` saturation) yet caused **`4/6` effective `64k` `C -> W` reasoning/abstention spinouts** (`<think>` loops to `512` tokens, `+33%–321%` trace bloat on passing cases) and `0.194–0.198` KL at `128k–250k`; parked off `main` pending Phase B trained diagonal weights + LoRA.
@@ -152,3 +152,23 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     Top-1). **Keep `UD-Q4_K_XL` as the primary 128 GB UMA production quant** (`+37%` tighter KLD than
     `UD-IQ4_XS`, `2.04x` tighter than `UD-IQ3_XXS`, `4.13x` tighter than `ISTA-GSQ-RCO-IQ3_XXS`);
     `UD-IQ4_XS` (`-17.7 GB`) is the clean runner-up if extra UMA headroom is ever required.
+16. **halo-opt-6a Strix fast prefill (T = 256..4,095 cached-prefix turns, `halo-opt6a`):**
+    `STRATA_PF_GEMM_MIN_T` (default 64, the WMMA kernel floor) replaces `STRATA_PF_SWITCH_MIN_T`
+    as the gate of the dense FP16 WMMA GEMMs - the 4096 switch now gates only the
+    rounding-sensitive hyper-connection and padding switches, exactly as `docs/STRIX_HALO.md`
+    always said it did. Q8_0 dense projections gained an inline-dequant WMMA kernel
+    (`strata_pf_gemm_q8f16`, clean-room on the gufo DenseF16Gemm pattern, MIT): the misaligned
+    qs bytes are read as three covering dwords plus two funnel shifts, the dequant lands in the
+    same LDS slots as the scratch path, and `hip_prefill_q8_inline_parity` is bitwise against
+    dequant_f16 + `strata_pf_gemm_f16_ld` - the Q8_0 product is exact in FP32 (7 x 11 significand
+    bits), so the gfx1151 arithmetic-fed F32 -> F16 cvt quirk cannot split the paths; the test
+    carries a deliberate tie storm (scale 0x3C01, qs +-3). `STRATA_HIPBLASLT_AUTO=1` resolves
+    `gfx<arch>-hipblaslt-<version>.txt` beside the binary; with `STRATA_PF_GEMM=1` both joined
+    the gfx1151 default table - the deliberate first bit-changing entries there, carrying the
+    KLD/ABBA-gated Aurora profile (their tok/s claim of 989 -> 1,600-1,830 rides window
+    id:79896f, not this card). Re-tuned 48 cases (the audit's QFN + Qwen4 shapes x T 128..16,384,
+    `tune_hipblaslt` on node2, zero accuracy-gate rejects) -> 36 new rows, table 130 -> 164;
+    measured best-vs-hipBLAS speedups across the 48 cases ran 2.28-7.48x, and the small buckets
+    sometimes win with different solutions (f16 2388/2389, bf16 1174/1175/1176) than the big
+    buckets' 2390/1177 - which the snapped-to-2047 rows could never express.
+    `tuning_table_coverage_test` (host-only) pins the six shapes at all eight buckets.

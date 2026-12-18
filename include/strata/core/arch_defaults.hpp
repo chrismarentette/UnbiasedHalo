@@ -4,8 +4,11 @@
 // the c-best3-v4.2 config) with BYTE-IDENTICAL output against the same engine with the switch off: the same token ids at
 // 4K / 32K / 64K and on four models, and a bitwise harness per kernel.  They are therefore on by default on that
 // architecture and nowhere else: a CUDA build and every other HIP architecture run the code they always ran.
-// Switches that change bits (STRATA_PF_GEMM, STRATA_PF_FUSED, STRATA_HC_UPMIX, STRATA_PA_FAST, STRATA_HIP_WMMA,
-// STRATA_SELECT_WMMA, STRATA_HC_Q8: rounding-level, KL-gated) stay opt-in; docs/STRIX_HALO.md lists them.
+// One deliberate exception since halo-opt-6a (docs/HALO-OPT6-STRIX-AUDIT.md Rank 1): STRATA_PF_GEMM and
+// STRATA_HIPBLASLT_AUTO carry the maintainers' KLD/ABBA-gated Aurora fast-prefill profile (another GEMM k order,
+// tuned hipBLASLt kernels) into the defaults.  The other switches that change bits (STRATA_PF_FUSED,
+// STRATA_HC_UPMIX, STRATA_PA_FAST, STRATA_HIP_WMMA, STRATA_SELECT_WMMA, STRATA_HC_Q8: rounding-level, KL-gated)
+// stay opt-in; docs/STRIX_HALO.md lists them.
 //
 // A switch the user set (to anything) is never overridden; STRATA_GFX1151_DEFAULTS=0 turns the whole table off.
 #pragma once

@@ -477,6 +477,117 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
         }
 #endif
 }
+// halo-opt-6a (with STRATA_PF_GEMM=1): kernel_bk64 with the FP16 weight image dequantized INLINE.  The Q8_0
+// blocks (32 int8 + one FP16 scale per 32 values, ggml's layout) land their 64 halves in the exact sB slots
+// kernel_bk64's raw copy would have filled: the WMMA fragments read the same halves in the same k order, so the
+// output is bitwise the dequant_f16 + kernel_bk64 pair (hip_prefill_q8_inline_parity) - and the 50-60 MiB FP16
+// image (10240 x 2560 / 12288 x 2560) never round-trips the scratch (halo-opt-6 audit Rank 1, item 4: the gufo
+// DenseF16Gemm pattern, clean-room).  The 8 qs bytes a thread needs sit at block + 2 + 8m (misaligned by
+// 2 mod 4): the thread reads the three covering dwords and extracts two groups with funnel shifts.  The last
+// thread of the last row's last block reads up to 2 bytes past the tensor's last byte; GGUF tensors live in
+// padded, page-backed allocations, and those bits never reach a product.
+__device__ __forceinline__ uint32_t funnel_r(uint32_t lo, uint32_t hi, uint32_t sh) {
+    return sh ? ((lo >> sh) | (hi << (32 - sh))) : lo;
+}
+__global__ void __launch_bounds__(256) kernel_bk64_q8(const _Float16* __restrict__ X, const uint8_t* __restrict__ Wq,
+                                                      float* __restrict__ Y, int M, int N, int K, int ldy,
+                                                      int accumulate, int ldx) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
+    __shared__ __align__(16) _Float16 sA[BM][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    const int sr = tid >> 3, sq = tid & 7;
+    const int rb = (K >> 5) * 34;   // the Q8_0 row stride in bytes (K a multiple of 64: an even block count)
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    // the 8 halves ldB(k0, r) would have loaded, dequantized here with the exact value math of dequant_q8_0_kernel:
+    // __half2float(scale), then __float2half_rn((float)(int8_t) qs * d).  The product is exact in FP32 (7-bit by
+    // 11-bit significands), so no rounding tie can ride the gfx1151 arithmetic-fed F32 -> F16 cvt quirk.
+    auto ldBq8 = [&](int k0, int r) -> uint4 {
+        const size_t bs = (size_t) min(n0 + r, N - 1) * rb + (size_t) ((k0 + 8 * sq) >> 5) * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(Wq + bs));
+        const uintptr_t pa = reinterpret_cast<uintptr_t>(Wq + bs + 2 + 8 * (sq & 3));
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(pa & ~(uintptr_t) 3);
+        const uint32_t l0 = w[0], l1 = w[1], l2 = w[2];
+        const uint32_t sh = (uint32_t) (pa & 3) * 8;
+        const uint32_t g0 = funnel_r(l0, l1, sh), g1 = funnel_r(l1, l2, sh);
+        union { uint4 u; __half h[8]; } v;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v.h[j] = __float2half_rn((float) (int8_t) (g0 >> (8 * j)) * d);
+            v.h[4 + j] = __float2half_rn((float) (int8_t) (g1 >> (8 * j)) * d);
+        }
+        return v.u;
+    };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldBq8(k0, sr); rb1 = ldBq8(k0, sr + 32); rb2 = ldBq8(k0, sr + 64); rb3 = ldBq8(k0, sr + 96);
+        rb4 = ldBq8(k0, sr + 128); rb5 = ldBq8(k0, sr + 160); rb6 = ldBq8(k0, sr + 192); rb7 = ldBq8(k0, sr + 224);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4*>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4*>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4*>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4*>(&sB[sr + 224][8 * sq]) = rb7;
+    };
+    f8 acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    __syncthreads();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const h16 a0 = frag(&sA[ar][ks]), a1 = frag(&sA[ar + 16][ks]), a2 = frag(&sA[ar + 32][ks]),
+                      a3 = frag(&sA[ar + 48][ks]);
+            const h16 b0 = frag(&sB[br][ks]), b1 = frag(&sB[br + 16][ks]), b2 = frag(&sB[br + 32][ks]),
+                      b3 = frag(&sB[br + 48][ks]);
+#define PFG8_ROW(i, a)                                                                                                \
+    acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]);                                         \
+    acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]);                                         \
+    acc[i][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, acc[i][2]);                                         \
+    acc[i][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b3, acc[i][3]);
+            PFG8_ROW(0, a0) PFG8_ROW(1, a1) PFG8_ROW(2, a2) PFG8_ROW(3, a3)
+#undef PFG8_ROW
+        }
+        if (more) {
+            __syncthreads();   // every wave is done reading the tile
+            store();
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    float* y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#endif
+}
 // S23 (STRATA_PF_HCDOWN=1): the hyper-connection read's down (N nd = 320) and inject (N ni = 4) projections of xn16
 // (BF16, T x 10240, token stride ldx: 10240 + 64 avoids the 4 KB-multiple stride) as ONE GEMM - weight rows
 // [w_down; w_inject] read from the two tensors, the epilogue splitting the columns into lo (T x nd) and inj (T x ni),
@@ -707,6 +818,24 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     return hipGetLastError() == hipSuccess;
 }
 
+bool strata_pf_gemm_q8f16(const uint16_t* X, int64_t ldx, const void* W_q8, float* Y, int64_t T, int64_t N,
+                          int64_t K, int64_t ldy, float beta, void* stream) {
+    if (!X || !W_q8 || !Y || T < 64 || N < 1024 || K < 64 || K % 64 != 0) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldx < K || ldx % 8 != 0 || ldx > (1LL << 30)) return false;
+    if (ldy < N || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    const int acc = beta == 1.0f ? 1 : 0;
+    const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
+    const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+    pfg::kernel_bk64_q8<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>((const _Float16*) X,
+                                                                            (const uint8_t*) W_q8, Y, (int) T,
+                                                                            (int) N, (int) K, (int) ldy, acc,
+                                                                            (int) ldx);
+    return hipGetLastError() == hipSuccess;
+}
+
 #else
 // Non-HIP / Non-GFX11 compilation fallback
 bool strata_pf_gemm_f16(const uint16_t*, const uint16_t*, float*, int64_t, int64_t, int64_t, int64_t, float, void*) {
@@ -714,6 +843,10 @@ bool strata_pf_gemm_f16(const uint16_t*, const uint16_t*, float*, int64_t, int64
 }
 bool strata_pf_gemm_f16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t, int64_t, int64_t,
                            int64_t, float, void*) {
+    return false;
+}
+bool strata_pf_gemm_q8f16(const uint16_t*, int64_t, const void*, float*, int64_t, int64_t, int64_t, int64_t, float,
+                          void*) {
     return false;
 }
 bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t, float*, float*,

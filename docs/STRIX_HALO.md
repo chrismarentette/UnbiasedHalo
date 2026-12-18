@@ -68,30 +68,40 @@ experts need. The tests: `cmake --build build-halo -j 8` builds them all, `ctest
 
 ## 3. The prompt table, and running
 
-Hand the engine the table (`setup` does it for the supported cards; for gfx1151 you do it): without it the prompt's dense matrix
-products use plain hipBLAS and are slower.
+The engine finds the calibration table for its own card on its own: on gfx1151 `STRATA_HIPBLASLT_AUTO=1` is a default (§4) and
+the loader looks for `gfx<arch>-hipblaslt-<hipblaslt-version>.txt` beside the binary (dev builds find `tools/hip/` two
+directories up; an install looks in `../tools/hip` and `../share/strata`). Set the variable only to point somewhere else:
 
 ```sh
-export STRATA_HIPBLASLT_TUNING=$PWD/tools/hip/gfx1151-hipblaslt-100401.txt
+export STRATA_HIPBLASLT_TUNING=/opt/strata/tools/hip/gfx1151-hipblaslt-100401.txt
 ```
 
-The engine accepts it only for the architecture and the hipBLASLt version named on the table's second line
-(`STRATA_HIPBLASLT_TUNING_V1 gfx1151 100401`: ROCm 7.14.1) and says so at start-up (`prefill gemm: hipBLASLt tuning enabled (90 rows,
-gfx1151, version 100401)`). Then run `strata` with the same arguments as on any other card (the model packs, `--serve`, the
-settings of [DETAILS.md](DETAILS.md)); a pack of the Unsloth UD-IQ4_XS or UD-Q4_K_XL GGUFs is what the numbers below used.
+The engine accepts a table only for the architecture and the hipBLASLt version named on its second line
+(`STRATA_HIPBLASLT_TUNING_V1 gfx1151 100401`: ROCm 7.14.1) and says so at start-up (`prefill gemm: hipBLASLt tuning enabled (164
+rows, gfx1151, version 100401)`); `STRATA_HIPBLASLT_AUTO=0` declines the auto-lookup and plain hipBLAS stays in. Re-tuning your
+own card: `bin/tune_hipblaslt --case <dtype,T,N,K,ldy> ... --tuning-out out.txt` plus `tools/hip/merge_tuning_rows.py` into the
+shipped file (`tests/prefill/tuning_table_coverage_test.cpp` guards the dense prefill shapes across T = 128..16,384). Then run
+`strata` with the same arguments as on any other card (the model packs, `--serve`, the settings of [DETAILS.md](DETAILS.md));
+a pack of the Unsloth UD-IQ4_XS or UD-Q4_K_XL GGUFs is what the numbers below used.
 
 ## 4. What is on by default on gfx1151
 
 At start the engine looks at GPU 0; on a gfx1151 it sets the switches below unless you set them yourself
 (`STRATA_GFX1151_DEFAULTS=0` turns the whole table off, and the start-up line names what was set). **Every one of them gave
-byte-identical output on the maintainers' box** (the same token ids, 4K / 32K / 64K and four models, and a bitwise harness per kernel):
-they change speed, not answers. Nothing here applies to CUDA or to another AMD architecture.
+byte-identical output on the maintainers' box** (the same token ids, 4K / 32K / 64K and four models, and a bitwise harness per kernel)
+- with one deliberate exception since halo-opt-6a: the pair `STRATA_PF_GEMM` + `STRATA_HIPBLASLT_AUTO` below is the maintainers'
+fast-prefill profile carried into the defaults (docs/HALO-OPT6-STRIX-AUDIT.md Rank 1). It rounds differently from the bare
+path (another GEMM k order, tuned hipBLASLt kernels), rides the same KL/ABBA gate the hand-exported profile always had, and
+`hip_prefill_q8_inline_parity` checks its new inline-Q8_0 kernel bit-for-bit against the old dequant + WMMA pair. Nothing here
+applies to CUDA or to another AMD architecture.
 
 | Switch | What it does |
 |---|---|
 | `STRATA_GDN_HEAD`, `STRATA_GDN_PP=2`, `STRATA_GDN_CONVL2`, `STRATA_GDN_NOY` | the prompt's gated-delta-net recurrence: four lanes per column, two columns per lane, the convolution and the norms fused |
 | `STRATA_HCD_EXACT` | the hyper-connection down projection (N 320, K 10240) in a WMMA kernel that reproduces hipBLASLt solution 1176 / 1177's summation order (`hip_prefill_hcd_exact_parity` checks it bit for bit); it runs only where the table makes hipBLASLt pick one of those two, and says once if it cannot |
 | `STRATA_CVEC_FUSE`, `STRATA_PF_PAD` | a steered layer's write, control vector and next norm in one pass; padded GEMM row strides |
+| `STRATA_PF_GEMM=1` (halo-opt-6a) | the prompt's FP16 projections on the 128 x 256 WMMA GEMM from `STRATA_PF_GEMM_MIN_T` tokens (default 64, the kernel floor; `STRATA_PF_SWITCH_MIN_T` no longer gates them), with Q8_0 weights dequantized inline in the kernel - no 50-60 MiB/layer FP16 scratch image (`STRATA_PF_Q8_INLINE=0` opts that out). Rounds differently (§5), KL/ABBA-gated |
+| `STRATA_HIPBLASLT_AUTO=1` (halo-opt-6a) | resolve the calibration table beside the binary when `STRATA_HIPBLASLT_TUNING` is not exported (§3); no matching file, no change. Rounds differently (§5), KL/ABBA-gated |
 | `STRATA_TOPK_REG_MIN_BLOCKS=4096` | the prompt's QSA top-k uses the register kernel from 16K cells of context instead of 28K (the original kernel is slower there; the selected cells are identical, `qsa_topk_parity` checks it) |
 | `STRATA_Q8_PACKED`, `STRATA_Q6_PACKED`, `STRATA_MMVF_ROWS`, `STRATA_ATTN_LANECELL` | decode layouts and kernels (packed Q8_0 / Q6_K weights, 4-row BF16 GEMV, one-cell-per-thread attention scores) |
 | `STRATA_EXPERT_V2`, `STRATA_TSUM`, `STRATA_LFUSE` | the grouped decode experts (IQ3_S / IQ4_NL), single-butterfly warp sums, fewer launches around the shared expert and the KV append |
@@ -107,13 +117,14 @@ them:
 
 ```sh
 export STRATA_PF_FUSED=1        # the prompt experts on the matrix cores (IQ2 / IQ3 / IQ4_XS gate/up, Q2_0 / IQ4_NL / Q8_0 down)
-export STRATA_PF_GEMM=1         # the prompt's FP16 projections on the 128 x 256 WMMA GEMM
 export STRATA_HC_UPMIX=1        # the hyper-connection up projection with its epilogue
 export STRATA_PA_FAST=1         # the prompt attention with single FP16 q and p
 export STRATA_HIP_WMMA=1        # the prompt attention on matrix cores
 export STRATA_SELECT_WMMA=1     # the block scorer on matrix cores
 export STRATA_HC_Q8=1           # the hyper-connection read from the GGUF's own Q8_0 projections
-export STRATA_PF_SWITCH_MIN_T=4096
+export STRATA_PF_SWITCH_MIN_T=4096   # gates the hyper-connection and padding switches only; the dense WMMA GEMMs run from
+                                     # their own floor, STRATA_PF_GEMM_MIN_T (64), and are a gfx1151 default since
+                                     # halo-opt-6a - like STRATA_HIPBLASLT_AUTO (§4), so this list no longer needs them
 export STRATA_PREFILL_STREAM_MIN=128   # prompt reads of 128-1,023 tokens on the fused experts too (below)
 ```
 
