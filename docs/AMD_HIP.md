@@ -584,11 +584,16 @@ run it; the report below is from a community machine: an RX 6900 XT 16 GB (gfx10
   says so. On 2x RX 6900 XT (ROCm 10.0, layer split): the read 1.35-2.10x, ms per verify window -4.2 % / -2.8 % at
   4K / 32K (6 rounds), not bit-identical (as close to a double-accumulation reference as the default read):
   [bench/results/2026-10-12-hc-persist-gfx1030](../bench/results/2026-10-12-hc-persist-gfx1030/README.md). Other
-  RDNA cards are untested; the `strata hc:` line and a `STRATA_DECODE_TIMING` run from one are welcome. Not offered on gfx11 and
-  gfx12 (RDNA3, RDNA4): the barrier timeout needs `s_memrealtime`, which gfx1100 and gfx1200 / gfx1201 do not have, and an R9700 (#2226 thread) measured the
-  read +0.7 % / +1.0 % per window slower than the default one; the start-up line says so. A barrier that times out at run time
+  RDNA cards are untested; the `strata hc:` line and a `STRATA_DECODE_TIMING` run from one are welcome. As of halo-opt-2 the read is offered on gfx11 and
+  gfx12 as well (RDNA3/3.5/4, Strix Halo `gfx1151` included): the barrier timeout there runs on `HW_REG_SHADER_CYCLES`, the
+  20-bit per-dispatch counter `clock64()` reads on those ISAs, accumulating wrap-around deltas (`s_memrealtime`, gfx10's clock,
+  does not exist on gfx1100 / gfx1151 / gfx1200 / gfx1201). `STRATA_HC_PERSIST=3` (the double-accumulation reference) stays
+  a gfx103x tool: the DP persist kernels sit at the gfx1151 VGPR budget and any wait region costs the T >= 6 references
+  spill, so the start-up line refuses it there and runs the default FP32 accumulation. An R9700 (#2226 thread) measured the read +0.7 % / +1.0 % per
+  window slower than the default one and the `gfx1151` ABBA awaits the halo-opt-gate window, so it stays a per-launch
+  measurement opt-in; the start-up residency line says what a card runs. A barrier that times out at run time
   (never seen in a working run) leaves the partial outputs of that read in place and every later persistent read of the
-  process aborts at once, without a log line; the opt-in is for measurement on gfx103x until that is closed.
+  process aborts at once, without a log line; the opt-in is for measurement until that is closed.
 - **Prompt GEMMs as SGEMMs (engine 0.1.39 + `Gemm::rdna2_sgemm`):** the rocBLAS in setup's ROCm (10.2.0a20260930)
   has tuned gfx1030 kernels for FP16 -> FP16, int8 and FP32 -> FP32 only. The prompt path's dense GEMMs take FP16 or
   BF16 inputs and write FP32 (rocBLAS's HS / BS types), which run its fallback kernels at about 5 TFLOPS. With

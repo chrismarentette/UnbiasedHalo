@@ -1069,6 +1069,17 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         point = qd > 0.0 ? 0 : 1;
         const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept);
         dec = (pd > 0.0 && (point ? (double) u < pd : (double) u * qd < pd)) ? 1 : 2;
+        // ---- --relaxed-drafting (SamplerParams::relaxed_alpha, core/spec_prob.hpp).  A rejected draft is kept when
+        // p(d) >= alpha * max_i p(i).  The strict branch above ran first, so alpha = 0 (every request that does not
+        // opt in) is bit-for-bit the old rule and the pmax loop never executes.  A request carrying a logit_bias -
+        // grammar, tool forcing, control-token bans - is never relaxed, and a masked token has p = 0, which the
+        // threshold cannot accept even without the guard.  Greedy/T = 0 windows never reach this kernel at all.
+        if (dec == 2 && p.relaxed_alpha > 0.0f && p.logit_bias == nullptr) {
+            const float a = p.relaxed_alpha > 1.0f ? 1.0f : p.relaxed_alpha;
+            double pmax = 0.0;
+            for (int i = 0; i < n_keep; ++i) pmax = pmax < ex[i] ? ex[i] : pmax;
+            if (pd >= (double) a * pmax) dec = 1;
+        }
     }
     dec = __shfl_sync(kFullMask, dec, 0);
     point = __shfl_sync(kFullMask, point, 0);

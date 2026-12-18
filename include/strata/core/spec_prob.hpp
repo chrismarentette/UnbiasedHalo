@@ -124,16 +124,29 @@ inline int32_t spec_sample(const SpecP& P, float u_pick) {
 }
 
 /// One verify row with a draft `d`: accept with min(1, p(d)/q(d)), else the residual sample.
-inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid) {
+///
+/// `alpha` is `--relaxed-drafting` (halo-opt-2, SamplerParams::relaxed_alpha): a REJECTED draft is kept anyway when
+/// p(d) >= alpha * max_i p(i) - any draft inside the nucleus the request already samples from.  0 (default) is the
+/// exact rule above, instruction for instruction.  A token the chain masked away (grammar, tool forcing, control
+/// bans) has p(d) = 0, and no alpha accepts it; T = 0 requests never run this verifier at all.  Like the kernel
+/// mirror in `src/kernels/cuda/sampler.cu`, the relaxation changes the OUTPUT DISTRIBUTION by design - the point of
+/// the opt-in is accept length, not exactness beyond what is listed here.
+inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid,
+                                  float alpha = 0.0f) {
     double pd = 0.0;
-    for (int i = 0; i < P.n; ++i)
-        if (P.id[i] == d) { pd = P.p[i]; break; }
+    double pmax = 0.0;   // only consulted when alpha > 0
+    for (int i = 0; i < P.n; ++i) {
+        if (P.p[i] > pmax) pmax = P.p[i];
+        if (P.id[i] == d) pd = P.p[i];
+    }
     double qd = -1.0;   // < 0: point mass
     if (Q.n >= 0)
         for (int i = 0; i < Q.n; ++i)
             if (Q.id[i] == d) { qd = (double) Q.q[i]; break; }
     const bool point = !(qd > 0.0);   // no list, or d is not in it (it always is for a drafted token): a point mass
-    const bool accept = pd > 0.0 && (point ? (double) u_accept < pd : (double) u_accept * qd < pd);
+    const bool strict = pd > 0.0 && (point ? (double) u_accept < pd : (double) u_accept * qd < pd);
+    const float a = alpha > 1.0f ? 1.0f : alpha;   // the kernel's clamp, mirrored
+    const bool accept = strict || (a > 0.0f && pd >= (double) a * pmax);
     if (accept) return {d, 1};
     // the residual over p's support: max(0, p - q) (q = delta at d for a point mass: p without d)
     double w[64];

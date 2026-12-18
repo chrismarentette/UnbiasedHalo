@@ -122,7 +122,7 @@ PList chain_list(const std::vector<float>& l, const std::vector<int>& hist, cons
 int main(int argc, char** argv) {
     (void) argc; (void) argv;
     std::mt19937_64 g(777);
-    long long rows = 0, accepted = 0, rejected = 0, plain = 0, bad = 0, qrows_total = 0;
+    long long rows = 0, accepted = 0, rejected = 0, plain = 0, bad = 0, qrows_total = 0, relaxed_windows = 0;
     const int vocabs[] = {1000, 50000, 248320};
     const int Ts[] = {2, 3, 5, 8};
     const int kMaxT = 8;
@@ -148,6 +148,14 @@ int main(int argc, char** argv) {
                 p.top_p = tp[g() % 3];
                 p.min_p = mp[g() % 3];
                 p.temperature = tt[g() % 4];
+                // --relaxed-drafting (halo-opt-2): rotate the alpha this window is judged with.  rep % 4 == 0 keeps
+                // the exact rule, so every pre-existing case still pins strict rejection sampling instruction for
+                // instruction; the others must match spec_verify_row's relaxed branch token for token.
+                {
+                    const float alphas[] = {0.0f, 0.05f, 0.25f, 0.5f};
+                    p.relaxed_alpha = alphas[rep % 4];
+                    if (p.relaxed_alpha > 0.0f) ++relaxed_windows;
+                }
                 p.seed = g();
                 p.counter = g() % 100000;
                 const bool pen = rep % 3 == 2;
@@ -224,10 +232,23 @@ int main(int argc, char** argv) {
                         if (t < n_q) sq = SpecQ{Q[(size_t) t].id.data(), Q[(size_t) t].pf.data(), (int) Q[(size_t) t].id.size()};
                         const auto r = strata::core::spec_verify_row(sp, dtok[(size_t) t], sq,
                                                                      host_philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept),
-                                                                     host_philox_uniform(p.seed, pos | strata::core::kSpecCtrResid));
+                                                                     host_philox_uniform(p.seed, pos | strata::core::kSpecCtrResid),
+                                                                     p.relaxed_alpha);
                         want = r.token;
                         (r.accepted ? accepted : rejected) += 1;
                         qrows_total += t < n_q;
+                        // exactness guard (point-mass rows only, where the residual weight sum is exactly 1 - p(d) = 1):
+                        // a draft OUTSIDE p's support can never be written back - neither the strict rule (p(d) = 0),
+                        // nor the relaxed threshold (a * pmax > 0), nor the residual (which samples over p's support).
+                        // That is what keeps masked grammar/tool/control tokens exact under any alpha.
+                        if (t >= n_q) {
+                            bool in_support = false;
+                            for (size_t i = 0; i < P[(size_t) t].id.size(); ++i)
+                                if (P[(size_t) t].id[(size_t) i] == dtok[(size_t) t]) { in_support = true; break; }
+                            if (!in_support && out[t] == dtok[(size_t) t] && ++bad <= 10)
+                                std::printf("OFF-SUPPORT ACCEPT nv %d T %d row %d: draft %d is not in p's list yet out[t] == it\n",
+                                            nv, T, t, dtok[(size_t) t]);
+                        }
                     }
                     ++rows;
                     if (out[t] != want) {
@@ -240,8 +261,25 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::printf("spec_verify_parity: %lld rows (%lld drafts kept, %lld rejected, %lld plain last rows, %lld with a q list): %lld mismatches\n",
-                rows, accepted, rejected, plain, qrows_total, bad);
+    // --relaxed-drafting exactness guards (halo-opt-2): the verifier host entry REFUSES a greedy or a T <= 0
+    // request however large relaxed_alpha is - T = 0 drafting never leaves the exact-match path (verify.cpp).
+    {
+        SamplerParams g1;
+        g1.greedy = true; g1.temperature = 0.0f; g1.relaxed_alpha = 0.5f;
+        if (strata::kernels::sample_tokens_spec(d_logits, 2, 1000, nullptr, 0, g1, d_dtok, d_q, 1, d_out, nullptr)) {
+            ++bad;
+            std::printf("FAIL: sample_tokens_spec ran for a GREEDY request with relaxed_alpha 0.5\n");
+        }
+        SamplerParams g2;
+        g2.greedy = false; g2.temperature = -1.0f; g2.relaxed_alpha = 0.5f;
+        if (strata::kernels::sample_tokens_spec(d_logits, 2, 1000, nullptr, 0, g2, d_dtok, d_q, 1, d_out, nullptr)) {
+            ++bad;
+            std::printf("FAIL: sample_tokens_spec ran for temperature <= 0 with relaxed_alpha 0.5\n");
+        }
+    }
+    std::printf("spec_verify_parity: %lld rows (%lld drafts kept, %lld rejected, %lld plain last rows, %lld with a q list, "
+                "%lld window sets relaxed): %lld mismatches\n",
+                rows, accepted, rejected, plain, qrows_total, relaxed_windows, bad);
     cudaFree(d_logits); cudaFree(d_out); cudaFree(d_hist); cudaFree(d_dtok); cudaFree(d_q);
     return bad == 0 ? 0 : 1;
 }
