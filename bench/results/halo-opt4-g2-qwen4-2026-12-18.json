@@ -1,0 +1,145 @@
+{
+  "gate": "halo-opt-4 Gate G2 (Qwen4-35B-A3B unified Q8_0 KLD rate ladder)",
+  "date_utc": "2026-12-18",
+  "hardware": "NVIDIA L4 (23 GiB VRAM, Ada sm_89, CUDA 13.0, 52 GiB RAM)",
+  "corpus": "data/quant_quality/v1/{code,docs,english,multilingual,agent}.txt (12 chunks x 512 tokens, 3060 scored rows)",
+  "reference": {
+    "model": "unsloth/Qwen4-35B-A3B-GGUF Q8_0 (00001+00002, 59.99 GB)",
+    "engine": "llama-perplexity (llama.cpp b13435 CUDA 12.8)",
+    "kld_base_size_mb": 1519.8,
+    "base_ppl_scored_rows": 4.007127,
+    "base_ppl_full": 4.0127
+  },
+  "engines": {
+    "ggml": "llama-perplexity b13435 (--kl-divergence --kl-divergence-base, -c 512 --chunks 12)",
+    "stq_trellis": "Basalt-Ada v0.8.0-ada.2 basalt-bench (--kld 12 --kld-base, T=3, --kv fp16)"
+  },
+  "ruler_parity_check": {
+    "llama_base_ppl": 4.007127,
+    "basalt_base_ppl": 4.0071,
+    "scored_rows": 3060,
+    "verdict": "IDENTICAL_RULER_VERIFIED"
+  },
+  "rungs": [
+    {
+      "rung": "UD-Q4_K_XL",
+      "family": "ggml-unsloth",
+      "trunk_gb": 24.72,
+      "est_routed_bpw": 5.15,
+      "ppl": 3.9912,
+      "mean_kld": 0.043769,
+      "median_kld": 0.006787,
+      "p99_kld": 0.510127,
+      "top1_pct": 92.059
+    },
+    {
+      "rung": "STQ-4.000bpw",
+      "family": "stq-trellis",
+      "total_gb": 32.54,
+      "routed_bpw": 4.0,
+      "ppl": 4.0558,
+      "mean_kld": 0.05143,
+      "median_kld": 0.00879,
+      "p99_kld": 0.5395,
+      "top1_pct": 91.83
+    },
+    {
+      "rung": "UD-IQ4_XS",
+      "family": "ggml-unsloth",
+      "trunk_gb": 20.52,
+      "est_routed_bpw": 4.2,
+      "ppl": 4.025,
+      "mean_kld": 0.057894,
+      "median_kld": 0.011602,
+      "p99_kld": 0.61999,
+      "top1_pct": 90.686
+    },
+    {
+      "rung": "UD-IQ3_XXS",
+      "family": "ggml-unsloth",
+      "trunk_gb": 17.21,
+      "routed_bpw": 3.521,
+      "ppl": 3.8818,
+      "mean_kld": 0.06908,
+      "median_kld": 0.014818,
+      "p99_kld": 0.664692,
+      "top1_pct": 90.196
+    },
+    {
+      "rung": "STQ-3.000bpw",
+      "family": "stq-trellis",
+      "total_gb": 28.51,
+      "routed_bpw": 3.0,
+      "ppl": 4.0142,
+      "mean_kld": 0.07706,
+      "median_kld": 0.01371,
+      "p99_kld": 0.8134,
+      "top1_pct": 89.71
+    },
+    {
+      "rung": "STQ-2.750bpw",
+      "family": "stq-trellis",
+      "total_gb": 27.5,
+      "routed_bpw": 2.75,
+      "ppl": 4.035,
+      "mean_kld": 0.08785,
+      "median_kld": 0.01574,
+      "p99_kld": 0.9804,
+      "top1_pct": 89.08
+    },
+    {
+      "rung": "STQ-2.500bpw",
+      "family": "stq-trellis",
+      "total_gb": 26.5,
+      "routed_bpw": 2.5,
+      "ppl": 4.1295,
+      "mean_kld": 0.09746,
+      "median_kld": 0.01895,
+      "p99_kld": 0.9377,
+      "top1_pct": 88.53
+    },
+    {
+      "rung": "GSQ-RCO-IQ3_XXS",
+      "family": "ggml-ista",
+      "trunk_gb": 15.54,
+      "est_routed_bpw": 3.15,
+      "ppl": 4.0504,
+      "mean_kld": 0.108363,
+      "median_kld": 0.021774,
+      "p99_kld": 1.026991,
+      "top1_pct": 87.418
+    },
+    {
+      "rung": "UD-IQ2_XXS",
+      "family": "ggml-unsloth",
+      "trunk_gb": 11.88,
+      "est_routed_bpw": 2.35,
+      "ppl": 3.9044,
+      "mean_kld": 0.16007,
+      "median_kld": 0.044764,
+      "p99_kld": 1.324987,
+      "top1_pct": 85.098
+    }
+  ],
+  "analysis": {
+    "qwen4_at_ud_iq3_xxs_mean_kld_0_0691": {
+      "interpolated_stq_bpw": 3.31,
+      "ggml_bpw": 3.521,
+      "vertical_bpw_gap": 0.21,
+      "gate_bar_bpw": 0.4,
+      "verdict": "NO_GO_FOR_QWEN4_WAVE32_KERNEL (0.21 bpw < 0.40 bpw bar; <3% net decode BW)"
+    },
+    "qwen4_at_4bpw_tier": {
+      "stq_4_0_mean_kld": 0.05143,
+      "interpolated_ud_bpw_for_0_0514": 4.65,
+      "vertical_bpw_gap": 0.65,
+      "note": "At higher bitrates (~4 bpw) STQ-4.0 beats UD-IQ4_XS (0.0579) by ~0.65 bpw -> keeps QFN (~5.1 bpw Q4_K_XL) worth checking if a QFN BF16/Q8_0 ladder is ever run."
+    },
+    "sub_3bpw_8gb_tier": {
+      "stq_2_5_mean_kld": 0.09746,
+      "ud_iq2_xxs_mean_kld": 0.16007,
+      "gsq_rco_iq3_xxs_mean_kld": 0.108363,
+      "verdict": "STQ-2.500bpw dominates <3 bpw by ~0.65-0.80 bpw (crushes UD-IQ2_XXS and beats GSQ-RCO-IQ3_XXS)."
+    }
+  }
+}

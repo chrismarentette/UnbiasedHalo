@@ -120,3 +120,20 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     Prereqs: EXL3 blob acquisition + jig dev session on its own card. *GO/NO-GO:* **NO-GO
     (defer)** - section 9 commits the kernel-build wall-clock only on green gates 1-3; none
     are green in this window.
+14. **halo-opt-4 Gate G2 Qwen4-35B-A3B unified Q8_0 KLD rate ladder (`bench/results/halo-opt4-g2-qwen4-2026-12-18.json`):**
+    Measured 9 quantized models against one shared `Q8_0` KL-divergence base (`12` chunks x `512`
+    tokens = `3,060` scored rows on `data/quant_quality/v1`; both `llama-perplexity b13435` and
+    `Basalt-Ada v0.8.0-ada.2` verified identical `base PPL = 4.0071`, zero ruler mixing) on an
+    NVIDIA L4 (`sm_89`). *GGML ladder (Mean KLD / Same top-1):* `UD-Q4_K_XL` `0.0438 / 92.06%`,
+    `UD-IQ4_XS` `0.0579 / 90.69%`, `UD-IQ3_XXS` (`3.521 bpw`) `0.0691 / 90.20%`, `GSQ-RCO-IQ3_XXS`
+    `0.1084 / 87.42%`, `UD-IQ2_XXS` `0.1601 / 85.10%`. *STQ-Trellis ladder (Mean KLD / Same top-1):*
+    `STQ-4.000bpw` `0.0514 / 91.83%`, `STQ-3.000bpw` `0.0771 / 89.71%`, `STQ-2.750bpw`
+    `0.0879 / 89.08%`, `STQ-2.500bpw` `0.0975 / 88.53%`. *Verdict:* **SPLIT BY OPERATING POINT —
+    NO-GO on Wave32 STQ kernels for Qwen4 at our `UD-IQ3_XXS` (`3.52 bpw`) operating point**
+    (interpolating `STQ-3.0 <-> 4.0`, `UD-IQ3_XXS` Mean KLD `0.0691` maps to `~3.31 bpw` STQ =
+    only **`~0.21 bpw`** gap, below the `0.40 bpw` Gate G2 bar and `< 3%` net decode bandwidth).
+    However, STQ shows a real **`~0.65 bpw`** advantage both at **`4.0 bpw`** (`STQ-4.0` beats
+    `UD-IQ4_XS` `0.0514` vs `0.0579`) and **below `3.0 bpw`** (`STQ-2.500` beats `GSQ-RCO-IQ3_XXS`
+    and crushes `UD-IQ2_XXS` `0.0975` vs `0.1601`) — validating `STQ-2.500bpw` for 8 GB cards while
+    keeping the `~5.1 bpw` `QFN` high-bitrate question open only if a dedicated QFN rate ladder is
+    ever funded.
