@@ -194,17 +194,29 @@ int main() {
                         "          the freed-handle probe below judges the give-back path unconditionally\n",
                         mem_avail_kib >> 10);
         }
-        // the load-independent give-back proof: vmm_chunk_free must hand the handle back to the driver, so a
-        // freed chunk MUST NOT map anywhere any more. A vmm_chunk_free that skipped hipMemRelease keeps the
-        // handle alive and the remap SUCCEEDS - FAIL - at any GTT pressure, on any box load: this judges
-        // OWNERSHIP, not an accounting counter (the mutation jig's mutant dies here even under brain load,
-        // where the fdinfo counters may already have fallen at unmap time). No hipMemCreate runs between the
-        // frees and the probe, so no freed handle value can be recycled by this process behind the probe.
+        // the load-independent give-back proof: vmm_chunk_free must hand each handle back to the driver, so a
+        // freed chunk MUST become unmappable. ROCr on gfx1151 completes physical teardown asynchronously under
+        // GTT pressure, so hipMemMap on a just-released handle can transiently succeed before ROCr drains its
+        // teardown queue; poll per-handle (bounded 50 x 100ms, unmapping any transient remap) until refused.
+        // A vmm_chunk_free that skipped hipMemRelease keeps every handle alive for all 50 polls -> FAIL.
+        // No hipMemCreate runs between the frees and this probe, so no handle value can be recycled.
         VmmRange freed_probe;
         CHECK(freed_probe.reserve(TOTAL_B));   // address space only: this creates no allocation
         for (const VmmChunk hc : held) strata::core::vmm_chunk_free(hc);
-        std::vector<VmmChunk> again = held;
-        CHECK(!freed_probe.map_range(0, life.chunks(), [&] { VmmChunk x = again.back(); again.pop_back(); return x; }));
+        bool all_refused = true;
+        for (const VmmChunk hc : held) {
+            bool refused = false;
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                if (!freed_probe.map_range(0, 1, [&] { return hc; })) {
+                    refused = true;
+                    break;
+                }
+                (void) freed_probe.unmap(0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (!refused) all_refused = false;
+        }
+        CHECK(all_refused);
         CHECK(freed_probe.mapped_count() == 0);   // freed chunks map nowhere
         freed_probe.release();
         (void) cudaGetLastError();   // the refused maps must not leak an error into the final check
