@@ -879,10 +879,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME hip_intrinsics COMMAND hip_intrinsics)
       list(APPEND _strata_hip_tests hip_intrinsics)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/wave32_xor_parity.cpp")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/wave32_xor_parity.cu")
       # halo-opt-6 Rank 4 (id:7a67a0): the DPP lane exchange moves the same bits to the same lane as
       # __shfl_xor_sync; the compile-time half is tools/amd_audit/check_wave32_dpp_guard.py
-      add_executable(hip_wave32_xor_parity tests/hip/wave32_xor_parity.cpp)
+      add_executable(hip_wave32_xor_parity tests/hip/wave32_xor_parity.cu)
       target_include_directories(hip_wave32_xor_parity PRIVATE include)
       target_link_libraries(hip_wave32_xor_parity PRIVATE strata_hip_runtime)
       add_test(NAME hip_wave32_xor_parity COMMAND hip_wave32_xor_parity)
