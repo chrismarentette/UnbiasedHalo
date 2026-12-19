@@ -7,6 +7,7 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/wave32_xor.hpp"   // (halo-opt-6 Rank 4: DPP lane exchanges, bitwise = ds_bpermute)
 #include "s26_tsum.cuh"
 
 #include <cuda_fp16.h>
@@ -46,7 +47,7 @@ constexpr int UP_BLOCKS = N / UP_COLS;           // 80
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32::xor_float(v, o);
     return v;
 }
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -242,9 +243,9 @@ __device__ __forceinline__ void gr_q8_tail(const GrMulti& m, int d0) {
     const float xi = *reinterpret_cast<const volatile float*>(m.a[warp].mixed + c0 + lane);
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32::xor_float(amax, o));
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    for (int o = 16; o > 0; o >>= 1) sum += w32::xor_float(sum, o);
     const float d = q8_1_finite(amax / 127.0f);   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
     GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + c0 / 32;
@@ -485,7 +486,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) p[i] += __shfl_xor_sync(0xffffffffu, p[i], o);
+                for (int i = 0; i < 4; ++i) p[i] += w32::xor_float(p[i], o);
             }
             if (lane == k) {
 #pragma unroll
@@ -593,9 +594,9 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
         const float xi = mixed_s[warp][lane];
         float amax = fabsf(xi), sum = xi;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32::xor_float(amax, o));
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        for (int o = 16; o > 0; o >>= 1) sum += w32::xor_float(sum, o);
         const float d = q8_1_finite(amax / 127.0f);
         const int8_t q = q8_1_quant(xi, d, amax);
         GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
@@ -1915,9 +1916,9 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
         const float xi = m.a[warp].mixed[d0 + lane];
         float amax = fabsf(xi), sum = xi;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32::xor_float(amax, o));
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        for (int o = 16; o > 0; o >>= 1) sum += w32::xor_float(sum, o);
         const float d = q8_1_finite(amax / 127.0f);
         const int8_t q = q8_1_quant(xi, d, amax);
         GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
@@ -2346,7 +2347,7 @@ __global__ void __launch_bounds__(256) gr_quantize_q8_0_kernel(const uint16_t* _
     const float v = __uint_as_float((uint32_t) w[b * 32 + lane] << 16);
     float amax = fabsf(v);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, w32::xor_float(amax, o));
     const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
     uint8_t* o = out + b * 34;
     if (lane == 0) {

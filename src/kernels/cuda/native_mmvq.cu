@@ -28,6 +28,7 @@
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/wave32_xor.hpp"   // (halo-opt-6 Rank 4: DPP lane exchanges, bitwise = ds_bpermute)
 #include "strata/core/sm75_series.hpp"
 #include "s26_tsum.cuh"
 #include "slots.cuh"
@@ -153,7 +154,7 @@ static_assert(sizeof(MXFP4Block) == 17 && alignof(MXFP4Block) == 1 && offsetof(M
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+        x += w32::xor_float(x, offset);   // (WARP == 32: full-wave butterfly, halo-opt-6 Rank 4)
     }
     return x;
 }
@@ -161,7 +162,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 __device__ __forceinline__ float warp_max(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
+        x = fmaxf(x, w32::xor_float(x, offset));
     }
     return x;
 }
