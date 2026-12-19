@@ -4,6 +4,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/wave32_xor.hpp"   // (halo-opt-6 Rank 4: DPP lane exchanges, bitwise = ds_bpermute)
 #if defined(STRATA_HIP_GFX906) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
@@ -29,7 +30,7 @@ constexpr int WARPS = THREADS / 32;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32::xor_float(v, o);
     return v;
 }
 
@@ -69,7 +70,7 @@ template <int GG> __device__ __forceinline__ void fold_cell_v3(float (&acc)[GG],
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, w32::xor_float(v, o));
     return v;
 }
 
@@ -407,7 +408,7 @@ __device__ __forceinline__ void attn_chunk_wmma_i8_body(
         qm = fmaxf(qm, fabsf(__ldg(q + (size_t) (kvh * G) * HD + i)));
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, w32::xor_float(qm, o));
     if (lane == 0) s_qmax[warp] = qm;
     __syncthreads();
 
@@ -451,10 +452,10 @@ __device__ __forceinline__ void attn_chunk_wmma_i8_body(
             ks_u = __ldg(p.k_scale + rr_k * (HD / KV_Q8_GROUP) + k_grp);
         }
         const uint4 kb_peer = make_uint4(
-            __shfl_xor_sync(0xffffffffu, kb_self.x, 16),
-            __shfl_xor_sync(0xffffffffu, kb_self.y, 16),
-            __shfl_xor_sync(0xffffffffu, kb_self.z, 16),
-            __shfl_xor_sync(0xffffffffu, kb_self.w, 16));
+            w32::xor_bits<16>(kb_self.x),
+            w32::xor_bits<16>(kb_self.y),
+            w32::xor_bits<16>(kb_self.z),
+            w32::xor_bits<16>(kb_self.w));
         const uint4 kb0 = (hi == 0) ? kb_self : kb_peer;
         const uint4 kb1 = (hi == 0) ? kb_peer : kb_self;
 
@@ -514,7 +515,7 @@ __device__ __forceinline__ void attn_chunk_wmma_i8_body(
                 if (ki >= n_here || srow[ki] < 0) sc[e] = -INFINITY;
                 local = fmaxf(local, sc[e]);
             }
-            local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, 16));
+            local = fmaxf(local, w32::xor_float(local, 16));
             const float next = fmaxf(maximum, local);
             const float alpha = (next == -INFINITY) ? 1.0f : exp2f(maximum - next);
             float sum = 0.0f;
@@ -524,7 +525,7 @@ __device__ __forceinline__ void attn_chunk_wmma_i8_body(
                 sum += pv;
                 s_prob[r][2 * e + hi] = __builtin_bit_cast(uint16_t, (_Float16) pv);
             }
-            sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+            sum += w32::xor_float(sum, 16);
             normalizer = normalizer * alpha + sum;
             maximum = next;
             if (hi == 0) s_alpha[r] = alpha;

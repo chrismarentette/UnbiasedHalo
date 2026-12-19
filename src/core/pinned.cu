@@ -728,6 +728,145 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
     st.ok = true;
     st.bytes = bytes;
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+#elif defined(__linux__)
+    // Linux (halo-opt-6 Rank 5, id:7a67a0): the `O_DIRECT` transport the #286 file tier already ships, as the
+    // arena loader. A full-pack cold read through the page cache allocates tens of GiB of cache nobody can
+    // keep - on the 128 GB UMA box the pinned arena has just taken most of the RAM - so the pages thrash and
+    // the next cold start pays the drive again (audit: 43.2 s against gufo's 22.0). `O_DIRECT` never touches
+    // the cache; where the filesystem refuses it (tmpfs, some NFS mounts) every window is released again with
+    // POSIX_FADV_DONTNEED right after its read, which keeps the cache's byte count flat the same way. Neither
+    // transport touches the bytes: an arena page-aligned at 4 KiB with sector-aligned windows is read
+    // straight into the arena (one DMA copy - that is where the ~2x comes from), everything else goes through
+    // a 4 KiB-aligned bounce window plus a memcpy. No per-layer FNV here, as on Windows: the direct loaders
+    // are the I/O fast path, `st.bytes` is the caller's contract and STRATA_VERIFY_ARENA re-hashes the arena.
+    constexpr uint64_t kAlign = 4096, kSector = 512;
+    if (chunk == 0 || layer_off.size() != layer_bytes.size()) return st;   // st.ok = false: the caller falls back
+    struct Piece { uint64_t off, n; int layer; };
+    std::vector<Piece> pieces;
+    uint64_t bytes = 0;
+    for (size_t L = 0; L < layer_off.size(); ++L) {
+        for (uint64_t p = 0; p < layer_bytes[L]; p += chunk)
+            pieces.push_back({layer_off[L] + p, std::min<uint64_t>(chunk, layer_bytes[L] - p), (int) L});
+        bytes += layer_bytes[L];
+    }
+    if (threads < 1) threads = 1;
+    int probe = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (probe < 0) {
+        st.seconds = -1.0;
+        st.error = "cannot open " + path + " (" + std::strerror(errno) + ")";
+        return st;
+    }
+    struct stat sb{};
+    if (fstat(probe, &sb) != 0 || sb.st_size < 0) {
+        ::close(probe);
+        st.seconds = -1.0;
+        st.error = "fstat failed on " + path + " (" + std::strerror(errno) + ")";
+        return st;
+    }
+    const uint64_t file_bytes = (uint64_t) sb.st_size;
+    const int dt = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    const bool fs_supports_direct = dt >= 0;
+    if (dt >= 0) ::close(dt);
+    const bool dst_page_aligned = ((uintptr_t) dst % kAlign) == 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0};
+    std::atomic<uint64_t> read_ns_sum{0}, copy_ns_sum{0};
+    std::mutex err_mu;
+    std::string err;
+    auto fail = [&](const std::string& m) {
+        std::lock_guard<std::mutex> g(err_mu);
+        if (err.empty()) err = m;
+        next = pieces.size();
+    };
+    auto worker = [&]() {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (fs_supports_direct ? O_DIRECT : 0));
+        if (fd < 0) {
+            fail("cannot open " + path + " (" + std::strerror(errno) + ")");
+            return;
+        }
+        // the buffered side-channel of the O_DIRECT mode, for the fractions of a window that no aligned read
+        // can express (a length that is not a sector multiple at the file's end)
+        const int bfd = fs_supports_direct ? ::open(path.c_str(), O_RDONLY | O_CLOEXEC) : fd;
+        void* bounce_raw = nullptr;
+        uint8_t* bounce = nullptr;
+        if (fs_supports_direct && posix_memalign(&bounce_raw, (size_t) kAlign, (size_t) chunk + 2 * kAlign) == 0)
+            bounce = (uint8_t*) bounce_raw;
+        struct Guard {
+            int fd, bfd; bool owns_bfd; void* raw;
+            ~Guard() { ::close(fd); if (owns_bfd) ::close(bfd); free(raw); }
+        } guard{fd, bfd, fs_supports_direct, bounce_raw};
+        uint64_t read_ns = 0, copy_ns = 0;
+        // `pread` until [pos, pos + n) has landed at `at`: EOF (a short read that does not move) is an error.
+        auto read_into = [&](int f, uint8_t* at, uint64_t pos, uint64_t n, uint64_t& ns) -> bool {
+            const auto tr = std::chrono::steady_clock::now();
+            uint64_t got_total = 0;
+            while (got_total < n) {
+                const ssize_t got = ::pread(f, at + got_total, (size_t) (n - got_total), (off_t) (pos + got_total));
+                if (got > 0) { got_total += (uint64_t) got; continue; }
+                if (got < 0 && errno == EINTR) continue;
+                ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - tr).count();
+                fail("short read at offset " + std::to_string(pos) + ": got " + std::to_string(got_total) +
+                     " of " + std::to_string(n) + " B (" + std::strerror(errno > 0 ? errno : EIO) + ")");
+                return false;
+            }
+            ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - tr).count();
+            return true;
+        };
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= pieces.size()) break;
+            const Piece pc = pieces[i];
+            if (ready != nullptr)   // the slice must be registered before its pages are touched
+                while (ready->load(std::memory_order_acquire) <= pc.layer + 1) std::this_thread::yield();
+            if (!fs_supports_direct) {
+                // the DONTNEED fallback: pread through the cache, then hand the window straight back
+                if (!read_into(bfd, dst + pc.off, pc.off, pc.n, read_ns)) break;
+                const auto tc = std::chrono::steady_clock::now();
+                (void) posix_fadvise(bfd, (off_t) (pc.off & ~(kAlign - 1)),
+                                     (off_t) (((pc.off + pc.n + kAlign - 1) & ~(kAlign - 1)) - (pc.off & ~(kAlign - 1))),
+                                     POSIX_FADV_DONTNEED);
+                copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - tc).count();
+                continue;
+            }
+            if (dst_page_aligned && (pc.off % kAlign) == 0 && (pc.n % kSector) == 0) {
+                if (!read_into(fd, dst + pc.off, pc.off, pc.n, read_ns)) break;   // the aligned fast path: no bounce
+                continue;
+            }
+            // O_DIRECT bounce: the aligned window [begin, end) around the piece, copied out at `dst + off`
+            if (bounce == nullptr) { fail("posix_memalign failed for the unbuffered bounce buffer"); break; }
+            const uint64_t begin = pc.off & ~(kAlign - 1);
+            const uint64_t end = std::min<uint64_t>(file_bytes, (pc.off + pc.n + kAlign - 1) & ~(kAlign - 1));
+            const uint64_t length = end - begin;
+            const uint64_t direct_len = length & ~(kSector - 1);
+            if (direct_len > 0 && !read_into(fd, bounce, begin, direct_len, read_ns)) break;
+            if (length > direct_len &&                                 // the file tail a sector-aligned read misses
+                !read_into(bfd, bounce + direct_len, begin + direct_len, length - direct_len, read_ns)) break;
+            const auto tc = std::chrono::steady_clock::now();
+            std::memcpy(dst + pc.off, bounce + (pc.off - begin), (size_t) pc.n);
+            copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - tc).count();
+        }
+        read_ns_sum.fetch_add(read_ns);
+        copy_ns_sum.fetch_add(copy_ns);
+    };
+    std::vector<std::thread> pool;
+    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+    st.layers = layer_off.size();
+    if (!err.empty()) {
+        st.seconds = -1.0;
+        st.error = err;
+        return st;
+    }
+    st.ok = true;
+    st.bytes = bytes;
+    st.read_seconds = (double) read_ns_sum.load() / 1e9;
+    st.copy_seconds = (double) copy_ns_sum.load() / 1e9;
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 #else
     (void) path; (void) dst; (void) layer_off; (void) layer_bytes; (void) threads; (void) chunk; (void) ready;
 #endif
@@ -797,9 +936,67 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
     why = msg;
     return (!cached || !cache_counts) && !keepable;
 #else
-    (void) files; (void) arena_bytes; (void) cache_counts; (void) read_bytes;
-    why = "buffered (not Windows)";
-    return false;
+    // Linux (halo-opt-6 Rank 5, id:7a67a0): the same rule as Windows, with /proc/meminfo for the memory
+    // status and timed random preads for the probe. While the cache demonstrably serves recent reads it stays
+    // in charge (a warm restart wins), and while the room beside the arena could still hold the expert files
+    // it keeps them for the next start; otherwise the pack is read through `load_experts_direct` (O_DIRECT,
+    // POSIX_FADV_DONTNEED fallback) rather than thrashing a cache that cannot keep what it is given. #1194
+    // kept the skewed FILE-TIER reads through the cache down to 7% of the room: that tier is not this
+    // one-shot arena load, so the arena rule here is the Windows one, not #1194.
+    uint64_t total_bytes = 0;
+    for (const std::string& f : files) {
+        struct stat sb{};
+        if (::stat(f.c_str(), &sb) == 0 && sb.st_size > 0) total_bytes += (uint64_t) sb.st_size;
+    }
+    uint64_t avail = 0;
+    if (std::FILE* mi = std::fopen("/proc/meminfo", "re")) {
+        char line[256];
+        while (std::fgets(line, sizeof line, mi)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { avail = kb * 1024ull; break; }
+        }
+        std::fclose(mi);
+    }
+    constexpr uint64_t kRead = 64 << 10;
+    constexpr int kSamples = 16;
+    std::vector<uint8_t> buf((size_t) kRead);
+    int fast = 0, n = 0;
+    uint64_t seed = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() * 6364136223846793005ull +
+                    1442695040888963407ull;
+    for (const std::string& f : files) {
+        const int fd = ::open(f.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat sb{};
+        const bool sized = fstat(fd, &sb) == 0 && sb.st_size > 0 && (uint64_t) sb.st_size > 2ull * kRead;
+        if (!sized) { ::close(fd); continue; }
+        // random offsets: a probe must not find the blocks an earlier probe put into the cache
+        for (int i = 0; i < kSamples; ++i) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            const uint64_t off = ((seed >> 17) % ((uint64_t) sb.st_size - kRead)) / kRead * kRead;
+            const auto t_a = std::chrono::steady_clock::now();
+            const ssize_t got = ::pread(fd, buf.data(), (size_t) kRead, (off_t) off);
+            const double us = (double) std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - t_a).count();
+            if (got <= 0) continue;
+            ++n;
+            fast += us < 30000.0;   // the same 30 ms bar the Windows probe uses
+        }
+        ::close(fd);
+    }
+    const bool cached = n > 0 && fast * 4 >= n * 3;
+    const uint64_t need = read_bytes == kAllFileBytes ? total_bytes : read_bytes;
+    const bool keepable = strata::platform::file_cache_keeps(avail, arena_bytes, need);
+    char msg[256];
+    if (read_bytes == kAllFileBytes)
+        std::snprintf(msg, sizeof msg, "%d of %d probe reads from the file cache; %.1f GiB available, %.1f GiB of files",
+                      fast, n, (double) avail / (1ull << 30), (double) total_bytes / (1ull << 30));
+    else
+        std::snprintf(msg, sizeof msg, "%.1f GiB available, %.1f GiB of it still to be taken by the RAM copy, %.1f GiB "
+                                      "of experts read from the files: the file cache %s keep them",
+                      (double) avail / (1ull << 30), (double) arena_bytes / (1ull << 30), (double) need / (1ull << 30),
+                      keepable ? "can" : "cannot");
+    why = msg;
+    return (!cached || !cache_counts) && !keepable;
 #endif
 }
 
