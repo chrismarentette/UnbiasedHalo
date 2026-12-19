@@ -17,10 +17,8 @@
 #pragma once
 
 #include <cstdint>
-#if !defined(__HIPCC__)
-#include <cuda_runtime.h>   // (CUDA: declares __shfl_xor_sync / __float_as_int before these bodies; HIP: the
-                            // hip_compat shim is force-included by the build, and test TUs include hip_runtime.h)
-#endif
+#include <cuda_runtime.h>   // (before the first use of __forceinline__ / __float_as_int, as in s26_tsum.cuh:
+                            // HIP builds resolve this to the hip_compat shim via its -I, CUDA builds to the SDK)
 #include <type_traits>
 
 // The gate names the RDNA wave32 targets explicitly (the `intrinsics.hpp` idiom): DPP `row_xmask` and

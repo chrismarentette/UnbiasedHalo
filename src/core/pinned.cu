@@ -796,7 +796,8 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
             ~Guard() { ::close(fd); if (owns_bfd) ::close(bfd); free(raw); }
         } guard{fd, bfd, fs_supports_direct, bounce_raw};
         uint64_t read_ns = 0, copy_ns = 0;
-        // `pread` until [pos, pos + n) has landed at `at`: EOF (a short read that does not move) is an error.
+        // `pread` until [pos, pos + n) has landed at `at`; silent - a refused `O_DIRECT` attempt is an
+        // expected next-step, not a load-killer, so only the caller decides what a failed read means.
         auto read_into = [&](int f, uint8_t* at, uint64_t pos, uint64_t n, uint64_t& ns) -> bool {
             const auto tr = std::chrono::steady_clock::now();
             uint64_t got_total = 0;
@@ -804,14 +805,19 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
                 const ssize_t got = ::pread(f, at + got_total, (size_t) (n - got_total), (off_t) (pos + got_total));
                 if (got > 0) { got_total += (uint64_t) got; continue; }
                 if (got < 0 && errno == EINTR) continue;
-                ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - tr).count();
-                fail("short read at offset " + std::to_string(pos) + ": got " + std::to_string(got_total) +
-                     " of " + std::to_string(n) + " B (" + std::strerror(errno > 0 ? errno : EIO) + ")");
-                return false;
+                break;
             }
             ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - tr).count();
+            return got_total == n;
+        };
+        // the transport that always works: pread through the cache, then hand the window straight back
+        auto piece_buffered = [&](const Piece& pc) -> bool {
+            if (!read_into(bfd, dst + pc.off, pc.off, pc.n, read_ns)) return false;
+            (void) posix_fadvise(bfd, (off_t) (pc.off & ~(kAlign - 1)),
+                                 (off_t) ((std::min<uint64_t>(file_bytes, (pc.off + pc.n + kAlign - 1) & ~(kAlign - 1))
+                                           - (pc.off & ~(kAlign - 1)))),
+                                 POSIX_FADV_DONTNEED);
             return true;
         };
         for (;;) {
@@ -820,34 +826,31 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
             const Piece pc = pieces[i];
             if (ready != nullptr)   // the slice must be registered before its pages are touched
                 while (ready->load(std::memory_order_acquire) <= pc.layer + 1) std::this_thread::yield();
-            if (!fs_supports_direct) {
-                // the DONTNEED fallback: pread through the cache, then hand the window straight back
-                if (!read_into(bfd, dst + pc.off, pc.off, pc.n, read_ns)) break;
-                const auto tc = std::chrono::steady_clock::now();
-                (void) posix_fadvise(bfd, (off_t) (pc.off & ~(kAlign - 1)),
-                                     (off_t) (((pc.off + pc.n + kAlign - 1) & ~(kAlign - 1)) - (pc.off & ~(kAlign - 1))),
-                                     POSIX_FADV_DONTNEED);
-                copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now() - tc).count();
-                continue;
+            bool done = false;
+            if (fs_supports_direct && dst_page_aligned && (pc.off % kAlign) == 0 && (pc.n % kSector) == 0)
+                done = read_into(fd, dst + pc.off, pc.off, pc.n, read_ns);   // the fast path: DMA straight into the arena
+            if (!done && fs_supports_direct && bounce != nullptr) {
+                // O_DIRECT bounce: the aligned window [begin, end) around the piece, copied out at `dst + off`
+                const uint64_t begin = pc.off & ~(kAlign - 1);
+                const uint64_t end = std::min<uint64_t>(file_bytes, (pc.off + pc.n + kAlign - 1) & ~(kAlign - 1));
+                const uint64_t length = end - begin;
+                const uint64_t direct_len = length & ~(kSector - 1);
+                done = (direct_len == 0 || read_into(fd, bounce, begin, direct_len, read_ns)) &&
+                       (length == direct_len ||   // the file tail a sector-aligned read misses
+                        read_into(bfd, bounce + direct_len, begin + direct_len, length - direct_len, read_ns));
+                if (done) {
+                    const auto tc = std::chrono::steady_clock::now();
+                    std::memcpy(dst + pc.off, bounce + (pc.off - begin), (size_t) pc.n);
+                    copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - tc).count();
+                }
             }
-            if (dst_page_aligned && (pc.off % kAlign) == 0 && (pc.n % kSector) == 0) {
-                if (!read_into(fd, dst + pc.off, pc.off, pc.n, read_ns)) break;   // the aligned fast path: no bounce
-                continue;
+            if (!done) done = piece_buffered(pc);   // bounce refused or no bounce buffer: still cache-free
+            if (!done) {
+                fail("cannot read the piece at offset " + std::to_string(pc.off) + " of " + path +
+                     " on any transport (" + std::strerror(errno > 0 ? errno : EIO) + ")");
+                break;
             }
-            // O_DIRECT bounce: the aligned window [begin, end) around the piece, copied out at `dst + off`
-            if (bounce == nullptr) { fail("posix_memalign failed for the unbuffered bounce buffer"); break; }
-            const uint64_t begin = pc.off & ~(kAlign - 1);
-            const uint64_t end = std::min<uint64_t>(file_bytes, (pc.off + pc.n + kAlign - 1) & ~(kAlign - 1));
-            const uint64_t length = end - begin;
-            const uint64_t direct_len = length & ~(kSector - 1);
-            if (direct_len > 0 && !read_into(fd, bounce, begin, direct_len, read_ns)) break;
-            if (length > direct_len &&                                 // the file tail a sector-aligned read misses
-                !read_into(bfd, bounce + direct_len, begin + direct_len, length - direct_len, read_ns)) break;
-            const auto tc = std::chrono::steady_clock::now();
-            std::memcpy(dst + pc.off, bounce + (pc.off - begin), (size_t) pc.n);
-            copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - tc).count();
         }
         read_ns_sum.fetch_add(read_ns);
         copy_ns_sum.fetch_add(copy_ns);
