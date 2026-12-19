@@ -4,6 +4,7 @@
   GEN <max_new> [key=value ...] <id,id,...>   -> T <id> per token, then DONE
   STOP                                         -> the current request ends with finish=cancel
   QUIT                                         -> exit 0
+  VRAM [reserve_mib]                           -> the #533 control answer (docs/VRAM_ELASTIC.md)
 
 Environment variables choose the answers, so one script covers the cases:
   FAKE_TOKENS     comma-separated ids to emit (default: the prompt ids echoed back, capped by max_new)
@@ -17,6 +18,10 @@ Environment variables choose the answers, so one script covers the cases:
   FAKE_PROMPT_N   if set, lie about the prompt size in DONE (mismatch test)
   FAKE_INFO       extra INFO fields appended to the INFO line (e.g. head_vocab=4 head_vocab_fallback=1)
   FAKE_GEN_LOG    if set, append every valid GEN header line to this file (frontend tests inspect the forwarding)
+  FAKE_VRAM_ERR     if set, answer VRAM with "ERR <text>" (the /v1/vram refusal test)
+  FAKE_VRAM_BUSY_MS sleep this long before answering VRAM (the command-timeout test)
+  FAKE_VRAM_START   reserve_mib the fake reports when asked bare (default 1024)
+  FAKE_VRAM_LOG     if set, append every VRAM line to this file (state-file replay test)
   FAKE_HEAD_SUBSET  comma-separated ids this fake's COMPACT head holds. With it set the fake answers a request
                     the subset cannot cover (or one that asks head_vocab=full) from the full head, and publishes
                     its promote count on an INFO line: head_vocab_full_head_requests=<n> (docs/HEAD_VOCAB.md).
@@ -107,6 +112,32 @@ while True:
     if line == "STOP" or line == "":
         continue
     parts = line.split()
+    if parts[0] == "VRAM" and len(parts) <= 2:
+        # the #533 control command (docs/VRAM_ELASTIC.md, halo-opt-5b). FAKE_VRAM_ERR answers ERR instead;
+        # FAKE_VRAM_BUSY_MS sleeps before answering (the engine-side timeout test); FAKE_VRAM_LOG records every
+        # VRAM line - the /v1/vram tests and the --vram-state-file replay assert on it.
+        if env("FAKE_VRAM_LOG"):
+            try:
+                with open(env("FAKE_VRAM_LOG"), "a") as vf:
+                    vf.write(line + "\n")
+            except OSError as exc:   # a missing assert file must not hide: say so where the server log shows it
+                sys.stderr.write("fake-engine: FAKE_VRAM_LOG write failed: %s\n" % exc)
+                sys.stderr.flush()
+        if env("FAKE_VRAM_BUSY_MS"):
+            time.sleep(float(env("FAKE_VRAM_BUSY_MS")) / 1000.0)
+        if env("FAKE_VRAM_ERR"):
+            say("ERR " + env("FAKE_VRAM_ERR"))
+            continue
+        arg = parts[1] if len(parts) > 1 else None
+        if arg is not None and not arg.isdigit():
+            say("ERR expected: VRAM [reserve_mib]")
+            continue
+        reserve = int(arg) if arg is not None else int(env("FAKE_VRAM_START", "1024"))
+        slots = max(4, 64 - reserve // 64)   # geometry a real engine would report: fewer slots, bigger reserve
+        say("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d expert_cache_mib=%d "
+            "expert_cache_full_mib=%d vram_free_mib=%d prompt_chunk=512"
+            % (reserve, slots, 64, slots * 32, 2048, reserve))
+        continue
     if parts[0] not in ("GEN", "GENI") or len(parts) < 3:
         say("ERR expected: GEN <max_new> <id,id,...>")
         continue

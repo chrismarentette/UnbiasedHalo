@@ -61,6 +61,9 @@ void usage() {
         "                         request going on with the one that holds most of its prompt (strata-ik2)\n"
         "  --picture-cache N      keep the encoded rows of the last N pictures (default 64, up to 1 GiB) so a chat\n"
         "                         that resends its pictures every turn encodes each once; 0 turns it off\n"
+        "  --vram-state-file PATH keep POST /v1/vram's reserve in PATH and re-apply it at the next start (default:\n"
+        "                         off; docs/VRAM_ELASTIC.md)   \n"
+        "  --vram-wait-s N        seconds POST /v1/vram waits out a running request before answering 409 (default 300)\n"
         "  --                     everything after it is passed to the engine; --serve is added\n"
         "\n"
         "example (Qwen3.6-35B-A3B from its GGUF):\n"
@@ -106,6 +109,8 @@ int main(int argc, char ** argv) {
     std::vector<char *> llama_argv;
     bool mmproj_gpu = false; // the vision encoder on the card: only where the engine leaves room (a 48 GB card)
     long picture_cache = 64; // --picture-cache N: encoded pictures kept for the turns that resend them
+    std::string vram_state_file;   // --vram-state-file: where POST /v1/vram remembers the reserve (halo-opt-5b)
+    int vram_wait_s = 300;         // --vram-wait-s: the busy wait a 409 follows (docs/VRAM_ELASTIC.md)
     llama_argv.push_back(argv[0]);
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -153,6 +158,26 @@ int main(int argc, char ** argv) {
             if (picture_cache < 0) { usage(); return 2; }
             continue;
         }
+        if (a == "--vram-state-file") {
+            if (i + 1 >= argc) { usage(); return 2; }
+            vram_state_file = argv[++i];
+            continue;
+        }
+        if (a.rfind("--vram-state-file=", 0) == 0) {
+            vram_state_file = a.substr(18);
+            continue;
+        }
+        if (a == "--vram-wait-s") {
+            if (i + 1 >= argc) { usage(); return 2; }
+            vram_wait_s = std::atoi(argv[++i]);
+            if (vram_wait_s < 1 || vram_wait_s > 3600) { usage(); return 2; }
+            continue;
+        }
+        if (a.rfind("--vram-wait-s=", 0) == 0) {
+            vram_wait_s = std::atoi(a.c_str() + 14);
+            if (vram_wait_s < 1 || vram_wait_s > 3600) { usage(); return 2; }
+            continue;
+        }
         llama_argv.push_back(argv[i]);
     }
     if (engine_exe.empty()) {
@@ -194,6 +219,7 @@ int main(int argc, char ** argv) {
 
     strata_context ctx_server;
     ctx_server.set_picture_cache((size_t) picture_cache, (size_t) 1 << 30);
+    ctx_server.set_vram_reserve_state(vram_state_file, vram_wait_s);   // halo-opt-5b, docs/VRAM_ELASTIC.md
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
         SRV_ERR("%s", "failed to initialize HTTP server\n");

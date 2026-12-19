@@ -34,6 +34,10 @@ struct strata_context {
     bool load(common_params & params, std::string & err);
     // --picture-cache: how many pictures' encoded rows are kept for the turns that resend them (0: none); before load()
     void set_picture_cache(size_t entries, size_t bytes);
+    // --vram-state-file / --vram-wait-s (halo-opt-5b, docs/VRAM_ELASTIC.md): where POST /v1/vram remembers the
+    // reserve for the next process start (empty: off), and how long it waits out a running request before 409.
+    // Before load(), like set_picture_cache.
+    void set_vram_reserve_state(const std::string & path, int wait_s);
 
     // Stop the task loop and wake pending HTTP readers before joining the HTTP thread.
     void start_loop();

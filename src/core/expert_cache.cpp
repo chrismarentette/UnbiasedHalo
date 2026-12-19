@@ -1,9 +1,10 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
-
-// #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+// #533's segmented cache rides the driver's virtual memory, the way src/core/vmm.cpp learned in halo-opt-5a: CUDA
+// reaches cuMem* through the runtime's entry-point query, HIP's RDNA backend takes them from hip_compat/cuda.h with
+// the startup probe as the gate.  Not on the gfx906 compat build (PR #638), which compiles this file as HIP without
+// STRATA_USE_HIP and has no virtual memory at all
+#if defined(STRATA_HIP_GFX906)
 #define STRATA_EC_NO_VMM 1
 #endif
 
@@ -233,6 +234,7 @@ struct Vmm {
     bool ok = false;
 };
 
+#if !defined(STRATA_USE_HIP)   // HIP binds the entry points directly (below); the runtime query is CUDA's
 template <class F> bool entry(const char* name, F& f) {
     void* p = nullptr;
     cudaDriverEntryPointQueryResult q{};
@@ -248,15 +250,33 @@ template <class F> bool entry(const char* name, F& f) {
     f = reinterpret_cast<F>(p);
     return true;
 }
+#endif
 
 const Vmm& vmm() {
     static const Vmm v = [] {
         Vmm x;
+#if defined(STRATA_USE_HIP)
+        // HIP exposes every entry point through hip_compat/cuda.h (halo-opt-5a): nothing to query and nothing to
+        // dlopen, exactly as src/core/vmm.cpp's Api binds them.  The startup probe behind vmm_available() is what
+        // says this driver really maps and unmaps; open_segmented consults it before touching a segment.
+        x.device_get = &cuDeviceGet;
+        x.attribute = &cuDeviceGetAttribute;
+        x.granularity = &cuMemGetAllocationGranularity;
+        x.reserve = &cuMemAddressReserve;
+        x.address_free = &cuMemAddressFree;
+        x.create = &cuMemCreate;
+        x.release = &cuMemRelease;
+        x.map = &cuMemMap;
+        x.unmap = &cuMemUnmap;
+        x.set_access = &cuMemSetAccess;
+        x.ok = true;
+#else
         x.ok = entry("cuDeviceGet", x.device_get) && entry("cuDeviceGetAttribute", x.attribute) &&
                entry("cuMemGetAllocationGranularity", x.granularity) && entry("cuMemAddressReserve", x.reserve) &&
                entry("cuMemAddressFree", x.address_free) && entry("cuMemCreate", x.create) &&
                entry("cuMemRelease", x.release) && entry("cuMemMap", x.map) && entry("cuMemUnmap", x.unmap) &&
                entry("cuMemSetAccess", x.set_access);
+#endif
         return x;
     }();
     return v;
@@ -297,7 +317,8 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) want;
-    err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
+    err = "ExpertCache: --vram-elastic (a segmented expert cache) needs the driver's virtual memory, which the "
+          "gfx906 compat build does not have";
     return false;
 #else
     const Vmm& v = vmm();
@@ -310,6 +331,16 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
               "does not offer";
         return false;
     }
+#if defined(STRATA_USE_HIP)
+    // halo-opt-5a's startup probe is the honest gate here: the attribute says the driver offers VMM, the probe has
+    // mapped and unmapped a chunk for real.  A driver that regresses mid-boot degrades (--vram-elastic is said off)
+    // instead of failing between segments.
+    if (!vmm_available()) {
+        err = "ExpertCache: --vram-elastic needs HIP's virtual memory, and this driver failed the startup probe "
+              "(src/core/vmm.cpp)";
+        return false;
+    }
+#endif
     const CUmemAllocationProp prop = device_prop(dev);
     size_t gran = 0;
     if (v.granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || gran == 0) {
@@ -319,8 +350,27 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     const uint64_t g = (uint64_t) gran;
     const uint64_t total = (want + g - 1) / g * g;
     seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
+#if defined(STRATA_USE_HIP)
+    // the fact halo-opt-5a measured on gfx1151: the driver caps a process at ~1018 SIMULTANEOUS VMM mappings, so a
+    // cache with thousands of 64 MiB segments would die mid-map.  One mapping is one segment here; keep the whole
+    // cache (and --kv-grow's pools, which share the process) under the cap by raising the segment, and say so.
+    if (const uint64_t n_segs = (total + (uint64_t) seg_ - 1) / (uint64_t) seg_; n_segs > 900) {
+        const uint64_t raised = ((total + 899) / 900 + g - 1) / g * g;
+        std::fprintf(stderr, "strata: --vram-elastic: %llu segments of %lld MiB pass the ~1018 mappings a HIP "
+                             "process may hold live (src/core/vmm.cpp); the segment becomes %llu MiB\n",
+                     (unsigned long long) n_segs, (long long) (seg_ >> 20), (unsigned long long) (raised >> 20));
+        seg_ = (int64_t) raised;
+    }
+#endif
     CUdeviceptr va = 0;
+#if defined(STRATA_USE_HIP)
+    // ask for the segment alignment explicitly (the lesson src/core/vmm.cpp learned in halo-opt-5a): HIP's own
+    // minimum granularity is finer than a segment, and every map lands at base_ + i * seg_ - the reservation must
+    // be segment-aligned for that to hold
+    if (v.reserve(&va, (size_t) total, (size_t) g, 0, 0) != CUDA_SUCCESS) {
+#else
     if (v.reserve(&va, (size_t) total, 0, 0, 0) != CUDA_SUCCESS) {
+#endif
         err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
         return false;
     }
