@@ -9,7 +9,7 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 ### 1.1 Zero-Reload Per-Request Cache-Safe `loop_passes=1|2|3` (`v0.4.2`)
 - **Pre-folded execution plans:** When a looped adapter is loaded (`--loop-adapter`, `--loop-max-passes 3`), the runtime pre-folds `PassPlan` tables (`WorkspaceEntry`, `CrossPassMixer`, and per-pass LoRA `b_eff` with shared `lora_a` pointers) for `T = 2..max_passes` (`rem_idx = T - 1 - p`), and `loop_adapter_set_passes()` (`src/kernels/cuda/loop_adapter.cu:1247`) switches the active pass count between requests with zero weight reload.
 - **HIP Graph and `ConvCache` isolation:** `Verifier::capture_all()` (`src/core/verify.cpp:4216`) captures separate graph banks keyed by `pass_slot()`, and `ConversationCache` / `RESUME` / `session_config_fingerprint` isolate state by `loop_passes` so `T=1`, `T=2`, and `T=3` prefixes never cross-hit.
-- **HTTP boundary validation:** `unbiased-strata` parses `"loop_passes": 1|2|3` per request (`frontend/strata_context.cpp:1535`), returning `HTTP 400` on out-of-range values and preserving bit-exact `T=1` parity (`sha256: a365a162d9aadd1b` before and after `T=2`/`T=3` runs on the same PID).
+- **HTTP boundary validation:** `unbiased-strata` parses `"loop_passes": 1|2|3` per request (`frontend/strata_context.cpp:1680`), returning `HTTP 400` on out-of-range values and preserving bit-exact `T=1` parity (`sha256: a365a162d9aadd1b` before and after `T=2`/`T=3` runs on the same PID).
 
 ### 1.2 Inward Page-Aligned `POSIX_FADV_DONTNEED` Post-`munmap()` (`v0.4.7`)
 - **Why `madvise(MADV_DONTNEED)` alone is insufficient on Linux UMA:** On file-backed `mmap()` regions, `madvise(MADV_DONTNEED)` only zaps process PTEs while clean pages remain resident in the Linux page cache (`buff/cache`), doubling memory pressure on 128 GB unified memory alongside GPU allocations.
@@ -21,7 +21,7 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 - **Coherent zero-copy PLE embeddings + dual-CCD affinity on Strix Halo (`STRATA_PLE_ZEROCOPY`):** on HIP the PLE rows upload allocates `ple_emb_host[b]` `hipHostMalloc(Mapped | Coherent)` and the layer-1 block reads the rows straight through the mapped window (no `320 MiB`/chunk H2D copy, no `160 MiB` device duplicate; `=0` forces the pinned+copy path), the ExpertPool parks to two far-CCD fallback workers when an explicit `--expert-cache` holds every expert on an integrated device, aux threads land on the host CCD without ever taking the host core's SMT sibling, coherent doorbell slots carry `128`-byte granules, and the PCIe H2D probe is skipped on integrated parts (`docs/HALO-OPT6-IMPL.md`).
 
 ### 1.4 Hysteresis-Gated Suffix Drafting on 4-Stream Native MTP (`STRATA_SUFFIX_HYST`)
-- **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:15261`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1781`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
+- **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:15258`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1781`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
 - **4-stream Hyper-Connection `Qwen4` MTP (`v0.4.6`):** `strata-q4` dispatches native `Q4_K` `blk.40` draft experts (`native_expert_grouped` at `src/core/mtp.cpp:1276`) with `STRATA_SPEC_COUPLED`, reaching `73.1` (`3.2k`), `91.4` (`8k`), and `84.7` (`64k`) `tok/s` decode (`76.2%–87.0%` acceptance) on `Qwen4-35B-A3B-UD-IQ3_XXS` (`bench/results/v046-q4-mtp.json`).
 
 ### 1.5 Zero-Branch Compile-Time Geometry Specialization (`STRATA_GEOMETRY`)
@@ -52,7 +52,7 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
 3. **`iq4_nl` non-linear KV cache vs `i8x8` WMMA (`STRATA_QSA_DECODE_WMMA`):**
    - *Observation:* Non-linear 4-bit centroids (`iq4_nl`) cannot feed RDNA 3.5 `i8 x i8` matrix cores (`attn_chunk_wmma_i8_body`, `src/kernels/cuda/qsa_decode_attn.cu:361`) without unpacking back to `FP16`. Meanwhile `--kv int8` already fits `256k` `Qwen3.8-Flash-Next` within `~93.4 GiB` (`~25 GiB` UMA headroom). Rejected for `strata`; deferred only as a future `512k` memory-saving option for `strata-poly`.
 4. **`--spec-draft-adaptive` vs fixed-depth speculative drafting (`strix-llama.cpp` baseline check):**
-   - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:15261`) on fixed 4-step native MTP.
+- *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:15258`) on fixed 4-step native MTP.
 5. **Side-stream LLC decode weight prefetch (`v0.4.8` ABBA evaluation, `bench/results/v048-qfn-abba.json`):**
    - *Hypothesis:* Launching a read-only prefetch kernel on a side stream between MoE blocks would keep small norm/GDN/QSA/HC weights hot in the 32 MB MALL.
    - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:69`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:623`, `#pragma unroll 1` at `src/kernels/cuda/fused_gr.cu:682`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) shipped in `v0.4.8`.
@@ -173,3 +173,17 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     sometimes win with different solutions (f16 2388/2389, bf16 1174/1175/1176) than the big
     buckets' 2390/1177 - which the snapped-to-2047 rows could never express.
     `tuning_table_coverage_test` (host-only) pins the six shapes at all eight buckets.
+17. **Elastic expert cache on HIP and `POST /v1/vram` in the C++ front end (halo-opt-5b, 2026-12-18):**
+    `--vram-elastic`'s segmented cache now rides halo-opt-5a's driver virtual memory on the RDNA HIP backend too
+    (entry points through `include/strata/hip_compat/cuda.h`, gated on `src/core/vmm.cpp`'s startup probe; only the
+    gfx906 compat build still refuses at open). *Measured on gfx1151 with the resident brain:* `hipMemGetInfo`
+    reports the GTT headroom, agrees with `MemAvailable` to within `~2 GiB`, and moves `1:1` with allocations and
+    frees, so the engine's reserve arithmetic keeps its raw measurement. HIP caps a process at `~1018` live VMM
+    mappings (5a's probe), so `open_segmented` raises a segment plan that would pass `900` segments and says so in
+    the log. `unbiased-strata` serves `POST /v1/vram` and `GET /v1/vram` (`docs/VRAM_ELASTIC.md`): the call takes
+    the engine's control-line lock once no request owns the engine — `launch()` and every `update_slots()` read
+    round hold the same lock, so new requests queue behind a resize the way the Python server's control lock makes
+    them (`409 model_busy` after `--vram-wait-s`) — and
+    `--vram-state-file` lets the reserve outlive the restart the Python server forgets. The give-back round trip
+    (`shrink` -> free-figure rise -> `grow` at unchanged addresses -> refill) is pinned by `vram_segment_test` with
+    relative, polled assertions on a loaded box, vmm_test's 5a lesson.

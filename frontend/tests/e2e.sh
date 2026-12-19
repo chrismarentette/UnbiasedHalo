@@ -303,6 +303,92 @@ t=$(curl -s "$URL/tokenize" -H 'content-type: application/json' -d '{"content":"
 d=$(curl -s "$URL/detokenize" -H 'content-type: application/json' -d "{\"tokens\":$t}" | j 'd["content"]')
 check $([ "$d" = "Hello, world!" ] && echo 0 || echo 1) "tokenize/detokenize round trip: $t"
 
+# ---- POST /v1/vram (halo-opt-5b, docs/VRAM_ELASTIC.md) -----------------------------------------------
+# Its own instance: --vram-wait-s keeps the busy test short, and --vram-state-file gets its lifecycle checked.
+# The busy case uses --vram-wait-s 1 on a server whose engine stays busy for seconds, so the wait can only expire
+# one way; 3 s on the plain cases leaves room for the control lock to change hands.
+VRAM_PORT=$((PORT + 8)); VRAM_URL=http://127.0.0.1:$VRAM_PORT; VRAM_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-vram-XXXXXX")
+VSTATE=$(mktemp "${TMPDIR:-/tmp}/us2-vram-state-XXXXXX"); rm -f "$VSTATE"
+VVLOG=$(mktemp "${TMPDIR:-/tmp}/us2-vram-cmd-XXXXXX"); rm -f "$VVLOG"
+FAKE_VRAM_LOG="$VVLOG" "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$VRAM_PORT" \
+    --alias fake --vram-wait-s 3 --vram-state-file "$VSTATE" -- --max-context 4096 > "$VRAM_LOG" 2>&1 &
+VRAM_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$VRAM_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $VRAM_PID 2>/dev/null; then echo "FAIL vram server exited early"; cat "$VRAM_LOG"; exit 1; fi
+    sleep 0.2
+done
+v=$(curl -s -w '\n%{http_code}' "$VRAM_URL/v1/vram" -H 'content-type: application/json' -d '{"reserve_mib":4096}')
+vcode=${v##*$'\n'}; vbody=${v%$'\n'*}
+check $([ "$vcode" = 200 ] && [ "$(echo "$vbody" | j 'd["status"]')" = ok ] && [ "$(echo "$vbody" | j 'd["reserve_mib"]')" = 4096 ] && echo 0 || echo 1) "POST /v1/vram 4096 -> $vcode: $vbody"
+check $([ "$(echo "$vbody" | j 'd["expert_slots"] < d["expert_slots_full"] and d["expert_cache_mib"] < d["expert_cache_full_mib"] and d["vram_free_mib"] == 4096')" = true ] && echo 0 || echo 1) "POST /v1/vram figures move together: $vbody"
+check $(grep -q '^VRAM 4096$' "$VVLOG" && [ "$(cat "$VSTATE")" = "reserve_mib=4096" ] && echo 0 || echo 1) "the VRAM line reached the engine and the reserve was remembered"
+check $([ "$(curl -s "$VRAM_URL/v1/vram" | j 'd["vram"]["reserve_mib"]')" = 4096 ] && echo 0 || echo 1) "GET /v1/vram reports the last sizing"
+v=$(curl -s -w '\n%{http_code}' "$VRAM_URL/v1/vram" -H 'content-type: application/json' -d '{"reserve_mib":null}')
+vcode=${v##*$'\n'}; vbody=${v%$'\n'*}
+check $([ "$vcode" = 200 ] && [ "$(echo "$vbody" | j 'd["reserve_mib"]')" = 1024 ] && grep -q '^VRAM$' "$VVLOG" && [ ! -e "$VSTATE" ] && echo 0 || echo 1) "reserve_mib null asks the engine for its start reserve and clears the memory"
+bad=0
+for body in 'junk' '{}' '{"reserve_mib":-1}' '{"reserve_mib":"8"}' '{"reserve_mib":true}'; do
+    c=$(curl -s -o /dev/null -w '%{http_code}' "$VRAM_URL/v1/vram" -H 'content-type: application/json' -d "$body")
+    [ "$c" = 400 ] || { echo "FAIL POST /v1/vram $body -> $c, want 400"; bad=1; }
+done
+check $bad "malformed reserve_mib is 400 for all five shapes"
+# busy: the engine is mid-request for ~2 s; a 1 s wait can only end in 409 - and the same call after the request
+# is over must then succeed, which is what "waits, not breaks" means
+BUSY_PORT=$((PORT + 5)); BUSY_URL=http://127.0.0.1:$BUSY_PORT; BUSY_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-vbusy-XXXXXX")
+FAKE_N_TOKENS=40 FAKE_DELAY_MS=50 "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$BUSY_PORT" \
+    --alias fake --vram-wait-s 1 -- --max-context 4096 > "$BUSY_LOG" 2>&1 &
+BUSY_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$BUSY_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $BUSY_PID 2>/dev/null; then echo "FAIL busy server exited early"; cat "$BUSY_LOG"; exit 1; fi
+    sleep 0.2
+done
+curl -s "$BUSY_URL/v1/chat/completions" -H 'content-type: application/json' -d '{"model":"fake","messages":[{"role":"user","content":"x"}],"max_tokens":40}' > /dev/null &
+busy_client=$!
+for i in $(seq 1 50); do
+    if curl -s "$BUSY_URL/health" | grep -q '"busy":true'; then break; fi
+    sleep 0.1
+done
+b=$(curl -s -w '\n%{http_code}' "$BUSY_URL/v1/vram" -H 'content-type: application/json' -d '{"reserve_mib":2048}')
+bcode=${b##*$'\n'}; bbody=${b%$'\n'*}
+check $([ "$bcode" = 409 ] && [ "$(echo "$bbody" | j 'd["error"]["type"]')" = model_busy ] && echo 0 || echo 1) "POST /v1/vram mid-request -> 409 model_busy: $bbody"
+wait "$busy_client"
+v=$(curl -s -w '\n%{http_code}' "$BUSY_URL/v1/vram" -H 'content-type: application/json' -d '{"reserve_mib":2048}')
+check $([ "${v##*$'\n'}" = 200 ] && echo 0 || echo 1) "the same call goes through once the request is over"
+kill "$BUSY_PID" 2>/dev/null; wait "$BUSY_PID" 2>/dev/null
+# the engine's refusal is the documented 400 with the engine's reason
+REF_PORT=$((PORT + 6)); REF_URL=http://127.0.0.1:$REF_PORT; REF_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-vref-XXXXXX")
+FAKE_VRAM_ERR="VRAM needs an engine started with --vram-elastic (one GPU, --serve)" "$BIN" --engine "$HERE/fake-engine.py" \
+    -m "$MODEL" --host 127.0.0.1 --port "$REF_PORT" --alias fake -- --max-context 4096 > "$REF_LOG" 2>&1 &
+REF_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$REF_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $REF_PID 2>/dev/null; then echo "FAIL refusal server exited early"; cat "$REF_LOG"; exit 1; fi
+    sleep 0.2
+done
+v=$(curl -s -w '\n%{http_code}' "$REF_URL/v1/vram" -H 'content-type: application/json' -d '{"reserve_mib":4096}')
+vcode=${v##*$'\n'}; vbody=${v%$'\n'*}
+check $([ "$vcode" = 400 ] && [ "$(echo "$vbody" | j 'd["error"]["message"]')" = "VRAM needs an engine started with --vram-elastic (one GPU, --serve)" ] && echo 0 || echo 1) "engine refusal -> 400 with its reason: $vbody"
+kill "$REF_PID" 2>/dev/null; wait "$REF_PID" 2>/dev/null
+# the remembered reserve is re-applied at start, without anyone posting (the point of --vram-state-file). The
+# file is seeded the way a previous process's --vram-state-file save would have left it: the null POST above
+# cleared it, and the refusal server remembers nothing.
+printf 'reserve_mib=4096\n' > "$VSTATE"
+RP_PORT=$((PORT + 7)); RP_URL=http://127.0.0.1:$RP_PORT; RP_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-vrp-XXXXXX")
+RPVLOG=$(mktemp "${TMPDIR:-/tmp}/us2-vram-replay-XXXXXX"); rm -f "$RPVLOG"
+FAKE_VRAM_LOG="$RPVLOG" "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$RP_PORT" \
+    --alias fake --vram-state-file "$VSTATE" -- --max-context 4096 > "$RP_LOG" 2>&1 &
+RP_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$RP_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $RP_PID 2>/dev/null; then echo "FAIL replay server exited early"; cat "$RP_LOG"; exit 1; fi
+    sleep 0.2
+done
+check $(grep -q '^VRAM 4096$' "$RPVLOG" && [ "$(curl -s "$RP_URL/v1/vram" | j 'd["vram"]["reserve_mib"]')" = 4096 ] && echo 0 || echo 1) "--vram-state-file: the reserve is re-applied at start and GET sees it"
+kill "$VRAM_PID" "$RP_PID" 2>/dev/null; wait "$VRAM_PID" "$RP_PID" 2>/dev/null
+rm -f "$VSTATE" "$VVLOG" "$RPVLOG" "$VRAM_LOG" "$BUSY_LOG" "$REF_LOG" "$RP_LOG"
+
 # All readers and the engine must be released once on an orderly shutdown.
 curl -s --max-time 15 "$SLOW_URL/completion" -H 'content-type: application/json' \
     -d '{"prompt":"pending","n_predict":4000}' >/dev/null &

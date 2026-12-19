@@ -1,9 +1,10 @@
-# POST /v1/vram: what it does and what it answers (opt-in, one NVIDIA GPU, #533, #1034)
+# POST /v1/vram: what it does and what it answers (opt-in, one GPU - NVIDIA or AMD RDNA, #533, #1034)
 
 This page is written from `serve/server.py` and the engine's `VRAM` command (`src/program/generate.cpp`,
 `src/core/expert_cache.cpp`), and the cases the unit tests in `serve/test_vram.py` pin. A line marked **(code)** is
 read from the code and has no test of its own; treat it as a statement of intent, not a promise from a measurement.
-The measurements are in [DETAILS.md](DETAILS.md) (RTX 5070, Q2_0).
+The measurements are in [DETAILS.md](DETAILS.md) (RTX 5070, Q2_0). The C++ front end `unbiased-strata` serves the
+same route too - see **In the C++ front end** at the bottom.
 
 ## What it is
 
@@ -14,8 +15,12 @@ them again when more is free. Nothing resizes on its own. Only the expert cache 
 MTP head, the CUDA context and the prompt buffers stay, so PolyStrata never gives back "everything".
 
 The engine switches the feature off at start, with one line in its log (`--vram-elastic is off: ...`), when it is not
-a `--serve` engine, with a layer split, with helper caches on other GPUs, with a segment below 64 MiB, and on HIP
-(NVIDIA only). If the driver offers no virtual memory management the start fails with an error naming it **(code)**.
+a `--serve` engine, with a layer split, with helper caches on other GPUs, with a segment below 64 MiB, and on the
+gfx906 compat build (no virtual memory). HIP on the RDNA backend is in scope since halo-opt-5a/5b, behind
+`src/core/vmm.cpp`'s startup probe: a driver that cannot really map and unmap a chunk says the flag off instead of
+failing between segments. HIP drivers cap a process at roughly a thousand simultaneous VMM mappings, so a segment
+plan that would pass the cap is raised to fit and the log says so **(code)**. If the driver offers no virtual memory
+management the start fails with an error naming it **(code)**.
 Without the flag nothing changes: the same answers as without it.
 
 ## The request
@@ -56,11 +61,15 @@ Content-Type: application/json          (anything else: 415)
 - **Grow.** It maps segments until the VRAM that is free beyond the reserve is used, or the cache is full. If the driver
   has no VRAM for the next segment the cache stays smaller and the call still answers 200; the reason is only in the
   server window (`(the driver has no VRAM for another expert-cache segment)`).
-- The figures are measured after the call (`cudaMemGetInfo`), so another program that allocates a moment later is not in them.
+- The figures are measured after the call (`cudaMemGetInfo`, `hipMemGetInfo` on HIP), so another program that
+  allocates a moment later is not in them. On an APU (gfx1151, halo-opt-5b) `hipMemGetInfo` reports the GTT
+  headroom, which tracks `/proc/meminfo` `MemAvailable` to within ~2 GiB on a loaded box and moves 1:1 with
+  allocations and frees - measured 2026-12-18 with the resident brain holding ~90 GiB: free 20.58/117.21 GiB,
+  `MemAvailable` 18.93 GiB; a 2 GiB `hipMalloc` moved all three figures ~2 GiB and `hipFree` gave it back.
 
 ## When the engine says no (400, engine stays up)
 
-- `VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)`.
+- `VRAM needs an engine started with --vram-elastic (one GPU, --serve)`.
 - `VRAM: not with the resident low-RAM mode` and `VRAM: not with --peer-device`.
 - `VRAM: not while batch slots are decoding` (with `--parallel`/`--batch`; the server also takes the engine's control
   lock first, so a prompt that is being admitted finishes before the resize).
@@ -124,8 +133,26 @@ and starts the encoder with the model, as before) the GPU encoder is not started
 
 `--vram-elastic` turns `--kv-grow` off (the engine says so at start): with both asked, the whole K/V is in VRAM.
 
+## In the C++ front end (unbiased-strata, halo-opt-5b)
+
+The `unbiased-strata` C++ server (docs/BACKENDS.md) answers the same `POST /v1/vram` with the same JSON, and adds
+three things to the contract above:
+
+- **`GET /v1/vram`** returns the engine's figures from the last successful sizing (`{"vram": null}` until the first
+  one) and where the reserve is remembered, so automation can read the state without moving the cache. `/props`
+  carries the same `vram` object.
+- **The reserve can outlive the process.** `--vram-state-file PATH` writes the last accepted `reserve_mib` to PATH
+  (a `null` call clears it) and re-applies it at the next start once the engine is READY. The Python server's page
+  above still says a restart forgets it; this front end does not have to.
+- **The busy wait is yours to set**: `--vram-wait-s N` (default 300) bounds how long the call waits out a running
+  or queued request before answering 409 `model_busy`. The command itself keeps the documented 120 s ceiling.
+
+The model-unloaded 200 cannot happen here: this front end has no unload path - a dead engine takes the process
+with it (systemd restarts both), which is what the state file is for. There is no vision encoder beside this
+front end's engine, so the encoder section above does not apply.
+
 ## What to build on
 
 For automation: treat only `200` with `status: "ok"` as a call that ran, then check `vram_free_mib >= reserve_mib`
 yourself; retry a `409` later; on `503` or a `400` from the failure paths above, unload and load; keep your own record
-of what you asked for, because a server restart forgets it.
+of what you asked for, because a server restart forgets it (the C++ front end's `--vram-state-file` does not).
