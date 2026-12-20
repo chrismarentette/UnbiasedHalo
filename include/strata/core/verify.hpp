@@ -40,6 +40,12 @@
 
 namespace strata::core {
 
+/// id:0b19bc: true once a window failed as an "unspecified launch failure" (hip error 719): the CUDA/HIP
+/// context is poisoned for the whole process, so the serve loop must end the engine at once (_Exit(1))
+/// instead of serving 503s on the poison until the #29 watchdog fires (Dec 19 22:15, FINDINGS id:9fdf88
+/// mechanism C).  Sticky: a poisoned context never recovers, so nothing resets this.
+bool verify_launch_poisoned();
+
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
 /// bytes arrive layer by layer: `run` holds a layer's plan (the first thing that lets the GPU read the layer's expert

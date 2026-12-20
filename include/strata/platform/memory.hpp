@@ -30,6 +30,17 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 
+/// id:0b19bc (upstream #4866's STRATA_HIP_MLOCK, default ON in HIP builds): page-lock a host range the
+/// driver has just cudaHostRegister'd / cudaHostAlloc'd.  A userptr registration is pinned against
+/// reclaim only as far as the driver allows: with the same range mlock'd, kswapd/kcompactd cannot take
+/// its pages, no MMU-notifier invalidation happens, and the process's GPU queues are never evicted
+/// (#4862/#4866; the #4866 [13] correction: the paced path registered everything and locked nothing -
+/// VmLck stayed 0).  Registration stays FIRST: mlocking unpopulated pages before the driver pins them
+/// is the order that made the next device allocation fail on the WDDM box.  Best effort: a refusal
+/// (RLIMIT_MEMLOCK too low - a systemd unit needs LimitMEMLOCK=infinity) is noted ONCE and the range
+/// stays driver-pinned only.  STRATA_HIP_MLOCK=0 turns the whole thing off; non-HIP builds: no-op.
+bool hip_mlock_registered(void* p, uint64_t bytes);
+
 /// #243, Windows: the GPU's shared (non-local) memory budget and this process's use of it, from DXGI
 /// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) for the adapter whose LUID is the
 /// 8 bytes at `luid` (cudaDeviceProp::luid).  Page-locked host memory the GPU maps is charged there.  False (and

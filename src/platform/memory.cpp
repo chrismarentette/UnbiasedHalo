@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -160,6 +161,7 @@ uint64_t total_physical_memory() {
 bool read_ahead_enabled() { return false; }
 void advise_willneed(const void*, uint64_t) {}
 void advise_willneed(int, uint64_t, uint64_t) {}
+bool hip_mlock_registered(void*, uint64_t) { return false; }   // no mlock on Windows
 #else
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
@@ -185,6 +187,31 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 
 void unlock_resident(void* p, uint64_t bytes) {
     if (p != nullptr && bytes != 0) munlock(p, bytes);
+}
+
+bool hip_mlock_registered(void* p, uint64_t bytes) {
+    // id:0b19bc (upstream #4866's STRATA_HIP_MLOCK): default ON under HIP - the flag reads as a way to
+    // turn it off.  On a single-socket box the NUMA residue of #4866 does not apply, and a config that
+    // registers nothing pays nothing; the moment a lane runs a complement arena the ranges are covered.
+    static const bool on = [] {
+#ifdef STRATA_USE_HIP
+        const char* v = std::getenv("STRATA_HIP_MLOCK");
+        return v == nullptr || std::atoi(v) != 0;
+#else
+        return false;   // the CUDA/NVIDIA paths keep today's behaviour (upstream ships it HIP-only)
+#endif
+    }();
+    if (!on || p == nullptr || bytes == 0) return false;
+    if (mlock(p, (size_t) bytes) == 0) return true;
+    static bool noted = false;
+    if (!noted) {
+        noted = true;
+        std::fprintf(stderr, "strata: STRATA_HIP_MLOCK: mlock of %.2f GiB refused (%s): a systemd unit "
+                             "needs LimitMEMLOCK=infinity (a shell: raise ulimit -l); the GPU-registered "
+                             "ranges stay driver-pinned only (#4866, id:0b19bc)\n",
+                     (double) bytes / 1073741824.0, std::strerror(errno));
+    }
+    return false;
 }
 
 bool gpu_shared_memory_budget(const void*, uint64_t& budget, uint64_t& usage, std::string& why) {

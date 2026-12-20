@@ -17,6 +17,7 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include "strata/platform/memory.hpp"
+#include "strata/platform/kfd.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -2278,7 +2279,17 @@ int main(int argc, char** argv) {
     // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
     // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
     // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
-    if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
+    // id:0b19bc: `--mmap-experts` (and `--resident-experts`, which implies it) reads the expert blobs
+    // from the mapped GGUF shards, and ROCclr does the same trick with those pages: a pageable source of
+    // 1 MiB or more - a mapped shard is one - gets userptr-pinned in place and stays there.  The Layer-1
+    // live-engine receipts are the /dev/zero (deleted) mappings this threshold removes (301 -> 0), so it
+    // goes up for that path too.  The argv scan happens here because the option loop below runs later
+    // and the value is read by ROCclr at the first transfer: this stays strictly before the first HIP
+    // call.  setenv(..., 0): a value the caller set in the server JSON or the unit wins.
+    const bool mmap_experts_cli = std::any_of(argv + 1, argv + argc, [](const char* s) {
+        return std::strcmp(s, "--mmap-experts") == 0 || std::strcmp(s, "--resident-experts") == 0;
+    });
+    if ((std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1') || mmap_experts_cli)
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
 #endif
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
@@ -11077,6 +11088,15 @@ int main(int argc, char** argv) {
                     uint64_t io_last = file_tier_activity();
                     auto io_active_at = since;   // the last second the file tier was busy
                     bool io_noted = false;
+                    // id:0b19bc: the KFD eviction counter at engine load, the baseline of the delta the
+                    // stall report below prints (upstream #4866: KFD counts the pause only when the
+                    // queues come back, so the growth is the signal, never an absolute 0)
+#if defined(_WIN32)
+                    const long long kfd_evicted_at_start = -1;   // no KFD on Windows
+#else
+                    const long long kfd_evicted_at_start =
+                        strata::platform::kfd_evicted_ms(static_cast<long long>(::getpid()));
+#endif
                     for (;;) {
                         std::this_thread::sleep_for(std::chrono::seconds(1));
                         const auto now = std::chrono::steady_clock::now();
@@ -11108,6 +11128,20 @@ int main(int argc, char** argv) {
                                      limit, stage_text().c_str(),
                                      launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
                                                          "finish with it (#1341)" : "");
+#if !defined(_WIN32)
+                        // id:0b19bc (the PR #3913 /health helper inside the stall report itself): a
+                        // growing kfd_evicted_ms names the kernel's queue eviction as the stall
+                        // (docs/AMD_HIP.md, #4862/#4866) instead of leaving it a "no progress" guess.
+                        // Omitted when the kernel reports nothing for this process (no KFD, a PID
+                        // namespace of its own).
+                        if (const long long ev_now =
+                                strata::platform::kfd_evicted_ms(static_cast<long long>(::getpid()));
+                            ev_now >= 0)
+                            std::fprintf(stderr, "strata serve: kfd_evicted_ms=%lld (delta %+lld since the "
+                                                 "watchdog started): growing = the kernel invalidating host "
+                                                 "memory the GPU reads, not a hang (#4866)\n",
+                                         ev_now, ev_now - kfd_evicted_at_start);
+#endif
                         stall_report(stderr, p.ticks.load() - ticks_at);
                         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
                         std::fflush(stderr);
@@ -14345,7 +14379,12 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
-                        if (cudaPeekAtLastError() != cudaSuccess) {
+                        // id:0b19bc: the sticky hip-719 case - hipBLASLt and friends can print the failed
+                        // launch, clear the error, and leave the CONTEXT poisoned: peek then reads clean while
+                        // every later request answers 503 (Dec 19 22:15).  The verify stage remembers the
+                        // poison, so the process still ends here; _Exit also skips the hipModuleUnload
+                        // teardown noise a full unwind would produce on a dead context.
+                        if (cudaPeekAtLastError() != cudaSuccess || strata::core::verify_launch_poisoned()) {
                             std::fflush(stdout);
                             std::fflush(stderr);
                             std::_Exit(1);

@@ -424,6 +424,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         if (!capped && e == cudaSuccess) {
             note = "cudaHostRegister PORTABLE ok; " + note;
             registered_bytes = bytes;
+            strata::platform::hip_mlock_registered(base, bytes);   // id:0b19bc (#4866): registered != mlocked
         } else if (bounds.size() >= 2 && (capped || clear_error())) {
             // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
             // resident through the working-set lock below.  (P6: slices may differ in size, one per layer.)
@@ -456,6 +457,8 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                                         "; STRATA_ARENA_PIN_GIB=auto; N sets a cap; #243); " : std::string())) +
                    std::to_string(registered_slices) + " slices pinned (" + std::to_string(registered_bytes >> 30) +
                    " GiB); " + note;
+            if (registered_bytes > 0)   // id:0b19bc (#4866): the sliced prefix was registered, not mlocked
+                strata::platform::hip_mlock_registered(base, registered_bytes);
             if (registered_bytes < bytes) {
                 const char* env = std::getenv("STRATA_ARENA_LOCK");
                 if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
@@ -556,6 +559,8 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         total += b - a;
     }
     for (const auto& d : done) pin_ranges.emplace_back(d.first, d.second - d.first);
+    for (const auto& r : pin_ranges)   // id:0b19bc (#4866): every by-need registration gets its mlock
+        strata::platform::hip_mlock_registered((uint8_t*) base + r.first, r.second);
     registered_bytes = total;
     registered_slices = (int) pin_ranges.size();
     // the holes stay resident through the working-set lock, as the sliced fallback does for its tail
@@ -612,6 +617,8 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
         ++registered_slices;
         ready.store(i + 1, std::memory_order_release);
     }
+    if (registered_bytes > 0)   // id:0b19bc (#4866): the pipelined slices, once, as the prefix they form
+        strata::platform::hip_mlock_registered(base, registered_bytes);
     note = "cudaHostRegister per layer, pipelined with the load: " + std::to_string(registered_slices) + " of " +
            std::to_string(n) + " slices pinned; " + note;
     if (i < n && base != nullptr) {   // the rest stays resident through the working-set lock, as the sliced fallback does

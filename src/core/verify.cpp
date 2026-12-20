@@ -439,6 +439,26 @@ std::string released_note(bool drained) {
 }
 // #267 test hook: STRATA_TEST_VERIFY_STALL=N withholds the last layer's flag in the N-th window (1-based), so the
 // GPU spins on a flag nobody raises - the bounded window wait and the release are then what ends it.  Unset: never.
+// id:0b19bc: a launch that failed as "unspecified launch failure" (hip error 719, hipblaslt.cpp's #187
+// swallow point included) poisons the CUDA/HIP context for the whole process: every later call fails
+// sticky, and the Dec 19 22:15 engine served 503s on the poison until the #29 watchdog killed it.  The
+// serve loop ends the process at once (_Exit(1), mirroring the #224 path in program/generate.cpp) so
+// llama-swap starts a fresh engine instead of unwinding destructors on a dead context (and _Exit skips
+// the hipModuleUnload teardown noise of that unwind).
+namespace {
+std::atomic<bool> g_launch_poison{false};
+
+void note_launch_poison(cudaError_t e) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    // the hip_compat shim maps individual cudaError* names and cudaErrorLaunchFailure is not one of
+    // them; the HIP constant for the launch-failure (719) family is hipErrorLaunchFailure
+    if (e == hipErrorLaunchFailure) g_launch_poison.store(true, std::memory_order_relaxed);
+#else
+    if (e == cudaErrorLaunchFailure) g_launch_poison.store(true, std::memory_order_relaxed);
+#endif
+}
+}  // namespace
+
 const int64_t g_test_stall = [] {
     const char* e = std::getenv("STRATA_TEST_VERIFY_STALL");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
@@ -2895,7 +2915,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) { note_launch_poison(le); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
     return true;
@@ -2970,7 +2990,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ar_off_ ? exec_nr_[pass_slot()][T][head_slot()] : exec_[pass_slot()][T][head_slot()], cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-        if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { note_launch_poison(le); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         (void) launch_o->query();
 #else
@@ -3043,6 +3063,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 if (q != cudaErrorNotReady && *seq < want) {
                     trace_ev("NEVER-RANG", k, l, (int64_t) q);
                     trace_dump(stderr);
+                    note_launch_poison(q);   // id:0b19bc: the async 719 surfaces here first on HIP
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return false;
@@ -3135,7 +3156,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             copy_used_ = false;
         }
         if (!ok) return false;
-        if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        if (se != cudaSuccess) { note_launch_poison(se); err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -3155,6 +3176,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
+        note_launch_poison(launch_result);
         err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
         return false;
     }
@@ -3162,7 +3184,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
-    if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (se != cudaSuccess) { note_launch_poison(se); err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -4303,7 +4325,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_[ps][T][head_slot()], cs_);
     last_head_vocab_subset_ = head_slot() != 0;   // pl_finish samples this window's rows
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) { note_launch_poison(le); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
@@ -4528,5 +4550,10 @@ bool Verifier::flush_deferred_commit(bool sync, std::string& err) {
     }
     return true;
 }
+
+// id:0b19bc: the view the serve loop keeps of the sticky launch-failure poison (the flag and the
+// note live above).  Here, not beside them: the anonymous namespace holding them sits in a class
+// scope of Verifier, and the accessor must carry strata::core linkage.
+bool verify_launch_poisoned() { return g_launch_poison.load(std::memory_order_relaxed); }
 
 }  // namespace strata::core

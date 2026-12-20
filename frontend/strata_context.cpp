@@ -9,6 +9,7 @@
 #include "inkling.hpp"
 #include "literals.hpp"
 #include "picture_cache.hpp"
+#include "strata/platform/kfd.hpp"
 
 #include "server-common.h"
 #include "server-task.h"
@@ -2125,9 +2126,19 @@ void strata_context::init_routes(server_http_context & http) {
         }
         // llama.cpp's shape ("status") plus the fields upstream PolyStrata clients (tools/strata_bench.py,
         // its is_strata / wait_ready) look for: "service" and "loaded". The engine only serves once loaded.
-        res->ok({{"status", "ok"}, {"busy", I->slot.active()},
-                 {"service", "strata"}, {"loaded", true},
-                 {"model", I->model_name}, {"max_context", I->n_ctx}});
+        // id:0b19bc (the C++ port of PR #3913's serve/server.py helper): kfd_evicted_ms - the milliseconds
+        // the amdgpu driver has kept the engine's GPU queues evicted (max over its stats_* directories).
+        // A value that GROWS during a stall is the kernel invalidating host memory the GPU reads
+        // (docs/AMD_HIP.md, #4862/#4866 - counted when the queues come back, so watch the delta), not a
+        // hang. Omitted where the kernel reports nothing: non-Linux, or a container with its own PID
+        // namespace (the directory is named by the host's pid: run --pid host to see it).
+        json health = {{"status", "ok"}, {"busy", I->slot.active()},
+                       {"service", "strata"}, {"loaded", true},
+                       {"model", I->model_name}, {"max_context", I->n_ctx}};
+        if (const long long evicted = strata::platform::kfd_evicted_ms(static_cast<long long>(I->engine.pid()));
+            evicted >= 0)
+            health["kfd_evicted_ms"] = evicted;
+        res->ok(std::move(health));
         return res;
     };
 
@@ -2167,6 +2178,13 @@ void strata_context::init_routes(server_http_context & http) {
         const long long hv_full = I->engine.head_vocab_full_head_requests();
         if (hv_full >= 0) {
             res->data += "\n# HELP head_vocab_full_head_requests_total requests this engine answered from the full LM head while the compact subset stayed resident (--head-vocab-fallback)\n# TYPE head_vocab_full_head_requests_total counter\nhead_vocab_full_head_requests_total " + std::to_string(hv_full) + "\n";
+        }
+        // id:0b19bc (PR #3913): the same observable /health carries, as a Prometheus gauge: a curve that
+        // steps up during a stall is KFD queue eviction, not an engine hang. Omitted when the kernel
+        // reports nothing for this process (no KFD, a PID namespace of its own).
+        if (const long long evicted = strata::platform::kfd_evicted_ms(static_cast<long long>(I->engine.pid()));
+            evicted >= 0) {
+            res->data += "\n# HELP kfd_evicted_ms milliseconds the amdgpu driver has kept this engine's GPU queues evicted (#4866: counted when the queues come back; watch for growth)\n# TYPE kfd_evicted_ms gauge\nkfd_evicted_ms " + std::to_string(evicted) + "\n";
         }
         return res;
     };
