@@ -317,6 +317,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
   add_test(NAME model_family_test COMMAND model_family_test)
+  # halo-opt-6a-max-t: the pure STRATA_PF_Q8_INLINE_MAX_T parse table and the inline-route eligibility predicate
+  # behind the Q8_0 WMMA prefill gate (src/prefill/q8_inline_gate.hpp, no GPU, no HIP runtime - header-only)
+  add_executable(q8_inline_gate_test tests/core/q8_inline_gate_test.cpp)
+  target_include_directories(q8_inline_gate_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+  add_test(NAME q8_inline_gate_test COMMAND q8_inline_gate_test)
   # strata-poly's STPK v1 sparse logit records: the double-precision logsumexp/tail mass, the Top-K order and the
   # byte format, against a float64 reference (PolyStrata v0.2.20-poly.9; src/poly/sparse_logits.hpp, no GPU, no model)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
