@@ -479,8 +479,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # silently skips is a test that stops running; an absent registration is visible in the configure output.
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin)
     add_test(NAME expert_arena_load
-             COMMAND strata-load --file ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin --layers 1)
-    set_tests_properties(expert_arena_load PROPERTIES PASS_REGULAR_EXPRESSION "per-layer checksums")
+             COMMAND ${STRATA_GPU_TEST_LAUNCHER} $<TARGET_FILE:strata-load> --file ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin --layers 1)
+    set_tests_properties(expert_arena_load PROPERTIES PASS_REGULAR_EXPRESSION "per-layer checksums" SKIP_RETURN_CODE 77)
   else()
     message(STATUS "strata: pack/full/experts.bin absent - the expert arena load test is NOT registered")
   endif()
@@ -788,6 +788,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     enable_testing()
     add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
     target_link_libraries(expert_profile_save_test PRIVATE strata_engine)
+    # STRATA-DEVTEST-EXEMPT: nm shows hip* imports, but they are linker-retained strata_engine
+    # objects this file-format test never calls: strace -f with the resident engine running
+    # (2026-12-20, id:0b19bc r3 receipt) opened no /dev/kfd and no /dev/dri/render* (0 device
+    # hits; rc 0), and main() touches only profile files. tools/check_gpu_ctest_guard.py pins it.
     add_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)
     set_tests_properties(expert_profile_save_test PROPERTIES TIMEOUT 60)
   endif()
@@ -796,6 +800,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     enable_testing()
     add_executable(expert_profile_version_test tests/core/expert_profile_version_test.cpp)
     target_link_libraries(expert_profile_version_test PRIVATE strata_engine)
+    # STRATA-DEVTEST-EXEMPT: same class as expert_profile_save_test above - the version-header
+    # refusal path is pure file I/O; strace -f beside the resident engine (2026-12-20,
+    # id:0b19bc r3 receipt) opened no /dev/kfd and no /dev/dri/render* (0 device hits; rc 0).
     add_test(NAME expert_profile_version_test COMMAND expert_profile_version_test)
     set_tests_properties(expert_profile_version_test PROPERTIES TIMEOUT 60)
   endif()
@@ -804,8 +811,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # synthetic GGUF shards at the real expert dimensions
     add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
     target_link_libraries(expert_layout_test PRIVATE strata_engine)
-    add_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
-    set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
+    add_test(NAME expert_layout_test COMMAND ${STRATA_GPU_TEST_LAUNCHER} $<TARGET_FILE:expert_layout_test> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
+    set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     # #326: a native pack's BF16 (--compat-bf16) PLE key stays in the arena; a quantized key row loads as before
     add_executable(native_dense_ple_key_test tests/core/native_dense_ple_key_test.cpp)
     target_link_libraries(native_dense_ple_key_test PRIVATE strata_engine)
@@ -814,7 +821,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # #369: per-layer admission on a sized (native pack) cache starts each layer in its own range
     add_executable(expert_cache_per_layer_test tests/core/expert_cache_per_layer_test.cpp)
     target_link_libraries(expert_cache_per_layer_test PRIVATE strata_engine)
-    add_test(NAME expert_cache_per_layer_test COMMAND expert_cache_per_layer_test)
+    add_test(NAME expert_cache_per_layer_test COMMAND ${STRATA_GPU_TEST_LAUNCHER} $<TARGET_FILE:expert_cache_per_layer_test>)
     set_tests_properties(expert_cache_per_layer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_executable(expert_cache_segmented_test tests/core/expert_cache_segmented_test.cpp)
     target_link_libraries(expert_cache_segmented_test PRIVATE strata_engine)
@@ -1535,7 +1542,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
     target_link_libraries(pinned_shared_test PRIVATE strata_core ${_strata_gpu_runtime_target})
-    add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
+    add_test(NAME pinned_shared_test COMMAND ${STRATA_GPU_TEST_LAUNCHER} $<TARGET_FILE:pinned_shared_test>)
+    set_tests_properties(pinned_shared_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 
   # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
