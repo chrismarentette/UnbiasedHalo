@@ -12251,8 +12251,18 @@ int main(int argc, char** argv) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
                 row_ptr.assign((size_t) n, nullptr);
-                const int64_t cells = (int64_t) mrope_host.size() / 3;
+                const int64_t cells = (int64_t) mrope_host.size() / 3;   // d_mrope and every stages[i]->mrope are
+                // exactly this many cells (allocated from mrope_host.size(), which never resizes after); the
+                // prompt-vs-context check only runs below the position build, so a GENI longer than the table
+                // would have written mrope_host (and copied past d_mrope) out of bounds first (#e7b036)
+                if (geni && n > cells) {
+                    std::printf("ERR prompt (%lld tokens) exceeds the image position table (%lld cells)\n",
+                                (long long) n, (long long) cells);
+                    std::fflush(stdout);
+                    continue;
+                }
                 auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+                    if (c < 0 || c >= cells) return;   // the table is never written outside its cells
                     mrope_host[(size_t) c * 3] = (int32_t) t;
                     mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
                     mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
@@ -12317,14 +12327,51 @@ int main(int argc, char** argv) {
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
                 auto upload_mrope = [&]() -> bool {
-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice) == cudaSuccess;
+                    const size_t nbytes = mrope_host.size() * sizeof(int32_t);
+                    if (d_mrope == nullptr || nbytes == 0) {
+                        std::fprintf(stderr, "strata generate: mrope upload: there is no image position table "
+                                             "(d_mrope=%p, %zu bytes)\n", (void*) d_mrope, nbytes);
+                        return false;
+                    }
+                    // a sticky failure (a verify-window fault, a device reset) is carried by every call after it:
+                    // drain and name it first.  "the image position upload failed" alone never says why (#e7b036,
+                    // the 22:15:39 hipBLASLt 719 left twenty such lines with no error string).
+                    const cudaError_t pending = cudaGetLastError();
+                    if (pending != cudaSuccess)
+                        std::fprintf(stderr, "strata generate: mrope upload: the device carries a previous error: %s\n",
+                                     cudaGetErrorString(pending));
+                    bool ok = true;
+                    cudaError_t e = cudaMemcpy(d_mrope, mrope_host.data(), nbytes, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) {
+                        std::fprintf(stderr, "strata generate: mrope upload to CUDA0 failed (%zu bytes): %s\n",
+                                     nbytes, cudaGetErrorString(e));
+                        ok = false;
+                    }
+                    size_t si = 0;
                     for (auto& st : stages) {
                         const strata::core::OnDevice on(st->dev);
-                        cudaDeviceSynchronize();
-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice) == cudaSuccess;
+                        const cudaError_t sy = cudaDeviceSynchronize();
+                        if (sy != cudaSuccess)
+                            std::fprintf(stderr, "strata generate: mrope upload: the sync of stage %zu (device %d) "
+                                                 "failed: %s\n", si, (int) st->dev, cudaGetErrorString(sy));
+                        if (st->mrope == nullptr) {
+                            std::fprintf(stderr, "strata generate: mrope upload: stage %zu has no table\n", si);
+                            ok = false;
+                        } else {
+                            e = cudaMemcpy(st->mrope, mrope_host.data(), nbytes, cudaMemcpyHostToDevice);
+                            if (e != cudaSuccess) {
+                                std::fprintf(stderr, "strata generate: mrope upload to stage %zu (device %d) failed "
+                                                     "(%zu bytes): %s\n", si, (int) st->dev, nbytes,
+                                                     cudaGetErrorString(e));
+                                ok = false;
+                            }
+                        }
+                        ++si;
                     }
+                    const cudaError_t le = cudaGetLastError();
+                    if (le != cudaSuccess)
+                        std::fprintf(stderr, "strata generate: mrope upload: the device is still in error: %s\n",
+                                     cudaGetErrorString(le));
                     return ok;
                 };
                 if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
