@@ -720,6 +720,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(vmm_test PRIVATE strata_engine)
     add_test(NAME vmm_test COMMAND vmm_test)
     set_tests_properties(vmm_test PROPERTIES TIMEOUT 60)
+    # id:1f7784: the elastic K/V's grow/shrink accounting (mapped AND zeroed counts as cells) on the same VMM
+    add_executable(kv_grow_test tests/core/kv_grow_test.cpp)
+    target_link_libraries(kv_grow_test PRIVATE strata_engine)
+    add_test(NAME kv_grow_test COMMAND kv_grow_test)
+    set_tests_properties(kv_grow_test PROPERTIES TIMEOUT 60)
     # halo-opt-5b: the segmented cache's shrink/give-back/grow round trip on the VMM of halo-opt-5a
     add_executable(vram_segment_test tests/core/vram_segment_test.cpp)
     target_link_libraries(vram_segment_test PRIVATE strata_engine)
