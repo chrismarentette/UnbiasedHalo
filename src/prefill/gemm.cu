@@ -7,6 +7,7 @@
 
 #ifdef STRATA_USE_HIP
 #include "wmma_gemm.h"
+#include "q8_inline_gate.hpp"   // halo-opt-6a-max-t: STRATA_PF_Q8_INLINE_MAX_T parse + eligibility (pure, host-tested)
 #endif
 
 #include <cublas_v2.h>
@@ -1283,10 +1284,21 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // the tile's own pace, so the N x K FP16 image (50 MiB at 10240 x 2560, 60 at 12288 x 2560) never round-trips
     // the scratch.  Bitwise the dequant_f16 + strata_pf_gemm_f16_ld pair below (hip_prefill_q8_inline_parity: the
     // same halves in the same LDS, the same WMMA k order); STRATA_PF_Q8_INLINE=0 opts out.
+    // halo-opt-6a-max-t: because the inline kernel re-dequantizes each Q8_0 block once per M tile, it loses on long
+    // prompts (ABBA #a: +4.69% pp at T 2903 but -3.42% medium_16k / -2.85% deep_context).  STRATA_PF_Q8_INLINE_MAX_T
+    // caps T for the inline route (default 4096, "0" = uncapped); above the cap we fall through to the amortized
+    // scratch dequant (dequant_f16 + strata_pf_gemm_f16).  Parsed once on init; a malformed value warns once.
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const bool q8_on = [] { const char* v = std::getenv("STRATA_PF_Q8_INLINE"); return !v || v[0] != '0'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_GEMM_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 64; }();
-    if (pf_on && q8_on && T >= pf_min_t && ggml_type == 8 /* GGML_TYPE_Q8_0 */ &&
+    static const int64_t q8_inline_max_t = [] {
+        bool invalid = false;
+        const int64_t v = strata_pf_parse_q8_inline_max_t(std::getenv("STRATA_PF_Q8_INLINE_MAX_T"), &invalid);
+        if (invalid)
+            std::fprintf(stderr, "strata prefill: STRATA_PF_Q8_INLINE_MAX_T is not a valid non-negative integer, using 4096\n");
+        return v;
+    }();
+    if (pf_on && strata_pf_q8_inline_eligible(T, pf_min_t, q8_inline_max_t, q8_on) && ggml_type == 8 /* GGML_TYPE_Q8_0 */ &&
         strata_pf_gemm_q8f16(X, ldx > 0 ? ldx : K, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
