@@ -17,9 +17,14 @@ counts as contention.  First refusal wins.  Checks:
      fail closed); a running GPU ctest is itself a KFD context, so only engine-named entries refuse;
   3. the /v1/models probe answers with a loaded model.  The default is http://127.0.0.1:8086/v1/models
      and STRATA_SERVER_URL overrides it - the guard never hardcodes a host address (card rule).  A
-     refused connection means no server; a timeout or an unparsable answer fails closed.
+     refused connection means no server; a timeout or an unparsable answer fails closed.  Note: a
+     server bound only to a non-loopback interface is invisible to the default URL (refused leg);
+     checks 1 and 2 still see that engine, and a deploy may set STRATA_SERVER_URL to the bound
+     address to arm this leg there as well.
 
-Escape hatch for a supervised window: STRATA_ALLOW_GPU_CTEST_WITH_SERVER=1.
+Escape hatch for a supervised window: STRATA_ALLOW_GPU_CTEST_WITH_SERVER=1.  A wrapped test whose
+ctest SKIP_RETURN_CODE is taken by its own skip path re-points the refusal with
+STRATA_CTGUARD_SKIP_CODE (default 77).
 The check roots are overridable for the card's negative-control receipts:
 STRATA_CTGUARD_PROC_ROOT, STRATA_CTGUARD_KFD_ROOT (point them at a fake tree and the same code
 paths decide; STRATA_SERVER_URL already redirects the HTTP leg).
@@ -140,7 +145,9 @@ def main(argv):
             "GPU-CTEST GUARD: a resident engine beside the GPU ctest suite is the proven 719/KFD "
             "contention trigger (e7b036, id:0b19bc): stop the engine (or unload the brain), or run in "
             "a supervised window with STRATA_ALLOW_GPU_CTEST_WITH_SERVER=1\n")
-        return 77
+        # ctest SKIP_RETURN_CODE is a single value: a test that already skips with its own code
+        # (e.g. iq_parity with 3) points the refusal at that code via STRATA_CTGUARD_SKIP_CODE.
+        return int(os.environ.get("STRATA_CTGUARD_SKIP_CODE") or 77)
     if check_only:
         print("GPU-CTEST GUARD: clear - no resident engine, no live KFD context, no loaded model")
         return 0
