@@ -899,6 +899,14 @@ struct strata_context_impl {
             err = "a prompt cannot end in a picture";
             return false;
         }
+        if (slot.image_keys.empty()) {
+            // has_mtmd is true for EVERY request of a --mmproj server (llama.cpp sets it from mctx, not from the
+            // request's content), so plain text prompts reach here with zero pictures encoded.  Drop the empty
+            // file: GENI pushed the engine through upload_mrope (a 3 MiB H2D copy and the multimodal position
+            // path) on every text-only request (#e7b036).
+            ::unlink(slot.images_path.c_str());
+            slot.images_path.clear();
+        }
         return true;
     }
 
