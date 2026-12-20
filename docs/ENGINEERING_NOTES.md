@@ -168,7 +168,7 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     the gfx1151 default table - the deliberate first bit-changing entries there, carrying the
     KLD/ABBA-gated Aurora profile (their tok/s claim of 989 -> 1,600-1,830 rides window
     id:79896f, not this card). Re-tuned 48 cases (the audit's QFN + Qwen4 shapes x T 128..16,384,
-    `tune_hipblaslt` on node2, zero accuracy-gate rejects) -> 36 new rows, table 130 -> 164;
+    `tune_hipblaslt` on Strix Halo test host, zero accuracy-gate rejects) -> 36 new rows, table 130 -> 164;
     measured best-vs-hipBLAS speedups across the 48 cases ran 2.28-7.48x, and the small buckets
     sometimes win with different solutions (f16 2388/2389, bf16 1174/1175/1176) than the big
     buckets' 2390/1177 - which the snapped-to-2047 rows could never express.
