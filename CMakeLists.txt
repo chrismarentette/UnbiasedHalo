@@ -730,7 +730,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(vmm_test tests/core/vmm_test.cpp)
     target_link_libraries(vmm_test PRIVATE strata_engine)
     add_test(NAME vmm_test COMMAND vmm_test)
-    set_tests_properties(vmm_test PROPERTIES TIMEOUT 60)
+    # id:1720ca: the freed-handle probe now polls the async ROCr teardown under one shared 30 s deadline;
+    # with the settle window and the release lag loops the worst case no longer fits a 60 s ctest budget.
+    set_tests_properties(vmm_test PROPERTIES TIMEOUT 120)
     # id:1f7784: the elastic K/V's grow/shrink accounting (mapped AND zeroed counts as cells) on the same VMM
     add_executable(kv_grow_test tests/core/kv_grow_test.cpp)
     target_link_libraries(kv_grow_test PRIVATE strata_engine)
