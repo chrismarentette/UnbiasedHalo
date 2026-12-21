@@ -28,6 +28,14 @@ struct SamplerParams {
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
 
+    // ---- --relaxed-drafting (halo-opt-2, see core/spec_prob.hpp).  0 (default): the exact rejection-sampling rule.
+    // > 0: a verify row ALSO keeps its draft d when p(d) >= relaxed_alpha * max_i p(i) - i.e. any draft inside the
+    // nucleus the request already samples from may be kept without a coin flip.  Only the probabilistic verifier
+    // reads it, and only for sampled requests (greedy/T=0 never reaches `sample_tokens_spec`); a request with a
+    // logit_bias (grammar-, tool- or control-token masking) is never relaxed at all, and a masked token has p = 0,
+    // which the rule can never accept.  Output distribution drifts from p by design - it is an opt-in speed knob.
+    float relaxed_alpha = 0.0f;
+
     // ---- THE COMPACT-VOCAB HEAD (the head-vocab plan, S27).  A `NativeHead` running a row subset
     // produces logits [n_tokens, n_sub] where column s is the head row of CANONICAL id sub_to_id[s].
     // The engine keeps speaking canonical ids everywhere - `history`, `out`, `dtok`, and
