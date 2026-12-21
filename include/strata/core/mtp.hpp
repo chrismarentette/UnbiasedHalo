@@ -222,6 +222,15 @@ private:
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
+    // the fused planar-Q4_0 draft head (halo-radar-2a): `make_q4_head`'s repack of the Q4_0 rows plus the
+    // scratch of the fused GEMV + top-16 + merge.  `fused_nb_ > 0` iff every buffer exists; the non-coupled
+    // round/step graphs then score the draft head without ever writing `head_logits_`.
+    uint8_t* dhead_q4p_ = nullptr;
+    void* q4p_act_ = nullptr;
+    float* q4p_cval_ = nullptr;
+    int32_t* q4p_cidx_ = nullptr;
+    float* q4p_bsum_ = nullptr;
+    int fused_nb_ = 0;
     std::string dvocab_path_;
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original

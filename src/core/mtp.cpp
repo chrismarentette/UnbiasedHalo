@@ -19,6 +19,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/draft_head_q4.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -148,6 +149,11 @@ MtpDrafter::~MtpDrafter() {
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
+    if (dhead_q4p_) cudaFree(dhead_q4p_);
+    if (q4p_act_) cudaFree(q4p_act_);
+    if (q4p_cval_) cudaFree(q4p_cval_);
+    if (q4p_cidx_) cudaFree(q4p_cidx_);
+    if (q4p_bsum_) cudaFree(q4p_bsum_);
     if (owns_draft_head_ && dhead_) { strata::kernels::native_q6_k_unpack(dhead_); cudaFree(dhead_); }
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
@@ -230,6 +236,52 @@ bool MtpDrafter::make_q4_head(std::string& err) {
     dhead_type_ = GGML_Q4_0;
     std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
                  (long long) n_dvocab_, (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
+    // halo-radar-2a: repack the Q4_0 rows into the planar layout and give the draft head the fused
+    // GEMV + top-16 + merge (the PolyStrata dhq4 kernel): one chain step scores its row and answers the
+    // greedy pick plus the top probability WITHOUT the FP32 logits ever reaching DRAM.  The interleaved
+    // Q4_0 rows stay: they are the coupled sampler's head and this path's fallback.  Anything that does
+    // not fit or is not supported leaves `fused_nb_` at 0 and the chain runs the generic head as before.
+    if (strata::kernels::q4_fused_head_supported((int) N)) {
+        int sm = 0;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device_) != cudaSuccess) {
+            sm = 0;
+            (void) cudaGetLastError();
+        }
+        const int nb = strata::kernels::q4_fused_n_blocks(n_dvocab_, sm);
+        const std::size_t hb = strata::kernels::q4_fused_head_bytes((int) N, n_dvocab_);
+        void* head4 = nullptr;
+        void* act = nullptr;
+        float* cval = nullptr;
+        int32_t* cidx = nullptr;
+        float* bsum = nullptr;
+        const bool fits = cudaMalloc(&head4, hb) == cudaSuccess &&
+                          cudaMalloc(&act, strata::kernels::q4_fused_act_bytes((int) N)) == cudaSuccess &&
+                          cudaMalloc((void**) &cval, strata::kernels::q4_fused_cval_bytes(nb)) == cudaSuccess &&
+                          cudaMalloc((void**) &cidx, strata::kernels::q4_fused_cidx_bytes(nb)) == cudaSuccess &&
+                          cudaMalloc((void**) &bsum, strata::kernels::q4_fused_bsum_bytes(nb)) == cudaSuccess;
+        if (fits) {
+            strata::kernels::q4_fused_pack(dhead_, (int) N, n_dvocab_, head4, nullptr);
+            dhead_q4p_ = (uint8_t*) head4;
+            q4p_act_ = act;
+            q4p_cval_ = cval;
+            q4p_cidx_ = cidx;
+            q4p_bsum_ = bsum;
+            fused_nb_ = nb;
+            vram_ += hb + strata::kernels::q4_fused_act_bytes((int) N) +
+                     strata::kernels::q4_fused_cval_bytes(nb) + strata::kernels::q4_fused_cidx_bytes(nb) +
+                     strata::kernels::q4_fused_bsum_bytes(nb);
+            std::fprintf(stderr, "strata mtp: --mtp-q4: fused planar head on (%d CTAs, top-%d per CTA, logits stay on chip)\n",
+                         nb, (int) strata::kernels::kQ4FusedTopK);
+        } else {
+            (void) cudaGetLastError();
+            if (head4) cudaFree(head4);
+            if (act) cudaFree(act);
+            if (cval) cudaFree(cval);
+            if (cidx) cudaFree(cidx);
+            if (bsum) cudaFree(bsum);
+            std::fprintf(stderr, "strata mtp: --mtp-q4: the fused planar head does not fit, the generic head path stays\n");
+        }
+    }
     return true;
 #else
     err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
@@ -1295,11 +1347,22 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
-        native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        const bool fused_head = sub && !coupled_rec_ && fused_nb_ > 0 && T == 1;
+        if (fused_head) {
+            // the fused planar-Q4_0 head: `sample_` quantizes on-chip, each CTA keeps its top-16 AND its
+            // softmax partial (max, sum), and the merge below answers the draft id (mapped through
+            // `dvocab_` there) plus the top probability with the full denominator - `head_logits_`,
+            // `argmax_rows` / `sample_tokens`, `row_top_prob` and `map_ids` are all replaced by this pair
+            // of launches.  The coupled branch keeps the full-logits path (it rewrites the row).
+            strata::kernels::q4_fused_gemv_topk(dhead_q4p_, sample_, q4p_act_, q4p_cval_, q4p_cidx_, q4p_bsum_,
+                                                (int) N, nv, fused_nb_, 1.0f, cs);
+        } else {
+            native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, T, cs);
+        }
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
@@ -1313,17 +1376,22 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
-        if (argmax_rows_wanted()) {
-            argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
+        if (fused_head) {
+            strata::kernels::q4_fused_topk_merge(q4p_cval_, q4p_cidx_, q4p_bsum_, fused_nb_, dvocab_, out_ids_,
+                                                 probs_, cs);
         } else {
-            SamplerParams sp;
-            sp.greedy = true;
-            sp.temperature = 0.0f;
-            sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+            if (argmax_rows_wanted()) {
+                argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
+            } else {
+                SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+            }
+            if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
+            else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+            if (sub) map_ids(out_ids_, dvocab_, T, cs);
         }
-        if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-        else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
-        if (sub) map_ids(out_ids_, dvocab_, T, cs);
         g_mp.stamp(15, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();

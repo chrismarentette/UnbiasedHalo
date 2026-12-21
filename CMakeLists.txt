@@ -479,6 +479,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
+                          src/kernels/cuda/draft_head_q4.cu
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
@@ -1201,6 +1202,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(quantize_act_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(quantize_act_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
+  # fused planar-Q4_0 draft head (GEMV + top-16 + merge) against an FP64 host reference (GPU, synthetic, no model)
+  add_executable(draft_head_q4_parity src/kernels/draft_head_q4_parity.cpp)
+  target_include_directories(draft_head_q4_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(draft_head_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME draft_head_q4_parity COMMAND draft_head_q4_parity)
 
   # the verify window's routing in one multi-column BF16 projection + one top-k, bitwise the per-token calls
   add_executable(route_window_parity src/kernels/route_window_parity.cpp)

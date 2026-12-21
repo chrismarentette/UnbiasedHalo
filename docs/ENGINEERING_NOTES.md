@@ -20,8 +20,8 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 - **64-token WY chunked GDN scan (`STRATA_GDN_CHUNKED`):** `STRATA_GDN64_WMMA` (`src/prefill/gdn_chunk_wmma.cuh:14`) executes FP16 Wave32 WMMA matrix-core recurrences with FP32 state accumulation (`0` spills), pairing with `STRATA_PF_F16`, `STRATA_PF_HCDOWN`, `STRATA_PF_GEMM`, `STRATA_PF_FUSED`, `STRATA_PF_FUSED_KQ`, `STRATA_HC_Q8`, `STRATA_SH_STREAM` (`src/core/arch_defaults.cpp:58`), and calibrated `STRATA_HIPBLASLT_TUNING` (`128` rows in `tools/hip/gfx1151-hipblaslt-100401.txt`).
 
 ### 1.4 Hysteresis-Gated Suffix Drafting on 4-Stream Native MTP (`STRATA_SUFFIX_HYST`)
-- **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:15196`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1710`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
-- **4-stream Hyper-Connection `Qwen4` MTP (`v0.4.6`):** `strata-q4` dispatches native `Q4_K` `blk.40` draft experts (`native_expert_grouped` at `src/core/mtp.cpp:1221`) with `STRATA_SPEC_COUPLED`, reaching `73.1` (`3.2k`), `91.4` (`8k`), and `84.7` (`64k`) `tok/s` decode (`76.2%–87.0%` acceptance) on `Qwen4-35B-A3B-UD-IQ3_XXS` (`bench/results/v046-q4-mtp.json`).
+- **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:15179`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1778`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
+- **4-stream Hyper-Connection `Qwen4` MTP (`v0.4.6`):** `strata-q4` dispatches native `Q4_K` `blk.40` draft experts (`native_expert_grouped` at `src/core/mtp.cpp:1273`) with `STRATA_SPEC_COUPLED`, reaching `73.1` (`3.2k`), `91.4` (`8k`), and `84.7` (`64k`) `tok/s` decode (`76.2%–87.0%` acceptance) on `Qwen4-35B-A3B-UD-IQ3_XXS` (`bench/results/v046-q4-mtp.json`).
 
 ### 1.5 Zero-Branch Compile-Time Geometry Specialization (`STRATA_GEOMETRY`)
 - `ModelGeometry` (`include/strata/core/geometry.hpp:23`) binds trunk layer counts, attention/GDN dimensions, MoE expert counts, and `hc` streams at compile time via `-DSTRATA_GEOMETRY=q4_lite` (`Makefile` target `q4-hip` -> `strata-q4`), allowing kernels to `static_assert` shapes with zero runtime branching on the primary `flash_next` (`strata`) path while sharing one frontend and kernel codebase.
@@ -51,7 +51,7 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
 3. **`iq4_nl` non-linear KV cache vs `i8x8` WMMA (`STRATA_QSA_DECODE_WMMA`):**
    - *Observation:* Non-linear 4-bit centroids (`iq4_nl`) cannot feed RDNA 3.5 `i8 x i8` matrix cores (`attn_chunk_wmma_i8_body`, `src/kernels/cuda/qsa_decode_attn.cu:360`) without unpacking back to `FP16`. Meanwhile `--kv int8` already fits `256k` `Qwen3.8-Flash-Next` within `~93.4 GiB` (`~25 GiB` UMA headroom). Rejected for `strata`; deferred only as a future `512k` memory-saving option for `strata-poly`.
 4. **`--spec-draft-adaptive` vs fixed-depth speculative drafting (`strix-llama.cpp` baseline check):**
-   - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:15196`) on fixed 4-step native MTP.
+   - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:15179`) on fixed 4-step native MTP.
 5. **Side-stream LLC decode weight prefetch (`v0.4.8` ABBA evaluation, `bench/results/v048-qfn-abba.json`):**
    - *Hypothesis:* Launching a read-only prefetch kernel on a side stream between MoE blocks would keep small norm/GDN/QSA/HC weights hot in the 32 MB MALL.
    - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:58`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:622`, `#pragma unroll 1` at `src/kernels/cuda/fused_gr.cu:681`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) shipped in `v0.4.8`.
@@ -137,18 +137,3 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     and crushes `UD-IQ2_XXS` `0.0975` vs `0.1601`) — validating `STQ-2.500bpw` for 8 GB cards while
     keeping the `~5.1 bpw` `QFN` high-bitrate question open only if a dedicated QFN rate ladder is
     ever funded.
-15. **Qwen3.8-Flash-Next (QFN) true-BF16 KLD quant ladder (`bench/results/qfn-true-bf16-kld-ladder-2026-12-18.json`):**
-    Measured the complete 7-rung frontier (4 Unsloth UD + 2 ISTA-DASLab GSQ-RCO + 1 Gyro) on NVIDIA
-    A100-SXM4 (`llama-perplexity b13435`, `20` chunks x `512` tokens = `5,100` scored rows against
-    pre-computed true-BF16 base `jesdga/basalt-kld-bases/flashnext-bf16-base.kld`, `base PPL = 2.2883`).
-    *Results (Mean KLD / Median KLD / p99 / Same top-1):* `UD-Q4_K_XL` (`111.33 GB`) **`0.0673 / 0.0050
-    / 0.975 / 93.43%`**, `UD-IQ4_XS` (`93.67 GB`) `0.0923 / 0.0095 / 1.206 / 92.57%`, `UD-Q3_K_XL`
-    (`89.46 GB`) `0.1132 / 0.0112 / 1.513 / 91.61%`, `UD-IQ3_XXS` (`83.63 GB`) `0.1370 / 0.0149 / 1.944
-    / 90.59%`, `ISTA-GSQ-RCO-IQ3_S` (`83.62 GB`) `0.1683 / 0.0150 / 2.178 / 89.02%`,
-    `ISTA-GSQ-RCO-IQ3_XXS` (`75.84 GB`) `0.2780 / 0.0296 / 3.645 / 86.28%`; `Gyro-M-TQ2_0` (`91.97 GB`)
-    failed to load in upstream `llama.cpp b13435` (`blk.0.ffn_down_exps.weight`: invalid ggml type 144,
-    custom fork required). *Decision:* **Unsloth Dynamic 2.0 dominates the entire QFN frontier** (at
-    identical `83.6 GB` size, `UD-IQ3_XXS` beats `ISTA-GSQ-RCO-IQ3_S` by `-22.8%` KLD / `+1.57pp`
-    Top-1). **Keep `UD-Q4_K_XL` as the primary 128 GB UMA production quant** (`+37%` tighter KLD than
-    `UD-IQ4_XS`, `2.04x` tighter than `UD-IQ3_XXS`, `4.13x` tighter than `ISTA-GSQ-RCO-IQ3_XXS`);
-    `UD-IQ4_XS` (`-17.7 GB`) is the clean runner-up if extra UMA headroom is ever required.
