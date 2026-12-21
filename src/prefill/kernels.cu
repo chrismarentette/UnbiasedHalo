@@ -8,6 +8,7 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/wave32_xor.hpp"   // (halo-opt-6 Rank 4: DPP lane exchanges, bitwise = ds_bpermute)
 #include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
@@ -24,6 +25,8 @@
 namespace strata::prefill {
 namespace {
 
+namespace w32 = strata::kernels::w32;
+
 constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC, LR = (int) strata::core::kCompiledGeometry.hc_lr;
 constexpr int FFC = (int) strata::core::kCompiledGeometry.n_ff, GUC = 2 * FFC, KU = (int) strata::core::kCompiledGeometry.n_expert_used;
 constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size, HK = (int) strata::core::kCompiledGeometry.ssm_k_heads, HV = (int) strata::core::kCompiledGeometry.ssm_v_heads, C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;
@@ -31,12 +34,12 @@ constexpr int NH = (int) strata::core::kCompiledGeometry.n_head, NKV = (int) str
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += w32::xor_float(v, o);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, w32::xor_float(v, o));
     return v;
 }
 __device__ __forceinline__ uint16_t bf(float f) {
@@ -238,13 +241,13 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
     }
     if (steer && mode == 0) {
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        for (int o = 16; o > 0; o >>= 1) dot += w32::xor_float(dot, o);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
         __syncthreads();
         if (threadIdx.x < 32) {
             float p = threadIdx.x < 8 ? part[threadIdx.x] : 0.0f;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+            for (int o = 16; o > 0; o >>= 1) p += w32::xor_float(p, o);
             if (threadIdx.x == 0) part[0] = p;
         }
         __syncthreads();
@@ -390,9 +393,9 @@ __global__ void gdn_conv_l2_kernel(const float* __restrict__ hist, const float* 
             const float v = h[(tb + j) * C + c];
             // gdn_l2_kernel as the compiler built it: the first xor step adds the partner's rounded square to an
             // unrounded own one (an fma), the other steps are plain adds - spelled out so no contraction can differ
-            float sq = __fmaf_rn(v, v, __shfl_xor_sync(0xffffffffu, __fmul_rn(v, v), 16));
+            float sq = __fmaf_rn(v, v, w32::xor_float(__fmul_rn(v, v), 16));
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, o));
+            for (int o = 8; o > 0; o >>= 1) sq = __fadd_rn(sq, w32::xor_float(sq, o));
             if ((threadIdx.x & 31) == 0) part[j][threadIdx.x >> 5] = sq;
         }
         __syncthreads();
@@ -1484,9 +1487,9 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
         const float oc = y[at];
         // (warp_sum as the compiler built it: the first xor step adds the partner's rounded square to an unrounded own
         // one, an fma; spelled out so neither instance's contraction can differ)
-        float sp = __fmaf_rn(oc, oc, __shfl_xor_sync(0xffffffffu, __fmul_rn(oc, oc), 16));
+        float sp = __fmaf_rn(oc, oc, w32::xor_float(__fmul_rn(oc, oc), 16));
 #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, __shfl_xor_sync(0xffffffffu, sp, o));
+        for (int o = 8; o > 0; o >>= 1) sp = __fadd_rn(sp, w32::xor_float(sp, o));
         __syncthreads();                               // the previous row's sums are read
         if ((col & 31) == 0) wsum[col >> 5] = sp;
         __syncthreads();
@@ -1905,8 +1908,8 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         for (int i = 1; i < REG; ++i) if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
 #pragma unroll
         for (int m = 16; m; m >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, m);
-            const int oi = __shfl_xor_sync(0xffffffffu, ex, m);
+            const float ob = w32::xor_float(best, m);
+            const int oi = w32::xor_int(ex, m);
             if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
         }
         if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
@@ -2085,7 +2088,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
         return;
     }
     float a = fabsf(x);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, w32::xor_float(a, o));
     __shared__ float wm[2];
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();

@@ -80,8 +80,8 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/core/verify.cpp", 4216, 4216, r"loop_adapter_set_passes\("),
     ("frontend/strata_context.cpp", 1535, 1535, r"loop_passes"),
     ("include/strata/artifact/gguf_reader.hpp", 406, 406, r"void release_uploaded_pages\(\) const"),
-    ("src/kernels/cuda/qsa_decode_attn.cu", 360, 360, r"attn_chunk_wmma_i8_body\("),
-    ("src/kernels/cuda/qsa_decode_attn.cu", 657, 657, r"bool decode_wmma_attn\(\)"),
+    ("src/kernels/cuda/qsa_decode_attn.cu", 361, 361, r"attn_chunk_wmma_i8_body\("),
+    ("src/kernels/cuda/qsa_decode_attn.cu", 658, 658, r"bool decode_wmma_attn\(\)"),
     ("src/core/arch_defaults.cpp", 51, 51, r"STRATA_QSA_DECODE_WMMA"),
     ("src/core/arch_defaults.cpp", 58, 58, r"STRATA_SH_STREAM"),
     ("src/prefill/gdn_chunk_wmma.cuh", 14, 14, r"#define STRATA_GDN64_WMMA 1"),
@@ -91,8 +91,8 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("include/strata/core/geometry.hpp", 23, 23, r"struct ModelGeometry"),
     ("src/ik2/ik2_rdna.inc", 96, 96, r"Ws\[kRmBN \* kRmLd\]"),
     ("src/ik2/ik2_rdna.inc", 275, 275, r"experts_rdna_reg32_kernel\("),
-    ("src/kernels/cuda/fused_gr.cu", 622, 622, r"gr_down_v3_kernel\("),
-    ("src/kernels/cuda/fused_gr.cu", 681, 681, r"#pragma unroll 1"),
+    ("src/kernels/cuda/fused_gr.cu", 623, 623, r"gr_down_v3_kernel\("),
+    ("src/kernels/cuda/fused_gr.cu", 682, 682, r"#pragma unroll 1"),
 )
 
 # Paths that only exist upstream (the post-4058aa782 layout, and the submodule): counted, never resolved.
