@@ -1,8 +1,11 @@
 #pragma once
-// CUDA virtual memory (the elastic K/V, --kv-grow): an address range reserved once, whose physical memory is mapped and
-// unmapped in chunks of the device's granularity (2 MiB).  The K/V pools grow with the context by taking chunks the
-// expert cache gives up, and neither moves: every captured graph and stored pointer stays valid.  The driver calls
-// are reached through the runtime's entry-point query, so nothing links the driver library.  Not under HIP.
+// Virtual memory for the elastic K/V (--kv-grow): an address range reserved once, whose physical memory is mapped and
+// unmapped in chunks (CUDA: the driver's 2 MiB granularity; HIP: 16 MiB by default - the driver minimum is 4 KiB but
+// it caps a process at ~1018 live mappings, so the chunk size is the elastic budget, and STRATA_VMM_CHUNK_MIB sets
+// it).  The K/V pools grow with the context by taking chunks the
+// expert cache gives up, and neither moves: every captured graph and stored pointer stays valid.  Under CUDA the
+// driver calls are reached through the runtime's entry-point query, so nothing links the driver library; under HIP
+// (STRATA_USE_HIP) the runtime exposes them directly and a startup probe gates them.  Not under the gfx906 layer.
 
 #include <cstdint>
 #include <vector>
