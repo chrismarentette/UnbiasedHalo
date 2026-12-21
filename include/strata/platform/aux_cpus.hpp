@@ -44,6 +44,7 @@ struct LogicalCpu {
     int cpu = -1;
     long pkg = -1;
     long core = -1;
+    int l3 = -1;    ///< L3 domain: the first logical CPU sharing this CPU's L3 (-1: unknown). halo-opt-6 rank 3.
 };
 
 /// "24,26,30-31" -> {24, 26, 30, 31} (sorted, no duplicates).  False for anything else (empty items, letters,
@@ -83,6 +84,13 @@ inline bool parse_cpu_list(const std::string& text, std::vector<int>& out) {
 /// The CPUs `auto` gives to the aux threads, in order: the SMT siblings of the host's physical core first, then every
 /// CPU of a physical core that has no worker and is not the host's.  A CPU that shares a core with a worker is never
 /// returned, and neither is one whose core is unknown (no sysfs): it might be a worker's sibling.
+///
+/// halo-opt-6 rank 3 (docs/HALO-OPT6-STRIX-AUDIT.md 4.1): when the allowed CPUs report more than one L3 domain
+/// (Strix Halo's dual-CCD Zen 5: one 32 MiB L3 per CCD), the aux threads get the HOST domain's spare CPUs instead:
+/// they share the host's L3-hot control lines, and a thread on the far CCD pays the Infinity Fabric bounce on every
+/// access.  The host core's own SMT sibling is NEVER returned there - its idle issue slots are what keep the host's
+/// doorbell spin-poll at full width.  Within a domain: spare-core primaries first, then their SMT siblings; when the
+/// host's domain holds nothing spare, the far domains' spare CPUs.  Without L3 information the rule is the old one.
 inline std::vector<int> derive(const std::vector<LogicalCpu>& allowed, int host_cpu, const std::vector<int>& worker_cpus) {
     using Key = std::pair<long, long>;
     auto key_of = [&](int cpu, Key& k) {
@@ -97,6 +105,37 @@ inline std::vector<int> derive(const std::vector<LogicalCpu>& allowed, int host_
     }
     Key host_key;
     const bool host_known = host_cpu >= 0 && key_of(host_cpu, host_key);
+    std::vector<int> domains;
+    for (const LogicalCpu& c : allowed)
+        if (c.l3 >= 0 && std::find(domains.begin(), domains.end(), c.l3) == domains.end()) domains.push_back(c.l3);
+    if (domains.size() >= 2) {                    // halo-opt-6 rank 3: the dual-CCD rule (see the comment above)
+        int host_l3 = -1;
+        for (const LogicalCpu& c : allowed)
+            if (c.cpu == host_cpu) host_l3 = c.l3;
+        auto spare = [&](const LogicalCpu& c) {
+            if (c.cpu == host_cpu || c.pkg < 0 || c.core < 0) return false;
+            const Key k{c.pkg, c.core};
+            if (host_known && k == host_key) return false;   // the host core AND its SMT sibling stay to themselves
+            if (std::find(worker_cpus.begin(), worker_cpus.end(), c.cpu) != worker_cpus.end()) return false;
+            return std::find(worker_keys.begin(), worker_keys.end(), k) == worker_keys.end();
+        };
+        auto primary = [&](const LogicalCpu& c) {
+            for (const LogicalCpu& o : allowed)
+                if (o.cpu < c.cpu && o.pkg == c.pkg && o.core == c.core) return false;
+            return true;
+        };
+        std::vector<int> near_prim, near_sib, far_prim, far_sib;
+        for (const LogicalCpu& c : allowed) {
+            if (c.l3 < 0 || !spare(c)) continue;   // a CPU without L3 sysfs has no domain to belong to
+            const bool near = c.l3 == host_l3;
+            (primary(c) ? (near ? near_prim : far_prim) : (near ? near_sib : far_sib)).push_back(c.cpu);
+        }
+        for (std::vector<int>* v : {&near_prim, &near_sib, &far_prim, &far_sib}) std::sort(v->begin(), v->end());
+        std::vector<int> near_set = near_prim, far_set = far_prim;
+        near_set.insert(near_set.end(), near_sib.begin(), near_sib.end());
+        far_set.insert(far_set.end(), far_sib.begin(), far_sib.end());
+        return near_set.empty() ? far_set : near_set;
+    }
     std::vector<int> siblings, free_cores;
     for (const LogicalCpu& c : allowed) {
         if (c.cpu == host_cpu || c.pkg < 0 || c.core < 0) continue;
@@ -160,6 +199,8 @@ struct State {
     std::vector<int> plan;                        ///< the aux CPUs (empty: nothing to do)
     std::vector<int> workers;                     ///< the pool's CPUs: their threads are never touched
     int host_cpu = -1;                            ///< the CPU the host thread is pinned to (-1: unknown)
+    int host_sib = -1;                            ///< the host core's SMT sibling (-1: none). halo-opt-6 rank 3.
+    bool multi_l3 = false;                        ///< the allowed CPUs span more than one L3 domain (dual-CCD)
     cpu_set_t target;
     std::set<int> owned;                          ///< tids of pool workers and host threads
     std::map<int, cpu_set_t> original;            ///< tid -> the mask it had before this module moved it
@@ -298,6 +339,7 @@ inline bool off_host_target_locked(const State& s, cpu_set_t& out) {
         int n = 0;
         for (int c : s.allowed) {
             if (c == s.host_cpu) continue;
+            if (s.multi_l3 && c == s.host_sib) continue;   // halo-opt-6 rank 3: the spin-poll's core keeps both threads
             if (skip_workers && std::find(s.workers.begin(), s.workers.end(), c) != s.workers.end()) continue;
             CPU_SET(c, &out);
             ++n;
@@ -366,8 +408,21 @@ inline std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus) {
         }
         return v;
     };
+    // halo-opt-6 rank 3: the L3 domain of a CPU, named by the first logical CPU in the sysfs list of CPUs that share
+    // its L3 (cache/index3/shared_cpu_list: "0-7,16-23" for every CPU of Strix Halo's CCD 0).  -1: no L3 sysfs
+    // (older kernels, some ARM boards), which keeps the single-domain rules.
+    auto read_l3 = [](int cpu) -> int {
+        char path[112];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", cpu);
+        long v = -1;
+        if (std::FILE* f = std::fopen(path, "r")) {
+            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
+            std::fclose(f);
+        }
+        return (int) v;
+    };
     std::vector<LogicalCpu> out;
-    for (int c : cpus) out.push_back({c, read_id(c, "physical_package_id"), read_id(c, "core_id")});
+    for (int c : cpus) out.push_back({c, read_id(c, "physical_package_id"), read_id(c, "core_id"), read_l3(c)});
     return out;
 }
 
@@ -386,6 +441,19 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
         s.plan = plan;
         s.workers = worker_cpus;
         s.host_cpu = host_cpu;
+        // halo-opt-6 rank 3: on a CPU with more than one L3 domain (dual-CCD Zen 5), place_off_host and the sweep's
+        // target also keep off the host's SMT sibling, so the host core keeps both of its hardware threads.
+        {
+            std::vector<int> doms;
+            for (const LogicalCpu& c : allowed)
+                if (c.l3 >= 0 && std::find(doms.begin(), doms.end(), c.l3) == doms.end()) doms.push_back(c.l3);
+            s.multi_l3 = doms.size() >= 2;
+            s.host_sib = -1;
+            for (const LogicalCpu& c : allowed)
+                for (const LogicalCpu& h : allowed)
+                    if (host_cpu >= 0 && c.cpu != host_cpu && h.cpu == host_cpu && c.pkg >= 0 && c.pkg == h.pkg &&
+                        c.core == h.core && (s.host_sib < 0 || c.cpu < s.host_sib)) s.host_sib = c.cpu;
+        }
         CPU_ZERO(&s.target);
         for (int c : plan) CPU_SET(c, &s.target);
         s.have_plan.store(!plan.empty(), std::memory_order_release);

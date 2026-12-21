@@ -8,7 +8,7 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 
 ### 1.1 Zero-Reload Per-Request Cache-Safe `loop_passes=1|2|3` (`v0.4.2`)
 - **Pre-folded execution plans:** When a looped adapter is loaded (`--loop-adapter`, `--loop-max-passes 3`), the runtime pre-folds `PassPlan` tables (`WorkspaceEntry`, `CrossPassMixer`, and per-pass LoRA `b_eff` with shared `lora_a` pointers) for `T = 2..max_passes` (`rem_idx = T - 1 - p`), and `loop_adapter_set_passes()` (`src/kernels/cuda/loop_adapter.cu:1247`) switches the active pass count between requests with zero weight reload.
-- **HIP Graph and `ConvCache` isolation:** `Verifier::capture_all()` (`src/core/verify.cpp:4210`) captures separate graph banks keyed by `pass_slot()`, and `ConversationCache` / `RESUME` / `session_config_fingerprint` isolate state by `loop_passes` so `T=1`, `T=2`, and `T=3` prefixes never cross-hit.
+- **HIP Graph and `ConvCache` isolation:** `Verifier::capture_all()` (`src/core/verify.cpp:4216`) captures separate graph banks keyed by `pass_slot()`, and `ConversationCache` / `RESUME` / `session_config_fingerprint` isolate state by `loop_passes` so `T=1`, `T=2`, and `T=3` prefixes never cross-hit.
 - **HTTP boundary validation:** `unbiased-strata` parses `"loop_passes": 1|2|3` per request (`frontend/strata_context.cpp:1535`), returning `HTTP 400` on out-of-range values and preserving bit-exact `T=1` parity (`sha256: a365a162d9aadd1b` before and after `T=2`/`T=3` runs on the same PID).
 
 ### 1.2 Inward Page-Aligned `POSIX_FADV_DONTNEED` Post-`munmap()` (`v0.4.7`)
@@ -18,10 +18,11 @@ Technical notes on the six core techniques, binary-level CI tripwires, and empir
 ### 1.3 0-Spill Wave32 Hybrid-Attention Kernels (GDN + QSA INT8 WMMA)
 - **QSA INT8 decode WMMA (`STRATA_QSA_DECODE_WMMA`):** `attn_chunk_wmma_i8_body` (`src/kernels/cuda/qsa_decode_attn.cu:360`, default on `gfx1151` via `decode_wmma_attn()` at `src/kernels/cuda/qsa_decode_attn.cu:657` and `src/core/arch_defaults.cpp:51`) runs `i8 x i8` matrix cores with `0` VGPR/SGPR spills. On `66k` `Qwen3.8-Flash-Next` (`--kv int8`), cache-hit decode rose `+12.1%` (`50.86 -> 56.99 tok/s`) while lowering KL divergence vs `--kv fp16` (`0.03480 -> 0.03173`).
 - **64-token WY chunked GDN scan (`STRATA_GDN_CHUNKED`):** `STRATA_GDN64_WMMA` (`src/prefill/gdn_chunk_wmma.cuh:14`) executes FP16 Wave32 WMMA matrix-core recurrences with FP32 state accumulation (`0` spills), pairing with `STRATA_PF_F16`, `STRATA_PF_HCDOWN`, `STRATA_PF_GEMM`, `STRATA_PF_FUSED`, `STRATA_PF_FUSED_KQ`, `STRATA_HC_Q8`, `STRATA_SH_STREAM` (`src/core/arch_defaults.cpp:58`), and calibrated `STRATA_HIPBLASLT_TUNING` (`128` rows in `tools/hip/gfx1151-hipblaslt-100401.txt`).
+- **Coherent zero-copy PLE embeddings + dual-CCD affinity on Strix Halo (`STRATA_PLE_ZEROCOPY`):** on HIP the PLE rows upload allocates `ple_emb_host[b]` `hipHostMalloc(Mapped | Coherent)` and the layer-1 block reads the rows straight through the mapped window (no `320 MiB`/chunk H2D copy, no `160 MiB` device duplicate; `=0` forces the pinned+copy path), the ExpertPool parks to two far-CCD fallback workers when an explicit `--expert-cache` holds every expert on an integrated device, aux threads land on the host CCD without ever taking the host core's SMT sibling, coherent doorbell slots carry `128`-byte granules, and the PCIe H2D probe is skipped on integrated parts (`docs/HALO-OPT6-IMPL.md`).
 
 ### 1.4 Hysteresis-Gated Suffix Drafting on 4-Stream Native MTP (`STRATA_SUFFIX_HYST`)
-- **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:15179`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1778`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
-- **4-stream Hyper-Connection `Qwen4` MTP (`v0.4.6`):** `strata-q4` dispatches native `Q4_K` `blk.40` draft experts (`native_expert_grouped` at `src/core/mtp.cpp:1273`) with `STRATA_SPEC_COUPLED`, reaching `73.1` (`3.2k`), `91.4` (`8k`), and `84.7` (`64k`) `tok/s` decode (`76.2%–87.0%` acceptance) on `Qwen4-35B-A3B-UD-IQ3_XXS` (`bench/results/v046-q4-mtp.json`).
+- **Coupled suffix and neural drafting:** `STRATA_SUFFIX_HYST` (default `8`, `src/program/generate.cpp:15244`) triggers suffix shortcutting inside `MtpDrafter::draft()` (`src/core/mtp.cpp:1713`) only when `SuffixDrafter::last_match() >= 8`, running `round_exec_` to keep MTP KV state aligned and verify `drafts[0] == sfx_tok0` before skipping `step_exec_[1..max_steps-1]`.
+- **4-stream Hyper-Connection `Qwen4` MTP (`v0.4.6`):** `strata-q4` dispatches native `Q4_K` `blk.40` draft experts (`native_expert_grouped` at `src/core/mtp.cpp:1224`) with `STRATA_SPEC_COUPLED`, reaching `73.1` (`3.2k`), `91.4` (`8k`), and `84.7` (`64k`) `tok/s` decode (`76.2%–87.0%` acceptance) on `Qwen4-35B-A3B-UD-IQ3_XXS` (`bench/results/v046-q4-mtp.json`).
 
 ### 1.5 Zero-Branch Compile-Time Geometry Specialization (`STRATA_GEOMETRY`)
 - `ModelGeometry` (`include/strata/core/geometry.hpp:23`) binds trunk layer counts, attention/GDN dimensions, MoE expert counts, and `hc` streams at compile time via `-DSTRATA_GEOMETRY=q4_lite` (`Makefile` target `q4-hip` -> `strata-q4`), allowing kernels to `static_assert` shapes with zero runtime branching on the primary `flash_next` (`strata`) path while sharing one frontend and kernel codebase.
@@ -51,7 +52,7 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
 3. **`iq4_nl` non-linear KV cache vs `i8x8` WMMA (`STRATA_QSA_DECODE_WMMA`):**
    - *Observation:* Non-linear 4-bit centroids (`iq4_nl`) cannot feed RDNA 3.5 `i8 x i8` matrix cores (`attn_chunk_wmma_i8_body`, `src/kernels/cuda/qsa_decode_attn.cu:360`) without unpacking back to `FP16`. Meanwhile `--kv int8` already fits `256k` `Qwen3.8-Flash-Next` within `~93.4 GiB` (`~25 GiB` UMA headroom). Rejected for `strata`; deferred only as a future `512k` memory-saving option for `strata-poly`.
 4. **`--spec-draft-adaptive` vs fixed-depth speculative drafting (`strix-llama.cpp` baseline check):**
-   - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:15179`) on fixed 4-step native MTP.
+   - *Observation:* Enabling adaptive draft depth (`--spec-draft-adaptive`) regressed against fixed `--draft-max 3` and `--draft-p-min 0` on mixed prompts and `25k–50k` deep context. `UnbiasedHalo` instead stacks deterministic `STRATA_SUFFIX_HYST` (`=8`, `src/program/generate.cpp:15244`) on fixed 4-step native MTP.
 5. **Side-stream LLC decode weight prefetch (`v0.4.8` ABBA evaluation, `bench/results/v048-qfn-abba.json`):**
    - *Hypothesis:* Launching a read-only prefetch kernel on a side stream between MoE blocks would keep small norm/GDN/QSA/HC weights hot in the 32 MB MALL.
    - *Measurement (`QFN` `256k`, `--kv int8`, `ABCCBA` gate):* Regressed `deep_context` (`~64k`) `T=1` decode by **`-9.8%`** (`55.97 -> 50.25 tok/s`) and `short_mixed` `T=1` (`54.36 -> 42.74 tok/s`) due to MALL and CU/stream contention with `QFN` concurrent streams (`STRATA_SH_STREAM`, `src/core/arch_defaults.cpp:58`). Rejected; only the `gr_down_v3_kernel` (`src/kernels/cuda/fused_gr.cu:622`, `#pragma unroll 1` at `src/kernels/cuda/fused_gr.cu:681`) `0`-spill fix (`38 -> 35` `.hip_fatbin` spills) shipped in `v0.4.8`.
@@ -120,20 +121,3 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     Prereqs: EXL3 blob acquisition + jig dev session on its own card. *GO/NO-GO:* **NO-GO
     (defer)** - section 9 commits the kernel-build wall-clock only on green gates 1-3; none
     are green in this window.
-14. **halo-opt-4 Gate G2 Qwen4-35B-A3B unified Q8_0 KLD rate ladder (`bench/results/halo-opt4-g2-qwen4-2026-12-18.json`):**
-    Measured 9 quantized models against one shared `Q8_0` KL-divergence base (`12` chunks x `512`
-    tokens = `3,060` scored rows on `data/quant_quality/v1`; both `llama-perplexity b13435` and
-    `Basalt-Ada v0.8.0-ada.2` verified identical `base PPL = 4.0071`, zero ruler mixing) on an
-    NVIDIA L4 (`sm_89`). *GGML ladder (Mean KLD / Same top-1):* `UD-Q4_K_XL` `0.0438 / 92.06%`,
-    `UD-IQ4_XS` `0.0579 / 90.69%`, `UD-IQ3_XXS` (`3.521 bpw`) `0.0691 / 90.20%`, `GSQ-RCO-IQ3_XXS`
-    `0.1084 / 87.42%`, `UD-IQ2_XXS` `0.1601 / 85.10%`. *STQ-Trellis ladder (Mean KLD / Same top-1):*
-    `STQ-4.000bpw` `0.0514 / 91.83%`, `STQ-3.000bpw` `0.0771 / 89.71%`, `STQ-2.750bpw`
-    `0.0879 / 89.08%`, `STQ-2.500bpw` `0.0975 / 88.53%`. *Verdict:* **SPLIT BY OPERATING POINT —
-    NO-GO on Wave32 STQ kernels for Qwen4 at our `UD-IQ3_XXS` (`3.52 bpw`) operating point**
-    (interpolating `STQ-3.0 <-> 4.0`, `UD-IQ3_XXS` Mean KLD `0.0691` maps to `~3.31 bpw` STQ =
-    only **`~0.21 bpw`** gap, below the `0.40 bpw` Gate G2 bar and `< 3%` net decode bandwidth).
-    However, STQ shows a real **`~0.65 bpw`** advantage both at **`4.0 bpw`** (`STQ-4.0` beats
-    `UD-IQ4_XS` `0.0514` vs `0.0579`) and **below `3.0 bpw`** (`STQ-2.500` beats `GSQ-RCO-IQ3_XXS`
-    and crushes `UD-IQ2_XXS` `0.0975` vs `0.1601`) — validating `STQ-2.500bpw` for 8 GB cards while
-    keeping the `~5.1 bpw` `QFN` high-bitrate question open only if a dedicated QFN rate ladder is
-    ever funded.

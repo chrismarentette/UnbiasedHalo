@@ -1982,6 +1982,23 @@ static bool pcie_auto_split_ok() {
 #endif
 }
 
+// halo-opt-6 rank 7 (docs/HALO-OPT6-STRIX-AUDIT.md 4.2): an integrated (coherent-UMA) device has no PCIe link to
+// probe: the probe's 4 x 256 MiB bursts copy one LPDDR5X pool to itself, cost ~50-100 ms and 512 MiB of transient
+// allocation at start-up, and can only read far ABOVE the 20 GB/s knee of pcie_frac_for_gbps - pcie_frac lands on
+// its default either way, and with the expert cache sized to hold the experts there is no link share to tune at
+// all.  Said at the main probe site, then skipped at every call site.
+bool integrated_uma_no_link() {
+    static const bool v = [] {
+        cudaDeviceProp p{};
+        int dev = 0;
+        const bool r = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       p.integrated != 0;
+        if (!r) (void) cudaGetLastError();
+        return r;
+    }();
+    return v;
+}
+
 // The effective host->device bandwidth of the PCIe link: copies from pinned host memory, as the expert arena's
 // reads are.  The native default share (0.55) was measured on x16 links (~26-28 GB/s); a x8 card in a x8 slot
 // carries about half of that.  Returns < 0 when the probe cannot run (then the caller keeps the default).
@@ -3409,7 +3426,9 @@ int main(int argc, char** argv) {
 #endif
         // the canonical pack keeps its 0.2 as the START value, but is probed too (CUDA, unless
         // STRATA_PCIE_FRAC_DEFAULT=old) so that PcieAuto can refine the share from the CPU pool's speed
-        const double bw = (native_pack || !pf_old_canon) ? probe_pcie_h2d_gbps(&bursts) : -1.0;
+        // halo-opt-6 rank 7: integrated coherent UMA - no link to measure, keep the default share (see the helper)
+        const bool skip_probe = integrated_uma_no_link();
+        const double bw = (native_pack || !pf_old_canon) && !skip_probe ? probe_pcie_h2d_gbps(&bursts) : -1.0;
         if (!native_pack && !(bw > 0.0)) {
             o.pcie_frac = base;
         } else if (!native_pack) {
@@ -3432,7 +3451,9 @@ int main(int argc, char** argv) {
             o.pcie_probe_gbps = bw;
         } else {
             o.pcie_frac = base;
-            std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
+            std::fprintf(stderr, skip_probe ? "strata generate: PCIe probe skipped (integrated coherent UMA) ->"
+                                             " pcie_frac default %.2f\n"
+                                   : "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
     }
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
@@ -4280,7 +4301,7 @@ int main(int argc, char** argv) {
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed).  A given
         // --pcie-frac is every stage's share and skips these probes (pcie_given); there is no per-stage setting yet.
         st.pcie_frac = o.pcie_frac;
-        if (!pcie_given && native_pack) {
+        if (!pcie_given && native_pack && !integrated_uma_no_link()) {   // halo-opt-6 rank 7: no link on UMA parts
             std::string bursts;
             const double bw = probe_pcie_h2d_gbps(&bursts);
             if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
@@ -4504,7 +4525,8 @@ int main(int argc, char** argv) {
             const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
             const strata::core::OnDevice on(dev);
             std::string bursts;
-            link_gbps[(size_t) i] = native_pack ? probe_pcie_h2d_gbps(&bursts) : -1.0;
+            // halo-opt-6 rank 7: integrated coherent UMA has no link; -1 keeps the fitted split formula (#2007)
+            link_gbps[(size_t) i] = native_pack && !integrated_uma_no_link() ? probe_pcie_h2d_gbps(&bursts) : -1.0;
         }
         // #2007: relative to the fastest stage's link and only from a 4x gap on (split_rules::link_miss_scale): a
         // symmetric rig, or a moderate gap, keeps the fitted formula.  STRATA_SPLIT_LINK_ABS=1: 0.1.41's 20 GB/s rule.
@@ -5832,9 +5854,39 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // halo-opt-6 rank 3 (docs/HALO-OPT6-STRIX-AUDIT.md 4.1): a coherent-UMA part (Strix Halo) whose explicit
+    // --expert-cache N holds EVERY expert never routes an expert to the CPU pool except briefly while the prompt
+    // path borrows cache slots.  A full pool then pins a worker to every core of both CCDs for nothing: the CCD0
+    // workers evict the host's, the PLE reader's and the frontend's hot L3 lines, and --aux-cpus auto had nowhere
+    // to put the aux threads but the host core's SMT sibling, stealing its spin-poll's front-end.  So on an
+    // integrated device with --expert-cache N >= the total expert count and an unforced worker count, the pool
+    // starts at two fallback workers, which detect_cpu_topology now orders on the FAR L3 domain (CCD1 on Strix
+    // Halo).  --pool-workers N, --expert-cache auto/0, a layer split, a peer device or a helper cache on another
+    // GPU all keep the pool exactly as it was.  Placement only: no output depends on the worker count.
+    int pool_n = o.pool_workers;
+    bool parked_pool = false;
+#if defined(__linux__)
+    if (o.pool_workers == 0 && o.expert_cache > 0 && !multi_gpu && stages.empty() && o.peer_device < 1 &&
+        !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
+        cudaDeviceProp park_p{};
+        int park_dev = 0;
+        const bool integrated = cudaGetDevice(&park_dev) == cudaSuccess &&
+                                cudaGetDeviceProperties(&park_p, park_dev) == cudaSuccess && park_p.integrated != 0;
+        if (!integrated) (void) cudaGetLastError();
+        const long long total_experts = (long long) g.n_layers * (long long) g.n_expert;
+        if (integrated && total_experts > 0 && (long long) o.expert_cache >= total_experts) {
+            pool_n = 2;
+            parked_pool = true;
+            std::fprintf(stderr, "strata generate: all %lld experts fit the %d-slot expert cache on the integrated %s:"
+                                 " the CPU pool parks to 2 fallback workers on the far CCD, leaving this CCD to the"
+                                 " host, the PLE reader and the aux threads (--pool-workers N overrides)\n",
+                         total_experts, o.expert_cache, park_p.name);
+        }
+    }
+#endif
     if (o.pool_measure)
-        o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
-    strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
+        o.pool_affinity = measure_pool_affinity(srcp, pool_n, !o.no_host_worker, o.pool_tasks);
+    strata::kernels::cpu::ExpertPool pool(pool_n, /*pin=*/true, /*host_works=*/!o.no_host_worker,
                                         o.pool_affinity, o.pool_tasks);
     std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
                  o.pool_tasks ? o.pool_tasks : 3 * (pool.workers() + (pool.host_works() ? 1 : 0)),
@@ -5863,6 +5915,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s\n",
                      strata::aux_cpus::set_topology(ht.host_core, std::vector<int>(ht.worker_cores.begin(),
                                                                                    ht.worker_cores.begin() + (long) nw)).c_str());
+        if (parked_pool && o.aux_cpus.empty() && std::getenv("STRATA_AUX_CPUS") == nullptr) {
+            // halo-opt-6 rank 3: the parked UMA profile engages --aux-cpus auto by itself: the plan is the host CCD's
+            // spare cores (their L3 holds the host's hot lines), never the host's own core or its SMT sibling.  An
+            // explicit --aux-cpus list/off still wins; a CPU without L3 sysfs keeps the historical placement.
+            const std::vector<int> ap = strata::aux_cpus::plan();
+            if (!ap.empty()) {
+                strata::aux_cpus::set_enabled(true);
+                std::string aps;
+                for (size_t i = 0; i < ap.size(); ++i) aps += (i ? "," : "") + std::to_string(ap[i]);
+                std::fprintf(stderr, "strata generate: parked CPU pool on coherent UMA: aux threads engaged on CPUs"
+                                     " %s (the host core and its SMT sibling stay to themselves)\n", aps.c_str());
+            }
+        }
     }
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`

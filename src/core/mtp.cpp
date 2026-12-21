@@ -84,6 +84,9 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void** h, void** d) {
+    // halo-opt-6 rank 6: 128-byte granules for the doorbell slots (h_row_, h_force_, the +64 tails), so a
+    // host-written word never shares a gfx115x L2 line with another field (hrx-system#3035)
+    bytes = (bytes + 127u) & ~(size_t) 127u;
     const unsigned fl = (unsigned) cudaHostAllocMapped | (peer_portable() ? (unsigned) cudaHostAllocPortable : 0u); const char* vc = std::getenv("STRATA_VERIFY_COHERENT"); const bool coh = vc == nullptr || (vc[0] != 0 && vc[0] != '0'); if ((coh ? hipHostMalloc(h, bytes, fl | hipHostMallocCoherent) : cudaHostAlloc(h, bytes, fl)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
