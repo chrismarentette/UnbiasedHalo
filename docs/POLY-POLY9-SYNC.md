@@ -82,7 +82,7 @@ same 300 checks pass from the `gfx1151` build tree.
 **2. The Windows HIP legacy-macro fix** — upstream `7f19930d4e349ca2a1c86ea34985940177295327` (2026-12-01, four
 files) undefines `far`, `near`, `OUT` and `IN` after the Windows headers. `<minwindef.h>` defines all four as *empty*
 macros, and our own sources use those identifiers: seven declarations of `far`/`near` — `src/poly/main.cpp:1245`,
-`src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1422`, `:1974` and `:5510`, `src/ik2/ik2_rdna.inc:572`,
+`src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1421`, `:1973` and `:5509`, `src/ik2/ik2_rdna.inc:560`,
 `src/kernels/sampler_parity.cpp:870` — and two uses of `OUT` as an identifier, a macro parameter at
 `src/prefill/moe_fused_iq.cu:1460` and a template parameter at `src/kernels/cuda/verify_kernels.cu:395`. `[7]` counts
 **120** textual `\bIN\b`/`\bOUT\b` hits across `src/` and `include/` and **116** of them on a comment or licence line;
@@ -115,7 +115,7 @@ that byte-faithful is what lets a number measured here be compared against a num
 different is the *producer*: upstream dumps full logits through `Engine::eval_all_logits()`, which exists only
 upstream — our engine has no `all_logits` option. Our arms are `strata-poly --top-probs N` (parsed at
 `src/poly/main.cpp:1185`, printed by `print_top()` at `src/poly/main.cpp:928`), the same teacher-forced walk through
-`llama-server`'s `/completion` for the Vulkan side, and `Verifier::window_logprobs()` (`src/core/verify.cpp:3337`) /
+`llama-server`'s `/completion` for the Vulkan side, and `Verifier::window_logprobs()` (`src/core/verify.cpp:3331`) /
 `--dump-logits` for full-vocabulary work. Both arms write STPK, so they are scored by one implementation.
 
 **4. The GPU family table** — `tools/hip/poly_hip_family.py` carries `POLY_HIP_FAMILIES` out of the prebuilt
@@ -408,7 +408,7 @@ Unconfirmed static analysis, marked as such:
 
 One failure was found running the wider host subset and is **not** from this change.
 `isa_guard_check` (`tools/check_isa_guard.py <build>/libstrata_kernels_cpu.a`, the file the test is registered
-against in `CMakeLists.txt:2085-2086`, and the test only registers with `-DSTRATA_BUILD_TESTS=ON`) prints
+against in `CMakeLists.txt:2084-2085`, and the test only registers with `-DSTRATA_BUILD_TESTS=ON`) prints
 `529 functions, 61 hold wide-ISA instructions, 2 not allowed` on this branch and names `iq512x_rows` in
 `iq_avx512.cpp.o` (5376 wide instructions, first `vmovdqa64`) and `tq_detail::tq_rows_avx512` in `tq_avx512.cpp.o`
 (243 wide, first `vmovq`). It is a stale allow-list, not new code: both sources are in the tree this branch starts

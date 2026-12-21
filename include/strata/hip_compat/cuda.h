@@ -26,7 +26,16 @@ typedef hipMemAccessDesc CUmemAccessDesc;
 #define CU_MEM_LOCATION_TYPE_DEVICE hipMemLocationTypeDevice
 #define CU_MEM_ACCESS_FLAGS_PROT_READWRITE hipMemAccessFlagsProtReadWrite
 #define CU_MEM_ALLOC_GRANULARITY_MINIMUM hipMemAllocationGranularityMinimum
+#define CU_MEM_ALLOC_GRANULARITY_RECOMMENDED hipMemAllocationGranularityRecommended
 #define CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED hipDeviceAttributeVirtualMemoryManagementSupported
+
+// CUDA's cuda.h spells its driver entry points with CUDAAPI (a calling-convention macro, empty on POSIX);
+// expert_cache.cpp's #533 VMM table declares function pointers with it.  Everything below is a plain C++ function.
+#if !defined(CUDAAPI)
+#define CUDAAPI
+#endif
+typedef hipMemAllocationGranularity_flags CUmemAllocationGranularity_flags;
+typedef hipDeviceAttribute_t CUdevice_attribute;
 
 #define cuDeviceGet hipDeviceGet
 #define cuDeviceGetAttribute hipDeviceGetAttribute

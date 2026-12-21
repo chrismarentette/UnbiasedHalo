@@ -710,6 +710,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(vmm_test PRIVATE strata_engine)
     add_test(NAME vmm_test COMMAND vmm_test)
     set_tests_properties(vmm_test PROPERTIES TIMEOUT 60)
+    # halo-opt-5b: the segmented cache's shrink/give-back/grow round trip on the VMM of halo-opt-5a
+    add_executable(vram_segment_test tests/core/vram_segment_test.cpp)
+    target_link_libraries(vram_segment_test PRIVATE strata_engine)
+    add_test(NAME vram_segment_test COMMAND vram_segment_test)
+    set_tests_properties(vram_segment_test PROPERTIES TIMEOUT 120)
     # The resident RAM mode with a layer split: the copy keeps each stage's lend region, and the experts the
     # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
     # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this

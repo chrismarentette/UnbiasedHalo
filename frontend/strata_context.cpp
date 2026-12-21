@@ -33,9 +33,11 @@
 #include <cinttypes>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <map>
 #include <set>
+#include <sstream>
 #include <chrono>
 #include <thread>
 #ifndef _WIN32
@@ -239,6 +241,18 @@ struct strata_context_impl {
     long long                n_ctx = 0;
     std::atomic<bool>        stopping{false};
     std::atomic<bool>        engine_dead{false};
+    // ---- POST /v1/vram (halo-opt-5b): the engine's control line is its stdin, and three places speak it -
+    // launch() (the queue thread), update_slots()'s bounded read (the queue thread), and the VRAM command (an
+    // HTTP thread).  engine_io_mtx is the control lock the Python server takes before its VRAM command, with the
+    // same rule: the command only runs while no request owns the engine.  The queue loop never spins while
+    // idle (start_loop re-loops its inner wait), so a parked-job design would never be picked up - holding the
+    // lock is both the pickup and the serialization.
+    std::mutex engine_io_mtx;                     // held across launch(), each update_slots() read round, and a VRAM command
+    std::mutex vram_op_mtx;                       // one VRAM call end to end at a time (the control lock is serial)
+    std::mutex vram_mtx;                          // guards vram_last and the state file's contents
+    json vram_last;                               // the last successful figures; null until the first (guarded too)
+    std::string vram_state_file;                  // --vram-state-file: the reserve that outlives this process
+    int vram_wait_s = 300;                        // --vram-wait-s: the busy wait a 409 follows (docs/VRAM_ELASTIC.md)
 
     Slot slot;
 
@@ -376,6 +390,132 @@ struct strata_context_impl {
         }
     }
 
+    // ---- the VRAM control line (halo-opt-5b) -----------------------------------------------------------------------
+    // "VRAM reserve_mib=8000 expert_slots=... ..." -> {reserve_mib: 8000, ...}; the keys are the engine's, the
+    // reply shape docs/VRAM_ELASTIC.md pins.  An answer without a single key=value is not an answer.
+    static json vram_figures(const std::string & reply) {
+        json out = json::object();
+        std::istringstream in(reply);
+        std::string word;
+        if (!(in >> word) || word != "VRAM") return json();
+        while (in >> word) {
+            const size_t eq = word.find('=');
+            if (eq == std::string::npos || eq == 0) continue;
+            try { out[word.substr(0, eq)] = std::stoll(word.substr(eq + 1)); } catch (...) {}
+        }
+        return out.empty() ? json() : out;
+    }
+    // --vram-state-file: the reserve the next process start replays.  Upstream's server forgets the reserve on a
+    // restart (docs/VRAM_ELASTIC.md); a frontend whose engine dies takes this process with it (main.cpp), so the
+    // file is what makes the reserve survive the restart.  Atomic: a tmp beside it, renamed over it.
+    void save_vram_state_locked(long long reserve_mib) {   // caller holds vram_mtx
+        if (vram_state_file.empty()) return;
+        std::error_code ec;
+        if (reserve_mib < 0) {   // null: the engine's own start reserve is the remembered answer
+            std::filesystem::remove(vram_state_file, ec);
+            return;
+        }
+        const std::string tmp = vram_state_file + ".tmp";
+        std::ofstream out(tmp);
+        if (!out) { SRV_WRN("the VRAM reserve could not be remembered in %s: write failed\n", vram_state_file.c_str()); return; }
+        out << "reserve_mib=" << reserve_mib << "\n";
+        out.close();
+        std::filesystem::rename(tmp, vram_state_file, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            SRV_WRN("the VRAM reserve could not be remembered in %s: %s\n", vram_state_file.c_str(), ec.message().c_str());
+        }
+    }
+    // at start (load(), with the engine READY and no route live yet): re-apply the remembered reserve.  A
+    // failure is a window line, not a start failure: the engine runs with the cache it got, as upstream phrases
+    // it for the after-restart apply it also does.
+    void replay_vram_state() {
+        if (vram_state_file.empty()) return;
+        std::ifstream in(vram_state_file);
+        if (!in) { LOG_INF("the VRAM state file %s is not there: starting with the engine's own reserve\n", vram_state_file.c_str()); return; }
+        long long reserve = -1;
+        std::string line;
+        while (std::getline(in, line)) {
+            long long v = -1;
+            if (std::sscanf(line.c_str(), "reserve_mib=%lld", &v) == 1 && v >= 0) reserve = v;
+        }
+        if (reserve < 0) return;
+        std::string reply, err;
+        if (!engine.command("VRAM " + std::to_string(reserve), "VRAM", reply, err, 120000)) {
+            LOG_WRN("the VRAM reserve (%lld MiB) was not applied: %s\n", reserve, err.c_str());
+            return;
+        }
+        std::lock_guard<std::mutex> lk(vram_mtx);
+        vram_last = vram_figures(reply);
+        LOG_INF("the VRAM reserve (%lld MiB) was re-applied from %s\n", reserve, vram_state_file.c_str());
+    }
+    // the HTTP thread: take the engine's control line between requests and answer the documented codes:
+    // 200 status ok / 409 model_busy (the wait, --vram-wait-s) / 400 the engine's refusal / 503 the engine gone.
+    // engine_io_mtx is held by launch() and by each update_slots() read round, so winning it with no active slot
+    // means this thread is the engine's only conversation right now; new requests queue behind the resize
+    // instead of racing it, as the Python server's control lock does.
+    std::unique_ptr<res_generator> run_vram_command(long long reserve_mib) {
+        auto res = create_response();
+        std::unique_lock<std::mutex> op(vram_op_mtx);   // serial VRAM calls: the engine's control line is one line
+        const std::string line = reserve_mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(reserve_mib);
+        const int64_t wait_until = Engine::now_ms() + (int64_t) vram_wait_s * 1000;
+        std::string reply, err;
+        bool ok = false, answered = false;   // answered: the engine spoke (whether or not it agreed); ok: it agreed
+        while (!answered) {
+            if (!engine.alive() || engine_dead) {
+                res->error(format_error_response("the engine is not running", ERROR_TYPE_UNAVAILABLE));
+                return res;
+            }
+            // an update_slots() read round holds the lock for at most ENGINE_POLL_MS at a time, so a 25 ms retry
+            // cadence takes the line within one round when the engine is idle and never sleeps long on a busy one
+            for (int spin = 0; spin < 8 && !answered; ++spin) {
+                if (engine_io_mtx.try_lock()) {
+                    if (!slot.active()) {
+                        std::unique_lock<std::mutex> io(engine_io_mtx, std::adopt_lock);
+                        answered = true;   // the line is committed either way: a refusal is an answer, not a retry
+                        ok = engine.command(line, "VRAM", reply, err, 120000);   // the documented 120 s ceiling
+                        break;
+                    }
+                    engine_io_mtx.unlock();   // a request owns the engine: hand the read path its lock back
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                }
+            }
+            if (!answered && Engine::now_ms() >= wait_until) {
+                json busy = format_error_response(
+                    "a request is still running or queued (waited " + std::to_string(vram_wait_s) + " s)",
+                    ERROR_TYPE_UNAVAILABLE);
+                busy["code"] = 409;
+                busy["type"] = "model_busy";
+                res->error(busy);
+                return res;
+            }
+        }
+        if (ok) {
+            json figures = vram_figures(reply);
+            if (figures.empty()) {
+                res->error(format_error_response("the engine's VRAM answer was not understood: " + reply,
+                                                 ERROR_TYPE_UNAVAILABLE));
+                return res;
+            }
+            {
+                std::lock_guard<std::mutex> lk(vram_mtx);
+                vram_last = figures;
+                save_vram_state_locked(reserve_mib);
+            }
+            json out = figures;
+            out["status"] = "ok";
+            res->ok(out);
+            return res;
+        }
+        const bool gone_err = err.find("not running") != std::string::npos ||
+                              err.find("exited") != std::string::npos ||
+                              err.find("no reply") != std::string::npos;
+        res->error(format_error_response(err.empty() ? "the engine ended or did not answer" : err,
+                                         gone_err ? ERROR_TYPE_UNAVAILABLE : ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     // mirrors update_slots in server-context.cpp: called by the queue after each round of tasks
     void update_slots() {
         if (!slot.active()) {
@@ -388,7 +528,9 @@ struct strata_context_impl {
             queue_tasks.post(std::move(task));
         }
 
-        // read what the engine has, for a bounded time, so a cancel posted meanwhile is seen within ENGINE_POLL_MS
+        // read what the engine has, for a bounded time, so a cancel posted meanwhile is seen within ENGINE_POLL_MS.
+        // the round holds the control lock: a VRAM command never reads the pipe across one of these (halo-opt-5b)
+        std::lock_guard<std::mutex> io(engine_io_mtx);
         const int64_t until = Engine::now_ms() + ENGINE_POLL_MS;
         EngineLine line;
         while (slot.active()) {
@@ -405,8 +547,11 @@ struct strata_context_impl {
 
     // ---- one request --------------------------------------------------------------------------------------------
 
-    // mirrors launch_slot_with_task
+    // mirrors launch_slot_with_task.  The control lock spans the takeover and the GEN send: a VRAM command that
+    // won it first keeps requests queued behind the resize (docs/VRAM_ELASTIC.md's control lock), and this never
+    // reads the pipe, so the lock is never waited on across a read by both parties at once (halo-opt-5b)
     void launch(server_task && task) {
+        std::lock_guard<std::mutex> io(engine_io_mtx);
         slot.release();
         slot.task = std::make_unique<server_task>(std::move(task));
         const server_task & t = *slot.task;
@@ -1747,6 +1892,15 @@ void strata_context::set_picture_cache(size_t entries, size_t bytes) {
     impl->pictures.configure(entries, bytes);
 }
 
+void strata_context::set_vram_reserve_state(const std::string & path, int wait_s) {
+    auto & I = *impl;
+    std::lock_guard<std::mutex> lk(I.vram_mtx);
+    I.vram_state_file = path;
+    if (wait_s > 0) {
+        I.vram_wait_s = wait_s;
+    }
+}
+
 bool strata_context::load(common_params & params, std::string & err) {
     auto & I = *impl;
     if (I.engine_is_hy4) {
@@ -1917,6 +2071,9 @@ bool strata_context::load(common_params & params, std::string & err) {
         impl->update_slots();
     });
     I.metrics.init();
+    // --vram-state-file (halo-opt-5b): the reserve the last process remembered, re-applied now that the engine
+    // is READY - no route is live yet, so the direct command holds the control line to itself
+    I.replay_vram_state();
     return true;
 }
 
@@ -2023,13 +2180,60 @@ void strata_context::init_routes(server_http_context & http) {
         return res;
     };
 
+    // ---- POST /v1/vram (halo-opt-5b) ----
+    // #533 in this front end, as the Python server serves it (docs/VRAM_ELASTIC.md): {"reserve_mib": N} keeps
+    // N MiB free for other programs, {"reserve_mib": null} asks the engine for the reserve it started with.
+    // Validation on this thread; run_vram_command takes the engine's control line between requests, and a
+    // request still running past --vram-wait-s answers 409 model_busy, exactly the documented busy case.
+    auto post_vram = [I](const server_http_req & req) {
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            auto res = I->create_response();
+            res->error(format_error_response("request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object() || !body.contains("reserve_mib")) {
+            auto res = I->create_response();
+            res->error(format_error_response("expected {\"reserve_mib\": N} or {\"reserve_mib\": null}",
+                                             ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const json & reserve = body.at("reserve_mib");
+        if (reserve.is_null()) {
+            return I->run_vram_command(-1);
+        }
+        if (!reserve.is_number_integer() || reserve.get<long long>() < 0) {
+            auto res = I->create_response();
+            res->error(format_error_response(
+                "reserve_mib must be a whole number of MiB, 0 or more (null: the reserve the engine started with)",
+                ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        return I->run_vram_command(reserve.get<long long>());
+    };
+    // GET: the engine's figures from the last successful sizing (null before the first one), plus where the
+    // reserve is remembered, so a jig can check the state without moving the cache
+    auto get_vram = [I](const server_http_req &) {
+        auto res = I->create_response();
+        json out;
+        {
+            std::lock_guard<std::mutex> lk(I->vram_mtx);
+            out["vram"] = I->vram_last;
+            out["remembered_in"] = I->vram_state_file.empty() ? json() : json(I->vram_state_file);
+        }
+        res->ok(out);
+        return res;
+    };
+
     auto get_props = [I](const server_http_req &) {
         auto res = I->create_response();
         json caps = json::object();
         for (const auto & kv : I->chat_caps) {
             caps[kv.first] = kv.second;
         }
-        res->ok(json {
+        json out = json {
             {"default_generation_settings", {{"n_ctx", I->n_ctx}}},
             {"total_slots", 1},
             {"model_path", I->model_path},
@@ -2039,7 +2243,12 @@ void strata_context::init_routes(server_http_context & http) {
             {"chat_template_caps", caps},
             {"build_info", std::string(llama_build_info())},
             {"engine", I->engine_name()},
-        });
+        };
+        {   // the last VRAM figures, null until the first successful sizing (GET /v1/vram has the same object)
+            std::lock_guard<std::mutex> lk(I->vram_mtx);
+            out["vram"] = I->vram_last;
+        }
+        res->ok(out);
         return res;
     };
 
@@ -2185,6 +2394,8 @@ void strata_context::init_routes(server_http_context & http) {
     http.get ("/metrics",             ex_wrapper(get_metrics));
     http.get ("/models",              ex_wrapper(get_models));
     http.get ("/v1/models",           ex_wrapper(get_models));
+    http.get ("/v1/vram",             ex_wrapper(get_vram));    // #533 (halo-opt-5b, docs/VRAM_ELASTIC.md)
+    http.post("/v1/vram",             ex_wrapper(post_vram));   // idem
     http.post("/completion",          ex_wrapper(post_completions));
     http.post("/completions",         ex_wrapper(post_completions));
     http.post("/v1/completions",      ex_wrapper(post_completions_oai));
