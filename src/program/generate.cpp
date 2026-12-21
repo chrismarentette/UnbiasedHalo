@@ -5937,9 +5937,10 @@ int main(int argc, char** argv) {
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
-    // id:2ed2ee: the slot count the cache was sized for (auto-sized or given) before the open-retry loop
-    // below shrinks it; the serve INFO line publishes it as expert_slots_requested / cache_degraded so the
-    // front end can report residency on /props (docs/EXPERT_CACHE_RESIDENCY.md)
+    // id:2ed2ee: the slot count the cache was sized for (auto-sized or given) BEFORE any sizing clamp or
+    // open-retry shrink (captured below right after the figure settles); the serve INFO line publishes it
+    // as expert_slots_requested / cache_degraded so the front end can report residency on /props
+    // (docs/EXPERT_CACHE_RESIDENCY.md)
     int64_t cache_slots_asked = 0;
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
@@ -6103,6 +6104,13 @@ int main(int argc, char** argv) {
             o.expert_cache = (int) fit;
         }
     }
+    // id:2ed2ee (review bounce r1): capture the ask HERE, right after the auto/explicit figure settles and
+    // BEFORE the native-pack per-layer/profile sizing below can clamp it.  For an explicit --expert-cache N
+    // that clamp is the ONLY shrink path under memory pressure (the open-retry shrink_to is auto_cache-only),
+    // so capturing after it would report the clamped figure as both the ask and the result and hide exactly
+    // the degradation the residency fields exist to surface.  The retry loop's shrink stays covered: this
+    // capture precedes it too, and a degraded explicit start now reads expert_slots_requested=N, cache_degraded=1.
+    cache_slots_asked = o.expert_cache > 0 ? (int64_t) o.expert_cache : 0;
     // plan v0.3 P6: a native pack's blobs differ per layer, so the same VRAM holds more experts than slots of
     // the largest blob would. The shared cache below sizes slots in profile order.
     // #369: that list does not match --expert-cache-per-layer. A range is layer * quota + n, so a size cut for
@@ -6225,8 +6233,6 @@ int main(int argc, char** argv) {
             for (const int64_t s : sized_slots) b += strata::core::ExpertCache::slot_stride(s, slot_guard);
             return b;
         };
-        // what the cache was ASKED for, before any retry below makes it smaller (id:2ed2ee)
-        cache_slots_asked = o.expert_cache > 0 ? (int64_t) o.expert_cache : 0;
         // With `--expert-cache auto` the reserve must still be free once the slots are WRITTEN: under WDDM an
         // allocation is not resident until it is touched, and the free figure read before it can be ~1 GB too
         // high.  A cache sized from it filled the card to 0 MiB, the driver then paged, and a request that needed a

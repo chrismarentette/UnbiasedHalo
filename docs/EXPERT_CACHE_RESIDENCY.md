@@ -14,7 +14,7 @@ keys beside the existing `expert_slots` / `expert_slots_primary`:
 | key | meaning |
 |---|---|
 | `expert_slots` | slots resident now, summed over every tier (unchanged; `expert_slots_primary` is card 0's) |
-| `expert_slots_requested` | the slot count the cache was sized for — what `--expert-cache auto` computed or `--expert-cache N` was given — before any open-retry shrink |
+| `expert_slots_requested` | the slot count the cache was sized for — what `--expert-cache auto` computed or `--expert-cache N` was given — before any shrink - the native-pack per-layer/profile sizing clamp or the open-retry loop |
 | `cache_degraded` | `1` when the primary cache ended up below that ask (the shrinks in the open-retry loop, or a reserve re-fit) |
 
 Engines that predate the fields simply do not send them; nothing in the protocol changed otherwise.

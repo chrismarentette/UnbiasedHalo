@@ -72,7 +72,7 @@ void usage() {
         "  --cache-floor-cooldown-s N\n"
         "                         seconds a refusal waits before exiting, so llama-swap/systemd retries of a\n"
         "                         full model load stay spaced apart under pressure (default 60; 0..3600)\n"
-"                         (docs/EXPERT_CACHE_RESIDENCY.md)\n"
+        "                         (docs/EXPERT_CACHE_RESIDENCY.md)\n"
         "  --                     everything after it is passed to the engine; --serve is added\n"
         "\n"
         "example (Qwen3.6-35B-A3B from its GGUF):\n"

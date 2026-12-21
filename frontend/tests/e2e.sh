@@ -310,7 +310,7 @@ check $([ "$d" = "Hello, world!" ] && echo 0 || echo 1) "tokenize/detokenize rou
 VRAM_PORT=$((PORT + 8)); VRAM_URL=http://127.0.0.1:$VRAM_PORT; VRAM_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-vram-XXXXXX")
 VSTATE=$(mktemp "${TMPDIR:-/tmp}/us2-vram-state-XXXXXX"); rm -f "$VSTATE"
 VVLOG=$(mktemp "${TMPDIR:-/tmp}/us2-vram-cmd-XXXXXX"); rm -f "$VVLOG"
-FAKE_VRAM_LOG="$VVLOG" "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$VRAM_PORT" \
+FAKE_INFO="expert_slots=24576 expert_slots_requested=24576 cache_degraded=0" FAKE_VRAM_LOG="$VVLOG" "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$VRAM_PORT" \
     --alias fake --vram-wait-s 3 --vram-state-file "$VSTATE" -- --max-context 4096 > "$VRAM_LOG" 2>&1 &
 VRAM_PID=$!
 for i in $(seq 1 100); do
@@ -324,6 +324,9 @@ check $([ "$vcode" = 200 ] && [ "$(echo "$vbody" | j 'd["status"]')" = ok ] && [
 check $([ "$(echo "$vbody" | j 'd["expert_slots"] < d["expert_slots_full"] and d["expert_cache_mib"] < d["expert_cache_full_mib"] and d["vram_free_mib"] == 4096')" = true ] && echo 0 || echo 1) "POST /v1/vram figures move together: $vbody"
 check $(grep -q '^VRAM 4096$' "$VVLOG" && [ "$(cat "$VSTATE")" = "reserve_mib=4096" ] && echo 0 || echo 1) "the VRAM line reached the engine and the reserve was remembered"
 check $([ "$(curl -s "$VRAM_URL/v1/vram" | j 'd["vram"]["reserve_mib"]')" = 4096 ] && echo 0 || echo 1) "GET /v1/vram reports the last sizing"
+# id:2ed2ee (bounce r1 polish): the same live figures must reach /props - a cache shrunk below its full
+# size by POST /v1/vram reads degraded there too, even though the INFO line said 24576/24576 full
+check $([ "$(curl -s "$VRAM_URL/props" | j 'd["cache_degraded"]')" = true ] && [ "$(curl -s "$VRAM_URL/props" | j 'd["expert_slots"]')" = 4 ] && [ "$(curl -s "$VRAM_URL/props" | j 'd["expert_slots_requested"]')" = 24576 ] && echo 0 || echo 1) "/props: after POST /v1/vram the live figures track residency and a below-full cache reads degraded"
 v=$(curl -s -w '\n%{http_code}' "$VRAM_URL/v1/vram" -H 'content-type: application/json' -d '{"reserve_mib":null}')
 vcode=${v##*$'\n'}; vbody=${v%$'\n'*}
 check $([ "$vcode" = 200 ] && [ "$(echo "$vbody" | j 'd["reserve_mib"]')" = 1024 ] && grep -q '^VRAM$' "$VVLOG" && [ ! -e "$VSTATE" ] && echo 0 || echo 1) "reserve_mib null asks the engine for its start reserve and clears the memory"
