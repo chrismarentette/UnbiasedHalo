@@ -156,3 +156,8 @@ front end's engine, so the encoder section above does not apply.
 For automation: treat only `200` with `status: "ok"` as a call that ran, then check `vram_free_mib >= reserve_mib`
 yourself; retry a `409` later; on `503` or a `400` from the failure paths above, unload and load; keep your own record
 of what you asked for, because a server restart forgets it (the C++ front end's `--vram-state-file` does not).
+
+Residency is observable, not just elastic: `GET /props` carries `expert_slots`,
+`expert_slots_requested` and `cache_degraded` (a cache left below `expert_slots_full` by a
+sizing reads `cache_degraded: true`), and the front end can refuse to serve below an
+operator-set floor - see `docs/EXPERT_CACHE_RESIDENCY.md` (id:2ed2ee).

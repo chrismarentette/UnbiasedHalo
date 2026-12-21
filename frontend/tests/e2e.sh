@@ -389,6 +389,83 @@ check $(grep -q '^VRAM 4096$' "$RPVLOG" && [ "$(curl -s "$RP_URL/v1/vram" | j 'd
 kill "$VRAM_PID" "$RP_PID" 2>/dev/null; wait "$VRAM_PID" "$RP_PID" 2>/dev/null
 rm -f "$VSTATE" "$VVLOG" "$RPVLOG" "$VRAM_LOG" "$BUSY_LOG" "$REF_LOG" "$RP_LOG"
 
+# ---- ExpertCache residency: /props fields + the opt-in degraded-cache floor (id:2ed2ee,
+# ---- docs/EXPERT_CACHE_RESIDENCY.md). Default OFF: only the flags below change serving behaviour.
+EC_PORT=$((PORT + 9)); EC_URL=http://127.0.0.1:$EC_PORT
+# the MAIN server's fake engine reports no expert fields: /props must carry them as null, so the house
+# probes' journal fallback keeps working against an engine that never reported residency
+check $(curl -s "$URL/props" | j 'd["expert_slots"] is None and d["expert_slots_requested"] is None and d["cache_degraded"] is None' | grep -q true && echo 0 || echo 1) "/props: residency fields are null when the engine never reported them"
+
+# full cache with both floor flags ON: serves, and /props carries the three typed fields natively
+ECF_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-ecfull-XXXXXX")
+FAKE_INFO="head_vocab=4 head_vocab_fallback=1 expert_slots=24576 expert_slots_requested=24576 cache_degraded=0" \
+"$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$EC_PORT" --alias fake \
+    --fail-on-degraded-cache --min-expert-slots 20000 --cache-floor-cooldown-s 0 -- --max-context 4096 > "$ECF_LOG" 2>&1 &
+ECF_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$EC_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $ECF_PID 2>/dev/null; then echo "FAIL full-cache floor server exited early"; cat "$ECF_LOG"; exit 1; fi
+    sleep 0.2
+done
+ECFJ=$(curl -s "$EC_URL/props")
+check $([ "$(echo "$ECFJ" | j 'd["expert_slots"]')" = 24576 ] && [ "$(echo "$ECFJ" | j 'd["expert_slots_requested"]')" = 24576 ] && [ "$(echo "$ECFJ" | j 'd["cache_degraded"]')" = false ] && echo 0 || echo 1) "/props: full residency reports 24576/24576 degraded=false"
+check $(echo "$ECFJ" | j 'isinstance(d["expert_slots"], int) and isinstance(d["expert_slots_requested"], int) and isinstance(d["cache_degraded"], bool)' | grep -q true && echo 0 || echo 1) "/props: residency fields are native JSON int/int/bool (the house probes' shapes)"
+kill "$ECF_PID" 2>/dev/null; wait "$ECF_PID" 2>/dev/null
+
+# degraded, floor OFF (the default): still serves, but /props says degraded -- the silent case is now loud
+EC_PORT=$((PORT + 10)); EC_URL=http://127.0.0.1:$EC_PORT; ECD_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-ecdeg-XXXXXX")
+FAKE_INFO="head_vocab=4 head_vocab_fallback=1 expert_slots=4187 expert_slots_requested=24576 cache_degraded=1" \
+"$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$EC_PORT" --alias fake -- --max-context 4096 > "$ECD_LOG" 2>&1 &
+ECD_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$EC_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $ECD_PID 2>/dev/null; then echo "FAIL degraded-flag-off server exited early"; cat "$ECD_LOG"; exit 1; fi
+    sleep 0.2
+done
+check $([ "$(curl -s "$EC_URL/props" | j 'd["cache_degraded"]')" = true ] && [ "$(curl -s "$EC_URL/props" | j 'd["expert_slots"]')" = 4187 ] && echo 0 || echo 1) "/props: a degraded cache reports 4187 of 24576, degraded=true"
+kill "$ECD_PID" 2>/dev/null; wait "$ECD_PID" 2>/dev/null
+
+# degraded + --fail-on-degraded-cache: orderly refusal after the cooldown - exit 75, named numbers, never serves
+EC_PORT=$((PORT + 11)); ECR_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-ecref-XXXXXX")
+EC_START=$(date +%s)
+FAKE_INFO="head_vocab=4 head_vocab_fallback=1 expert_slots=4187 expert_slots_requested=24576 cache_degraded=1" \
+"$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$EC_PORT" --alias fake \
+    --fail-on-degraded-cache --cache-floor-cooldown-s 2 -- --max-context 4096 > "$ECR_LOG" 2>&1 &
+ECR_PID=$!
+for i in $(seq 1 150); do kill -0 $ECR_PID 2>/dev/null || break; sleep 0.2; done
+if kill -0 $ECR_PID 2>/dev/null; then echo "FAIL refusing server did not exit"; kill "$ECR_PID" 2>/dev/null; fi
+rc=0; wait "$ECR_PID" || rc=$?
+EC_ELAPSED=$(( $(date +%s) - EC_START ))
+check $([ "$rc" = 75 ] && echo 0 || echo 1) "--fail-on-degraded-cache: the degraded load exits 75 (EX_TEMPFAIL), got $rc"
+check $(grep -q 'refusing to serve' "$ECR_LOG" && grep -q '4187 slots resident of 24576 requested' "$ECR_LOG" && echo 0 || echo 1) "the refusal names the residency numbers in the log"
+check $([ "$EC_ELAPSED" -ge 1 ] && echo 0 || echo 1) "--cache-floor-cooldown-s 2 delayed the exit (>=1s elapsed, got ${EC_ELAPSED}s)"
+
+# --min-expert-slots alone: a full (not degraded) cache below the floor is refused the same way
+EC_PORT=$((PORT + 12)); ECM_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-ecmin-XXXXXX")
+FAKE_INFO="head_vocab=4 head_vocab_fallback=1 expert_slots=24576 expert_slots_requested=24576 cache_degraded=0" \
+"$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$EC_PORT" --alias fake \
+    --min-expert-slots 30000 --cache-floor-cooldown-s 0 -- --max-context 4096 > "$ECM_LOG" 2>&1 &
+ECM_PID=$!
+for i in $(seq 1 150); do kill -0 $ECM_PID 2>/dev/null || break; sleep 0.2; done
+if kill -0 $ECM_PID 2>/dev/null; then echo "FAIL floor-refusing server did not exit"; kill "$ECM_PID" 2>/dev/null; fi
+rc=0; wait "$ECM_PID" || rc=$?
+check $([ "$rc" = 75 ] && grep -q 'below the --min-expert-slots floor 30000' "$ECM_LOG" && echo 0 || echo 1) "--min-expert-slots 30000 refuses a full 24576-slot cache with exit 75"
+
+# an engine that reports nothing + the flag: fail OPEN with the warning (a false alarm is not an outage)
+EC_PORT=$((PORT + 13)); EC_URL=http://127.0.0.1:$EC_PORT; ECU_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-ecunk-XXXXXX")
+FAKE_INFO="head_vocab=4 head_vocab_fallback=1" \
+"$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$EC_PORT" --alias fake \
+    --fail-on-degraded-cache -- --max-context 4096 > "$ECU_LOG" 2>&1 &
+ECU_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$EC_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $ECU_PID 2>/dev/null; then echo "FAIL fail-open server exited early"; cat "$ECU_LOG"; exit 1; fi
+    sleep 0.2
+done
+check $(grep -q 'cannot be judged' "$ECU_LOG" && echo 0 || echo 1) "an unreporting engine warns the floor cannot be judged and serves (fail-open)"
+kill "$ECU_PID" 2>/dev/null; wait "$ECU_PID" 2>/dev/null
+rm -f "$ECF_LOG" "$ECD_LOG" "$ECR_LOG" "$ECM_LOG" "$ECU_LOG"
+
 # All readers and the engine must be released once on an orderly shutdown.
 curl -s --max-time 15 "$SLOW_URL/completion" -H 'content-type: application/json' \
     -d '{"prompt":"pending","n_predict":4000}' >/dev/null &

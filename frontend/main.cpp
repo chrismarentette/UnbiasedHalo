@@ -14,6 +14,7 @@
 #endif
 
 #include "strata_context.hpp"
+#include "cache_floor.hpp"
 
 #include "arg.h"
 #include "common.h"
@@ -27,6 +28,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -64,6 +66,13 @@ void usage() {
         "  --vram-state-file PATH keep POST /v1/vram's reserve in PATH and re-apply it at the next start (default:\n"
         "                         off; docs/VRAM_ELASTIC.md)   \n"
         "  --vram-wait-s N        seconds POST /v1/vram waits out a running request before answering 409 (default 300)\n"
+        "  --fail-on-degraded-cache  refuse to serve when the engine reports its expert cache came up degraded\n"
+        "                         (expert_slots below expert_slots_requested): exit 75 after the cooldown below\n"
+        "  --min-expert-slots N   refuse to serve with fewer than N expert slots resident (0 = off, the default)\n"
+        "  --cache-floor-cooldown-s N\n"
+        "                         seconds a refusal waits before exiting, so llama-swap/systemd retries of a\n"
+        "                         full model load stay spaced apart under pressure (default 60; 0..3600)\n"
+"                         (docs/EXPERT_CACHE_RESIDENCY.md)\n"
         "  --                     everything after it is passed to the engine; --serve is added\n"
         "\n"
         "example (Qwen3.6-35B-A3B from its GGUF):\n"
@@ -111,6 +120,9 @@ int main(int argc, char ** argv) {
     long picture_cache = 64; // --picture-cache N: encoded pictures kept for the turns that resend them
     std::string vram_state_file;   // --vram-state-file: where POST /v1/vram remembers the reserve (halo-opt-5b)
     int vram_wait_s = 300;         // --vram-wait-s: the busy wait a 409 follows (docs/VRAM_ELASTIC.md)
+    bool fail_on_degraded_cache = false;  // --fail-on-degraded-cache: refuse a degraded ExpertCache (id:2ed2ee)
+    long long min_expert_slots = 0;       // --min-expert-slots N: refuse to serve below N resident slots (0 = off)
+    int cache_floor_cooldown_s = 60;      // --cache-floor-cooldown-s: the pause before a refusal exits
     llama_argv.push_back(argv[0]);
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -176,6 +188,26 @@ int main(int argc, char ** argv) {
         if (a.rfind("--vram-wait-s=", 0) == 0) {
             vram_wait_s = std::atoi(a.c_str() + 14);
             if (vram_wait_s < 1 || vram_wait_s > 3600) { usage(); return 2; }
+            continue;
+        }
+        if (a == "--fail-on-degraded-cache") {   // id:2ed2ee, docs/EXPERT_CACHE_RESIDENCY.md
+            fail_on_degraded_cache = true;
+            continue;
+        }
+        if (a == "--min-expert-slots" || a.rfind("--min-expert-slots=", 0) == 0) {
+            const std::string v = a.rfind("--min-expert-slots=", 0) == 0 ? a.substr(19) : (i + 1 < argc ? argv[++i] : "");
+            char * ce = nullptr;
+            const long long n = std::strtoll(v.c_str(), &ce, 10);
+            if (v.empty() || ce == v.c_str() || *ce != 0 || n < 0) { usage(); return 2; }
+            min_expert_slots = n;
+            continue;
+        }
+        if (a == "--cache-floor-cooldown-s" || a.rfind("--cache-floor-cooldown-s=", 0) == 0) {
+            const std::string v = a.rfind("--cache-floor-cooldown-s=", 0) == 0 ? a.substr(25) : (i + 1 < argc ? argv[++i] : "");
+            char * ce = nullptr;
+            const long long n = std::strtoll(v.c_str(), &ce, 10);
+            if (v.empty() || ce == v.c_str() || *ce != 0 || n < 0 || n > 3600) { usage(); return 2; }
+            cache_floor_cooldown_s = (int) n;
             continue;
         }
         llama_argv.push_back(argv[i]);
@@ -258,6 +290,26 @@ int main(int argc, char ** argv) {
         SRV_ERR("%s\n", err.c_str());
         clean_up();
         return 1;
+    }
+    // ExpertCache residency floor (id:2ed2ee, docs/EXPERT_CACHE_RESIDENCY.md). Opt-in, default off: production
+    // turns it on so a silent shrink under memory pressure cannot become the new normal. The refusal is an
+    // orderly exit 75 (EX_TEMPFAIL) after the cooldown, never an abort: llama-swap fails the pending request
+    // cleanly and retries on the next one, and the cooldown keeps consecutive full-model loads spaced apart,
+    // so transient pressure retries with backoff instead of crash-looping.
+    {
+        const auto floor = strata_frontend::evaluate_cache_floor(ctx_server.engine_info(),
+                                                                  fail_on_degraded_cache, min_expert_slots);
+        if (floor.unknown)
+            SRV_WRN("cache floor: %s -- serving anyway\n", floor.reason.c_str());
+        if (floor.violate) {
+            SRV_ERR("refusing to serve: %s -- exiting with 75 after %d s so the supervisor retries with backoff "
+                    "(docs/EXPERT_CACHE_RESIDENCY.md)\n", floor.reason.c_str(), cache_floor_cooldown_s);
+            std::fflush(nullptr);
+            if (cache_floor_cooldown_s > 0)
+                std::this_thread::sleep_for(std::chrono::seconds(cache_floor_cooldown_s));
+            clean_up();
+            return 75;
+        }
     }
     ctx_http.is_ready.store(true);
     SRV_INF("listening on %s, context %lld tokens\n", ctx_http.listening_address.c_str(), ctx_server.n_ctx());

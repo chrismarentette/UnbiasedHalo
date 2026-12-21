@@ -5937,6 +5937,10 @@ int main(int argc, char** argv) {
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
+    // id:2ed2ee: the slot count the cache was sized for (auto-sized or given) before the open-retry loop
+    // below shrinks it; the serve INFO line publishes it as expert_slots_requested / cache_degraded so the
+    // front end can report residency on /props (docs/EXPERT_CACHE_RESIDENCY.md)
+    int64_t cache_slots_asked = 0;
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
@@ -6221,6 +6225,8 @@ int main(int argc, char** argv) {
             for (const int64_t s : sized_slots) b += strata::core::ExpertCache::slot_stride(s, slot_guard);
             return b;
         };
+        // what the cache was ASKED for, before any retry below makes it smaller (id:2ed2ee)
+        cache_slots_asked = o.expert_cache > 0 ? (int64_t) o.expert_cache : 0;
         // With `--expert-cache auto` the reserve must still be free once the slots are WRITTEN: under WDDM an
         // allocation is not resident until it is touched, and the free figure read before it can be ~1 GB too
         // high.  A cache sized from it filled the card to 0 MiB, the driver then paged, and a request that needed a
@@ -10987,7 +10993,7 @@ int main(int argc, char** argv) {
                     mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
                 }
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
-                        "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+                        "expert_slots_primary=%lld expert_cache_primary_mib=%lld expert_slots_requested=%lld cache_degraded=%d spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f relaxed_drafting=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
@@ -10999,6 +11005,7 @@ int main(int argc, char** argv) {
                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                         (long long) slots_all, (long long) mib_all,
                         (long long) slots_primary, (long long) mib_primary,
+                        (long long) cache_slots_asked, (int) (slots_primary < cache_slots_asked ? 1 : 0),
                         o.spec, o.mtp_max_t,
                         o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "server-http.h"
+#include <map>
 
 #include <memory>
 #include <string>
@@ -47,6 +48,10 @@ struct strata_context {
     // Non-blocking: true once the engine process has exited; `why` names the signal or exit code.
     bool engine_exited(std::string & why);
     bool engine_alive() const;
+
+    // the engine's start-up INFO geometry (key -> value): expert_slots, expert_slots_requested,
+    // cache_degraded and the rest of the INFO line (id:2ed2ee, docs/EXPERT_CACHE_RESIDENCY.md)
+    std::map<std::string, std::string> engine_info() const;
 
     // the context the engine allocated (READY line)
     long long n_ctx() const;

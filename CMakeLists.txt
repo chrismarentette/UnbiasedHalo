@@ -2452,6 +2452,11 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   target_include_directories(engine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
   target_compile_features(engine_test PRIVATE cxx_std_20)
 
+  # The ExpertCache residency floor (frontend/cache_floor.hpp): pure logic, no engine, no llama.cpp (id:2ed2ee).
+  add_executable(cache_floor_test EXCLUDE_FROM_ALL frontend/tests/cache_floor_test.cpp)
+  target_include_directories(cache_floor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+  target_compile_features(cache_floor_test PRIVATE cxx_std_20)
+
   # The literal marking (frontend/literals.hpp) over llama.cpp's vendored nlohmann json, which has the same interface
   # as common_json: no model, no llama.cpp library.
   add_executable(hy4_sampling_test EXCLUDE_FROM_ALL frontend/tests/hy4_sampling_test.cpp)

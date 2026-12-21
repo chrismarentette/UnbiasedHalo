@@ -4,6 +4,7 @@
 // to look when the submodule pin moves.
 
 #include "strata_context.hpp"
+#include <cstdlib>
 #include "engine.hpp"
 #include "hy4_vocab.hpp"
 #include "inkling.hpp"
@@ -1892,6 +1893,10 @@ void strata_context::set_picture_cache(size_t entries, size_t bytes) {
     impl->pictures.configure(entries, bytes);
 }
 
+std::map<std::string, std::string> strata_context::engine_info() const {
+    return impl->engine.info();
+}
+
 void strata_context::set_vram_reserve_state(const std::string & path, int wait_s) {
     auto & I = *impl;
     std::lock_guard<std::mutex> lk(I.vram_mtx);
@@ -2244,9 +2249,41 @@ void strata_context::init_routes(server_http_context & http) {
             {"build_info", std::string(llama_build_info())},
             {"engine", I->engine_name()},
         };
+        json vram_now;
         {   // the last VRAM figures, null until the first successful sizing (GET /v1/vram has the same object)
             std::lock_guard<std::mutex> lk(I->vram_mtx);
             out["vram"] = I->vram_last;
+            vram_now = I->vram_last;
+        }
+        {   // ExpertCache residency (id:2ed2ee, docs/EXPERT_CACHE_RESIDENCY.md): the three fields the house
+            // probes read natively, null when this engine never reported them so their journal fallback keeps
+            // working. After a VRAM sizing, expert_slots tracks the live figure and a cache below its full
+            // size reads degraded: an elastic shrink must not hide as "up full" either.
+            json slots = json(), requested = json(), degraded = json();
+            const auto info = I->engine.info();
+            auto ll = [&info](const char * key) -> long long {
+                const auto it = info.find(key);
+                return it == info.end() ? 0 : std::strtoll(it->second.c_str(), nullptr, 10);
+            };
+            if (info.count("expert_slots")) {
+                slots  = ll("expert_slots");
+                degraded = ll("cache_degraded") != 0;
+            }
+            if (info.count("expert_slots_requested")) {
+                requested = ll("expert_slots_requested");
+                if (!info.count("cache_degraded") && info.count("expert_slots"))
+                    degraded = ll("expert_slots") < ll("expert_slots_requested");
+            }
+            if (vram_now.is_object() && vram_now.contains("expert_slots")) {
+                const long long live = vram_now.at("expert_slots").get<long long>();
+                slots = live;
+                if (vram_now.contains("expert_slots_full") &&
+                    live < vram_now.at("expert_slots_full").get<long long>())
+                    degraded = true;
+            }
+            out["expert_slots"] = slots;
+            out["expert_slots_requested"] = requested;
+            out["cache_degraded"] = degraded;
         }
         res->ok(out);
         return res;
