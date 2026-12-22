@@ -238,9 +238,12 @@ int main(int argc, char ** argv) {
 
     auto clean_up = [&]() {
         SRV_INF("%s", "cleaning up before exit...\n");
+        // stop the loop first and let every attached stream emit its explicit error event while the sockets are
+        // still alive: a shutdown that ends a live stream silently looks like a server fault to its clients (id:9d391f)
+        ctx_server.stop_loop();
+        ctx_server.wait_live_streams(2000);
         server_stream_session_manager_stop();
         ctx_http.stop();
-        ctx_server.stop_loop();
         if (ctx_http.thread.joinable()) {
             ctx_http.thread.join();
         }

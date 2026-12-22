@@ -78,7 +78,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     # README.md and docs/ENGINEERING_NOTES.md technical citations
     ("src/kernels/cuda/loop_adapter.cu", 1247, 1247, r"bool loop_adapter_set_passes\("),
     ("src/core/verify.cpp", 4211, 4211, r"loop_adapter_set_passes\("),
-    ("frontend/strata_context.cpp", 1688, 1688, r"loop_passes"),
+    ("frontend/strata_context.cpp", 1705, 1705, r"loop_passes"),
     ("include/strata/artifact/gguf_reader.hpp", 406, 406, r"void release_uploaded_pages\(\) const"),
     ("src/kernels/cuda/qsa_decode_attn.cu", 361, 361, r"attn_chunk_wmma_i8_body\("),
     ("src/kernels/cuda/qsa_decode_attn.cu", 658, 658, r"bool decode_wmma_attn\(\)"),
