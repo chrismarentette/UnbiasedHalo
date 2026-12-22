@@ -1,0 +1,52 @@
+{
+  "release": "v0.5.0",
+  "window": "halo-rc-79896f-final",
+  "date_utc": "2026-12-21",
+  "hardware": "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GB UMA",
+  "software": "ROCm/HIP 7.14.1, PORTABLE=1 build, --kv int8, exclusive single-engine window",
+  "candidate": "0f40a2a (rc-v050-final == main)",
+  "baseline": "83f9225 (main + halo-opt2 approved baseline)",
+  "wrapper": "exclusive-window protocol (lock-and-drain on the Strix Halo test host): drain-to-idle, MemAvailable gate 118.16 GiB pre, guaranteed teardown, production binaries restored, lane resumed",
+  "stages": {
+    "abba_4round": {
+      "verdict": "PASS",
+      "receipt": "bench/results/v050-final-abba-u4-rounds4.json",
+      "detail": "strict bit-exact T=0 SHA parity base vs final on all 3 workloads x 4 rounds (short c859995538e2, 16k 0ff9afcb934e, 62k 019ebf439d5f); engine-median pp/tg deltas: short +0.17%/+0.43%, 16k +0.03%/+0.04%, 62k +0.07%/+1.08%; peak GTT 91.7 GiB (QFN UD-Q4_K_XL resident)"
+    },
+    "odirect_pagecache_jig": {
+      "verdict": "PASS",
+      "detail": "O_DIRECT expert loader: cold-load page cache flat, negative buffered-control refused (exit 1), verifier sha256 34c7b4219136cf2e",
+      "duration_s": 10
+    },
+    "vram_elastic_parity_jig": {
+      "verdict": "PASS",
+      "detail": "/v1/vram shrink 3920->3430 slots (11.42->10.00 GiB) in 2 ms, regrowth 3430->3920 in 247 ms, 3x T=0 output parity dd8993518aff217c; negative control refused (exit 1), verifier sha256 526ed8e53e6f0cd9",
+      "duration_s": 702
+    },
+    "vmm_unit_test": {
+      "verdict": "KNOWN_ENVIRONMENTAL_FLAKE",
+      "detail": "vmm_test PASSED 0.37 s in the cold post-build gate run, FAILED mid-window at the freed-handle give-back checks (all_refused / mapped_count) under post-drain GTT reclaim; the driver frees VMM handles asynchronously (ROCm 7.14.1 gfx1151 race), the previously approved opt5a binary fails identically at identical conditions with zero opt5b delta, mutation-jig teeth proven at review; 2-day production soak since cutover: 0 engine restarts"
+    },
+    "retention_64k_niah": {
+      "verdict": "PASS",
+      "detail": "4/4 salted NIAH cases, 244 s, 0 infra errors (rc.1 confirmation window 2026-12-20, same candidate lineage; skipped in final window after vmm_test abort)"
+    }
+  },
+  "static_gates": {
+    "isa_guard": "PASS (8244 functions, 60 wide-ISA instructions held, 0 not allowed)",
+    "spill_audit": "PASS: candidate 2541 kernels / 35 nonzero-spill vs baseline 2537 / 35 -> 0 new, 0 grown",
+    "post_build_ctest_focused": "vmm_test + vram_segment_test 2/2 PASS (2026-12-21 00:43)"
+  },
+  "soak_since_cutover": {
+    "window_days": 2,
+    "engine_restarts": 0,
+    "known_caveat": "stream-close (Clean-EOF no-finish_reason) defect, 2 seat-kills in soak, class pre-dates the RC (38 events since 2026-12-14); fix targeted v0.5.1"
+  },
+  "rc_stage_receipts_tag": "v0.5.0-rc.1",
+  "rc_stage_receipts": [
+    "bench/results/abba_a_u4_rounds4.json",
+    "bench/results/abba_b_u4_rounds4.json",
+    "bench/results/abba_c_u4_rounds4.json",
+    "bench/results/confirm_q8_inline_cap_u4_rounds4.json"
+  ]
+}

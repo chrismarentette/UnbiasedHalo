@@ -1,5 +1,40 @@
 # Changelog
 
+Notable changes to this project. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## v0.5.0 — 2026-12-22
+
+Consolidated `gfx1151` (Strix Halo 128 GB UMA) release cut in one exclusive benchmark window (`rc-v050-final` == `main` @ `0f40a2a`): relaxed speculative drafting, dual-CCD / coherent-UMA host tuning, Wave32 register-DPP kernel reductions, `O_DIRECT` expert loading, and elastic HIP-VMM VRAM control.
+
+### Added
+- **Opt-in `--relaxed-drafting` alpha + gfx11/12 Wave32 `hc_fused` barrier (`halo-opt-2`, `7d3f5a8`):** relaxed speculative-acceptance knob with a Wave32 fused-HC barrier; ABBA-approved against the release baseline (`+4.34%` `medium_16k` decode at the `id:e3a7e7` gate).
+- **Strix dual-CCD affinity & coherent-UMA host paths (`halo-opt-6`, `d1368de`):** CCD-aware `--aux-cpus auto` placement, zero-copy coherent `ple_emb`, `128 B` doorbell granules, and UMA PCIe-probe skip.
+- **Fused planar-`Q4_0` `dhq4_gemv_topk_nc` (`halo-radar-2a`, `65ee8b3`):** fused `T=1` MTP draft-head updates on the `--mtp-q4` head.
+- **Wave32 register-DPP butterflies (`halo-radar-3a` `00e02e3`, `halo-opt-6c` `886925f`):** `xor32` register butterflies in `attn_flash_rdna_kernel` softmax (bitwise-exact) plus DPP reductions in QSA decode attention, `fused_gr`, native MMVQ and prefill — all GPU-verified bitwise.
+- **Linux `O_DIRECT` arena expert loader (`halo-opt-6c`, `886925f`; kill switch `STRATA_UNBUFFERED_LOAD`):** cold GGUF/expert loads no longer push model pages through the Linux page cache on UMA hosts.
+- **Elastic VRAM control (`halo-opt-5b`, `88a1d2c`):** `--vram-elastic` segment shrink/regrow and runtime GTT/VRAM sizing via `POST /v1/vram` in the C++ front end, on top of the HIP virtual-memory port (`halo-opt-5a`, `07c2b19`, with load-independent give-back unit test `b236cfc`). `--kv-grow` elastic K/V rides the same port but stays default-off / experimental (runtime-continuity follow-ups deferred post-`v0.5.0` per operator decision).
+- **Serve-side UMA hygiene (`4b5db1e`, `5a37090`):** pre-evict RAM admission guard, NVMe spill-on-eviction for parked conversations, and slot/budget cache evictions routed through `spill_evicted`.
+
+### Fixed
+- **`upload_mrope` diagnostics & bounds (`1ffb98f`):** CUDA/HIP errors are named, the position table is bounded, and zero-image generations end cleanly instead of generating.
+- **`loop_adapter` input hardening (`e3473b2`):** tightened `safetensors` and sidecar JSON parsing (P2).
+
+### Verified (`gfx1151`, 128 GB UMA, ROCm `7.14.1`, `PORTABLE=1`, `--kv int8`, exclusive window `halo-rc-79896f-final` 2026-12-21; stage-by-stage summary in [`v050-final-window-summary.json`](bench/results/v050-final-window-summary.json))
+- **Final 4-round ABBA (`0f40a2a` vs `main` + `halo-opt-2` baseline, `QFN` `UD-Q4_K_XL`, greedy, `T=1` loop passes):** strict bit-exact output SHA on all three workloads across all rounds ([`v050-final-abba-u4-rounds4.json`](bench/results/v050-final-abba-u4-rounds4.json)); engine-median deltas inside noise — `short` pp `969.5 -> 971.2`, `16k` pp `1345.5 -> 1345.9`, `62k` tg `47.20 -> 47.71`; peak GTT `91.7 GiB` stable.
+- **RC-stage ABBA receipts (sanitized, first tagged at `v0.5.0-rc.1`):** `ABBA #a`–`#c` plus the 4-round `confirm_q8_inline_cap` confirmation — `+4.01%` `short` pp with the bounded inline-Q8 guard, `16k` / `62k` bit-exact, all stage gates PASS ([`abba_a_u4_rounds4.json`](bench/results/abba_a_u4_rounds4.json) … [`confirm_q8_inline_cap_u4_rounds4.json`](bench/results/confirm_q8_inline_cap_u4_rounds4.json)).
+- **`O_DIRECT` page-cache jig:** PASS — cold-load page cache flat, negative buffered control refused.
+- **`/v1/vram` elastic parity jig:** PASS — shrink `3920 -> 3430` expert slots (`11.42 -> 10.00 GiB`) in `2 ms`, full regrowth `3430 -> 3920` in `247 ms`, `3x` `T=0` output parity; negative control refused.
+- **`64k` salted NIAH retention:** `4/4` PASS, `0` infra errors (rc.1 confirmation window, same candidate lineage).
+- **Static gates:** ISA guard PASS (`8244` functions, `0` disallowed wide-ISA), `.hip_fatbin` spill audit `0` new / `0` grown (`2541` kernels, `35` nonzero), doc-citation / win-shim / row-33-basis / Wave32-tripwire / NUL-byte gates rc=`0`.
+- **Production soak since cutover (2 days):** `0` engine restarts.
+
+### Known caveats
+- **Stream-close defect (fix lands `v0.5.1`):** long sessions may hit the pre-RC Clean-EOF-without-`finish_reason` class on stream close, which kills the serving seat (`38` events since 2026-12-14 — `2` during `v0.5.0` soak; the class pre-dates this release candidate and is not an `v0.5.0` regression). Tracked as `id:9d391f`.
+- **`vmm_test` unit-test flake:** the elastic-VMM give-back unit test can fail in post-drain GTT-reclaim states — a `ROCm 7.14.1` asynchronous VMM handle-teardown race (a previously approved binary fails identically at identical conditions; zero engine delta). The elastic paths themselves are validated by the parity jigs above and by soak.
+- **`--kv-grow` experimental:** present but default-off; deep-context runtime continuity was deferred post-`v0.5.0` by operator decision (2026-12-20: drop `opt1`/`opt6a` rather than relax the `T=0` parity gate; negative ledger in [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md)).
+
+**Retag rationale:** the original annotated `v0.5.0` tag (`0f40a2a`, 2026-12-21) predated the `RELEASE_SOP.md` step-2 CHANGELOG/README sync and step-1 artifact archive; the repo was local-only at cut time and nothing had been published from it, so the tag was re-created on this docs-complete commit carrying the SOP step 1–3 receipts (never force-moved after publication). `v0.5.0-rc.1` is untouched.
+
 ## v0.4.10 — 2026-12-13
 
 `gfx1151` (Strix Halo 128 GB UMA) correctness hardening (`Wave 1`), `2.0–2.4×` tiled QSA indexer (`PR 1`), 4-wave D-split Q8_0 WMMA decode attention (`PR 2`), and deferred verify commit graph chaining (`PR 3a`).
@@ -53,7 +88,7 @@
 `gfx1151` (Strix Halo 128 GB UMA) `gr_down_v3` `0`-spill cleanup, sanitized benchmark archive, and documentation/citation freshness gate release.
 
 ### Highlights
-- **`gr_down_v3_kernel` `0`-Spill Cleanup (`src/kernels/cuda/fused_gr.cu:681`):**
+- **`gr_down_v3_kernel` `0`-Spill Cleanup (`src/kernels/cuda/fused_gr.cu:682`):**
   - Changed `#pragma unroll` to `#pragma unroll 1` on the `q`-dot loop in `gr_down_v3_kernel<S, MAX_T, EXACT_T>`, eliminating all three `78` / `163` / `238` VGPR spills on `<1,{4,5,6},true>` and cutting total `.hip_fatbin` nonzero-spill kernels from **`38` to `35`** across both `strata` and `strata-q4` (`0` `gr_down_v3` spills).
 - **Documentation, Sanitized Benchmark Archive, and Freshness Gates (`4dc3374`):**
   - Archived sanitized gate JSONs in `bench/results/` (`v0.4.2`, `v0.4.6`, `v0.4.7`, `v0.4.8`).

@@ -18,7 +18,7 @@ placement/alignment/allocation changes: no arithmetic moves, no output bit chang
   unforced worker count + no layer split/peer/remote cache -> the ExpertPool starts at 2 fallback workers
   (now on CCD1) and `--aux-cpus auto` engages by itself, putting the PLE reader, drafter, HIP callback and
   frontend threads on CCD0 cores 1-7 (CPU 16, the host spin-poll's SMT sibling, stays idle).
-- Live on node2 (probe): host_core=0, host_sibling=16, workers `8..15,1..7` (base: `1..15`);
+- Live on Strix Halo test host (probe): host_core=0, host_sibling=16, workers `8..15,1..7` (base: `1..15`);
   parked aux plan = `1-7,17-23`; full-pool aux plan = empty (was: everything on CPU 16).
 
 ## Rank 2 - zero-copy coherent `ple_emb` (`src/prefill/prefill.cpp`)
@@ -39,7 +39,7 @@ placement/alignment/allocation changes: no arithmetic moves, no output bit chang
   itself, can only read far above the 20 GB/s knee of `pcie_frac_for_gbps` (so the share keeps its default),
   and costs ~50-100 ms + 512 MiB transient at start-up. Skipped at the main site and both layer-split sites.
 
-## Gates (node2, worktree `~/scratch/halo-opt6/wt`, base 49c523d)
+## Gates (Strix Halo test host, base 49c523d)
 - Build: HIP + PORTABLE + PREFILL_MMQ + geometry flash_next (prod-equivalent), 0 errors.
 - `ctest -R "aux_cpus_test|pool_affinity_test|pool_tasks_test|pool_stress"`: 4/4 PASS
   (`aux_cpus_test` carries the new `test_derive_ccd` Strix-shape checks; `pool_affinity_test` passes against
