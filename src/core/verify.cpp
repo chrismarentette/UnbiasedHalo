@@ -3,6 +3,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/host_gap.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "strata/core/host_graph_launch.hpp"
 #endif
@@ -2893,7 +2894,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
+    strata::core::GapTimer hg_gap(strata::core::kGapVerify);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
+    hg_gap.stop();
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -2962,12 +2965,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return value != nullptr && value[0] == '1';
         }();
+        strata::core::GapTimer hg_gap(strata::core::kGapVerify);
         launch_o.emplace(ar_off_ ? exec_nr_[pass_slot()][T][head_slot()] : exec_[pass_slot()][T][head_slot()], cs_,
                          device_, threaded_launch, [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
+        hg_gap.stop();
 #else
+        strata::core::GapTimer hg_gap(strata::core::kGapVerify);
         const cudaError_t le = cudaGraphLaunch(
             ar_off_ ? exec_nr_[pass_slot()][T][head_slot()] : exec_[pass_slot()][T][head_slot()], cs_);
+        hg_gap.stop();
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -3434,7 +3441,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
             deferred_commit_slot_ = pass_slot();
             deferred_commit_pos0_ = last_pos0_; } else {
             if (ct.on) cudaEventRecord(ct.b, cs_);
+            strata::core::GapTimer hg_gap(strata::core::kGapCommit);
             const cudaError_t le = cudaGraphLaunch(commit_exec_[pass_slot()], cs_);
+            hg_gap.stop();
             if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
             if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
             if (!g_commit_async || next_ != nullptr) {
@@ -3459,6 +3468,7 @@ bool Verifier::wait_commit(std::string& err) {
     if (!flush_deferred_commit(true, err)) return false; if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
+        const strata::core::GapTimer hg_gap(strata::core::kGapHostWait);
         const cudaError_t se = cudaEventSynchronize(commit_done_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
@@ -3799,7 +3809,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    strata::core::GapTimer hg_gap(strata::core::kGapVerify);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+    hg_gap.stop();
     last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows came out of
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -3927,7 +3939,9 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
+        strata::core::GapTimer hg_gap(strata::core::kGapCommit);
         const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+        hg_gap.stop();
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
@@ -3972,10 +3986,14 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
+    cudaError_t le = cudaSuccess;
+    { const strata::core::GapTimer hg_gap(strata::core::kGapVerify);
+      le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_); }
     last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows come out of
-    if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
+    if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
+        const strata::core::GapTimer hg_gapc(strata::core::kGapCommit);
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+    }
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
@@ -4300,7 +4318,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
+    strata::core::GapTimer hg_gap(strata::core::kGapVerify);
     const cudaError_t le = cudaGraphLaunch(exec_[ps][T][head_slot()], cs_);
+    hg_gap.stop();
     last_head_vocab_subset_ = head_slot() != 0;   // pl_finish samples this window's rows
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -4463,14 +4483,17 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
         cudaError_t q;
-        while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) _mm_pause();
+        { const strata::core::GapTimer hg_gap(strata::core::kGapHostWait);
+          while ((q = cudaEventQuery(ev_commit_)) == cudaErrorNotReady) _mm_pause(); }
         if (q != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
     }
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata::core::GapTimer hg_gap(strata::core::kGapCommit);
     const cudaError_t le = cudaGraphLaunch(commit_exec_[ps], cs_);
+    hg_gap.stop();
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);
@@ -4514,7 +4537,9 @@ bool Verifier::flush_deferred_commit(bool sync, std::string& err) {
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (pos0 + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const OnDevice on_device(device_);
+    strata::core::GapTimer hg_gap(strata::core::kGapCommit);
     const cudaError_t le = cudaGraphLaunch(commit_exec_[slot], cs_);
+    hg_gap.stop();
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
     if (sync) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
