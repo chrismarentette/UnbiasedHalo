@@ -8,17 +8,22 @@ document it came from; the raw lane lists and receipts live in `node2:~/scratch/
 | Source | State at mining time | Use |
 | --- | --- | --- |
 | pin `third_party/llama.cpp` `7b97450c3` (fork branch `feat/qwen3-coder-unconstrained-healing`, base ggml-org `3cf03257f`; heal branch carries the DSML parser PR 30817 hunks `44072a19f`, the Inkling mtmd vision backport `f456bd43a..db1f382bb`, security backports `e07415d62` = upstream #31478/#32720/#31336, the server `string_diff` guard `efe5af6c2`, the minja `dict()` heal `7b97450c3`) | local tree | the "have" side of every diff |
-| `ggml-org/llama.cpp` master | **unreachable all session** (`ls-remote` and two clone attempts time out; network to GitHub flaky — same GitHub works for other remotes minutes later) | — |
+| `ggml-org/llama.cpp` master | git **transport** was unreachable during the first-pass session (two clone attempts + `ls-remote` timed out); `api.github.com` REST worked throughout, and git transport recovered 2026-12-23 01:27 EST (review-r1 re-check fetched `master` → `b580dc116`) | REST sweep `§2f` closes the window |
 | `eauchs/llama.cpp` branch `mistral5` (= the `third_party/nemochonk` remote; carries the upstream master lineage: its history contains the fork-master snapshot `3bb63cbcb` and all upstream merges through 2026-12-17) | fetched (`--filter=blob:none`) | **proxy for upstream master 2026-10-20 → 2026-12-17** and the nemochonk post-pin lane |
 | `chrismarentette/llama.cpp` master | reachable; head still `3bb63cbcb` (stale since 2026-10-20) | confirms fork master adds nothing new |
 | `Niko1221/Strata` | reachable, HEAD `715c2c3b` | strata-dsv41 upstream gap (below) |
 | `unslothai/llama.cpp` | reachable; branches `pin-nemochonk`, `pin-mtp-draft-head-nemochonk`, `moe-cache-auto-mainline` | the recommended-config + template-heal lane |
 | model cards / unsloth docs (HF `unsloth/DeepSeek-V4.1-Flash-1017-GGUF`, HF `mistralai/NemoChonk-Nano-95B-A7B-Preview`, unsloth.ai docs, updated 2026-12-14) | fetched | recommended configs (§6) |
 
-**Coverage gap, stated plainly:** upstream master commits in the **2026-12-17 → 2026-12-22** window are
-not enumerated anywhere in this file because ggml-org was unreachable; `mistral5` was last synced
-2026-12-18 00:10 +0100. Re-run this mine against live master before the v0.5.1 tag; treat everything
-marked `WINDOW-1217+` as *may be superseded*.
+**Coverage, stated plainly:** the first-pass mine could not enumerate upstream master commits in the
+**2026-12-17 → 2026-12-22** window: only the **git transport** to ggml-org was unreachable
+(`api.github.com` REST worked throughout — the earlier "unreachable all session" wording overstated
+it). **Closed on review r1 (2026-12-23):** REST sweep of `master` since
+`2026-12-17T23:10Z` (the `mistral5` sync cutoff) = **198 commits**, every one ancestry-checked
+against `origin/mistral5` (`git merge-base --is-ancestor` over a full `rev-list`) — all 198 are
+absent from the mined lineage; verdicts in **§2f**. Git transport then recovered
+(`master` head `b580dc116`, 2026-12-23 01:44 UTC), so the window is now covered by two independent
+routes. Rows still marked `WINDOW-1217+` in §2a–§2e predate the `mistral5` sync and stay valid.
 
 Scope window used for "upstream master post-pin": `3bb63cbcb..origin/mistral5` = **1,697 upstream
 commits** (Oct 20 → Dec 17), plus `ea376968..origin/mistral5` = **7 commits** in the nemochonk fork
@@ -48,6 +53,14 @@ ships `mmproj-BF16.gguf` 3.38 GB / `mmproj-F16` 3.34 GB) and (b) prefix reuse wi
 against cold replay before removing the NEMOCHONK.md disable. The in-tree fused decode patch
 (`src/nemochonk/gdp.cu` wrapping the pinned `gated_delta_net.cu`) must be re-checked against the
 replay changes — both touch the same op.
+
+**Review-r1 addendum:** two NemoChonk follow-ups landed on upstream `master` *after* the `mistral5`
+sync cutoff and are therefore **not** in the pin-bump range (verified: `3ea58b123`, `67c5ad3dd` are
+not ancestors of `origin/mistral5`, whose head `c6d7b7c1b` is itself not yet merged to `master`):
+`3ea58b123` adds **built-in MTP for NemoChonk** (converter + `src/models/nemochonk.cpp`) and
+`67c5ad3dd` **enables the NemoChonk recurrent rollback** — the upstream-side twin/possible supersede
+of the `c6d7b7c1b` fork-lane replay work. Verdicts in §2f; the pin bump itself stays `→ c6d7b7c1b`
+until the next `mistral5` sync folds them.
 
 ## 2. Upstream llama.cpp — DeepSeek-V4.1 / DSpark / MTP lanes (`3bb63cbcb..mistral5`)
 
@@ -115,6 +128,70 @@ Upstream built a whole `moe-cache` subsystem in this window. This fork's equival
 | `58e38bdf6` | (also §2d) iGPU lazy-mode fallback vs mmap | **ADOPT** | Same fix, cache-relevant half. |
 | `16284da37`, `e7ec6361d`, `c4b6890f8`, `864f14b86`, `d8f2a2a26`, `b3f8560b5`, `4c4a0f0a4`, `a2b301831`, `c4fb57969`, `f8b2ea0be` | moe-cache subsystem internals (non-host CPU buffers, cross-backend experts, per-device bind, bank dedup for looped layers, in-graph CPU share, MUL_MAT_ID opt, node reserve, draft exclusion, LRFU hybrid, prefill-scratch reuse) | **SKIP as code / TRACK as design** | They are inseparable from upstream's `llama-moe-cache.cpp` graph integration; our residency work is on VMM + own scheduler. Take three design notes into the residency card: draft models must not inherit the cache (`a2b301831`), prefill scratch doubles as decode cache (`f8b2ea0be`), LRFU beats plain LRU (`c4fb57969`). |
 
+### 2f. Review-r1 REST sweep — upstream `master` after the `mistral5` cutoff (`2026-12-17T23:10Z → b580dc116`, 198 commits, all verified un-mined)
+
+Enumerated via `api.github.com` pagination (`scratch/9492ff/rest/p{1,2}.json`), set-differenced
+against a full `git rev-list origin/mistral5` (`rest/mistral5-ancestry.txt`, 5,253 shas): **198/198
+absent** from the mined lineage. Per-lane verdicts for every lane-relevant commit; the remainder
+buckets stated explicitly at the end.
+
+**NemoChonk / MTP (closes the §1 addendum):**
+
+| Commit | Subject | Verdict | Why |
+| --- | --- | --- | --- |
+| `3ea58b123` | model : support built-in MTP for NemoChonk (#35052) | **ADOPT — pin-lane watch (engine)** | Built-in MTP draft wiring in `src/models/nemochonk.cpp` + converter (`conversion/nemochonk.py`, 43/−38). This is the upstream answer to the unsloth `38eddb318` indexer-cache SIGSEGV lane (§6b) and the MTP-drafter gap in §5/§6. Lands in the `strata-nemochonk` pinned server — take it with the next `mistral5` sync, re-verify the `mtp-…-Q8_0` drafter matrix (§1). |
+| `67c5ad3dd` | models : enable NemoChonk recurrent rollback (#35206) | **PORT reference — supersede-check vs `c6d7b7c1b`** | Same surface as the §1 fork-lane replay work (`llama-memory-recurrent.cpp`, `delta-net-base.cpp`, arch opt-in; carries an `rs_replay` follow-up TODO). Before writing the 0.5.1 NEMOCHONK.md replay story, diff the two implementations and keep one — the fork bump alone may now be redundant if upstream re-lands it into `mistral5`. |
+| `77ea610b2` | llama : separate the NextN hidden state width from `n_embd_out` (#34462) | **ADOPT (rides the §7.2 front-end bump eval)** | MTP plumbing (`common/speculative.cpp`, `llama-context`, hparams) the built-in-MTP shape needs; conflicts surface to catalog at bump time. |
+| `8f3abefc7` | llama: re-create the KV cache when flash attention resolves to disabled (#26460) | **VERIFY** | Perf/layout bug class: FA resolved-off leaving a wrong-layout KV cache. Our engines build their own caches, but the dsv41 SWA/DSA slot-meta path deserves one grep before release claims. |
+
+**gfx1151 / HIP ("early optimizations"):**
+
+| Commit | Subject | Verdict | Why |
+| --- | --- | --- | --- |
+| `7106edaff` | HIP: batch small rows into staged upload chunks (#35322) | **PORT — joins `7c51d8cd0` (§2d)** | Same file (`ggml-cuda.cu`, 45/−15): small rows now coalesce into the 1 MiB staged-upload chunks — the second half of the staged-upload story for mmap'd experts/Engram rows. Port both together into the `strata-dsv41` loader. |
+| `9eb67f8fe` | CUDA/HIP: optimize the masking kernel for sparse tile fattn, tuned RDNA3/4 + CDNA1 (#32741) | **PORT — measure-gated** | First upstream fattn tuning explicitly for **RDNA3/4** (`fattn.cu` 171/−58, sparse-tile masking + register-pressure fix). Directly our GPU family; adopt the tuning under our own gfx1151 bench, not blind. |
+| `5c9cd370b` | CUDA: optimize software UE4M3 and F8_E4M3 to fp32 decode on HIP (#33149) | **PORT** | 29 lines in `common-float.cuh`: software E4M3→fp32 decode fast path for HIP. Our MXFP4/MXFP8 expert decode paths call the same slow conversion. |
+| `127699c61` | cuda : BF16 for the gated delta net decode fusions (#34787) | **PORT reference → HIP** | GDN decode-fusion rework (BF16 accum, `ssm-conv` pairing, 95/−42 in `fusion.cu`) — the op family our `gdp.cu` wraps (§4 item 3); mirror when translating `gdp3<>` to HIP. |
+| `cbaade73f` | cuda : tile `ssm_conv_state` fusion along tokens for prompt batches (#34386) | **SKIP (method ref)** | CUDA-only launch tiling; note the token-tiling idea for our recurrent-layer prefill kernels. |
+| `5079a9723` / `42d85ab2d` | release : disable Ubuntu ROCm, revert HIP compression (#35140) / `GGML_HIP_OFFLOAD_COMPRESS` (#35094) | **VERIFY (build)** | Upstream flipped fatbin compression ON→reverted for 23-target release builds (PC32 relocation reach). Our single-target `gfx1151` builds are unaffected, but the engine's HIP CMake should state the compression choice explicitly rather than inherit a moving default. |
+
+**MoE cache / fit / KV offload (mmapped-experts lane continued):**
+
+| Commit | Subject | Verdict | Why |
+| --- | --- | --- | --- |
+| `841b0c287` | fit : measure DFlash draft contexts, keep the draft ubatch in `--moe-cache-fit` (#35189) | **PORT the rules → §2e fit lane** | `common/fit.*` (+88/−34): sizing must measure draft contexts and count the draft ubatch — exactly the drafter-fits-UMA problem our `--fit`/preset logic has for DSpark/DFlash (§6b `#729`, `#489`). |
+| `d106dbe71` | server : allocate VRAM for mmproj with `--moe-cache-fit` and `--fit` off (#35356) | **PORT the rule** | 2-line sizing fix: mmproj VRAM must be reserved even with `--fit` off. Our launcher presets make the same fit-off choice for nemochonk vision. |
+| `cf11ccf42` | Add MoE Cache Warmup (#35301) | **TRACK** | 103-line warmup pass in `llama-moe-cache.cpp`; design note for our expert-cache-residency card (pre-touch pinned experts before first decode). |
+| `000778bff` | moe-cache : decide the in-graph lookup after the experts are pinned (#34577) | **PORT the lesson** | Ordering bug: supports-check ran before pinning, so mmap'd-then-pinned experts never took the in-graph lookup. Our residency code checks capability at load start — audit for the same ordering. |
+| `3432cc9af` | moe-cache : avoid double-counting speculative pages on Apple (#34961) | **SKIP (design note)** | Apple-specific accounting; note "draft pages must not double-count in residency budgets". |
+| `927f2a29a` | moe-cache : start documenting various environment variables (#35385) | **SKIP** | Upstream env-var docs. |
+| `20dfac565` | llama : keep the K/V of sparse attention layers in a mapped file (`--kv-offload-dir`) (#34174) | **TRACK** | Sparse-layer KV spilled to a mapped file (`llama-graph.cpp` +163) — same UMA pressure-relief direction as our Engram/NVMe streaming; deep graph integration, no cherry-pick. |
+
+**Template / vocab / chat lane (feeds §6):**
+
+| Commit | Subject | Verdict | Why |
+| --- | --- | --- | --- |
+| `1e64a02f0` | jinja : do not consume member numerics as float (#35114) | **ADOPT → minja/template lane** | Lexer fix (`common/jinja/lexer.cpp`) with `test-jinja` fixture; same heal family as our `dict()` heal — bundle with the §7.4 template batch. |
+| `87a9305f0` | jinja : fix `dictsort` to return list of tuples (#35099) | **ADOPT → minja/template lane** | `common/jinja/value.cpp` semantic fix + fixture; templates that `dictsort` today get wrong shapes. Same bundle. |
+| `f9e6c2572` | vocab : split digits individually for DeepSeek LLM (#35304) | **ADOPT — verify vs our override** | 2-line `llama-vocab.cpp` pre-tokenization fix removing DeepSeek from the digit-merge exclusion (drops a `known-mismatches` row). Our USTRAT-6 vocab-override path must re-run the pre-tokenizer suite so the fix and the override agree. |
+| `af0cdb0a1` | vocab : replace `std::regex` with a dedicated pre-tokenizer regex engine (#35021) | **SKIP as code / TRACK** | 1.7k-line engine swap (`llama-vocab-regex.*`); merge-conflict surface for the §7.2 front-end bump. Correctness fixes that ride it go via targeted adopts. |
+| `38551e82b` | vocab : fix AFMOE/SUPERBPE/TINY_AYA/LAGUNA pre-tokenization (#35303) | **SKIP** | Other token families; re-check only if we add those models. |
+| `12e4ac331` | chat : refactor chat parsers into `common_chat_dialect` with reasoning-effort caps (#35332) | **SKIP as code / PORT reference** | 231-line `common/chat.cpp` restructure + per-model parser caps incl. `parsers/deepseek.cpp` — mine the **reasoning-effort cap semantics** for our `reasoning_effort low..max|1-100` surface (DEEPSEEK41.md §6), but the refactor itself fights our curated parser heals. |
+| `2bd161d32` | common : implement hint injection for tools (#33394) | **TRACK** | New tool-hint surface in `common/chat.*` + server flag; evaluate against our autoparser lane before 0.5.2. |
+| `25dc00738` | vendor : update cpp-httplib 0.72.0 (#35133) | **ADOPT (security-vendor bump)** | Our front end vendors httplib and already curates security backports (§Method row 1) — pull the vendor bump through the same audit flow. |
+| `12dc2ba79` | common : honor JSON schema in the Kimi K2 chat parser (#35194) | **SKIP** | Kimi parser family we do not ship. |
+| `5e6424ef9`, `b4db4ebf8`, `d01252fb5`, `998b40928`, `e922afc6e`, `7e9975545` | Muse Glimmer parser/vision/video set + mtmd embedding transfer | **SKIP** | mtmd surface is Inkling-scoped in this fork; `7e9975545` (embeddings direct to `llama_batch_ext`) is a design note for our mtmd feed path. |
+
+**Remaining bulk of the 198 (bucketed SKIPs):** other-backend kernels with no HIP/UMA read-across or
+not in our scope — OpenCL 34, Vulkan 27, CUDA-agnostic 19, other backends (hexagon/webgpu/CPU-SVE/
+SpacemiT/llama-bench) 19, Metal 6, SYCL 7; CI/tests/docs/UI/release 15; unrelated models and misc
+convert/gguf fixes (Quark, GPT-NeoX GELU, Falcon, GLM-4, minicpm5moe, nemotron-h/minimax div-by-zero
+guards, gguf-py URL/license fixes, inkling/inkling2 `OUT_PROD` + SWA `ggml_cont` copy elides);
+server-router/service-mode/`u8path`/ASR-language changes (this fork replaces the server context —
+`a537382b2` KV-full pause+recompute and `7de71dc21` shared-prefix across slots are noted as design
+references for our context impl, not adopts). Every non-SKIP item above carries a named surface;
+nothing else in the window touches mistral/nemochonk/deepseek/dspark/mtp/mmapped-experts/template lanes.
+
 ## 3. `strata-dsv41` in-tree vs upstream
 
 In-tree import state (verified live): `bd2dbb9` imported Strata v0.2.4 (`96ca4383`) `src/dsv41`
@@ -136,7 +213,8 @@ We track a moving upstream we deliberately froze; these are the changes inside t
 | `3504e40c0`, `f83057469`, `508f1cfb1`, `5e70083d2` | Strata's **cleanroom NemoChonk engine**: GGUF IQ/K-quant loader + kernels + **DMTP-5 (spec decode) + Vision**, GSQ-RCO multi-arch CUDA + SIMD CPU experts, Xe2/AVX2 lanes | **TRACK → new card.** This is a second path to NemoChonk (native in Strata's engine family) that bypasses the pinned eauchs server entirely; its DMTP-5 parity suite (`5e70083d2` "100 % residency-invariant DMTP-5 parity") is the acceptance model any 0.5.x nemochonk-native port should copy. |
 | `22564c358`, `3cc251b85`, `ab73e9fe6` | preserve `--dmtp5` on Linux AMD KFD/iGPU; reserve-double-sub + WDDM/vision OOM guards; Mac working-set step-down | **PORT reference** — the AMD-iGPU residency handling (`22564c358`) is directly our box class. |
 
-`WINDOW-1217+` applies to this whole table (upstream is *still moving*, v0.2.40 shipped minutes ago).
+`WINDOW-1217+` applies to this whole table (upstream Strata is *still moving*, v0.2.40 shipped
+minutes ago; the §2f closure covers only the llama.cpp-side window, not Strata's).
 
 **gfx1151 status of the engine (verified):** `CMakeLists.txt` builds `strata_dsv41_kernels` under
 `STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP` (gfx906 excluded) — the HIP *build* gate is open, but
@@ -214,6 +292,13 @@ HIP port candidate list (what has to move, in build order):
 | MTP spec-decode | `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` 3.53 GB (BF16 5.11 GB); Mistral reference uses 3-token MTP | vLLM fork serves `num_speculative_tokens: 3` |
 | template parity | ggml template matches `mistral_common` 255/301; unslothai's fork template fixes reach **301/301** | **ADOPT**: port their template-heal set from `unslothai/llama.cpp pin-nemochonk` into our minja/template lane (joins the `dict()` heal family); cross-check `--jinja` path for `reasoning_effort` + tool-call JSON re-serialization |
 
+**Review-r1 addendum (§2f template/vocab lane):** the post-cutoff window adds two jinja semantic fixes
+(`1e64a02f0` member-numerics lexing, `87a9305f0` `dictsort` tuple shape — both with `test-jinja`
+fixtures) and one DeepSeek pre-tokenization fix (`f9e6c2572` per-digit split) to the same heal family —
+bundle all three into the §7.4 batch and re-run our pre-tokenizer + template parity fixtures with the
+USTRAT-6 vocab override both on and off. The `12e4ac331` reasoning-effort-cap semantics feed the
+`reasoning_effort` row above.
+
 ## 6b. unslothai/llama.cpp pin set (mined live: `pin-nemochonk`, `pin-mtp-draft-head-nemochonk`, `master` through pin-round 14.2 `247713b8d`)
 
 Unsloth's fork is pin-managed (`scripts/unsloth/pr-set.json`, `feature-checks.json`); the pins relevant
@@ -231,22 +316,23 @@ to this release, with the verified opt-in switches and what they fix:
 | `#735`/`#736` | KV preemption: park a sequence's KV in host RAM when the unified cache fills; DeepSeek-V4 unified row pools report shared cells so a request parks instead of failing (`--preempt-ram`) | **TRACK** — big UMA-friendly feature; not a cherry-pick (deep graph integration) |
 | `38eddb318` (branch `pin-nemochonk`) | llama-model.cpp: **always keep the NemoChonk MTP draft context's indexer cache** — otherwise `--spec-type draft-mtp` SIGSEGVs in `sched_reserve` | **PORT (must-fix)** — upstream #35028 (and therefore eauchs' `c6d7b7c1b`) ships without this fix; report upstream and carry the 6-line patch on our nemochonk build lane |
 
-Note: unsloth's `master` had **540 commits not in the Dec-17 upstream window** — their pins double as
-a partial view of the unreachable `WINDOW-1217+`; still re-run §Pre-tag re-check before the freeze.
+Note: unsloth's `master` had **540 commits not in the Dec-17 upstream window** — their pins doubled as
+a partial view of the then-git-unreachable `WINDOW-1217+`; that window is now closed by the §2f sweep
+(review r1), so re-validate these pin rows against §2f verdicts before the freeze.
 
 ## 7. v0.5.1 ADOPT set (defines release scope)
 
 **Must-land (model support):**
-1. `third_party/nemochonk` pin bump `ea376968 → c6d7b7c1b` (§1) + gdp patch re-check + mmproj/MTP/prefix-reuse verification matrix on the pinned server (CUDA box or CPU placement on node2's small lane — never beside the resident brain).
-2. Front-end submodule forward-merge carrying native `deepseek41` (`74bca3950` + `a07421535` + graph deps `e412c6f46`/`4783b1145`) with the DSML-heal + minja-heal branches re-based on top; gate = existing dsv41 smoke (`tools/dsv41/smoke.py` names Paris) + parser test-suite unchanged (§2a).
-3. `58e38bdf6` iGPU lazy-mode fix + `6a56d78b9` autoparser string-args fix (both tiny front-end adopts).
-4. Template/minja batch: the jinja-parity fixes listed in `scratch/9492ff/nemo-mine/lanes3.txt` that touch features our shipped templates use, re-based under our `dict()` heal, **plus** the unslothai 301/301 NemoChonk template set (§6).
+1. `third_party/nemochonk` pin bump `ea376968 → c6d7b7c1b` (§1) + gdp patch re-check + mmproj/MTP/prefix-reuse verification matrix on the pinned server (CUDA box or CPU placement on node2's small lane — never beside the resident brain). **Watch (§2f):** built-in MTP `3ea58b123` + recurrent-rollback `67c5ad3dd` land on master *after* the sync cutoff — supersede-check the rollback pair and take MTP with the next `mistral5` sync; carry unsloth `38eddb318` until then.
+2. Front-end submodule forward-merge carrying native `deepseek41` (`74bca3950` + `a07421535` + graph deps `e412c6f46`/`4783b1145`) with the DSML-heal + minja-heal branches re-based on top; gate = existing dsv41 smoke (`tools/dsv41/smoke.py` names Paris) + parser test-suite unchanged (§2a). Conflict surfaces to catalog at bump time now include `b8cf501a3` (create_memory refactor) and `af0cdb0a1` (pre-tokenizer regex engine) — §2f.
+3. `58e38bdf6` iGPU lazy-mode fix + `6a56d78b9` autoparser string-args fix (both tiny front-end adopts) + `25dc00738` cpp-httplib 0.72.0 vendor bump through the security-vendor audit flow (§2f).
+4. Template/minja batch: the jinja-parity fixes listed in `scratch/9492ff/nemo-mine/lanes3.txt` that touch features our shipped templates use, re-based under our `dict()` heal, **plus** the unslothai 301/301 NemoChonk template set (§6), **plus** the review-r1 window trio `1e64a02f0`/`87a9305f0`/`f9e6c2572` with the pre-tokenizer suite re-run (§6 addendum).
 5. Docs-only: DEEPSEEK41.md sampling fix (`top_k 0`), GSQ-RCO caveat line, Engram mix-match note, drafter↔revision pairing line; NEMOCHONK.md preset + recommended-sampling table; README "1214 exists, not yet supported" honesty line (§5).
 
 **Should-land (early optimizations, gfx1151):**
-6. `7c51d8cd0`-style staged mmap uploads into the `strata-dsv41` expert/Engram loader (bench with the existing spill/UMA guards; exclusive-window rule does NOT apply — this is not a second engine).
+6. `7c51d8cd0` + `7106edaff` staged mmap uploads (bulk rows + small-row batching) into the `strata-dsv41` expert/Engram loader (bench with the existing spill/UMA guards; exclusive-window rule does NOT apply — this is not a second engine). Plus `5c9cd370b` UE4M3/E4M3→fp32 HIP decode fast path and the measure-gated `9eb67f8fe` RDNA3/4 sparse-tile fattn tuning (§2f).
 7. DSpark Markov-sampler drop (`f294bd888` semantics) + drafter compute-buffer sharing (`d316259b1` semantics) in `src/dsv41`.
-8. `cb892788b` oversized-model prefetch behavior check on 111 GB packs.
+8. `cb892788b` oversized-model prefetch behavior check on 111 GB packs; fit-rule adopts `841b0c287` + `d106dbe71` and the `000778bff` pin-ordering audit in our preset/fit logic (§2f).
 
 **Operator scope call required before the release branch cuts (this mine cannot make it):**
 9. **v0.2.40 re-import of `strata-dsv41`** (§3): upstream froze-at-v0.2.4 is now 8,887 commits away and
@@ -258,8 +344,10 @@ a partial view of the unreachable `WINDOW-1217+`; still re-run §Pre-tag re-chec
 notes only), upstream CUDA/Metal/HIP-kernel perf ports beyond §2d, DSV4.1-Flash-**1214** support
 (new card), `strata-nemochonk` native poly port (multi-week plan already in NEMOCHONK.md).
 
-**Pre-tag re-check:** ggml-org was unreachable during this mine; re-run the `3bb63cbcb..master` sweep
-for the Dec 17–23+ window and re-validate every `WINDOW-1217+` row before the release branch freezes.
+**Pre-tag re-check:** the Dec-17→head window is **closed** (§2f, REST sweep + recovered git
+transport, both routes agreeing on 198/198 un-mined). What remains before the freeze is only the
+*normal* drift check: one final `mistral5`/`master` delta sweep from `b580dc116` forward at
+branch-cut time, re-validating the §2f rows against whatever the sync folded in.
 
 ## Appendix — receipts
 
@@ -268,5 +356,6 @@ for the Dec 17–23+ window and re-validate every `WINDOW-1217+` row before the 
 - Fork pin lineage: `git log --oneline -12 7b97450c3` (submodule), fork-master stale snapshot `3bb63cbcb` dated 2026-10-20, `merge-base(origin/mistral5, fork/master) = 3bb63cbcb`.
 - Unsloth pins inventory: `node2:~/scratch/9492ff/uchecks.json` + extract `/tmp/uch.out` (feature-checks entries for `#489/#729/#735/#736/#776/#777/#780/#793/#820`, NemoChonk template `#738`+`#755`, MTP indexer-cache fix `38eddb318`).
 - Strata gap: GitHub API `compare/96ca4383...715c2c3b` → `total_commits: 8887`; tags API (`v0.2.5`→`v0.2.40`); Dec-22/23 dsv41+nemochonk commit list `~/.hermes/.../scratch/strata-commits.txt` (page 1 of `commits?since=2026-10-24`).
-- Network receipts: `node2:~/scratch/9492ff/{ggml.log,ggml2.log,niko.log,fork.log,unsloth.log,strata.log}` — ggml-org unreachable all session (RC=124 twice, one earlier RC=124 `ls-remote`); all other GitHub remotes reachable at least once.
+- Network receipts: `node2:~/scratch/9492ff/{ggml.log,ggml2.log,niko.log,fork.log,unsloth.log,strata.log}` — ggml-org **git transport** unreachable during the first-pass session (RC=124 twice, one earlier RC=124 `ls-remote`); all other GitHub remotes reachable at least once. **Review-r1 correction:** REST (`api.github.com`) worked throughout, and git transport recovered 2026-12-23 01:27 EST — fetch receipt `node2:~/scratch/9492ff/ggml3.log` (RC=0, `ggml/master` = `b580dc116`).
+- §2f sweep receipts: `node2:~/scratch/9492ff/rest/` — `p1.json`+`p2.json` (raw REST pages, `since=2026-12-17T23:10Z`, 100+98 commits, head `b580dc116` 2026-12-23T01:44:57Z), `window.json` (compact 198), `mistral5-ancestry.txt` (`git rev-list origin/mistral5`, 5,253 shas), `unmined.json` (198/198 absent), `c<sha>.json` (per-commit file stats for every verdict row). Ancestry spot-checks: `3ea58b123`/`67c5ad3dd` `merge-base --is-ancestor` → NOT in `origin/mistral5`; `c6d7b7c1b` NOT an ancestor of `ggml/master`.
 - Model-card captures: HF unsloth/DeepSeek-V4.1-Flash-1017-GGUF; HF mistralai/NemoChonk-Nano-95B-A7B-Preview; unsloth.ai `/docs/models/deepseek-v4.1-flash` (updated 2026-12-14), `/docs/models/mistral-5-nemochonk.md`.
