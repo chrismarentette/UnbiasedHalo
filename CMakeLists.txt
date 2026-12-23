@@ -322,6 +322,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
   target_include_directories(poly_sparse_logits_test PRIVATE src/poly)
   add_test(NAME poly_sparse_logits_test COMMAND poly_sparse_logits_test)
+  # STRATA_HOST_GAP's host-gap accounting: the env toggles, per-stage accumulation, the idempotent GapTimer stop,
+  # the report cadence and the accumulator reset (host-only: no GPU, no model, no CUDA runtime)
+  add_executable(host_gap_test tests/core/host_gap_test.cpp)
+  target_include_directories(host_gap_test PRIVATE include)
+  add_test(NAME host_gap_test COMMAND host_gap_test)
+  set_tests_properties(host_gap_test PROPERTIES TIMEOUT 60)
   # the same container read from the other side: tools/kld_bench.py (which scores the A/B arms) writes STPK with its
   # own struct layout, and this requires the two encoders to produce the SAME BYTES.  A width or order drift between
   # them parses fine and scores the wrong row, so value equality would not be enough.  Needs python3 + numpy.
@@ -2462,6 +2468,14 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   add_executable(reasoning_budget_test EXCLUDE_FROM_ALL tests/core/reasoning_budget_test.cpp)
   target_include_directories(reasoning_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_features(reasoning_budget_test PRIVATE cxx_std_17)
+  # STRATA_HOST_GAP's host-gap accounting (U3-A wave 2): env toggles, per-stage accumulation, GapTimer stop,
+  # report cadence and reset — host-only, no GPU, no model. Built and run by `make test` (and registered for
+  # ctest in the STRATA_BUILD_TESTS block above when that configure is on).
+  if(NOT TARGET host_gap_test)
+    add_executable(host_gap_test EXCLUDE_FROM_ALL tests/core/host_gap_test.cpp)
+    target_include_directories(host_gap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(host_gap_test PRIVATE cxx_std_17)
+  endif()
   add_executable(ik2_logpos_test EXCLUDE_FROM_ALL tests/core/ik2_logpos_test.cpp)
   target_compile_features(ik2_logpos_test PRIVATE cxx_std_17)
   add_executable(picture_cache_test EXCLUDE_FROM_ALL frontend/tests/picture_cache_test.cpp)
