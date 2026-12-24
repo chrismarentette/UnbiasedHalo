@@ -2240,6 +2240,156 @@ static bool test_dsa_kv_quant_parity() {
     return pass;
 }
 
+static bool test_dsa_kv_q4_32k_and_wmma_parity() {
+    const int kv_len = 32768;
+    const int n_heads = 16;
+    const int head_dim = 256;
+    const int topk = 2048;
+    const int T_pf = 16;
+
+    const size_t rb_bf16 = nc_kv_row_bytes(head_dim, NcKvType::BF16);
+    const size_t rb_q8   = nc_kv_row_bytes(head_dim, NcKvType::Q8_0);
+    const size_t rb_q4   = nc_kv_row_bytes(head_dim, NcKvType::Q4_0);
+    if (rb_bf16 != 512 || rb_q8 != 272 || rb_q4 != 144) {
+        std::printf("[FAIL] Q4_0 KV 32k row_bytes mismatch (bf16=%zu q8=%zu q4=%zu)\n",
+                    rb_bf16, rb_q8, rb_q4);
+        return false;
+    }
+
+    auto f32_to_bf16_u16 = [](float x) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &x, 4);
+        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    auto bf16_u16_to_f32 = [](uint16_t h) -> float {
+        uint32_t u = static_cast<uint32_t>(h) << 16;
+        float x = 0.0f; std::memcpy(&x, &u, 4); return x;
+    };
+    auto calc_cos = [&](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b, double* out_max_d = nullptr) {
+        double dot = 0.0, na = 0.0, nb = 0.0, max_d = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            double fa = bf16_u16_to_f32(a[i]), fb = bf16_u16_to_f32(b[i]);
+            dot += fa * fb; na += fa * fa; nb += fb * fb;
+            max_d = std::max(max_d, std::abs(fa - fb));
+        }
+        if (out_max_d) *out_max_d = max_d;
+        return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+    };
+
+    std::mt19937 rng(5543);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<uint16_t> h_k((size_t)kv_len * head_dim);
+    std::vector<uint16_t> h_v((size_t)kv_len * head_dim);
+    std::vector<uint16_t> h_q((size_t)T_pf * n_heads * head_dim);
+    for (auto& x : h_k) x = f32_to_bf16_u16(dist(rng));
+    for (auto& x : h_v) x = f32_to_bf16_u16(dist(rng));
+    for (auto& x : h_q) x = f32_to_bf16_u16(dist(rng));
+
+    // Sparse indices spanning the full 32k context (including positions past 16384 and 32384 chunk boundaries)
+    std::vector<int32_t> h_sp((size_t)T_pf * topk);
+    for (int t = 0; t < T_pf; ++t) {
+        const int max_p = (kv_len - T_pf) + t + 1;
+        for (int i = 0; i < topk; ++i) {
+            h_sp[(size_t)t * topk + i] = static_cast<int32_t>(((int64_t)i * (max_p - 1)) / (topk - 1));
+        }
+    }
+
+    void *d_k_in = nullptr, *d_v_in = nullptr, *d_q = nullptr, *d_sp = nullptr;
+    void *d_k_bf16 = nullptr, *d_v_bf16 = nullptr;
+    void *d_k_q4 = nullptr, *d_v_q4 = nullptr;
+    void *d_o_bf16 = nullptr, *d_o_q4_ref = nullptr, *d_o_q4_tc = nullptr;
+    void *d_split_o = nullptr, *d_split_ml = nullptr;
+
+    const size_t q_elems = h_q.size();
+    cudaMalloc(&d_k_in, h_k.size() * 2);
+    cudaMalloc(&d_v_in, h_v.size() * 2);
+    cudaMalloc(&d_q, q_elems * 2);
+    cudaMalloc(&d_sp, h_sp.size() * sizeof(int32_t));
+    cudaMalloc(&d_k_bf16, (size_t)kv_len * rb_bf16);
+    cudaMalloc(&d_v_bf16, (size_t)kv_len * rb_bf16);
+    cudaMalloc(&d_k_q4,   (size_t)kv_len * rb_q4);
+    cudaMalloc(&d_v_q4,   (size_t)kv_len * rb_q4);
+    cudaMalloc(&d_o_bf16,   q_elems * 2);
+    cudaMalloc(&d_o_q4_ref, q_elems * 2);
+    cudaMalloc(&d_o_q4_tc,  q_elems * 2);
+    cudaMalloc(&d_split_o,  (size_t)T_pf * n_heads * 32 * head_dim * sizeof(float));
+    cudaMalloc(&d_split_ml, (size_t)T_pf * n_heads * 32 * 2 * sizeof(float));
+
+    cudaMemcpy(d_k_in, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_in, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q, h_q.data(), q_elems * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    // Append in 3 chunks (16384 + 16000 + 384) to verify multi-chunk pos_start offsets up to 32768
+    const int c0 = 16384, c1 = 16000, c2 = kv_len - c0 - c1;
+    auto append_all = [&](void* dk, void* dv, NcKvType kt) {
+        const __nv_bfloat16* kin = static_cast<const __nv_bfloat16*>(d_k_in);
+        const __nv_bfloat16* vin = static_cast<const __nv_bfloat16*>(d_v_in);
+        nc_kv_cache_append(kin, vin, dk, dv, 0, c0, head_dim, 0, kt);
+        nc_kv_cache_append(kin + (size_t)c0 * head_dim, vin + (size_t)c0 * head_dim, dk, dv, c0, c1, head_dim, 0, kt);
+        nc_kv_cache_append(kin + (size_t)(c0 + c1) * head_dim, vin + (size_t)(c0 + c1) * head_dim, dk, dv, c0 + c1, c2, head_dim, 0, kt);
+    };
+    append_all(d_k_bf16, d_v_bf16, NcKvType::BF16);
+    append_all(d_k_q4,   d_v_q4,   NcKvType::Q4_0);
+
+    bool ok = true;
+    const size_t dec_elems = (size_t)n_heads * head_dim;
+    std::vector<uint16_t> o_b(dec_elems), o_q4(dec_elems), o_q4_tc(dec_elems);
+
+    // 1. Decode T=1 dense & sparse at kv=32768 (Q4_0 vs BF16 reference)
+    auto run_dec = [&](const int32_t* sp, const char* tag, double min_cos) {
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_bf16, d_v_bf16, sp, topk, (__nv_bfloat16*)d_o_bf16,
+                         (float*)d_split_o, (float*)d_split_ml, kv_len - 1, 1, n_heads, head_dim, 0, nullptr, NcKvType::BF16, false);
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_q4,   d_v_q4,   sp, topk, (__nv_bfloat16*)d_o_q4_ref,
+                         (float*)d_split_o, (float*)d_split_ml, kv_len - 1, 1, n_heads, head_dim, 0, nullptr, NcKvType::Q4_0, false);
+        cudaDeviceSynchronize();
+        cudaMemcpy(o_b.data(),  d_o_bf16,   dec_elems * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_q4.data(), d_o_q4_ref, dec_elems * 2, cudaMemcpyDeviceToHost);
+        double max_d = 0.0;
+        double cs = calc_cos(o_b, o_q4, &max_d);
+        bool pass = (cs > min_cos) && (cudaGetLastError() == cudaSuccess);
+        std::printf("[%s] DSA Q4_0 KV decode parity (kv=%d, %s): cos=%.6f max=%.5f (thr>%.3f)\n",
+                    pass ? "PASS/CHECK" : "FAIL", kv_len, tag, cs, max_d, min_cos);
+        ok &= pass;
+    };
+    run_dec(nullptr, "dense", 0.996);
+    run_dec((const int32_t*)d_sp, "sparse-2048", 0.996);
+
+    // 2. Prefill T=16 Wave32 WMMA MQA-16 (Q4_0 TC vs Q4_0 scalar/shared-KV and vs BF16 reference)
+    o_b.resize(q_elems);
+    o_q4.resize(q_elems);
+    o_q4_tc.resize(q_elems);
+    auto run_pf = [&](const int32_t* sp, const char* tag, double min_cos_bf16) {
+        const int pos0 = kv_len - T_pf;
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_bf16, d_v_bf16, sp, topk, (__nv_bfloat16*)d_o_bf16,
+                         (float*)d_split_o, (float*)d_split_ml, pos0, T_pf, n_heads, head_dim, 0, nullptr, NcKvType::BF16, false);
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_q4,   d_v_q4,   sp, topk, (__nv_bfloat16*)d_o_q4_ref,
+                         (float*)d_split_o, (float*)d_split_ml, pos0, T_pf, n_heads, head_dim, 0, nullptr, NcKvType::Q4_0, false);
+        nc_mqa_attention((const __nv_bfloat16*)d_q, d_k_q4,   d_v_q4,   sp, topk, (__nv_bfloat16*)d_o_q4_tc,
+                         (float*)d_split_o, (float*)d_split_ml, pos0, T_pf, n_heads, head_dim, 0, nullptr, NcKvType::Q4_0, true);
+        cudaDeviceSynchronize();
+        cudaMemcpy(o_b.data(),     d_o_bf16,   q_elems * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_q4.data(),    d_o_q4_ref, q_elems * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_q4_tc.data(), d_o_q4_tc,  q_elems * 2, cudaMemcpyDeviceToHost);
+        double max_d_ref = 0.0, max_d_bf16 = 0.0;
+        double cos_tc_vs_q4   = calc_cos(o_q4, o_q4_tc, &max_d_ref);
+        double cos_tc_vs_bf16 = calc_cos(o_b,  o_q4_tc, &max_d_bf16);
+        bool pass = (cos_tc_vs_q4 > 0.9999) && (cos_tc_vs_bf16 > min_cos_bf16) && (cudaGetLastError() == cudaSuccess);
+        std::printf("[%s] DSA Q4_0 KV prefill WMMA MQA-16 (kv=%d, T=%d, %s): tc_vs_q4=%.6f (max=%.5f), tc_vs_bf16=%.6f (max=%.5f)\n",
+                    pass ? "PASS/CHECK" : "FAIL", kv_len, T_pf, tag, cos_tc_vs_q4, max_d_ref, cos_tc_vs_bf16, max_d_bf16);
+        ok &= pass;
+    };
+    run_pf(nullptr, "dense", 0.996);
+    run_pf((const int32_t*)d_sp, "sparse-2048", 0.996);
+
+    cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_q); cudaFree(d_sp);
+    cudaFree(d_k_bf16); cudaFree(d_v_bf16);
+    cudaFree(d_k_q4); cudaFree(d_v_q4);
+    cudaFree(d_o_bf16); cudaFree(d_o_q4_ref); cudaFree(d_o_q4_tc);
+    cudaFree(d_split_o); cudaFree(d_split_ml);
+    return ok;
+}
+
 // MTP speculative sampling (nc_sampling.hpp) must emit tokens distributed exactly as plain sampling with the same
 // temperature / top_p / min_p / top_k. CPU only, fixed seeds.
 static double ut_total_variation(const std::vector<double>& p, const std::vector<long>& cnt, long n) {
@@ -4496,6 +4646,7 @@ int main() {
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
+    ok &= test_dsa_kv_q4_32k_and_wmma_parity();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();

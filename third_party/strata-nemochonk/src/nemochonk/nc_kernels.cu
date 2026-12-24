@@ -4999,9 +4999,9 @@ __global__ void k_mqa_attn_tiled_tc(const __nv_bfloat16* __restrict__ q,
 
 
 #if defined(STRATA_USE_HIP)
-// ---- UnbiasedHalo gfx1151 / gfx12 Wave32 FP16 WMMA MQA-16 Prefill (BF16 + Q8_0 KV) ----
+// ---- UnbiasedHalo gfx1151 / gfx12 Wave32 FP16 WMMA MQA-16 Prefill (BF16 + Q8_0 + Q4_0 KV) ----
 // 1 block of 128 threads (4 wave32) per (query_token, 16-head group).
-// 4 warps cooperate on loading 16 KV tokens of K & V (dequanting Q8_0 -> f16 once into 16 KiB LDS),
+// 4 warps cooperate on loading 16 KV tokens of K & V (dequanting Q8_0/Q4_0 -> f16 once into LDS),
 // split Q*K^T across 4 x 64 dims -> 16x16 scores via v_wmma_f32_16x16x16_f16_w32,
 // compute exact online softmax, then split P*V across 4 x 64 output dims via 4 WMMAs/warp!
 template <NcKvType KV>
@@ -5027,7 +5027,8 @@ __global__ void __launch_bounds__(128) k_mqa_attn_mqa16_hip_wmma(
     const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
     const uint8_t* k_bytes = static_cast<const uint8_t*>(k_cache);
     const uint8_t* v_bytes = static_cast<const uint8_t*>(v_cache);
-    constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512 : 272;
+    constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512
+                            : ((KV == NcKvType::Q8_0) ? 272 : 144);
 
     __shared__ __align__(16) _Float16 s_k[16][264];
     __shared__ __align__(16) _Float16 s_v[16][264];
@@ -5076,7 +5077,7 @@ __global__ void __launch_bounds__(128) k_mqa_attn_mqa16_hip_wmma(
                     s_k[ld_row][ld_d0 + j] = (_Float16)nc_bf16_to_f32_dev(kr[j]);
                     s_v[ld_row][ld_d0 + j] = (_Float16)nc_bf16_to_f32_dev(vr[j]);
                 }
-            } else {
+            } else if constexpr (KV == NcKvType::Q8_0) {
                 const uint8_t* kb = k_bytes + (int64_t)kv_pos * ROW_BYTES + ld_blk * 34;
                 const uint8_t* vb = v_bytes + (int64_t)kv_pos * ROW_BYTES + ld_blk * 34;
                 const float kd = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(kb)));
@@ -5087,6 +5088,31 @@ __global__ void __launch_bounds__(128) k_mqa_attn_mqa16_hip_wmma(
                 for (int j = 0; j < 32; ++j) {
                     s_k[ld_row][ld_d0 + j] = (_Float16)(kd * (float)kq[j]);
                     s_v[ld_row][ld_d0 + j] = (_Float16)(vd * (float)vq[j]);
+                }
+            } else {
+                const uint8_t* kb = k_bytes + (int64_t)kv_pos * ROW_BYTES + ld_blk * 18;
+                const uint8_t* vb = v_bytes + (int64_t)kv_pos * ROW_BYTES + ld_blk * 18;
+                const float kd = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(kb)));
+                const float vd = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(vb)));
+                const uint16_t* kq16 = reinterpret_cast<const uint16_t*>(kb + 2);
+                const uint16_t* vq16 = reinterpret_cast<const uint16_t*>(vb + 2);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t wk = kq16[j];
+                    const uint32_t wv = vq16[j];
+                    const uint32_t bk0 = wk & 0xFFu;
+                    const uint32_t bk1 = wk >> 8;
+                    const uint32_t bv0 = wv & 0xFFu;
+                    const uint32_t bv1 = wv >> 8;
+                    const int d = ld_d0 + (j << 1);
+                    s_k[ld_row][d + 0]  = (_Float16)(kd * static_cast<float>(static_cast<int>(bk0 & 0xFu) - 8));
+                    s_k[ld_row][d + 1]  = (_Float16)(kd * static_cast<float>(static_cast<int>(bk1 & 0xFu) - 8));
+                    s_k[ld_row][d + 16] = (_Float16)(kd * static_cast<float>(static_cast<int>(bk0 >> 4) - 8));
+                    s_k[ld_row][d + 17] = (_Float16)(kd * static_cast<float>(static_cast<int>(bk1 >> 4) - 8));
+                    s_v[ld_row][d + 0]  = (_Float16)(vd * static_cast<float>(static_cast<int>(bv0 & 0xFu) - 8));
+                    s_v[ld_row][d + 1]  = (_Float16)(vd * static_cast<float>(static_cast<int>(bv1 & 0xFu) - 8));
+                    s_v[ld_row][d + 16] = (_Float16)(vd * static_cast<float>(static_cast<int>(bv0 >> 4) - 8));
+                    s_v[ld_row][d + 17] = (_Float16)(vd * static_cast<float>(static_cast<int>(bv1 >> 4) - 8));
                 }
             }
         } else {
@@ -5241,14 +5267,18 @@ void nc_mqa_attention(const __nv_bfloat16* q,
         }
     }
 #else
-    if (use_tc && (kv_type == NcKvType::BF16 || kv_type == NcKvType::Q8_0) &&
+    if (use_tc &&
+        (kv_type == NcKvType::BF16 || kv_type == NcKvType::Q8_0 || kv_type == NcKvType::Q4_0) &&
         head_dim == 256 && (n_heads & 15) == 0 && T >= 16 && out_act_q8 == nullptr) {
         dim3 grid(T * (n_heads >> 4), 1);
         if (kv_type == NcKvType::BF16) {
             k_mqa_attn_mqa16_hip_wmma<NcKvType::BF16><<<grid, 128, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
-        } else {
+        } else if (kv_type == NcKvType::Q8_0) {
             k_mqa_attn_mqa16_hip_wmma<NcKvType::Q8_0><<<grid, 128, 0, stream>>>(
+                q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
+        } else {
+            k_mqa_attn_mqa16_hip_wmma<NcKvType::Q4_0><<<grid, 128, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
         }
         return;
