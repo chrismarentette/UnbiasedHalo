@@ -173,7 +173,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
     // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool /*use_direct*/ = true) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
         h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -355,7 +355,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
     // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool use_direct = true) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
             refused_ = errno == ELOOP;
@@ -370,7 +370,7 @@ public:
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
-        try_direct();
+        if (use_direct) try_direct();
         return true;
     }
     // a model input: links followed (model folders are often linked)
@@ -829,6 +829,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (n == 0) return;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -1257,6 +1258,131 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
     }
     if (status) *status = st;
     return ok;
+}
+
+namespace {
+struct MetaCursor {
+    RawFile& raw;
+    uint64_t pos = 0, end = 0;
+    std::string& error;
+    bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
+    bool read_raw(void* dst, size_t n) {
+        if (n > end - pos) return fail("payload ends early");
+        if (n && !raw.read_at(pos, static_cast<uint8_t*>(dst), n)) return fail("read error: " + raw.error());
+        pos += n;
+        return true;
+    }
+    bool u64(uint64_t& v) { return read_raw(&v, 8); }
+    bool i64(int64_t& v) { return read_raw(&v, 8); }
+    bool skip_blob(uint64_t limit) {
+        uint64_t n = 0;
+        if (!u64(n)) return false;
+        if (n > end - pos) return fail("element count exceeds the payload");
+        if (n > limit) return fail("element count " + std::to_string(n) + " exceeds this engine's limit " +
+                                   std::to_string(limit));
+        pos += n;
+        return true;
+    }
+    bool read_checkpoint_meta(std::vector<int32_t>& ids, std::vector<ConversationImageKey>& imgs,
+                              const SessionReadLimits& limits) {
+        uint64_t n = 0;
+        if (!u64(n)) return false;
+        if (n > (end - pos) / sizeof(int32_t)) return fail("token count exceeds the payload");
+        if (n > limits.max_tokens) return fail("token count exceeds this engine's limit");
+        if (n > (uint64_t) std::numeric_limits<size_t>::max() / sizeof(int32_t)) return fail("token count too large");
+        ids.resize((size_t) n);
+        if (n && !read_raw(ids.data(), (size_t) n * sizeof(int32_t))) return false;
+        if (!u64(n)) return false;
+        if (n > (end - pos) / 16) return fail("image count exceeds the payload");
+        if (n > limits.max_tokens) return fail("image count exceeds this engine's limit");
+        if (n > (uint64_t) std::numeric_limits<size_t>::max() / sizeof(ConversationImageKey))
+            return fail("image count too large");
+        imgs.resize((size_t) n);
+        for (auto& k : imgs) if (!i64(k.start) || !u64(k.hash)) return false;
+        const auto& m = limits.max_state_bytes;
+        uint64_t used = 0;
+        return skip_blob(m[0]) && skip_blob(m[1]) && skip_blob(m[2]) && skip_blob(m[3]) && skip_blob(m[4]) && u64(used);
+    }
+};
+
+bool read_metadata_impl(const std::string& path, const SessionFileIdentity& id, SessionFileMetadata& meta,
+                        std::string& error, const SessionReadLimits& limits) {
+    error.clear();
+    meta = {};
+    RawFile raw;
+    uint64_t size = 0;
+    if (!raw.open_session(path, size, /*use_direct=*/false)) {
+        error = "session file: " + path + ": " + raw.error();
+        return false;
+    }
+    if (size < kHeader + kTrailer) { error = "session file: size " + std::to_string(size) + " is below the minimum"; return false; }
+    const uint64_t max_size = session_read_max_file_bytes(limits);
+    if (size > max_size || size > (uint64_t) std::numeric_limits<size_t>::max()) {
+        error = "session file: size " + std::to_string(size) + " exceeds this engine's limit";
+        return false;
+    }
+    uint8_t h[kHeader];
+    if (!raw.read_at(0, h, kHeader)) { error = "session file: header read error: " + raw.error(); return false; }
+    uint32_t version = 0, hsize = 0;
+    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
+    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
+    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
+    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
+    if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
+    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
+    if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
+    if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
+    if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
+    if (payload > size || size - kHeader - kTrailer != payload) {
+        error = "session file: size does not match the header";
+        return false;
+    }
+    uint8_t end_mark[8];
+    if (!raw.read_at(size - 8, end_mark, 8) || std::memcmp(end_mark, kEnd, 8) != 0) {
+        error = "session file: bad end marker";
+        return false;
+    }
+    SessionFileMetadata parsed;
+    parsed.file_bytes = size;
+    MetaCursor cur{raw, kHeader, kHeader + payload, error};
+    for (auto& g : parsed.geometry) if (!cur.i64(g)) return false;
+    if (limits.geometry && *limits.geometry != parsed.geometry)
+        return cur.fail("saved with another model geometry than this runtime's");
+    uint64_t cvec = 0;
+    if (!cur.i64(parsed.layer_lo) || !cur.i64(parsed.layer_hi) || !cur.u64(cvec)) return false;
+    if (limits.layer_range &&
+        (limits.layer_range->first != parsed.layer_lo || limits.layer_range->second != parsed.layer_hi))
+        return cur.fail("saved with another layer range than this runtime's");
+    const uint64_t lp_raw = (cvec >> 8) & 0xffull;
+    if ((cvec & ~0xff01ull) != 0 || lp_raw > 7ull) return cur.fail("invalid cvec flag");
+    parsed.cvec = (cvec & 1ull) != 0;
+    parsed.loop_passes = 1 + (int) lp_raw;
+    if (!cur.read_checkpoint_meta(parsed.live_ids, parsed.live_imgs, limits)) return false;
+    uint64_t n_ckpts = 0;
+    if (!cur.u64(n_ckpts)) return false;
+    if (n_ckpts > (cur.end - cur.pos) / 72 || n_ckpts > limits.max_checkpoints)
+        return cur.fail("checkpoint count exceeds limit or payload");
+    parsed.checkpoints.resize((size_t) n_ckpts);
+    for (auto& c : parsed.checkpoints)
+        if (!cur.read_checkpoint_meta(c.ids, c.imgs, limits)) return false;
+    uint64_t n_kv = 0;
+    if (!cur.u64(n_kv)) return false;
+    if (n_kv > (cur.end - cur.pos) / 96 || n_kv > limits.max_kv_layers)
+        return cur.fail("K/V layer count exceeds limit or payload");
+    meta = std::move(parsed);
+    return true;
+}
+} // namespace
+
+bool session_file_read_metadata(const std::string& path, const SessionFileIdentity& id, SessionFileMetadata& meta,
+                                std::string& error, const SessionReadLimits& limits) {
+    try {
+        return read_metadata_impl(path, id, meta, error, limits);
+    } catch (const std::bad_alloc&) {
+        error = "session file: out of memory while scanning metadata of " + path;
+        return false;
+    }
 }
 
 } // namespace strata::core

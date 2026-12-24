@@ -398,6 +398,16 @@ public:
     // The same eviction, discarding the entry: False when none can go.
     bool evict_oldest() { return pop_oldest_evictable().has_value(); }
 
+    // Graceful shutdown flush: pop the oldest parked entry regardless of pinned/guarded status so persistent
+    // spill tiers can preserve pinned prefixes across model swaps.  Returns nullopt when empty.
+    std::optional<SavedConversation> pop_oldest_any() {
+        if (entries_.empty()) return std::nullopt;
+        SavedConversation out = std::move(entries_.front());
+        bytes_ -= out.bytes();
+        erase(0);
+        return out;
+    }
+
     // #879: every parked conversation (pinned ones too) and the retained K/V go - after non-finite logits any of them
     // may carry the poison.  Returns how many were parked.
     size_t clear() {

@@ -1,8 +1,11 @@
 #include "strata/core/conversation_spill.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdio>
 #include <filesystem>
 #include <system_error>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -18,10 +21,31 @@ bool is_spill_name(const std::string& name) {
 // The writer's temp names are hidden (a leading dot): an interrupted previous run leaves them behind.
 bool is_temp_name(const std::string& name) { return !name.empty() && name[0] == '.'; }
 
+// Strictly parse the numeric serial from "spill-<digits>.strsess" (no leading zeros, nonzero).
+bool parse_spill_serial(const std::string& name, uint64_t& serial) {
+    if (!is_spill_name(name)) return false;
+    const size_t pfx = std::string(kSpillPrefix).size();
+    const size_t sfx = std::string(kSpillSuffix).size();
+    const std::string mid = name.substr(pfx, name.size() - pfx - sfx);
+    if (mid.empty() || mid[0] == '0') return false;
+    uint64_t v = 0;
+    const auto r = std::from_chars(mid.data(), mid.data() + mid.size(), v);
+    if (r.ec != std::errc{} || r.ptr != mid.data() + mid.size() || v == 0) return false;
+    serial = v;
+    return true;
+}
+
 std::vector<SpillCkptMeta> spill_meta_of(const std::vector<ConversationCheckpoint>& checks) {
     std::vector<SpillCkptMeta> out;
     out.reserve(checks.size());
     for (const auto& c : checks) out.push_back({c.ids, c.imgs, c.pinned});
+    return out;
+}
+
+std::vector<SpillCkptMeta> spill_meta_of(const std::vector<SessionFileCheckpointMeta>& checks) {
+    std::vector<SpillCkptMeta> out;
+    out.reserve(checks.size());
+    for (const auto& c : checks) out.push_back({c.ids, c.imgs, false});
     return out;
 }
 
@@ -33,6 +57,12 @@ uint64_t disk_free_bytes(const std::string& dir) {
 
 } // namespace
 
+std::string spill_model_subdir(uint64_t model_fingerprint) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "fp-%016llx", (unsigned long long) model_fingerprint);
+    return buf;
+}
+
 ConversationSpillStore::ConversationSpillStore(SpillOptions opt) : opt_(std::move(opt)) {
     if (!enabled()) return;
     std::error_code ec;
@@ -40,19 +70,84 @@ ConversationSpillStore::ConversationSpillStore(SpillOptions opt) : opt_(std::mov
     if (created && !ec)
         std::filesystem::permissions(opt_.dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
     if (ec) { opt_.budget_bytes = 0; return; }   // a folder that cannot be made or swept: the store stays off
-    // The index is process-local and the identity fingerprints are bound to this engine launch: nothing a
-    // previous run left behind can ever be read back.  Sweep it so a crash does not strand gigabytes.
+    persist_active_ = opt_.persist && opt_.identity.has_value();
     std::filesystem::directory_iterator it{opt_.dir, std::filesystem::directory_options::skip_permission_denied, ec};
-    if (ec) { opt_.budget_bytes = 0; return; }
-    for (const auto& de : it) {
-        if (!de.is_regular_file(ec) || de.is_symlink(ec)) continue;
-        const std::string name = de.path().filename().string();
-        if (is_spill_name(name) || is_temp_name(name)) std::filesystem::remove(de.path(), ec);
+    if (ec) { opt_.budget_bytes = 0; persist_active_ = false; return; }
+    if (!persist_active_) {
+        // Default mode (persist OFF): the index is process-local; sweep stale spill and temp files from prior runs.
+        for (const auto& de : it) {
+            if (!de.is_regular_file(ec) || de.is_symlink(ec)) continue;
+            const std::string name = de.path().filename().string();
+            if (is_spill_name(name) || is_temp_name(name)) {
+                if (std::filesystem::remove(de.path(), ec) && !ec) ++swept_;
+            }
+        }
+        return;
     }
+    // Persist mode: validate header + identity + trailer + metadata of each spill-*.strsess file,
+    // sweep corrupt/mismatched/malformed/orphaned-tmp files, sort survivors oldest-mtime first (LRU),
+    // and enforce slot + byte budget caps.
+    struct Candidate {
+        std::filesystem::file_time_type mtime{};
+        uint64_t serial = 0;
+        SpillEntry entry;
+    };
+    std::vector<Candidate> found;
+    uint64_t max_serial = 0;
+    for (const auto& de : it) {
+        std::error_code e2;
+        if (de.is_symlink(e2) || !de.is_regular_file(e2)) continue;
+        const std::string name = de.path().filename().string();
+        if (is_temp_name(name)) {
+            if (std::filesystem::remove(de.path(), e2) && !e2) ++swept_;
+            continue;
+        }
+        if (!is_spill_name(name)) continue;
+        const std::string path = de.path().string();
+        uint64_t serial = 0;
+        if (!parse_spill_serial(name, serial)) {
+            if (std::filesystem::remove(de.path(), e2) && !e2) ++swept_;
+            continue;
+        }
+        SessionFileMetadata meta;
+        std::string ferr;
+        if (!session_file_read_metadata(path, *opt_.identity, meta, ferr, opt_.reindex_limits)) {
+            if (std::filesystem::remove(de.path(), e2) && !e2) ++swept_;
+            continue;
+        }
+        const auto mtime = de.last_write_time(e2);
+        Candidate c;
+        c.mtime = e2 ? std::filesystem::file_time_type::min() : mtime;
+        c.serial = serial;
+        c.entry.serial = serial;
+        c.entry.path = path;
+        c.entry.file_bytes = meta.file_bytes;
+        c.entry.cvec = meta.cvec;
+        c.entry.loop_passes = meta.loop_passes;
+        c.entry.live_ids = std::move(meta.live_ids);
+        c.entry.live_imgs = std::move(meta.live_imgs);
+        c.entry.checkpoints = spill_meta_of(meta.checkpoints);
+        max_serial = std::max(max_serial, serial);
+        found.push_back(std::move(c));
+    }
+    std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.mtime != b.mtime) return a.mtime < b.mtime;
+        return a.serial < b.serial;
+    });
+    for (auto& c : found) {
+        total_bytes_ += c.entry.file_bytes;
+        entries_.push_back(std::move(c.entry));
+    }
+    while (!entries_.empty() && (entries_.size() > opt_.slots || total_bytes_ > opt_.budget_bytes)) {
+        unlink_entry_(0);   // oldest first
+        ++swept_;
+    }
+    reindexed_ = entries_.size();
+    next_serial_ = max_serial + 1;
 }
 
 ConversationSpillStore::~ConversationSpillStore() {
-    (void) clear();
+    if (!persist_active_) (void) clear();
 }
 
 void ConversationSpillStore::unlink_entry_(size_t index) {
@@ -163,6 +258,22 @@ size_t ConversationSpillStore::clear() {
     const size_t n = entries_.size();
     while (!entries_.empty()) (void) unlink_entry_(0);
     return n;
+}
+
+size_t ConversationSpillStore::flush_cache(ConversationCache& cache, const SessionFileIdentity& id,
+                                           std::string& last_error) {
+    size_t flushed = 0;
+    while (auto victim = cache.pop_oldest_any()) {
+        if (!enabled() || !victim->stage_images.empty() || victim->live.ids.empty()) continue;
+        drop_superseded(victim->live.ids, victim->live.imgs, victim->checkpoints, victim->cvec, victim->loop_passes);
+        std::string err;
+        if (spill_image(*victim, id, err)) {
+            ++flushed;
+        } else if (!err.empty()) {
+            last_error = std::move(err);
+        }
+    }
+    return flushed;
 }
 
 size_t ConversationSpillStore::drop_superseded(const std::vector<int32_t>& ids,

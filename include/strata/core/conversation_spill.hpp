@@ -32,7 +32,14 @@ struct SpillOptions {
     size_t slots = 16;             // --conversation-spill-slots
     uint64_t min_free_bytes = 0;   // --conversation-spill-min-free-mib: free space to leave on the disk
     bool durable = false;          // --conversation-spill-durable: flush the file and folder before the rename
+    bool persist = false;          // --conversation-spill-persist: keep valid files across restarts & re-index on boot
+    std::optional<SessionFileIdentity> identity;   // required when persist=true (header & fingerprint check on boot)
+    SessionReadLimits reindex_limits;              // optional geometry/layer_range/token/ckpt bounds for boot scan
 };
+
+// Stable per-model subdirectory name under a shared spill root ("fp-<16 hex model fp>"), so distinct models
+// sharing --conversation-spill-dir do not interfere with each other's persisted spill files.
+std::string spill_model_subdir(uint64_t model_fingerprint);
 
 // A checkpoint's identity without its tensors: everything best() and borrows() need, kept in RAM.
 struct SpillCkptMeta {
@@ -69,20 +76,25 @@ public:
         uint64_t serial = 0;
     };
 
-    // With a non-empty dir: creates it (0700) and sweeps files a previous engine left behind (the index is
-    // process-local and the identity fingerprints are per launch, so a stale file could never be read back).
+    // With a non-empty dir: creates it (0700).  When persist=false (default), sweeps all files a previous engine
+    // left behind.  When persist=true and identity is set, scans the dir, validates headers + fingerprint (plus
+    // reindex_limits), re-admits valid .strsess entries ordered oldest-mtime first, and sweeps only corrupt,
+    // mismatched, malformed, orphaned-tmp, or over-budget/over-slot files.
     explicit ConversationSpillStore(SpillOptions opt = {});
-    ~ConversationSpillStore();   // removes the files this store still owns; a kill -9 leaves them to the next start's sweep
+    ~ConversationSpillStore();   // unlinks owned files unless persist mode is active
 
     ConversationSpillStore(const ConversationSpillStore&) = delete;
     ConversationSpillStore& operator=(const ConversationSpillStore&) = delete;
 
     bool enabled() const { return !opt_.dir.empty() && opt_.budget_bytes != 0 && opt_.slots != 0; }
+    bool persistent() const { return persist_active_; }
     const std::string& dir() const { return opt_.dir; }
     size_t size() const { return entries_.size(); }
     size_t bytes() const { return total_bytes_; }
     size_t slots() const { return opt_.slots; }
     size_t failed() const { return failed_; }   // spill writes that failed (non-fatal: the entry stayed in RAM or went)
+    size_t reindexed() const { return reindexed_; }   // valid entries admitted from disk on startup (persist mode)
+    size_t swept() const { return swept_; }           // stale/corrupt/mismatched/tmp/over-budget files swept on startup
 
     const SpillEntry* find(uint64_t serial) const {
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -150,8 +162,13 @@ public:
     void consume(uint64_t serial);
     // The file proved corrupt, missing or foreign: unlink what is there and drop the record.
     void drop(uint64_t serial);
-    // #879: every spill file may carry the poison: they all go. Returns how many were parked on disk.
+    // #879: every spill file may carry the poison: they all go (even in persist mode). Returns how many were parked on disk.
     size_t clear();
+
+    // Drain every entry from `cache` (oldest first, including pinned prefixes) into the spill store, atomic
+    // tmp+rename and bounded by budget/slots.  Superseded older copies are dropped before each write; each
+    // popped entry's RAM is released as soon as its write completes.  Returns how many entries were written.
+    size_t flush_cache(ConversationCache& cache, const SessionFileIdentity& id, std::string& last_error);
 
     // Same rule as ConversationCache::drop_superseded: a spilled copy of THIS conversation whose deepest
     // checkpoint the outgoing chain already holds adds nothing; drop it before parking the newer copy.
@@ -166,6 +183,8 @@ private:
     SpillOptions opt_;
     std::deque<SpillEntry> entries_;   // least recently spilled first
     uint64_t total_bytes_ = 0, next_serial_ = 1, failed_ = 0;
+    size_t reindexed_ = 0, swept_ = 0;
+    bool persist_active_ = false;
 };
 
 } // namespace strata::core

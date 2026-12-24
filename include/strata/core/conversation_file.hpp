@@ -237,6 +237,29 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
 
+// Metadata extracted by a fast header-only scan of a session file (no state or K/V tensors read).
+struct SessionFileCheckpointMeta {
+    std::vector<int32_t> ids;
+    std::vector<ConversationImageKey> imgs;
+};
+struct SessionFileMetadata {
+    uint64_t file_bytes = 0;
+    std::array<int64_t, 18> geometry{};
+    int64_t layer_lo = 0, layer_hi = 0;
+    bool cvec = true;
+    int loop_passes = 1;
+    std::vector<int32_t> live_ids;
+    std::vector<ConversationImageKey> live_imgs;
+    std::vector<SessionFileCheckpointMeta> checkpoints;
+};
+// Fast metadata-only scan for persistent spill re-indexing: opens without following links, verifies regular file,
+// single link, size, header magic/checksum/version/fields/identity/payload length, and trailing STRSEND\x01 marker,
+// then reads only token/image metadata while seeking past all state and K/V tensors.  Honors limits.max_file_bytes,
+// limits.max_tokens, limits.max_checkpoints, limits.max_kv_layers, limits.geometry, limits.layer_range, and
+// limits.max_state_bytes.  Full payload checksum verification still runs in session_file_read() on restore.
+bool session_file_read_metadata(const std::string& path, const SessionFileIdentity& id, SessionFileMetadata& meta,
+                                std::string& error, const SessionReadLimits& limits = {});
+
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
 // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).

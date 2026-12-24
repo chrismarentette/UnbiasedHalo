@@ -1,10 +1,15 @@
 // Host-only tests for the NVMe spill tier: bounded store (budget, slots, disk floor), atomic publish and
 // checksummed read-back, loop_passes round-trip, LRU disk eviction with a protected entry, corrupt-file
-// refusal, stale-file sweep, borrow/whole-take semantics and drop_superseded.  No GPU, no model.
+// refusal, stale-file sweep, borrow/whole-take semantics, drop_superseded, and opt-in persistent mode
+// (simulated process restart, <10ms header re-index, fingerprint/geometry mismatch rejection, corrupt/tmp/
+// over-budget sweep, LRU mtime ordering, per-model subdir isolation, and graceful shutdown RAM-cache flush).
+// No GPU, no model.
 #include "strata/core/conversation_spill.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -35,6 +40,13 @@ SpillOptions opts(const std::string& dir, uint64_t budget, size_t slots, uint64_
     o.slots = slots;
     o.min_free_bytes = min_free;
     o.durable = false;
+    return o;
+}
+
+SpillOptions persist_opts(const std::string& dir, uint64_t budget, size_t slots, const SessionFileIdentity& id) {
+    SpillOptions o = opts(dir, budget, slots, 0);
+    o.persist = true;
+    o.identity = id;
     return o;
 }
 
@@ -107,8 +119,9 @@ int main() {
         SavedConversation bad;
         std::string berr;
         check(!session_file_read(entry->path, kId, bad, bytes, berr), "a corrupted spill file is refused");
+        const std::string entry_path = entry->path;
         store.drop(m.serial);
-        check(store.size() == 0 && !std::filesystem::exists(entry->path),
+        check(store.size() == 0 && !std::filesystem::exists(entry_path),
               "a refused entry unlinks: cold prefill takes over");
     }
 
@@ -195,6 +208,248 @@ int main() {
               back.live.ids == meta.live.ids, "it reads back");
         store.consume(m.serial);
         check(store.size() == 0, "consume unlinks the taken-whole spill");
+    }
+
+    {   // default mode destructor unlinks files (behavior unchanged)
+        const std::string ndir = root + "/nonpersist";
+        std::string saved_path;
+        {
+            ConversationSpillStore store(opts(ndir, 64ull << 20, 4));
+            std::string err;
+            check(store.spill_image(image({1,2,3}), kId, err), "non-persist spill succeeds");
+            const auto m = store.best(std::vector<int32_t>{1,2,3,99}, {}, true);
+            saved_path = store.find(m.serial)->path;
+            check(!store.persistent() && std::filesystem::exists(saved_path), "non-persist file exists while alive");
+        }
+        check(!std::filesystem::exists(saved_path), "non-persist destructor still unlinks spill files");
+    }
+
+    {   // per-model subdir isolation helper
+        const std::string sa = spill_model_subdir(0x0011223344556677ULL);
+        const std::string sb = spill_model_subdir(0x8899aabbccddeeffULL);
+        check(sa == "fp-0011223344556677" && sb == "fp-8899aabbccddeeff" && sa != sb,
+              "spill_model_subdir formats deterministic 16-hex per-model directories");
+    }
+
+    {   // persist=true without identity fails safe (sweeps instead of admitting unvalidated files)
+        const std::string udir = root + "/persist_noid";
+        std::filesystem::create_directories(udir, ec);
+        std::string err;
+        size_t wbytes = 0;
+        check(session_file_write(udir + "/spill-1.strsess", image({1,2,3}), kId, wbytes, err),
+              "seed file for no-identity persist test");
+        SpillOptions bad = opts(udir, 64ull << 20, 4);
+        bad.persist = true;   // identity intentionally unset
+        ConversationSpillStore store(bad);
+        check(!store.persistent() && store.size() == 0 && !std::filesystem::exists(udir + "/spill-1.strsess"),
+              "persist without identity fails safe and sweeps unvalidated files");
+    }
+
+    {   // simulated process restart: persist, re-index (<10ms), preserve LRU order & next_serial_, verify readback
+        const std::string pdir = root + "/persist_root/" + spill_model_subdir(kId.model);
+        auto old_img = image({10,20,30}, 1 << 20, 1);
+        auto mid_img = image({40,50,60,70}, 1 << 20, 2);
+        mid_img.live.imgs.push_back({1, 0xabcdef0123456789ULL});
+        mid_img.checkpoints.push_back(ConversationCheckpoint{});
+        mid_img.checkpoints.back().ids = {40,50,60};
+        mid_img.checkpoints.back().gdn.resize(4096, 6);
+        mid_img.checkpoints.push_back(ConversationCheckpoint{});
+        mid_img.checkpoints.back().ids = {40,50};
+        mid_img.checkpoints.back().gdn.resize(4096, 5);
+        auto new_img = image({80,90,100}, 1 << 20, 1);
+        std::string p_old, p_mid, p_new;
+        uint64_t max_serial = 0;
+        {   // Process 1
+            ConversationSpillStore s1(persist_opts(pdir, 64ull << 20, 4, kId));
+            check(s1.persistent() && s1.size() == 0, "process 1 starts empty in persist mode");
+            std::string err;
+            check(s1.spill_image(old_img, kId, err), "process 1 spills old");
+            check(s1.spill_image(mid_img, kId, err), "process 1 spills mid");
+            check(s1.spill_image(new_img, kId, err), "process 1 spills new");
+            const auto m_old = s1.best(std::vector<int32_t>{10,20,30,99}, {}, true, 1);
+            const auto m_mid = s1.best(std::vector<int32_t>{40,50,60,70,99}, {{1, 0xabcdef0123456789ULL}}, true, 2);
+            const auto m_new = s1.best(std::vector<int32_t>{80,90,100,99}, {}, true, 1);
+            p_old = s1.find(m_old.serial)->path;
+            p_mid = s1.find(m_mid.serial)->path;
+            p_new = s1.find(m_new.serial)->path;
+            max_serial = std::max({m_old.serial, m_mid.serial, m_new.serial});
+            // Set explicit mtimes so LRU ordering is deterministic (old < mid < new)
+            const auto now = std::filesystem::file_time_type::clock::now();
+            std::filesystem::last_write_time(p_old, now - std::chrono::seconds(30), ec);
+            std::filesystem::last_write_time(p_mid, now - std::chrono::seconds(20), ec);
+            std::filesystem::last_write_time(p_new, now - std::chrono::seconds(10), ec);
+        }
+        check(std::filesystem::exists(p_old) && std::filesystem::exists(p_mid) && std::filesystem::exists(p_new),
+              "persist destructor keeps all valid spill files on disk");
+        {   // Process 2: full restart re-index
+            const auto t0 = std::chrono::steady_clock::now();
+            ConversationSpillStore s2(persist_opts(pdir, 64ull << 20, 4, kId));
+            const double reindex_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            check(s2.persistent() && s2.reindexed() == 3 && s2.swept() == 0 && s2.size() == 3,
+                  "process 2 re-indexes all 3 valid spill files");
+            check(reindex_ms < 10.0, "startup metadata re-index completes in < 10 ms");
+            const auto m_mid = s2.best(std::vector<int32_t>{40,50,60,70,99}, {{1, 0xabcdef0123456789ULL}}, true, 2);
+            check(m_mid.tokens == 4 && m_mid.live, "re-indexed entry matches live tokens + image key + loop_passes");
+            check(s2.best(std::vector<int32_t>{40,50,60,70,99}, {{1, 0x9999ULL}}, true, 2).tokens == 0,
+                  "re-indexed entry rejects wrong image key");
+            check(s2.best(std::vector<int32_t>{40,50,60,70,99}, {{1, 0xabcdef0123456789ULL}}, true, 1).tokens == 0,
+                  "re-indexed entry preserves loop_passes isolation");
+            const auto m_ckpt = s2.best(std::vector<int32_t>{40,50,99}, {}, true, 2);
+            check(m_ckpt.tokens == 2 && !m_ckpt.live && s2.borrows(m_ckpt),
+                  "re-indexed entry preserves checkpoint borrow semantics");
+            SavedConversation back;
+            size_t rbytes = 0;
+            std::string rerr;
+            check(session_file_read(s2.find(m_mid.serial)->path, kId, back, rbytes, rerr) &&
+                  back.live.ids == mid_img.live.ids && back.live.gdn == mid_img.live.gdn &&
+                  back.live.imgs == mid_img.live.imgs && back.loop_passes == 2 &&
+                  back.checkpoints.size() == 2 && back.checkpoints[1].gdn == mid_img.checkpoints[1].gdn,
+                  "re-indexed spill file reads back identically");
+            // New spill after restart must allocate serial > max_serial (never clobber existing files)
+            std::string err;
+            check(s2.spill_image(image({101,102}), kId, err), "process 2 writes a new spill after restart");
+            const auto m_extra = s2.best(std::vector<int32_t>{101,102,99}, {}, true, 1);
+            check(m_extra.serial > max_serial && s2.size() == 4,
+                  "next_serial_ resumes strictly above re-indexed max serial");
+            const auto now = std::filesystem::file_time_type::clock::now();
+            std::filesystem::last_write_time(s2.find(m_extra.serial)->path, now, ec);
+        }
+        {   // Process 3: tight budget/slots sweeps oldest mtime first, keeps newest
+            ConversationSpillStore s3(persist_opts(pdir, 64ull << 20, 2, kId));
+            check(s3.reindexed() == 2 && s3.swept() == 2 && s3.size() == 2,
+                  "over-slots re-index sweeps oldest entries and keeps the 2 newest");
+            check(!std::filesystem::exists(p_old) && !std::filesystem::exists(p_mid),
+                  "oldest mtime files were swept");
+            check(std::filesystem::exists(p_new), "newer file survived over-slots sweep");
+        }
+        {   // byte-budget sweep on boot
+            const size_t one_sz = std::filesystem::file_size(p_new, ec);
+            ConversationSpillStore s4(persist_opts(pdir, one_sz + 16, 8, kId));
+            check(s4.size() == 1 && s4.swept() == 1, "over-budget re-index sweeps oldest entry to fit byte budget");
+        }
+    }
+
+    {   // fingerprint/geometry mismatch, corrupt, truncated, malformed, tmp, symlink & foreign file handling
+        const std::string mdir = root + "/persist_reject";
+        const std::string outside = root + "/outside.strsess";
+        std::filesystem::create_directories(mdir, ec);
+        std::string err;
+        size_t wbytes = 0;
+        auto good = image({7,8,9}, 4096);
+        good.geometry[0] = 42;
+        check(session_file_write(mdir + "/spill-10.strsess", good, kId, wbytes, err), "write valid matching file");
+        check(session_file_write(mdir + "/spill-11.strsess", good, SessionFileIdentity{kId.model ^ 1, kId.config}, wbytes, err),
+              "write wrong-model file");
+        check(session_file_write(mdir + "/spill-12.strsess", good, SessionFileIdentity{kId.model, kId.config ^ 1}, wbytes, err),
+              "write wrong-config file");
+        auto bad_geo = good;
+        bad_geo.geometry[0] = 99;
+        check(session_file_write(mdir + "/spill-13.strsess", bad_geo, kId, wbytes, err), "write wrong-geometry file");
+        { std::ofstream f(mdir + "/spill-50.strsess"); f << "not a session file at all, definitely longer than 80 bytes................................"; }
+        check(session_file_write(mdir + "/spill-51.strsess", good, kId, wbytes, err), "write header-corrupt target");
+        { std::fstream f(mdir + "/spill-51.strsess", std::ios::in | std::ios::out | std::ios::binary);
+          f.seekp(20); const char x = 0x5a; f.write(&x, 1); }
+        check(session_file_write(mdir + "/spill-52.strsess", good, kId, wbytes, err), "write truncated target");
+        { std::filesystem::resize_file(mdir + "/spill-52.strsess", wbytes - 4, ec); }
+        { std::ofstream f(mdir + "/spill-abc.strsess"); f << "malformed name"; }
+        { std::ofstream f(mdir + "/spill-01.strsess"); f << "leading zero"; }
+        { std::ofstream f(mdir + "/.spill-9.strsess.deadbeef.tmp"); f << "orphaned tmp"; }
+        { std::ofstream f(mdir + "/keep.txt"); f << "unrelated"; }
+        check(session_file_write(outside, good, kId, wbytes, err), "write symlink target outside dir");
+        std::filesystem::create_symlink(outside, mdir + "/spill-99.strsess", ec);
+        SpillOptions ro = persist_opts(mdir, 64ull << 20, 16, kId);
+        ro.reindex_limits.geometry = good.geometry;
+        ConversationSpillStore store(ro);
+        check(store.reindexed() == 1 && store.size() == 1, "only the single valid matching file is re-indexed");
+        check(std::filesystem::exists(mdir + "/spill-10.strsess"), "matching valid file survived");
+        for (const char* gone : {"spill-11.strsess", "spill-12.strsess", "spill-13.strsess",
+                                 "spill-50.strsess", "spill-51.strsess", "spill-52.strsess",
+                                 "spill-abc.strsess", "spill-01.strsess", ".spill-9.strsess.deadbeef.tmp"}) {
+            check(!std::filesystem::exists(mdir + "/" + gone), gone);
+        }
+        check(std::filesystem::exists(mdir + "/keep.txt"), "unrelated file is preserved");
+        check(std::filesystem::exists(outside), "symlink target outside dir is never touched");
+        // Verify #879 clear() still deletes disk files even in persist mode
+        check(store.clear() == 1 && store.size() == 0 && !std::filesystem::exists(mdir + "/spill-10.strsess"),
+              "clear() purges disk files even in persist mode (poison safety)");
+    }
+
+    {   // flush_cache: drains normal + pinned + drops superseded, survives restart
+        const std::string fdir = root + "/persist_flush";
+        ConversationCache cache(64ull << 20, 8, 0);
+        auto disk_old_a = image({1,2,3,4,5}, 8192);
+        disk_old_a.checkpoints.push_back(ConversationCheckpoint{});
+        disk_old_a.checkpoints.back().ids = {1,2,3};
+        disk_old_a.checkpoints.back().gdn.resize(1024, 1);
+        auto pinned = image({9,8,7,6}, 8192);
+        pinned.checkpoints.push_back(ConversationCheckpoint{});
+        pinned.checkpoints.back().ids = {9,8};
+        pinned.checkpoints.back().pinned = true;
+        pinned.checkpoints.back().gdn.resize(1024, 2);
+        auto new_a = image({1,2,3,4,5,6}, 8192);
+        new_a.checkpoints.push_back(ConversationCheckpoint{});
+        new_a.checkpoints.back().ids = {1,2,3};
+        new_a.checkpoints.back().gdn.resize(1024, 3);
+        auto huge = image({99,98}, 4 << 20);   // over the 1 MiB spill budget: must not block newer entries
+        check(cache.put(std::move(pinned)), "cache put pinned");
+        check(cache.put(std::move(huge)), "cache put over-budget entry");
+        check(cache.put(std::move(new_a)), "cache put new_a");
+        {
+            ConversationSpillStore s1(persist_opts(fdir, 1 << 20, 8, kId));
+            std::string ferr;
+            check(s1.spill_image(disk_old_a, kId, ferr), "seed disk_old_a on spill store");
+            ferr.clear();
+            const size_t flushed = s1.flush_cache(cache, kId, ferr);
+            check(cache.size() == 0, "flush_cache drained every RAM entry including pinned");
+            check(flushed == 2 && !ferr.empty(), "flush_cache wrote valid entries and skipped over-budget without aborting");
+            check(s1.size() == 2, "superseded disk_old_a was dropped before persisting new_a");
+        }
+        {
+            ConversationSpillStore s2(persist_opts(fdir, 1 << 20, 8, kId));
+            check(s2.reindexed() == 2, "flushed RAM cache (pinned + newest) re-indexed across restart");
+            check(s2.best(std::vector<int32_t>{9,8,7,6,5}, {}, true).tokens == 4, "pinned entry survived flush + restart");
+            check(s2.best(std::vector<int32_t>{1,2,3,4,5,6,7}, {}, true).tokens == 6, "newest entry survived flush + restart");
+        }
+    }
+
+    {   // fast metadata scan speed over 8 x 4 MiB = 32 MiB of spill files (< 10 ms)
+        const std::string bdir = root + "/persist_bench";
+        {
+            ConversationSpillStore s1(persist_opts(bdir, 128ull << 20, 16, kId));
+            std::string err;
+            for (int i = 0; i < 8; ++i)
+                check(s1.spill_image(image({1000 + i, 2000 + i, 3000 + i}, 4u << 20), kId, err),
+                      "bench spill 4 MiB file");
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        ConversationSpillStore s2(persist_opts(bdir, 128ull << 20, 16, kId));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        check(s2.reindexed() == 8 && ms < 10.0, "re-indexing 8 x 4 MiB spill files takes < 10 ms");
+        std::printf("conversation_spill_test: persist re-index 8x4MiB in %.3f ms\n", ms);
+    }
+
+    {   // session_file_read_metadata rejects crafted/corrupt payload metadata cleanly
+        const std::string cdir = root + "/meta_corrupt";
+        std::filesystem::create_directories(cdir, ec);
+        std::string err;
+        size_t wbytes = 0;
+        const std::string p = cdir + "/crafted.strsess";
+        check(session_file_write(p, image({1,2,3}, 4096), kId, wbytes, err), "write file to mutate");
+        // Corrupt the live.gdn byte count (after header 64 + geometry 144 + range/cvec 24 + ids(8+12) + imgs(8))
+        {
+            std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+            const uint64_t huge = UINT64_MAX / 2;
+            f.seekp(64 + 144 + 24 + 20 + 8);
+            f.write(reinterpret_cast<const char*>(&huge), 8);
+        }
+        SessionFileMetadata meta;
+        check(!session_file_read_metadata(p, kId, meta, err),
+              "session_file_read_metadata rejects insane blob length without reading/allocating");
+        SessionReadLimits lim;
+        lim.max_tokens = 2;
+        check(session_file_write(p, image({1,2,3}, 4096), kId, wbytes, err), "rewrite valid file");
+        check(!session_file_read_metadata(p, kId, meta, err, lim),
+              "session_file_read_metadata honors max_tokens limit");
     }
 
     std::filesystem::remove_all(root, ec);
