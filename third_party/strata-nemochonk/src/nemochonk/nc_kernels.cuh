@@ -119,6 +119,16 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch = nullptr);
 
+#if defined(STRATA_USE_HIP)
+// Direct gfx11/gfx12 Wave32 WMMA dense prefill entry points (0 global dequant scratch).
+// Return false if unsupported on the current device/alignment/env toggle (caller falls back).
+bool nc_hip_bf16_wmma_enabled();
+bool nc_hip_q8_0_linear(const __nv_bfloat16* A, const uint8_t* W_q8_0,
+                        __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);
+bool nc_hip_q8_0_linear_f32(const __nv_bfloat16* A, const uint8_t* W_q8_0,
+                            float* C, int M, int N, int K, int out_stride, cudaStream_t stream);
+#endif
+
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
 struct NcLinearWeight {
     NcQuantType    qtype  = NcQuantType::BF16;
@@ -369,6 +379,20 @@ void nc_mxfp4_experts_planar_grouped(
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream);
+
+#if defined(STRATA_USE_HIP)
+// hip_wmma_mode: 1 = direct FP16/BF16 WMMA w/ dynamic e<114||e>133 BF16 fallback,
+//                2 = zero-spill double-buffered INT8 WMMA.
+void nc_mxfp4_experts_gpu_grouped_hip_mode(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, int n_groups,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream, int hip_wmma_mode);
+#endif
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

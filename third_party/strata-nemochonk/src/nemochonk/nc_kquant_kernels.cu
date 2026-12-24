@@ -1534,6 +1534,12 @@ void nc_kquant_linear(cublasHandle_t handle,
     cudaGetDevice(&dev);
     const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
     const bool fp32_pf = nc_use_fp32_prefill(dev);
+#if defined(STRATA_USE_HIP)
+    if (has_bf16_tc && W.qtype == NcQuantType::Q8_0 && M > 8 &&
+        nc_hip_q8_0_linear(A, W.raw, C, M, N, K, stream)) {
+        return;
+    }
+#endif
     const size_t need = has_bf16_tc
         ? (size_t)N * (size_t)K
         : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * ((size_t)K + (size_t)N))
@@ -1659,6 +1665,12 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     cudaGetDevice(&dev);
     const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
     const bool fp32_pf = nc_use_fp32_prefill(dev);
+#if defined(STRATA_USE_HIP)
+    if (has_bf16_tc && W.qtype == NcQuantType::Q8_0 && M > 8 &&
+        nc_hip_q8_0_linear_f32(A, W.raw, C, M, N, K, out_stride, stream)) {
+        return;
+    }
+#endif
     const size_t need = has_bf16_tc
         ? (size_t)N * (size_t)K
         : (fp32_pf ? (size_t)2 * ((size_t)N * (size_t)K + (size_t)M * (size_t)K)
