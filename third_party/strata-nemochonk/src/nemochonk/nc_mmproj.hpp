@@ -458,7 +458,7 @@ public:
             if (!ok) break;
             for (size_t i = 0; i < ff_in.size(); ++i) {
                 float g = gate[i];
-                ff_in[i] = (g / (1.0f + std::exp(-g))) * up[i];
+                ff_in[i] = (g >= -80.0f ? (g / (1.0f + std::exp(-g))) : 0.0f) * up[i];
             }
             if (!gpu_linear(bp + ".ffn_down.weight", ff_in, N, F, H, ff_out)) { ok = false; break; }
             for (size_t i = 0; i < x.size(); ++i) x[i] += ff_out[i];
@@ -545,10 +545,21 @@ private:
     static void rmsnorm_inplace(float* x, const float* w, int rows, int dim, float eps) {
         for (int r = 0; r < rows; ++r) {
             float* row = x + (size_t)r * dim;
+            // Scale-invariant double-precision RMSNorm (guards Pixtral Layer 29 ln2 massive spikes >= 330,000)
+            double amax = 0.0;
+            for (int c = 0; c < dim; ++c) amax = std::max(amax, std::fabs((double)row[c]));
+            if (amax == 0.0) {
+                for (int c = 0; c < dim; ++c) row[c] = 0.0f;
+                continue;
+            }
+            const double inv_a = 1.0 / amax;
             double ss = 0.0;
-            for (int c = 0; c < dim; ++c) ss += (double)row[c] * row[c];
-            float inv = 1.0f / std::sqrt((float)(ss / dim) + eps);
-            for (int c = 0; c < dim; ++c) row[c] = row[c] * inv * w[c];
+            for (int c = 0; c < dim; ++c) {
+                const double s = (double)row[c] * inv_a;
+                ss += s * s;
+            }
+            const double inv = inv_a / std::sqrt(ss / (double)dim + (double)eps * inv_a * inv_a);
+            for (int c = 0; c < dim; ++c) row[c] = (float)((double)row[c] * inv * (double)w[c]);
         }
     }
 

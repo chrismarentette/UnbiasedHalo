@@ -1003,7 +1003,24 @@ inline int run_openai_http_server(NcEngine& eng,
         telem.slot_n_cache.store(cache_n, std::memory_order_relaxed);
         telem.slot_n_prompt_done.store(cache_n, std::memory_order_relaxed);
         telem.slot_n_decoded.store(0, std::memory_order_relaxed);
-        telem.slot_kv_used.store((int)prompt_ids.size(), std::memory_order_relaxed);
+        telem.slot_kv_used.store(cache_n, std::memory_order_relaxed);
+        struct PpCbCtx {
+            NcLiveTelemetry* t;
+            int reported_toks = 0;
+            int base_cache = 0;
+        } pp_cb_ctx{&telem, 0, cache_n};
+        struct PpCbGuard {
+            NcEngine& e;
+            ~PpCbGuard() { e.set_prefill_progress_cb(nullptr, nullptr); }
+        } pp_cb_guard{eng};
+        eng.set_prefill_progress_cb([](int c_toks, double c_ms, void* u) {
+            auto* c = static_cast<PpCbCtx*>(u);
+            c->reported_toks += c_toks;
+            c->t->slot_n_prompt_done.store(c->base_cache + c->reported_toks, std::memory_order_relaxed);
+            c->t->slot_kv_used.store(c->base_cache + c->reported_toks, std::memory_order_relaxed);
+            c->t->prompt_tokens_total.fetch_add((uint64_t)c_toks, std::memory_order_relaxed);
+            c->t->prompt_us_total.fetch_add((uint64_t)std::max(1.0, c_ms * 1000.0), std::memory_order_relaxed);
+        }, &pp_cb_ctx);
         eng.reset_stats();
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
@@ -1066,10 +1083,12 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+        eng.set_prefill_progress_cb(nullptr, nullptr);
         telem.slot_n_prompt_done.store((int)prompt_ids.size(), std::memory_order_relaxed);
         telem.slot_kv_used.store(eng.cur_pos(), std::memory_order_relaxed);
-        if (delta_n > 0) {
-            telem.prompt_tokens_total.fetch_add((uint64_t)delta_n, std::memory_order_relaxed);
+        if (delta_n > pp_cb_ctx.reported_toks) {
+            const int rem = delta_n - pp_cb_ctx.reported_toks;
+            telem.prompt_tokens_total.fetch_add((uint64_t)rem, std::memory_order_relaxed);
             telem.prompt_us_total.fetch_add((uint64_t)std::max(1.0, pp_ms * 1000.0), std::memory_order_relaxed);
         }
         auto t_step_prev = std::chrono::steady_clock::now();

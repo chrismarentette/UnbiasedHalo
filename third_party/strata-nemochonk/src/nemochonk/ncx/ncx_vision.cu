@@ -113,13 +113,22 @@ __global__ void k_rmsnorm(const T* __restrict__ x, const float* __restrict__ w, 
     __shared__ float red[32];
     const size_t r = blockIdx.x;
     const T* xr = x + r * D;
+    // Scale-invariant RMSNorm: guards Pixtral Layer 29 ln2 massive spikes (>65,504 up to 330,000+) against v*v overflow.
+    float amax = 0.f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) amax = fmaxf(amax, fabsf(ld<T>(xr + i)));
+    amax = block_max(amax, red);
+    if (amax == 0.f) {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) y[r * D + i] = cv<T>(0.f);
+        return;
+    }
+    const float inv_a = 1.f / amax;
     float ss = 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        const float v = ld<T>(xr + i);
+        const float v = ld<T>(xr + i) * inv_a;
         ss += v * v;
     }
     ss = block_sum(ss, red);
-    const float inv = rsqrtf(ss / (float)D + eps);
+    const float inv = inv_a * rsqrtf(ss / (float)D + eps * inv_a * inv_a);
     for (int i = threadIdx.x; i < D; i += blockDim.x) y[r * D + i] = cv<T>(ld<T>(xr + i) * inv * w[i]);
 }
 

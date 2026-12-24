@@ -2150,7 +2150,7 @@ struct NcEngine::Impl {
                                     g.d_idx_scores,
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version));
+                                    g.stream, g.d_idx_topk_scratch, nc_mxfp4_tc_ok(g.sm_version));
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -4731,6 +4731,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     int done = 0;
     while (done < T) {
+        const auto t_chunk_0 = std::chrono::steady_clock::now();
         int chunk = std::min(T - done, opts_.max_chunk);
         if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
@@ -4960,6 +4961,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             } else if (!impl_->defer_final_sync) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             }
+        }
+        if (prefill_cb_ && T > 1) {
+            if (!is_last_chunk) {
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            }
+            const double c_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_chunk_0).count();
+            prefill_cb_(chunk, c_ms, prefill_cb_user_);
         }
     }
     return true;

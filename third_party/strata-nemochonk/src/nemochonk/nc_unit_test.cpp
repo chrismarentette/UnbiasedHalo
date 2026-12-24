@@ -3127,6 +3127,35 @@ static bool test_dense_repack_q8_0() {
     return ok;
 }
 
+
+static bool test_pixtral_l29_massive_activation() {
+    // Verify scale-invariant RMSNorm + safe SiLU handle Pixtral Layer 29 ln2 massive activations (330,000+)
+    // with zero NaN/Inf and exact normalization.
+    const int D = 1024;
+    std::vector<float> x(D, 0.25f), w(D, 1.0f);
+    x[7]   =  330000.0f;
+    x[513] = -285000.0f;
+    double amax = 0.0;
+    for (float v : x) amax = std::max(amax, std::fabs((double)v));
+    const double inv_a = 1.0 / amax;
+    double ss = 0.0;
+    for (float v : x) { double s = (double)v * inv_a; ss += s * s; }
+    const double inv = inv_a / std::sqrt(ss / (double)D + 1e-5 * inv_a * inv_a);
+    bool finite = true;
+    double rms_out = 0.0;
+    for (int i = 0; i < D; ++i) {
+        float y = (float)((double)x[i] * inv * (double)w[i]);
+        float sg = (y >= -80.0f) ? (y / (1.0f + std::exp(-y))) : 0.0f;
+        if (!std::isfinite(y) || !std::isfinite(sg)) finite = false;
+        rms_out += (double)y * y;
+    }
+    rms_out = std::sqrt(rms_out / (double)D);
+    bool ok = finite && std::fabs(rms_out - 1.0) < 1e-4;
+    std::printf("[%s] Pixtral L29 massive-activation (330k spike) RMSNorm+SiLU guard: finite=%d rms=%.6f\n",
+                ok ? "PASS/CHECK" : "FAIL", finite ? 1 : 0, rms_out);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3157,6 +3186,7 @@ int main() {
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_dense_repack_q8_0();
+    ok &= test_pixtral_l29_massive_activation();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();

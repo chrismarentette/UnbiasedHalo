@@ -337,6 +337,11 @@ public:
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
+    using PrefillProgressFn = void(*)(int chunk_toks, double chunk_ms, void* user);
+    void set_prefill_progress_cb(PrefillProgressFn cb, void* user) {
+        prefill_cb_ = cb;
+        prefill_cb_user_ = user;
+    }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
 
@@ -356,6 +361,8 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    PrefillProgressFn prefill_cb_ = nullptr;
+    void* prefill_cb_user_ = nullptr;
     std::vector<int> active_tokens_;
 };
 
