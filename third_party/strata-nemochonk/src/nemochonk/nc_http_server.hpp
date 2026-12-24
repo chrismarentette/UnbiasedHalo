@@ -795,6 +795,7 @@ inline int run_openai_http_server(NcEngine& eng,
             const int n_gen = telem.slot_n_decoded.load(std::memory_order_relaxed);
             const int kv = telem.slot_kv_used.load(std::memory_order_relaxed);
             const int n_c = telem.slot_n_cache.load(std::memory_order_relaxed);
+            const NcConversationCacheTelemetry ct = eng.cache_telemetry();
             std::ostringstream oss;
             oss << "[{\"id\":0,\"n_ctx\":" << opts.max_ctx
                 << ",\"is_processing\":" << (busy ? "true" : "false")
@@ -802,6 +803,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"n_prompt_tokens_cache\":" << n_c
                 << ",\"n_prompt_tokens_processed\":" << n_pp
                 << ",\"n_generated_tokens\":" << n_gen
+                << ",\"conversation_cache\":" << nc_format_cache_slots_json(ct)
                 << ",\"next_token\":[{\"n_decoded\":" << n_gen << "}]}]";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
@@ -819,6 +821,7 @@ inline int run_openai_http_server(NcEngine& eng,
             const double   kv_ratio = (opts.max_ctx > 0) ? std::min(1.0, (double)kv / (double)opts.max_ctx) : 0.0;
             const uint64_t sd = telem.spec_draft_total.load(std::memory_order_relaxed);
             const uint64_t sa = telem.spec_accept_total.load(std::memory_order_relaxed);
+            const NcConversationCacheTelemetry ct = eng.cache_telemetry();
             char buf[1536];
             std::snprintf(buf, sizeof(buf),
                 "# TYPE llamacpp:prompt_tokens_total counter\n"
@@ -849,6 +852,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 kv_ratio, kv, busy,
                 (unsigned long long)sd, (unsigned long long)sa);
             std::string body(buf);
+            body += nc_format_cache_metrics_prom(ct);
             std::ostringstream hdr;
             hdr << "HTTP/1.1 200 OK\r\n"
                 << cors_hdrs
@@ -1027,20 +1031,32 @@ inline int run_openai_http_server(NcEngine& eng,
         int next_id = 0;
         auto t_pp0 = std::chrono::steady_clock::now();
 
-        // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
-        // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
-        // [THINK][/THINK] (reasoning_effort=none) or omits historical [THINK]...[/THINK] blocks.
-        // Requests with pictures must skip this text-only branch so images are not silently dropped (#11017).
-        const int split_pos = nc_prefix_split_pos(
+        // Save pinned message-boundary checkpoints at the system/tool prompt boundary and the
+        // deepest turn boundary ([/INST] or EOS) before the tail so multi-chat/follow-up turns and
+        // branched retries reuse KV+GDP state even when Mistral v15 appends [THINK][/THINK] or omits
+        // historical [THINK]...[/THINK] blocks. Requests with pictures skip this text-only branch (#11017).
+        const NcPinnedBoundaries bounds = nc_find_pinned_boundaries(
             prompt_ids.data(), (int)prompt_ids.size(), cache_n,
-            TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+            TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END, has_images);
+        const int sys_split = bounds.system_boundary;
+        const int split_pos = bounds.turn_boundary;
         if (nc_http_should_split_prefix(has_images, split_pos, cache_n, (int)prompt_ids.size())) {
-            if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+            int cur_off = cache_n;
+            if (sys_split > cur_off && sys_split < split_pos) {
+                if (!eng.forward_tokens(prompt_ids.data() + cur_off, sys_split - cur_off, false, nullptr, nullptr, err)) {
+                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                    nc_close_sock(cli);
+                    return;
+                }
+                eng.save_prefix_checkpoint(/*pinned=*/true);
+                cur_off = sys_split;
+            }
+            if (!eng.forward_tokens(prompt_ids.data() + cur_off, split_pos - cur_off, false, nullptr, nullptr, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 return;
             }
-            eng.save_prefix_checkpoint();
+            eng.save_prefix_checkpoint(/*pinned=*/true);
             if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
@@ -1092,7 +1108,7 @@ inline int run_openai_http_server(NcEngine& eng,
             telem.prompt_us_total.fetch_add((uint64_t)std::max(1.0, pp_ms * 1000.0), std::memory_order_relaxed);
         }
         auto t_step_prev = std::chrono::steady_clock::now();
-        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
+        if (!has_images && (int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint(/*pinned=*/false);
 
         bool client_alive = true;
         if (stream) {
@@ -1350,7 +1366,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
+        if (!has_images && gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(/*pinned=*/false);
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
         const int pp_total_n = (int)prompt_ids.size();
         const int pp_n = delta_n;
