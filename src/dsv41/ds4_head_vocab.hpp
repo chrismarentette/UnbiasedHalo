@@ -228,6 +228,20 @@ inline void to_compact_inplace(int32_t* ids, size_t n, const Subset& sub) {
     for (size_t i = 0; i < n; ++i) ids[i] = sub.to_compact(ids[i]);
 }
 
+/// Fills a point-mass speculative-verify SpecList entry for a mapped draft id.
+/// Leaves n = 0 when compact_id < 0 (uncovered draft) so sampler.cu's qof() returns 0.0 (plain draw).
+inline void fill_point_draft(int32_t compact_id, int32_t& n, int32_t& id0, double& p0) {
+    if (compact_id >= 0) {
+        n = 1;
+        id0 = compact_id;
+        p0 = 1.0;
+    } else {
+        n = 0;
+        id0 = -1;
+        p0 = 0.0;
+    }
+}
+
 /// Computes the exact byte footprint of a head tensor when gathered to `compact_rows` rows.
 inline size_t compact_matrix_bytes(size_t full_bytes, int32_t full_rows, int32_t compact_rows) {
     if (full_rows <= 0 || compact_rows <= 0) return 0;

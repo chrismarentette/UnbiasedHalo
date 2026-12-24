@@ -1172,6 +1172,18 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
     const double t0 = now_ms();
     for (size_t si = 0; si < segs.size(); ++si) {
         const std::vector<int>& ids = segs[si].ids;
+        if (m.head_vocab_size() > 0) {
+            std::string h_why, h_err;
+            bool use_sub = false, promoted = false;
+            const bool cov = m.head_vocab_covered(ids.data(), ids.size());
+            if (!strata::ds4::hv::resolve_mode(strata::ds4::hv::Mode::Auto, true, m.head_vocab_fallback(), cov,
+                                               use_sub, promoted, h_why, h_err)) {
+                std::fprintf(stderr, "strata-dsv41: spec-eval %s: %s\n", segs[si].name.c_str(), h_err.c_str());
+                return 1;
+            }
+            m.set_head_mode(use_sub);
+            std::fprintf(stderr, "strata-dsv41: head (%s): %s\n", segs[si].name.c_str(), h_why.c_str());
+        }
         g_round_tag = segs[si].name;
         m.reset();
         for (size_t a = 0; a < ids.size();) {
@@ -1334,7 +1346,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
         return 1;
     }
-    if (m.head_vocab_size() > 0 && !m.head_vocab_fallback()) {
+    if (m.head_vocab_size() > 0) {
         const std::vector<int> eos_ids = parse_ids(eos);
         if (!m.head_vocab_covered(eos_ids.data(), eos_ids.size())) {
             std::fprintf(stderr, "strata-dsv41: --eos token is outside --head-vocab subset\n");
@@ -1406,7 +1418,22 @@ int main(int argc, char** argv) {
         m.set_images(std::move(imgs));
     }
     std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
-    if (df != nullptr && m.head_vocab_size() > 0) m.set_head_mode(false);
+    if (m.head_vocab_size() > 0) {
+        if (df != nullptr) {
+            m.set_head_mode(false);
+        } else {
+            std::string h_why, h_err;
+            bool use_sub = false, promoted = false;
+            const bool cov = m.head_vocab_covered(ids.data(), ids.size());
+            if (!strata::ds4::hv::resolve_mode(strata::ds4::hv::Mode::Auto, true, m.head_vocab_fallback(), cov,
+                                               use_sub, promoted, h_why, h_err)) {
+                std::fprintf(stderr, "strata-dsv41: %s\n", h_err.c_str());
+                return 1;
+            }
+            m.set_head_mode(use_sub);
+            std::fprintf(stderr, "strata-dsv41: head: %s\n", h_why.c_str());
+        }
+    }
     std::vector<float> lg;
     if (window_given == 0) window = df != nullptr ? 16 : std::max(16, std::min(m.feed_unit(), 1 << 30));
     const double t0 = now_ms();

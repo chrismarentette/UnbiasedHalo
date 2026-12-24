@@ -6793,9 +6793,9 @@ struct Model::Impl {
                              dq_top_k == top_k && dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
             if (!own) {   // the drafter's argmax: q a point at each draft
                 for (int i = 0; i < n; ++i) {
-                    h_specq[(size_t) i].n = 1;
-                    h_specq[(size_t) i].ids[0] = use_sub ? hv_sub.to_compact(drafts[(size_t) i]) : drafts[(size_t) i];
-                    h_specq[(size_t) i].p[0] = 1.0;
+                    const int did = use_sub ? hv_sub.to_compact(drafts[(size_t) i]) : drafts[(size_t) i];
+                    hv::fill_point_draft(did, h_specq[(size_t) i].n, h_specq[(size_t) i].ids[0],
+                                         h_specq[(size_t) i].p[0]);
                 }
                 CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(strata::dsv41k::SpecList),
                                    cudaMemcpyHostToDevice, hd.st));

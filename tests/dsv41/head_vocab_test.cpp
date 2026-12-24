@@ -170,10 +170,18 @@ void test_dspark_remap_roundtrip() {
     hv::to_compact_inplace(ids.data(), ids.size(), s);
     check(ids == draft_compact, "canonical -> compact round-trip exact");
 
-    // Uncovered canonical token maps to -1 (qof == 0.0 -> plain draw in speculative verify)
+    // Uncovered canonical token maps to -1 and fill_point_draft sets n=0 so qof(-1)==0.0 (plain draw)
     std::vector<int32_t> mixed = {9, 42, 128799};
     hv::to_compact_inplace(mixed.data(), mixed.size(), s);
     check(mixed == std::vector<int32_t>({2, -1, 4}), "uncovered canonical maps to -1");
+    int32_t qn = -1, qid = -99;
+    double qp = -1.0;
+    hv::fill_point_draft(mixed[0], qn, qid, qp);
+    check(qn == 1 && qid == 2 && qp == 1.0, "covered point draft sets n=1, id=compact, p=1.0");
+    hv::fill_point_draft(mixed[1], qn, qid, qp);
+    check(qn == 0 && qid == -1 && qp == 0.0, "uncovered point draft sets n=0, p=0.0 (qof == 0.0)");
+    hv::fill_point_draft(mixed[2], qn, qid, qp);
+    check(qn == 1 && qid == 4 && qp == 1.0, "covered point draft after uncovered resets n=1, p=1.0");
 }
 
 }  // namespace
