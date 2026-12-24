@@ -332,6 +332,7 @@ __device__ __forceinline__ uint32_t hip_f32x2_bf162(float a, float b) {
 // Reads directly from packed d_gdp_fused [T, H*(128+384+192+64+1+3)] (no split6 launch!), loads ssm_state
 // and conv1d shift-registers ONCE per block, loops t=0..T-1 in registers, writes optional rollback histories,
 // and stores final state ONCE. Bit-identical to sequential T=1 execution across all 24 heads!
+template <bool WRITE_STATE = true>
 __global__ void __launch_bounds__(256) k_hip_gdp_fused(
     const __nv_bfloat16* __restrict__ fused_in, int T,
     __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w,
@@ -496,7 +497,152 @@ __global__ void __launch_bounds__(256) k_hip_gdp_fused(
         if (t + 1 < T) __syncthreads();
     }
 
-    // Store final SSM + conv1d states ONCE after all T tokens
+    // Store final SSM + conv1d states ONCE after all T tokens (skipped in read-only verify mode)
+    if constexpr (WRITE_STATE) {
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) head_state4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int ch = tid + 256 * i;
+            if (ch < NCH) {
+                __nv_bfloat16* st;
+                if (ch < NQ) st = q_st + (int64_t)(h * NQ + ch) * 3;
+                else if (ch < NQ + NK) st = k_st + (int64_t)(h * NK + (ch - NQ)) * 3;
+                else st = v_st + (int64_t)(h * NV + (ch - NQ - NK)) * 3;
+                st[0] = __float2bfloat16_rn(cs0[i]);
+                st[1] = __float2bfloat16_rn(cs1[i]);
+                st[2] = __float2bfloat16_rn(cs2[i]);
+            }
+        }
+    }
+}
+
+// Bit-exact multi-layer commit kernel matching k_hip_gdp_fused<true> instruction-for-instruction on AMD HIP.
+// Uses identical lane layout, float4 SSM state, BF16 conv state round-trip, and hip_gdp_reduce8 order.
+__global__ void __launch_bounds__(256) k_hip_gdp_commit(
+    const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound) {
+    constexpr int DV = 64, NHH = 3, NW = 8, RPW = DV / NW;
+    constexpr int NQ = 128, NK = NHH * 128, NV = NHH * DV, NCH = NQ + NK + NV;
+    __shared__ __align__(16) __nv_bfloat16 s_k[NHH * 128];
+    __shared__ __align__(16) __nv_bfloat16 s_v[NHH * DV];
+
+    const int li = blockIdx.x / H;
+    const int h  = blockIdx.x - li * H;
+    const ncx::GdpCommitDesc desc = descs[li];
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int dq = H * NQ, dk = H * NK, dv = H * NV, dg = H * DV, dd = H, db = H * NHH;
+    const int fused_stride = dq + dk + dv + dg + dd + db;
+    const __nv_bfloat16* q_w = desc.conv_w;
+    const __nv_bfloat16* k_w = desc.conv_w + (int64_t)dq * 4;
+    const __nv_bfloat16* v_w = desc.conv_w + (int64_t)(dq + dk) * 4;
+
+    float cw[3][4];
+    float cs0[3], cs1[3], cs2[3];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int ch = tid + 256 * i;
+        cw[i][0] = cw[i][1] = cw[i][2] = cw[i][3] = 0.f;
+        cs0[i] = cs1[i] = cs2[i] = 0.f;
+        if (ch < NCH) {
+            const __nv_bfloat16* w;
+            const __nv_bfloat16* st;
+            if (ch < NQ) {
+                const int c = h * NQ + ch;
+                w = q_w + (int64_t)c * 4;
+                st = desc.q_conv + (int64_t)c * 3;
+            } else if (ch < NQ + NK) {
+                const int c = h * NK + (ch - NQ);
+                w = k_w + (int64_t)c * 4;
+                st = desc.k_conv + (int64_t)c * 3;
+            } else {
+                const int c = h * NV + (ch - NQ - NK);
+                w = v_w + (int64_t)c * 4;
+                st = desc.v_conv + (int64_t)c * 3;
+            }
+            cw[i][0] = __bfloat162float(w[0]); cw[i][1] = __bfloat162float(w[1]);
+            cw[i][2] = __bfloat162float(w[2]); cw[i][3] = __bfloat162float(w[3]);
+            cs0[i] = __bfloat162float(st[0]); cs1[i] = __bfloat162float(st[1]); cs2[i] = __bfloat162float(st[2]);
+        }
+    }
+
+    const float neg_exp_a = -expf(desc.A_log[h]);
+    const float bias_h = desc.dt_bias[h];
+    const int dv0 = wid * RPW;
+    float4* head_state4 = reinterpret_cast<float4*>(desc.ssm + (int64_t)h * DV * 128);
+    float4 s[RPW];
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) s[r] = head_state4[(int64_t)(dv0 + r) * 32 + lane];
+
+    #pragma unroll 1
+    for (int t = 0; t < n_commit; ++t) {
+        const __nv_bfloat16* row = desc.ver_fused + (int64_t)t * fused_stride;
+        const __nv_bfloat16* q_in = row;
+        const __nv_bfloat16* k_in = row + dq;
+        const __nv_bfloat16* v_in = row + dq + dk;
+        const __nv_bfloat16* decay_raw = row + dq + dk + dv + dg;
+        const __nv_bfloat16* beta_raw = row + dq + dk + dv + dg + dd;
+
+        const float dec_raw = __bfloat162float(decay_raw[h]);
+        float beta_raw_f[NHH];
+        #pragma unroll
+        for (int hh = 0; hh < NHH; ++hh) beta_raw_f[hh] = __bfloat162float(beta_raw[h * NHH + hh]);
+
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int ch = tid + 256 * i;
+            if (ch < NCH) {
+                float x;
+                if (ch < NQ) {
+                    x = __bfloat162float(q_in[h * NQ + ch]);
+                } else if (ch < NQ + NK) {
+                    x = __bfloat162float(k_in[h * NK + (ch - NQ)]);
+                    const float y = fmaf(cs0[i], cw[i][0], fmaf(cs1[i], cw[i][1], fmaf(cs2[i], cw[i][2], x * cw[i][3])));
+                    s_k[ch - NQ] = __float2bfloat16_rn(hip_gdp_silu(y));
+                } else {
+                    x = __bfloat162float(v_in[h * NV + (ch - NQ - NK)]);
+                    const float y = fmaf(cs0[i], cw[i][0], fmaf(cs1[i], cw[i][1], fmaf(cs2[i], cw[i][2], x * cw[i][3])));
+                    s_v[ch - NQ - NK] = __float2bfloat16_rn(hip_gdp_silu(y));
+                }
+                const __nv_bfloat16 b0 = __float2bfloat16_rn(cs1[i]);
+                const __nv_bfloat16 b1 = __float2bfloat16_rn(cs2[i]);
+                const __nv_bfloat16 b2 = __float2bfloat16_rn(x);
+                cs0[i] = __bfloat162float(b0);
+                cs1[i] = __bfloat162float(b1);
+                cs2[i] = __bfloat162float(b2);
+            }
+        }
+        __syncthreads();
+
+        const float d_in = dec_raw + bias_h;
+        const float decay_f = expf(fmaxf(neg_exp_a * hip_gdp_softplus(d_in), decay_lower_bound));
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) { s[r].x *= decay_f; s[r].y *= decay_f; s[r].z *= decay_f; s[r].w *= decay_f; }
+        #pragma unroll
+        for (int hh = 0; hh < NHH; ++hh) {
+            const uint2 kb = reinterpret_cast<const uint2*>(s_k + hh * 128)[lane];
+            const float2 k01 = hip_bf162_f32x2(kb.x);
+            const float2 k23 = hip_bf162_f32x2(kb.y);
+            const float ksq = hip_gdp_wsum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
+            const float kinv = rsqrtf(ksq + 1e-6f);
+            const float kx = k01.x * kinv, ky = k01.y * kinv, kz = k23.x * kinv, kw = k23.y * kinv;
+            float kv[RPW];
+            #pragma unroll
+            for (int r = 0; r < RPW; ++r) kv[r] = s[r].x * kx + s[r].y * ky + s[r].z * kz + s[r].w * kw;
+            hip_gdp_reduce8(kv);
+            const float beta_f = hip_gdp_sigmoid(beta_raw_f[hh]);
+            #pragma unroll
+            for (int j = 0; j < RPW / 2; ++j) {
+                const float2 vf = hip_bf162_f32x2(*reinterpret_cast<const uint32_t*>(s_v + hh * DV + dv0 + 2 * j));
+                const float d0 = (vf.x - kv[2 * j]) * beta_f;
+                const float d1 = (vf.y - kv[2 * j + 1]) * beta_f;
+                s[2 * j].x = fmaf(d0, kx, s[2 * j].x); s[2 * j].y = fmaf(d0, ky, s[2 * j].y); s[2 * j].z = fmaf(d0, kz, s[2 * j].z); s[2 * j].w = fmaf(d0, kw, s[2 * j].w);
+                s[2 * j + 1].x = fmaf(d1, kx, s[2 * j + 1].x); s[2 * j + 1].y = fmaf(d1, ky, s[2 * j + 1].y);
+                s[2 * j + 1].z = fmaf(d1, kz, s[2 * j + 1].z); s[2 * j + 1].w = fmaf(d1, kw, s[2 * j + 1].w);
+            }
+        }
+        if (t + 1 < n_commit) __syncthreads();
+    }
+
     #pragma unroll
     for (int r = 0; r < RPW; ++r) head_state4[(int64_t)(dv0 + r) * 32 + lane] = s[r];
     #pragma unroll
@@ -504,9 +650,9 @@ __global__ void __launch_bounds__(256) k_hip_gdp_fused(
         const int ch = tid + 256 * i;
         if (ch < NCH) {
             __nv_bfloat16* st;
-            if (ch < NQ) st = q_st + (int64_t)(h * NQ + ch) * 3;
-            else if (ch < NQ + NK) st = k_st + (int64_t)(h * NK + (ch - NQ)) * 3;
-            else st = v_st + (int64_t)(h * NV + (ch - NQ - NK)) * 3;
+            if (ch < NQ) st = desc.q_conv + (int64_t)(h * NQ + ch) * 3;
+            else if (ch < NQ + NK) st = desc.k_conv + (int64_t)(h * NK + (ch - NQ)) * 3;
+            else st = desc.v_conv + (int64_t)(h * NV + (ch - NQ - NK)) * 3;
             st[0] = __float2bfloat16_rn(cs0[i]);
             st[1] = __float2bfloat16_rn(cs1[i]);
             st[2] = __float2bfloat16_rn(cs2[i]);
@@ -529,7 +675,7 @@ void launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
                       __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
-    hipq::k_hip_gdp_fused<<<dim3(n_heads), dim3(256), 0, st>>>(
+    hipq::k_hip_gdp_fused<true><<<dim3(n_heads), dim3(256), 0, st>>>(
         fused_in, T, q_st, q_w, k_st, k_w, v_st, v_w, A_log, dt_bias,
         ssm_state, o_norm_w, out, n_heads, decay_lower_bound, eps,
         q_hist, k_hist, v_hist, ssm_hist);

@@ -1569,11 +1569,29 @@ void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __n
 
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
                           int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    (void)d_o;
+    const int dq = H * 128, dk = H * 3 * 128;
+    hipq::k_hip_gdp_fused<false><<<H, 256, 0, st>>>(
+        desc.ver_fused, T,
+        desc.q_conv, desc.conv_w,
+        desc.k_conv, desc.conv_w + (size_t)dq * 4,
+        desc.v_conv, desc.conv_w + (size_t)(dq + dk) * 4,
+        desc.A_log, desc.dt_bias, desc.ssm,
+        o_norm_w, d_onorm, H, decay_lower_bound, eps,
+        nullptr, nullptr, nullptr, nullptr);
+#else
     gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
+#endif
 }
 
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    if (n_layers <= 0 || n_commit <= 0) return;
+    hipq::k_hip_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
+#else
     gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, H, decay_lower_bound, st);
+#endif
 }
 
 // ------------------------------------------------------------------------------------------------

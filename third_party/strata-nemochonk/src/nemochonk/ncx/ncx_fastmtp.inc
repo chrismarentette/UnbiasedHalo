@@ -9,6 +9,7 @@ struct IdentTap {
 };
 
 static int cmd_ident(Engine& e, const std::string& prompts, int first, int K) {
+    if (K > 7) { std::fprintf(stderr, "[ncx] ident: clamping --gen %d -> 7 (verify logits cap = 8 rows)\n", K); K = 7; }
     std::ifstream f(prompts, std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
