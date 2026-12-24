@@ -140,7 +140,10 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
 /// K = V, a learned sink logit per head.  The packed rows, the same bits either way: up to kAttnScratchT queries (with
 /// a scratch, heads_per_block 0; or -1, any T) decoded once a query into scr's BF16 rows for the BF16 rows' kernel;
 /// else a kernel that decodes each staged row once for heads_per_block heads of a query (1, 2, 4, 8; 0: as many as
-/// keep two blocks a multiprocessor).
+/// keep two blocks a multiprocessor).  heads_per_block kAttnWmma (opt-in on decode via DS4_ATTN_WMMA_DEC=1|2): on
+/// RDNA 3/4 (gfx11/gfx12), 16 heads a block on matrix cores (v_wmma_f32_16x16x16_bf16), sharing each unpacked KV row
+/// in LDS and skipping unpack_sel_kernel (falls back to 0 when unavailable).
+constexpr int kAttnWmma = 16;
 struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
@@ -153,6 +156,8 @@ struct AttnRows {
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
     long long p0 = 0;
 };
+/// Whether sparse_attn(kKvFp4, kAttnWmma) runs the RDNA 3/4 WMMA kernel on the current device.
+bool sparse_attn_wmma_ready(int heads, int d);
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
