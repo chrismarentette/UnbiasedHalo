@@ -32,6 +32,15 @@ static inline bool nc_tc_ok(int sm) {
 #endif
 }
 
+// MXFP4 grouped WMMA prefill is available on NVIDIA sm_80+ AND AMD RDNA3/3.5/4 (gfx11xx/gfx12xx -> sm >= 110).
+static inline bool nc_mxfp4_tc_ok(int sm) {
+#if defined(STRATA_USE_HIP)
+    return sm >= 110;
+#else
+    return sm >= 80;
+#endif
+}
+
 
 #define NC_CUDA_CHECK(call)                                                     \
     do {                                                                        \
@@ -2139,7 +2148,7 @@ struct NcEngine::Impl {
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
                          pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
-                         nc_tc_ok(g.sm_version));
+                         nc_mxfp4_tc_ok(g.sm_version));
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -2205,6 +2214,19 @@ struct NcEngine::Impl {
         }
 
         const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
+        uint8_t* onorm_q8 = (T <= 6 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
+        if (T == 1 && !rec && onorm_q8 == nullptr &&
+            cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+            cfg.gdp_num_householder == 3 && !cfg.gdp_hh_outer) {
+            nc_gdp_t1_fused(p_q, st.q_conv, w.q_conv1d,
+                            p_k, st.k_conv, w.k_conv1d,
+                            p_v, st.v_conv, w.v_conv1d,
+                            p_d, p_b, w.A_log, w.dt_bias,
+                            st.ssm, p_g, w.o_norm, g.d_gdp_onorm,
+                            cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, cfg.norm_eps, g.stream);
+            nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            return;
+        }
         nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
                                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
                                p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
@@ -2219,7 +2241,12 @@ struct NcEngine::Impl {
         }();
         // After warp-vectorized k_gdp_recurrence_warp128x8, register-resident recurrence beats chunked WY
         // on Turing/Ampere/Ada up through 1024-token chunks (+5.0% pp512, +1.0% pp4096 on RTX 3090).
+#if defined(STRATA_USE_HIP)
+        // On AMD gfx1151, rocBLAS FP32 SGEMM WY is ~2x slower than register-resident nc_gdp_recurrence.
+        const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (1 << 20);
+#else
         const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (g.sm_version >= 90 ? 512 : 2048);
+#endif
         const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
                              cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                              cfg.gdp_num_householder == 3);
@@ -2237,7 +2264,6 @@ struct NcEngine::Impl {
                               rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
         }
 
-        uint8_t* onorm_q8 = (T <= 6 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
                             T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
 
@@ -2557,8 +2583,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 16 && nc_mxfp4_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 16 && peer.active() && nc_mxfp4_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -2771,7 +2797,7 @@ struct NcEngine::Impl {
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
                         p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 16 && nc_mxfp4_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -2852,7 +2878,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 16 && nc_mxfp4_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
 
@@ -4842,13 +4868,24 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
+        // Tekken v15 orders BPE ranks by merge frequency (0..999 special, 1000..33791 top 32k tokens).
+        // Evaluating only the contiguous prefix of output_w during MTP drafting cuts draft lm_head bandwidth ~7.7x
+        // while target verification still uses the full 262,144-row output_w (100% lossless exact spec decode).
+        static const int env_draft_v = []() {
+            const char* e = std::getenv("STRATA_NC_DRAFT_VOCAB");
+            return e ? std::atoi(e) : 33792;
+        }();
+        NcLinearWeight draft_out_w = gl.output_w;
+        if (env_draft_v > 0 && env_draft_v < draft_out_w.N && cfg_.vocab_size >= 131072) {
+            draft_out_w.N = env_draft_v;
+        }
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            nc_linear_f32(gl.cublas, gl.d_final_h, draft_out_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+            nc_argmax_f32(gl.d_logits, draft_out_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
@@ -4908,20 +4945,57 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
         // so a rejected draft skips the rows behind it.
         const int V = cfg_.vocab_size;
-        std::vector<float>& row = impl_->h_spec_logits;
-        row.resize((size_t)V);
+        constexpr int MAX_CAND = 1024;
         std::string copy_err;
-        auto target_logits = [&](int i) -> const float* {
-            cudaError_t ce = cudaMemcpyAsync(row.data(), gl.d_logits + (size_t)i * V, (size_t)V * sizeof(float),
-                                             cudaMemcpyDeviceToHost, gl.stream);
+        auto build_dist_gpu = [&](int i, NcSamplingDist& d) -> bool {
+            const float* d_row = gl.d_logits + (size_t)i * V;
+            if (sp->temp > 0.0f && sp->min_p > 0.0f && sp->min_p < 1.0f) {
+                nc_filter_logits_f32(d_row, V, sp->temp, sp->min_p,
+                                     gl.d_argmax_val, gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
+                int32_t cnt = 0;
+                float max_l = 0.0f;
+                cudaError_t ce = cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+                if (ce == cudaSuccess) ce = cudaMemcpyAsync(&max_l, gl.d_argmax_val, sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+                if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
+                if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+                if (cnt > 0 && cnt <= MAX_CAND) {
+                    float cvals[MAX_CAND];
+                    int32_t cids[MAX_CAND];
+                    ce = cudaMemcpyAsync(cvals, gl.d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+                    if (ce == cudaSuccess) ce = cudaMemcpyAsync(cids, gl.d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+                    if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
+                    if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+                    nc_sampling_dist_from_cands(cvals, cids, cnt, max_l, *sp, d);
+                    return true;
+                }
+            }
+            std::vector<float>& row = impl_->h_spec_logits;
+            row.resize((size_t)V);
+            cudaError_t ce = cudaMemcpyAsync(row.data(), d_row, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
-            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
-            return row.data();
+            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+            nc_sampling_dist(row.data(), V, *sp, d);
+            return true;
         };
-        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
-        if (accepted < 0) {
-            err = "MTP speculative sampling: logits copy failed: " + copy_err;
-            return false;
+        NcSamplingDist d_dist;
+        accepted = 0;
+        bool all_ok = true;
+        for (size_t di = 0; di < draft_ids.size(); ++di) {
+            if (!build_dist_gpu((int)di, d_dist)) {
+                err = "MTP speculative sampling: GPU filter/copy failed: " + copy_err;
+                return false;
+            }
+            bool ok_tok = false;
+            out_tokens.push_back(nc_spec_accept_or_resample(d_dist, draft_ids[di], *rng, ok_tok));
+            if (!ok_tok) { all_ok = false; break; }
+            ++accepted;
+        }
+        if (all_ok) {
+            if (!build_dist_gpu((int)draft_ids.size(), d_dist)) {
+                err = "MTP speculative sampling: bonus GPU filter/copy failed: " + copy_err;
+                return false;
+            }
+            out_tokens.push_back(nc_sample_dist(d_dist, *rng));
         }
     }
 

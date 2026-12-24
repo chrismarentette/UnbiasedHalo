@@ -17,6 +17,9 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -57,7 +60,7 @@ struct NcHttpServerConfig {
     float default_min_p = 0.005f;
     int default_top_k = 0;
     uint64_t default_seed = 42;
-    int default_max_tokens = 2048;
+    int default_max_tokens = 32768;
 };
 
 using NcSampleFn = std::function<int(const std::vector<float>&, float, float, float, int, std::mt19937_64&)>;
@@ -718,33 +721,30 @@ inline int run_openai_http_server(NcEngine& eng,
     }
     std::fflush(stderr);
 
-    uint64_t req_counter = 0;
+    struct NcLiveTelemetry {
+        std::atomic<uint64_t> req_counter{0};
+        std::atomic<uint64_t> prompt_tokens_total{0};
+        std::atomic<uint64_t> prompt_us_total{0};
+        std::atomic<uint64_t> predicted_tokens_total{0};
+        std::atomic<uint64_t> predicted_us_total{0};
+        std::atomic<uint64_t> n_decode_total{0};
+        std::atomic<int>      slot_busy{0};
+        std::atomic<int>      slot_n_prompt{0};
+        std::atomic<int>      slot_n_prompt_done{0};
+        std::atomic<int>      slot_n_decoded{0};
+        std::atomic<int>      slot_kv_used{0};
+        std::atomic<int>      slot_n_cache{0};
+        std::atomic<uint64_t> spec_draft_total{0};
+        std::atomic<uint64_t> spec_accept_total{0};
+        std::mutex            gen_mu;
+    };
+    NcLiveTelemetry telem;
 
-    for (;;) {
-        sockaddr_in cli_addr{};
-#ifdef _WIN32
-        int cli_len = sizeof(cli_addr);
-#else
-        socklen_t cli_len = sizeof(cli_addr);
-#endif
-        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
-        if (cli == NC_INVALID_SOCK) continue;
-        int nodelay = 1;
-        ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-#ifdef _WIN32
-        DWORD rcv_to = 30000;
-        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
-        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
-#else
-        timeval rcv_to{30, 0};
-        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
-        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rcv_to, sizeof(rcv_to));
-#endif
-
+    auto handle_client = [&](nc_sock_t cli) {
         HttpRequest req;
         if (!read_http_request(cli, req)) {
             nc_close_sock(cli);
-            continue;
+            return;
         }
 
         std::string req_origin;
@@ -758,7 +758,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_str(cli, resp);
             nc_close_sock(cli);
-            continue;
+            return;
         }
 
         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
@@ -772,10 +772,10 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"max_ctx\":" << opts.max_ctx
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
-                << ",\"requests_served\":" << req_counter << "}";
+                << ",\"requests_served\":" << telem.req_counter.load(std::memory_order_relaxed) << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
         }
 
         if (req.method == "GET" && req.path == "/props") {
@@ -785,7 +785,80 @@ inline int run_openai_http_server(NcEngine& eng,
                 << json_escape(model_id) << "\"}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
+        }
+
+        if (req.method == "GET" && req.path == "/slots") {
+            const bool busy = telem.slot_busy.load(std::memory_order_relaxed) != 0;
+            const int n_p = telem.slot_n_prompt.load(std::memory_order_relaxed);
+            const int n_pp = telem.slot_n_prompt_done.load(std::memory_order_relaxed);
+            const int n_gen = telem.slot_n_decoded.load(std::memory_order_relaxed);
+            const int kv = telem.slot_kv_used.load(std::memory_order_relaxed);
+            const int n_c = telem.slot_n_cache.load(std::memory_order_relaxed);
+            std::ostringstream oss;
+            oss << "[{\"id\":0,\"n_ctx\":" << opts.max_ctx
+                << ",\"is_processing\":" << (busy ? "true" : "false")
+                << ",\"n_prompt_tokens\":" << std::max(kv, n_p)
+                << ",\"n_prompt_tokens_cache\":" << n_c
+                << ",\"n_prompt_tokens_processed\":" << n_pp
+                << ",\"n_generated_tokens\":" << n_gen
+                << ",\"next_token\":[{\"n_decoded\":" << n_gen << "}]}]";
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+
+        if (req.method == "GET" && req.path == "/metrics") {
+            const uint64_t pt = telem.prompt_tokens_total.load(std::memory_order_relaxed);
+            const double   ps = (double)telem.prompt_us_total.load(std::memory_order_relaxed) * 1e-6;
+            const uint64_t gt = telem.predicted_tokens_total.load(std::memory_order_relaxed);
+            const double   gs = (double)telem.predicted_us_total.load(std::memory_order_relaxed) * 1e-6;
+            const uint64_t nd = telem.n_decode_total.load(std::memory_order_relaxed);
+            const int      busy = telem.slot_busy.load(std::memory_order_relaxed);
+            const int      kv = telem.slot_kv_used.load(std::memory_order_relaxed);
+            const double   kv_ratio = (opts.max_ctx > 0) ? std::min(1.0, (double)kv / (double)opts.max_ctx) : 0.0;
+            const uint64_t sd = telem.spec_draft_total.load(std::memory_order_relaxed);
+            const uint64_t sa = telem.spec_accept_total.load(std::memory_order_relaxed);
+            char buf[1536];
+            std::snprintf(buf, sizeof(buf),
+                "# TYPE llamacpp:prompt_tokens_total counter\n"
+                "llamacpp:prompt_tokens_total %llu\n"
+                "# TYPE llamacpp:prompt_seconds_total counter\n"
+                "llamacpp:prompt_seconds_total %.6f\n"
+                "# TYPE llamacpp:tokens_predicted_total counter\n"
+                "llamacpp:tokens_predicted_total %llu\n"
+                "# TYPE llamacpp:tokens_predicted_seconds_total counter\n"
+                "llamacpp:tokens_predicted_seconds_total %.6f\n"
+                "# TYPE llamacpp:n_decode_total counter\n"
+                "llamacpp:n_decode_total %llu\n"
+                "# TYPE llamacpp:kv_cache_usage_ratio gauge\n"
+                "llamacpp:kv_cache_usage_ratio %.6f\n"
+                "# TYPE llamacpp:kv_cache_tokens gauge\n"
+                "llamacpp:kv_cache_tokens %d\n"
+                "# TYPE llamacpp:requests_processing gauge\n"
+                "llamacpp:requests_processing %d\n"
+                "# TYPE llamacpp:requests_deferred gauge\n"
+                "llamacpp:requests_deferred 0\n"
+                "# TYPE llamacpp:spec_decode_num_draft_tokens_total counter\n"
+                "llamacpp:spec_decode_num_draft_tokens_total %llu\n"
+                "# TYPE llamacpp:spec_decode_num_accepted_tokens_total counter\n"
+                "llamacpp:spec_decode_num_accepted_tokens_total %llu\n",
+                (unsigned long long)pt, ps,
+                (unsigned long long)gt, gs,
+                (unsigned long long)nd,
+                kv_ratio, kv, busy,
+                (unsigned long long)sd, (unsigned long long)sa);
+            std::string body(buf);
+            std::ostringstream hdr;
+            hdr << "HTTP/1.1 200 OK\r\n"
+                << cors_hdrs
+                << "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+                << "Content-Length: " << body.size() << "\r\n"
+                << "Connection: close\r\n\r\n";
+            send_str(cli, hdr.str());
+            send_str(cli, body);
+            nc_close_sock(cli);
+            return;
         }
 
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
@@ -794,28 +867,33 @@ inline int run_openai_http_server(NcEngine& eng,
                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
         }
 
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
         }
 
+        std::lock_guard<std::mutex> gen_lk(telem.gen_mu);
+        struct BusyReset {
+            NcLiveTelemetry& t;
+            ~BusyReset() { t.slot_busy.store(0, std::memory_order_relaxed); }
+        } busy_reset{telem};
         JVal jreq;
         JParser parser{req.body, 0};
         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
         }
 
         const JVal* jmsgs = jreq.get("messages");
         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
         }
         if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
             const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
@@ -824,7 +902,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
                     cors_hdrs);
                 nc_close_sock(cli);
-                continue;
+                return;
             }
         }
 
@@ -898,12 +976,12 @@ inline int run_openai_http_server(NcEngine& eng,
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
         }
         int room = opts.max_ctx - (int)prompt_ids.size();
         if (max_tokens > room) max_tokens = room;
 
-        ++req_counter;
+        const uint64_t req_counter = telem.req_counter.fetch_add(1, std::memory_order_relaxed) + 1;
         const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
@@ -917,9 +995,15 @@ inline int run_openai_http_server(NcEngine& eng,
         if (cache_n < 0) {
             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
             nc_close_sock(cli);
-            continue;
+            return;
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
+        telem.slot_busy.store(1, std::memory_order_relaxed);
+        telem.slot_n_prompt.store((int)prompt_ids.size(), std::memory_order_relaxed);
+        telem.slot_n_cache.store(cache_n, std::memory_order_relaxed);
+        telem.slot_n_prompt_done.store(cache_n, std::memory_order_relaxed);
+        telem.slot_n_decoded.store(0, std::memory_order_relaxed);
+        telem.slot_kv_used.store((int)prompt_ids.size(), std::memory_order_relaxed);
         eng.reset_stats();
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
@@ -937,14 +1021,14 @@ inline int run_openai_http_server(NcEngine& eng,
             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
-                continue;
+                return;
             }
             eng.save_prefix_checkpoint();
             if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
-                continue;
+                return;
             }
         } else {
             if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
@@ -971,17 +1055,24 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (!img_ok) {
                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                     nc_close_sock(cli);
-                    continue;
+                    return;
                 }
             } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
                                                temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
-                continue;
+                return;
             }
         }
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+        telem.slot_n_prompt_done.store((int)prompt_ids.size(), std::memory_order_relaxed);
+        telem.slot_kv_used.store(eng.cur_pos(), std::memory_order_relaxed);
+        if (delta_n > 0) {
+            telem.prompt_tokens_total.fetch_add((uint64_t)delta_n, std::memory_order_relaxed);
+            telem.prompt_us_total.fetch_add((uint64_t)std::max(1.0, pp_ms * 1000.0), std::memory_order_relaxed);
+        }
+        auto t_step_prev = std::chrono::steady_clock::now();
         if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
 
         bool client_alive = true;
@@ -1184,6 +1275,7 @@ inline int run_openai_http_server(NcEngine& eng,
         };
 
         while (client_alive && gen_cnt < max_tokens) {
+            const int prev_gen = gen_cnt;
             if (!consume_token(next_id)) break;
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 std::vector<int> step_toks;
@@ -1206,6 +1298,19 @@ inline int run_openai_http_server(NcEngine& eng,
                     std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
                     break;
                 }
+            }
+            {
+                auto t_now = std::chrono::steady_clock::now();
+                const uint64_t step_us = (uint64_t)std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::microseconds>(t_now - t_step_prev).count());
+                t_step_prev = t_now;
+                const int dtok = std::max(1, gen_cnt - prev_gen);
+                telem.predicted_tokens_total.fetch_add((uint64_t)dtok, std::memory_order_relaxed);
+                telem.predicted_us_total.fetch_add(step_us, std::memory_order_relaxed);
+                telem.n_decode_total.fetch_add(1, std::memory_order_relaxed);
+                telem.slot_n_decoded.store(gen_cnt, std::memory_order_relaxed);
+                telem.slot_kv_used.store(eng.cur_pos(), std::memory_order_relaxed);
+                telem.spec_draft_total.store(eng.stats().mtp_drafted + eng.stats().lookup_drafted, std::memory_order_relaxed);
+                telem.spec_accept_total.store(eng.stats().mtp_accepted + eng.stats().lookup_accepted, std::memory_order_relaxed);
             }
         }
         if (client_alive && !hit_stop_seq) {
@@ -1296,8 +1401,30 @@ inline int run_openai_http_server(NcEngine& eng,
             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
         std::fflush(stderr);
         nc_close_sock(cli);
-    }
+    };
 
+    for (;;) {
+        sockaddr_in cli_addr{};
+#ifdef _WIN32
+        int cli_len = sizeof(cli_addr);
+#else
+        socklen_t cli_len = sizeof(cli_addr);
+#endif
+        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+        if (cli == NC_INVALID_SOCK) continue;
+        int nodelay = 1;
+        ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#ifdef _WIN32
+        DWORD rcv_to = 30000;
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+#else
+        timeval rcv_to{30, 0};
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rcv_to, sizeof(rcv_to));
+#endif
+        std::thread([&, cli]() { handle_client(cli); }).detach();
+    }
     nc_close_sock(srv);
 #ifdef _WIN32
     WSACleanup();

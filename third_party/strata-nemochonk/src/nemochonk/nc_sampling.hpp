@@ -95,6 +95,52 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     }
 }
 
+
+// Exact same distribution builder as nc_sampling_dist(), using pre-filtered GPU min_p candidates.
+inline void nc_sampling_dist_from_cands(const float* vals, const int32_t* ids, int cnt, float max_l,
+                                        const NcSamplingParams& sp, NcSamplingDist& d) {
+    d.ids.clear();
+    d.w.clear();
+    d.total = 0.0;
+    d.greedy = false;
+    if (cnt <= 0 || sp.temp <= 0.0f) {
+        d.ids.assign(1, (cnt > 0) ? (int)ids[0] : 0);
+        d.w.assign(1, 1.0);
+        d.total = 1.0;
+        d.greedy = true;
+        return;
+    }
+    std::vector<std::pair<float, int>> cands;
+    cands.reserve((size_t)cnt);
+    for (int i = 0; i < cnt; ++i) cands.push_back({vals[i], (int)ids[i]});
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
+    const float inv_t = 1.0f / sp.temp;
+    double sum = 0.0;
+    std::vector<double> probs(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
+        sum += probs[i];
+    }
+    const double inv_sum = 1.0 / sum;
+    for (auto& p : probs) p *= inv_sum;
+    size_t keep = probs.size();
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        double cum = 0.0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            cum += probs[i];
+            if (cum >= (double)sp.top_p) { keep = i + 1; break; }
+        }
+    }
+    d.ids.resize(keep);
+    d.w.resize(keep);
+    for (size_t i = 0; i < keep; ++i) {
+        d.ids[i] = cands[i].second;
+        d.w[i] = probs[i];
+        d.total += probs[i];
+    }
+}
+
 inline int nc_sample_dist(const NcSamplingDist& d, std::mt19937_64& rng) {
     if (d.greedy) return d.ids[0];
     std::uniform_real_distribution<double> dist(0.0, d.total);

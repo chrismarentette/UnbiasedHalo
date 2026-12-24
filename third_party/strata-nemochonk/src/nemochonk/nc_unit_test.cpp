@@ -1713,8 +1713,10 @@ static bool test_gpu_sampling() {
 
 static bool test_mxfp4_tc_grouped_parity() {
 #if defined(STRATA_USE_HIP)
-    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
-    return true;
+    if (nc_device_sm_version(0) < 110) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP sm_%d (< gfx11)\n", nc_device_sm_version(0));
+        return true;
+    }
 #endif
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
