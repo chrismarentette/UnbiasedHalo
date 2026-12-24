@@ -57,6 +57,8 @@ struct Options {
     int prefill_chunk = -1;
     bool vision = true;               // the vision tower (the checkpoint's vision.* / aligner.*), when it has one
     bool vision_only = false;         // (tests) load the vision tower alone: encode_image() and nothing else
+    std::string head_vocab;           // --head-vocab FILE: headerless sorted LE int32 subset of output head rows
+    bool head_vocab_fallback = false; // --head-vocab-fallback: keep full head resident beside compact subset
     bool verbose = false;
 };
 
@@ -144,6 +146,12 @@ public:
     int64_t pos() const;
     int64_t max_context() const;
     int vocab() const;
+    int active_vocab() const;
+    int head_vocab_size() const;
+    bool head_vocab_fallback() const;
+    bool head_vocab_covered(const int* ids, size_t n) const;
+    bool head_using_subset() const;
+    bool set_head_mode(bool use_subset);
     int dim() const;
     const std::vector<int32_t>& tokens() const;   // what the state has consumed, in order
 
