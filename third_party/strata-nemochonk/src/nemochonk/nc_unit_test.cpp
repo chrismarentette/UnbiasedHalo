@@ -4493,7 +4493,7 @@ static bool test_hip_wmma_mxfp4_grouped_parity_and_bench() {
 
         uint8_t *dw1p, *dw1s, *dw2p, *dw2s;
         __nv_bfloat16 *d_lat, *d_inter;
-        float *d_ref, *d_m1, *d_m2, *d_wts;
+        float *d_ref, *d_m1, *d_m2, *d_m3, *d_wts;
         int32_t *d_toks;
         GpuExpertGroup *d_grp_ref, *d_grp_tc;
         cudaMalloc(&dw1p, hw1p.size()); cudaMalloc(&dw1s, hw1s.size());
@@ -4503,6 +4503,7 @@ static bool test_hip_wmma_mxfp4_grouped_parity_and_bench() {
         cudaMalloc(&d_ref, (size_t)T_in * L * 4);
         cudaMalloc(&d_m1, (size_t)T_in * L * 4);
         cudaMalloc(&d_m2, (size_t)T_in * L * 4);
+        cudaMalloc(&d_m3, (size_t)T_in * L * 4);
         cudaMalloc(&d_toks, (size_t)total_toks * 4);
         cudaMalloc(&d_wts, (size_t)total_toks * 4);
         cudaMemcpy(dw1p, hw1p.data(), hw1p.size(), cudaMemcpyHostToDevice);
@@ -4530,15 +4531,20 @@ static bool test_hip_wmma_mxfp4_grouped_parity_and_bench() {
         cudaMemset(d_ref, 0, (size_t)T_in * L * 4);
         cudaMemset(d_m1, 0, (size_t)T_in * L * 4);
         cudaMemset(d_m2, 0, (size_t)T_in * L * 4);
+        cudaMemset(d_m3, 0, (size_t)T_in * L * 4);
         nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_ref, (int)vg_ref.size(), d_toks, d_wts, d_inter, d_ref, L, I, clamp_s, nullptr, false);
         nc_mxfp4_experts_gpu_grouped_hip_mode(d_lat, d_grp_tc, (int)vg_tc.size(), d_toks, d_wts, d_inter, d_m1, L, I, clamp_s, nullptr, 1);
         nc_mxfp4_experts_gpu_grouped_hip_mode(d_lat, d_grp_tc, (int)vg_tc.size(), d_toks, d_wts, d_inter, d_m2, L, I, clamp_s, nullptr, 2);
+        // id:8075d1: mode 3 = pre-be6427 (8faa4b4d) INT8 WMMA grouped kernels, restored verbatim
+        // as the hybrid prefill default; parity-gate it against the SIMT reference like mode 2.
+        nc_mxfp4_experts_gpu_grouped_hip_mode(d_lat, d_grp_tc, (int)vg_tc.size(), d_toks, d_wts, d_inter, d_m3, L, I, clamp_s, nullptr, 3);
         cudaDeviceSynchronize();
 
-        std::vector<float> h_ref((size_t)T_in * L), h_m1((size_t)T_in * L), h_m2((size_t)T_in * L);
+        std::vector<float> h_ref((size_t)T_in * L), h_m1((size_t)T_in * L), h_m2((size_t)T_in * L), h_m3((size_t)T_in * L);
         cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(h_m1.data(), d_m1, h_m1.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(h_m2.data(), d_m2, h_m2.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_m3.data(), d_m3, h_m3.size() * 4, cudaMemcpyDeviceToHost);
 
         auto cos_f = [&](const std::vector<float>& got) -> double {
             double d = 0.0, na = 0.0, nb = 0.0;
@@ -4549,20 +4555,20 @@ static bool test_hip_wmma_mxfp4_grouped_parity_and_bench() {
             }
             return d / (std::sqrt(na * nb) + 1e-12);
         };
-        double c1 = cos_f(h_m1), c2 = cos_f(h_m2);
+        double c1 = cos_f(h_m1), c2 = cos_f(h_m2), c3 = cos_f(h_m3);
         // id:8075d1: INT8 WMMA is pure fixed-point (per-block amax int8) with NO per-block
         // BF16 fallback; the FP16/BF16 arm guards e outside [114..133] and stays exact
         // (c1 == 1.000000). Under adversarial extreme-exponent synthetic data INT8 loses
         // range (measured 0.987); production default is the FP16 arm
         // (STRATA_NC_HIP_MXFP4_FP16_WMMA=1) and the INT8 A/B arm keeps the strict gate on
         // in-band data.
-        bool pass = (c1 > 0.9995) && (extreme_exp ? (c2 > 0.98) : (c2 > 0.9995));
-        std::printf("[%s] HIP MXFP4 Grouped %s (L=%d,I=%d): fp16/bf16_cos=%.6f int8_cos=%.6f\n",
-                    pass ? "PASS/CHECK" : "FAIL", label, L, I, c1, c2);
+        bool pass = (c1 > 0.9995) && (extreme_exp ? (c2 > 0.98 && c3 > 0.98) : (c2 > 0.9995 && c3 > 0.9995));
+        std::printf("[%s] HIP MXFP4 Grouped %s (L=%d,I=%d): fp16/bf16_cos=%.6f int8_cos=%.6f legacy_int8_cos=%.6f\n",
+                    pass ? "PASS/CHECK" : "FAIL", label, L, I, c1, c2, c3);
         if (!pass) ok = false;
 
         cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
-        cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_ref); cudaFree(d_m1); cudaFree(d_m2);
+        cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_ref); cudaFree(d_m1); cudaFree(d_m2); cudaFree(d_m3);
         cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp_tc); cudaFree(d_grp_ref);
     };
 

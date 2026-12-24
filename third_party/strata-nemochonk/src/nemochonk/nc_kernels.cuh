@@ -380,6 +380,9 @@ void nc_mxfp4_experts_planar_grouped(
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream);
 
+// id:8075d1: engine records the current forward's token count once per forward so the
+// grouped-MXFP4 dispatch can pick legacy INT8 for prefill and fp16 for small-M forwards.
+void nc_mxfp4_set_forward_tokens(int T);
 #if defined(STRATA_USE_HIP)
 // hip_wmma_mode: 1 = direct FP16/BF16 WMMA w/ dynamic e<114||e>133 BF16 fallback,
 //                2 = zero-spill double-buffered INT8 WMMA.

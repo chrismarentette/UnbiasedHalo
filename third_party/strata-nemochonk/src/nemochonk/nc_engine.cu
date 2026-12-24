@@ -2729,6 +2729,7 @@ struct NcEngine::Impl {
         plan.cpu_slot = -1;
         plan.peer_wait_seq = 0;
         plan.use_grouped_gpu = (T > 1 || m.is_planar_mxfp4);
+        nc_mxfp4_set_forward_tokens(T);  // id:8075d1 hybrid grouped dispatch
         plan.use_task_pkt = (!plan.use_grouped_gpu && K <= GpuTaskPacket::MAX_K);
         plan.use_group_pkt = false;
         plan.use_peer_group_pkt = false;
