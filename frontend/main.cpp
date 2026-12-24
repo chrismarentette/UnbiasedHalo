@@ -304,10 +304,10 @@ int main(int argc, char ** argv) {
         if (floor.violate) {
             SRV_ERR("refusing to serve: %s -- exiting with 75 after %d s so the supervisor retries with backoff "
                     "(docs/EXPERT_CACHE_RESIDENCY.md)\n", floor.reason.c_str(), cache_floor_cooldown_s);
+            clean_up();
             std::fflush(nullptr);
             if (cache_floor_cooldown_s > 0)
                 std::this_thread::sleep_for(std::chrono::seconds(cache_floor_cooldown_s));
-            clean_up();
             return 75;
         }
     }
