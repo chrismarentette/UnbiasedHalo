@@ -281,7 +281,8 @@ struct NcConversationCheckpoint {
     std::vector<int32_t> mtp_tokens;
     std::vector<NcImageKey> images;
     bool has_images = false;
-    bool pinned = false;
+    bool pinned = false;       // checkpoint-ring retention (message-boundary checkpoints survive transient churn)
+    bool cache_pinned = false; // runtime-only RAM-cache pin (QFN pin=N): resists RAM eviction & borrow splits
     uint64_t used = 0;
     std::vector<NcGdpSnap> gdp;
     std::vector<uint16_t> saved_last_h;
@@ -304,9 +305,12 @@ struct NcSavedConversation {
     std::vector<NcDsaKvSnap> dsa_kv;  // all 8 DSA layers (k, v, idx_k)
     NcDsaKvSnap mtp_kv;               // 1 MTP layer KV (pos == 0 if unused/unloaded)
 
+    // True iff any checkpoint carries an explicit runtime RAM-cache pin (QFN pin=N).
+    // Ordinary message-boundary checkpoints (`c.pinned`) only govern checkpoint-ring retention
+    // and MUST remain evictable from RAM cache (and spillable to NVMe).
     bool pinned() const {
         for (const auto& c : checkpoints) {
-            if (c.pinned) return true;
+            if (c.cache_pinned) return true;
         }
         return false;
     }
@@ -394,16 +398,15 @@ inline NcPinnedBoundaries nc_find_pinned_boundaries(const int* ids,
                                                     bool has_images) {
     NcPinnedBoundaries out;
     if (has_images || !ids || prompt_len < 3) return out;
-    // System/tool prompt boundary: first [/INST] strictly between reused and prompt_len - 1 when a later [INST] exists.
-    int first_inst_end = -1;
-    int last_inst = -1;
+    // Tekken v15 layout: [BOS] ([SYS]..[/SYS])? ([AVAILABLE_TOOLS]..[/AVAILABLE_TOOLS])?
+    // ([MODEL_SETTINGS]..[/MODEL_SETTINGS])? [INST] user [/INST] ...
+    // The shared system/tool/settings prefix ends right BEFORE the first [INST] (when first_inst > 1).
+    int first_inst = -1;
     for (int i = 0; i < prompt_len - 1; ++i) {
-        if (ids[i] == id_inst_end && first_inst_end < 0) first_inst_end = i;
-        if (ids[i] == id_inst) last_inst = i;
+        if (ids[i] == id_inst) { first_inst = i; break; }
     }
-    if (first_inst_end > 0 && last_inst > first_inst_end) {
-        const int sys_pos = first_inst_end + 1;
-        if (sys_pos > reused && sys_pos < prompt_len - 1) out.system_boundary = sys_pos;
+    if (first_inst > 1 && first_inst > reused && first_inst < prompt_len - 1) {
+        out.system_boundary = first_inst;
     }
     // Deepest turn boundary: EOS or [/INST] strictly between reused and prompt_len - 1.
     for (int i = prompt_len - 2; i > reused; --i) {
@@ -512,6 +515,7 @@ public:
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
+            if (c.cache_pinned && (int64_t)c.tokens.size() <= m.tokens) return false;
             deepest = std::max(deepest, c.tokens.size());
         }
         return (size_t)m.tokens < deepest;
@@ -630,6 +634,7 @@ public:
     }
 
 private:
+    // entries_[i] never leaves on its own: it holds a runtime RAM-cache pin (cache_pinned) or is the guarded borrow donor.
     bool stays(size_t i) const {
         return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_);
     }

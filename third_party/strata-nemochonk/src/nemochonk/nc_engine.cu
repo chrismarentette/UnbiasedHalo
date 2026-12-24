@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -784,6 +785,7 @@ struct NcEngine::Impl {
         std::vector<NcImageKey> images;
         bool has_images = false;
         bool pinned = false;
+        bool cache_pinned = false;
         uint64_t used = 0;
         std::vector<GdpLayerSnap> gdp;
         std::vector<uint16_t> saved_last_h;
@@ -991,6 +993,39 @@ struct NcEngine::Impl {
     uint64_t conv_ram_skipped_min_free = 0;
     uint64_t conv_spill_hits = 0;
     uint64_t conv_spill_corrupt_drops = 0;
+    mutable std::mutex conv_telem_mu;
+    NcConversationCacheTelemetry conv_telem_snapshot{};
+
+    void refresh_conv_telemetry() {
+        NcConversationCacheTelemetry t;
+        t.enabled = conv_cache.enabled();
+        t.slots_used = conv_cache.size();
+        t.slots_max = conv_cache.slots();
+        t.ram_bytes = (uint64_t)conv_cache.bytes();
+        t.ram_budget_bytes = (uint64_t)conv_cache.budget();
+        t.ram_hits = conv_ram_hits;
+        t.ram_misses = conv_ram_misses;
+        t.ram_parks = conv_ram_parks;
+        t.ram_evictions = (uint64_t)conv_cache.evictions();
+        t.ram_borrows = (uint64_t)conv_cache.borrowed();
+        t.ram_superseded = (uint64_t)conv_cache.superseded();
+        t.ram_skipped_min_tokens = conv_ram_skipped_min_tokens;
+        t.ram_skipped_min_free = conv_ram_skipped_min_free;
+        if (conv_spill && conv_spill->enabled()) {
+            t.spill_enabled = true;
+            t.spill_slots_used = conv_spill->size();
+            t.spill_slots_max = conv_spill->slots();
+            t.spill_bytes = conv_spill->bytes();
+            t.spill_budget_bytes = conv_spill->budget();
+            t.spill_hits = conv_spill_hits;
+            t.spill_writes = conv_spill->writes();
+            t.spill_write_failures = conv_spill->failed();
+            t.spill_corrupt_drops = conv_spill_corrupt_drops;
+            t.spill_evictions = conv_spill->evictions();
+        }
+        std::lock_guard<std::mutex> lk(conv_telem_mu);
+        conv_telem_snapshot = t;
+    }
 
     static NcSessionIdentity compute_conv_identity(const NcConfig& cfg, const NcEngineOpts& opts) {
         NcSessionHasher mh(0x123456789ABCDEF0ull);
@@ -3258,6 +3293,10 @@ void NcEngine::unload() {
     impl_->prefix_kv.clear();
     impl_->conv_cache.clear();
     impl_->conv_spill.reset();
+    impl_->conv_ram_hits = impl_->conv_ram_misses = impl_->conv_ram_parks = 0;
+    impl_->conv_ram_skipped_min_tokens = impl_->conv_ram_skipped_min_free = 0;
+    impl_->conv_spill_hits = impl_->conv_spill_corrupt_drops = 0;
+    impl_->refresh_conv_telemetry();
     cur_pos_ = 0;
     active_tokens_.clear();
     active_images_.clear();
@@ -4504,6 +4543,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 impl_->conv_spill.reset();
             }
         }
+        impl_->refresh_conv_telemetry();
     }
     reset_state();
 
@@ -4576,36 +4616,11 @@ void NcEngine::reset_state() {
 }
 
 NcConversationCacheTelemetry NcEngine::cache_telemetry() const {
-    NcConversationCacheTelemetry t;
-    t.enabled = impl_->conv_cache.enabled();
-    t.slots_used = impl_->conv_cache.size();
-    t.slots_max = impl_->conv_cache.slots();
-    t.ram_bytes = (uint64_t)impl_->conv_cache.bytes();
-    t.ram_budget_bytes = (uint64_t)impl_->conv_cache.budget();
-    t.ram_hits = impl_->conv_ram_hits;
-    t.ram_misses = impl_->conv_ram_misses;
-    t.ram_parks = impl_->conv_ram_parks;
-    t.ram_evictions = (uint64_t)impl_->conv_cache.evictions();
-    t.ram_borrows = (uint64_t)impl_->conv_cache.borrowed();
-    t.ram_superseded = (uint64_t)impl_->conv_cache.superseded();
-    t.ram_skipped_min_tokens = impl_->conv_ram_skipped_min_tokens;
-    t.ram_skipped_min_free = impl_->conv_ram_skipped_min_free;
-    if (impl_->conv_spill && impl_->conv_spill->enabled()) {
-        t.spill_enabled = true;
-        t.spill_slots_used = impl_->conv_spill->size();
-        t.spill_slots_max = impl_->conv_spill->slots();
-        t.spill_bytes = impl_->conv_spill->bytes();
-        t.spill_budget_bytes = impl_->conv_spill->budget();
-        t.spill_hits = impl_->conv_spill_hits;
-        t.spill_writes = impl_->conv_spill->writes();
-        t.spill_write_failures = impl_->conv_spill->failed();
-        t.spill_corrupt_drops = impl_->conv_spill_corrupt_drops;
-        t.spill_evictions = impl_->conv_spill->evictions();
-    }
-    return t;
+    std::lock_guard<std::mutex> lk(impl_->conv_telem_mu);
+    return impl_->conv_telem_snapshot;
 }
 
-bool NcEngine::save_prefix_checkpoint(bool pinned) {
+bool NcEngine::save_prefix_checkpoint(bool pinned, bool cache_pinned) {
     std::string err;
     // Vision safety guard: never save an image-bearing sequence as a text-only checkpoint.
     if (active_has_images_) return false;
@@ -4625,6 +4640,7 @@ bool NcEngine::save_prefix_checkpoint(bool pinned) {
     cp.tokens = active_tokens_;
     cp.has_images = false;
     cp.pinned = pinned;
+    cp.cache_pinned = cache_pinned;
     cp.used = ++impl_->ckpt_clock;
     if (impl_->mtp.loaded && cp.mtp_pos > 0) {
         cp.mtp_tokens.assign(impl_->prefix_kv.mtp_kv_tokens.begin(),
@@ -4668,6 +4684,7 @@ bool NcEngine::save_prefix_checkpoint(bool pinned) {
     for (auto& existing : impl_->checkpoints) {
         if (existing.pos == cp.pos && existing.tokens == cp.tokens && existing.has_images == cp.has_images) {
             cp.pinned = cp.pinned || existing.pinned;
+            cp.cache_pinned = cp.cache_pinned || existing.cache_pinned;
             existing = std::move(cp);
             return true;
         }
@@ -4735,6 +4752,10 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     }
 
     // Search non-destructive RAM conversation cache and NVMe spill tier (if enabled).
+    struct ConvTelemGuard {
+        Impl* impl;
+        ~ConvTelemGuard() { impl->refresh_conv_telemetry(); }
+    } telem_guard{impl_.get()};
     const bool use_conv_cache = impl_->conv_cache.enabled() || (impl_->conv_spill && impl_->conv_spill->enabled());
     std::vector<int> prompt_vec;
     NcConversationCache::Match ram_m{};
@@ -4853,6 +4874,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             dst.images = cp.images;
             dst.has_images = cp.has_images;
             dst.pinned = cp.pinned;
+            dst.cache_pinned = cp.cache_pinned;
             dst.used = cp.used;
             dst.saved_last_h = cp.saved_last_h;
             dst.gdp.resize(cp.gdp.size());
@@ -4867,20 +4889,21 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         return true;
     };
 
-    // Helper: park the outgoing active conversation into RAM cache (spilling evictions to NVMe).
-    auto park_outgoing = [&](uint64_t protect_ram_serial, uint64_t protect_spill_serial, size_t held_bytes) {
-        if (!use_conv_cache || active_has_images_ || cur_pos_ <= 0) return;
-        if (impl_->conv_cache.enabled() && !impl_->conv_cache.wants(cur_pos_)) {
-            ++impl_->conv_ram_skipped_min_tokens;
-            return;
-        }
-        NcSavedConversation outgoing;
-        if (!capture_outgoing(outgoing)) return;
+    // Helper: park an already-captured conversation into RAM cache (spilling evictions to NVMe).
+    auto park_saved_image = [&](NcSavedConversation&& outgoing,
+                                uint64_t protect_ram_serial,
+                                uint64_t protect_spill_serial,
+                                size_t held_bytes,
+                                bool allow_direct_spill,
+                                bool* out_guard_blocked,
+                                NcSavedConversation* out_unsaved) -> bool {
+        if (out_guard_blocked) *out_guard_blocked = false;
         if (impl_->conv_spill && impl_->conv_spill->enabled()) {
             impl_->conv_spill->drop_superseded(
                 outgoing.live.tokens, outgoing.live.images, outgoing.live.has_images, outgoing.checkpoints);
         }
         const size_t incoming_bytes = outgoing.bytes();
+        bool blocked = false;
         if (impl_->conv_cache.enabled()) {
             if (protect_ram_serial != 0) impl_->conv_cache.guard(protect_ram_serial);
             const uint64_t min_free = impl_->conv_cache.min_free_bytes();
@@ -4891,7 +4914,11 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 const std::optional<uint64_t> eff = avail ? std::optional<uint64_t>(*avail + credit) : std::nullopt;
                 if (!nc_memory_admit(eff, (uint64_t)incoming_bytes, min_free)) {
                     ram_ok = false;
-                    ++impl_->conv_ram_skipped_min_free;
+                    if (protect_ram_serial != 0 && !impl_->conv_cache.can_make_room(incoming_bytes, held_bytes)) {
+                        blocked = true;
+                    } else {
+                        ++impl_->conv_ram_skipped_min_free;
+                    }
                 }
             }
             if (ram_ok) {
@@ -4906,10 +4933,16 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 if (impl_->conv_cache.put(std::move(outgoing), held_bytes, on_evict)) {
                     ++impl_->conv_ram_parks;
                     if (protect_ram_serial != 0) impl_->conv_cache.unguard();
-                    return;
+                    return true;
                 }
+                if (protect_ram_serial != 0) blocked = impl_->conv_cache.guard_blocked();
             }
             if (protect_ram_serial != 0) impl_->conv_cache.unguard();
+        }
+        if (out_guard_blocked) *out_guard_blocked = blocked;
+        if (!allow_direct_spill && blocked && out_unsaved) {
+            *out_unsaved = std::move(outgoing);
+            return false;
         }
         // Fallback: RAM refused/disabled -> try direct spill to NVMe
         if (impl_->conv_spill && impl_->conv_spill->enabled()) {
@@ -4918,10 +4951,33 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 std::fprintf(stderr, "[nc] direct spill warning: %s\n", serr.c_str());
             }
         }
+        return false;
     };
 
-    // Helper: restore a full parked conversation (DSA KV + GDP + MTP KV + saved_last_h + checkpoints).
-    auto restore_parked = [&](const NcSavedConversation& saved, int target_pos, bool from_live, std::string& rerr) -> bool {
+    // Helper: capture & park the outgoing active conversation into RAM cache (spilling evictions to NVMe).
+    auto park_outgoing = [&](uint64_t protect_ram_serial,
+                             uint64_t protect_spill_serial,
+                             size_t held_bytes,
+                             bool allow_direct_spill = true,
+                             bool* out_guard_blocked = nullptr,
+                             NcSavedConversation* out_unsaved = nullptr) -> bool {
+        if (out_guard_blocked) *out_guard_blocked = false;
+        if (!use_conv_cache || active_has_images_ || cur_pos_ <= 0) return false;
+        if (impl_->conv_cache.enabled() && !impl_->conv_cache.wants(cur_pos_)) {
+            ++impl_->conv_ram_skipped_min_tokens;
+            return false;
+        }
+        NcSavedConversation outgoing;
+        if (!capture_outgoing(outgoing)) return false;
+        return park_saved_image(std::move(outgoing), protect_ram_serial, protect_spill_serial,
+                                held_bytes, allow_direct_spill, out_guard_blocked, out_unsaved);
+    };
+
+    // Pure read-only validation: run BEFORE parking outgoing or taking/consuming any snapshot
+    // so invalid entries never clobber the active conversation or leave stale state.
+    auto validate_parked = [&](const NcSavedConversation& saved, int target_pos, bool from_live,
+                               const NcConversationCheckpoint** out_cp, std::string& rerr) -> bool {
+        if (out_cp) *out_cp = nullptr;
         if (target_pos <= 0 || target_pos > opts_.max_ctx) {
             rerr = "parked conversation target_pos out of range";
             return false;
@@ -4953,6 +5009,13 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 return false;
             }
         }
+        for (const auto& snap : src_cp->gdp) {
+            if (snap.q_conv.size() != q_bytes || snap.k_conv.size() != k_bytes ||
+                snap.v_conv.size() != v_bytes || snap.ssm.size() != s_bytes) {
+                rerr = "parked GDP state size mismatch";
+                return false;
+            }
+        }
         const int target_mtp_pos = impl_->mtp.loaded ? src_cp->mtp_pos : 0;
         if (impl_->mtp.loaded && target_mtp_pos > 0) {
             const size_t need_mk = (size_t)target_mtp_pos * kv_row_b;
@@ -4963,6 +5026,17 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 return false;
             }
         }
+        if (out_cp) *out_cp = src_cp;
+        return true;
+    };
+
+    // Helper: restore a full parked conversation (DSA KV + GDP + MTP KV + saved_last_h + checkpoints).
+    auto restore_parked = [&](const NcSavedConversation& saved, int target_pos, bool from_live, std::string& rerr) -> bool {
+        const NcConversationCheckpoint* src_cp = nullptr;
+        if (!validate_parked(saved, target_pos, from_live, &src_cp, rerr)) return false;
+        const size_t need_k = (size_t)target_pos * kv_row_b;
+        const size_t need_idx = (size_t)target_pos * idx_row_b;
+        const int target_mtp_pos = impl_->mtp.loaded ? src_cp->mtp_pos : 0;
         if (!impl_->ensure_kv_mapped(target_pos, cfg_, opts_, stats_, rerr)) return false;
 
         for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
@@ -4972,11 +5046,6 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             if (bw.spec.mixer == MixerKind::GDP) {
                 auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
                 const auto& snap = src_cp->gdp[(size_t)bw.spec.gdp_idx];
-                if (snap.q_conv.size() != q_bytes || snap.k_conv.size() != k_bytes ||
-                    snap.v_conv.size() != v_bytes || snap.ssm.size() != s_bytes) {
-                    rerr = "parked GDP state size mismatch";
-                    return false;
-                }
                 if (!cuda_chk(cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream)) ||
                     !cuda_chk(cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream)) ||
                     !cuda_chk(cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream)) ||
@@ -5043,6 +5112,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             cp.images = c.images;
             cp.has_images = c.has_images;
             cp.pinned = c.pinned;
+            cp.cache_pinned = c.cache_pinned;
             cp.used = ++impl_->ckpt_clock;
             cp.saved_last_h = c.saved_last_h;
             cp.gdp.resize(c.gdp.size());
@@ -5067,19 +5137,45 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     // Choose best source: active checkpoint ring vs RAM cache vs NVMe spill (ties prefer active > RAM > NVMe).
     const bool prefer_ram = (ram_m.tokens > best_active_pos && ram_m.tokens >= spill_m.tokens);
     const bool prefer_spill = (!prefer_ram && spill_m.tokens > best_active_pos);
+    bool outgoing_parked = false;
 
     if (prefer_ram) {
-        const bool is_borrow = impl_->conv_cache.borrows(ram_m);
-        if (is_borrow) {
-            park_outgoing(ram_m.serial, 0, 0);
-            const size_t idx_after = impl_->conv_cache.index_of(ram_m.serial);
-            if (idx_after != SIZE_MAX) {
-                const bool take_instead = impl_->conv_cache.guard_blocked();
-                NcSavedConversation copy_or_moved;
+        const size_t idx_now = impl_->conv_cache.index_of(ram_m.serial);
+        const NcSavedConversation* cand = (idx_now != SIZE_MAX) ? impl_->conv_cache.find(ram_m.serial) : nullptr;
+        std::string verr;
+        if (!cand || !validate_parked(*cand, (int)ram_m.tokens, ram_m.live, nullptr, verr)) {
+            if (idx_now != SIZE_MAX) {
+                std::fprintf(stderr, "[nc] conversation cache: discard invalid snapshot (%s)\n",
+                             verr.empty() ? "gone" : verr.c_str());
+                (void)impl_->conv_cache.take(idx_now);
+            }
+        } else {
+            const bool is_borrow = impl_->conv_cache.borrows(ram_m);
+            if (is_borrow) {
+                bool was_guard_blocked = false;
+                NcSavedConversation unsaved_outgoing;
+                outgoing_parked = true;
+                (void)park_outgoing(ram_m.serial, 0, 0, /*allow_direct_spill=*/false,
+                                    &was_guard_blocked, &unsaved_outgoing);
+                const size_t idx_after = impl_->conv_cache.index_of(ram_m.serial);
+                if (idx_after == SIZE_MAX) {
+                    if (unsaved_outgoing.live.pos > 0) {
+                        (void)park_saved_image(std::move(unsaved_outgoing), 0, 0, 0, true, nullptr, nullptr);
+                    }
+                    reset_state();
+                    return 0;
+                }
+                NcSavedConversation taken_donor;
                 const NcSavedConversation* ptr = nullptr;
-                if (take_instead) {
-                    copy_or_moved = impl_->conv_cache.take(idx_after);
-                    ptr = &copy_or_moved;
+                if (was_guard_blocked) {
+                    // Outgoing only fits in the donor's RAM slot: take donor whole and re-park outgoing into the freed slot.
+                    std::fprintf(stderr, "[nc] conversation cache: no room beside donor; taking donor instead of borrowing\n");
+                    taken_donor = impl_->conv_cache.take(idx_after);
+                    if (unsaved_outgoing.live.pos > 0) {
+                        (void)park_saved_image(std::move(unsaved_outgoing), 0, 0, taken_donor.bytes(),
+                                               /*allow_direct_spill=*/true, nullptr, nullptr);
+                    }
+                    ptr = &taken_donor;
                 } else {
                     ptr = impl_->conv_cache.find(ram_m.serial);
                     impl_->conv_cache.count_borrow();
@@ -5089,17 +5185,23 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                     ++impl_->conv_ram_hits;
                     return (int)ram_m.tokens;
                 }
-            }
-        } else {
-            const size_t idx_now = impl_->conv_cache.index_of(ram_m.serial);
-            if (idx_now != SIZE_MAX) {
+                std::fprintf(stderr, "[nc] conversation cache restore error: %s (falling back to cold prefill)\n",
+                             rerr.c_str());
+                reset_state();
+                return 0;
+            } else {
                 NcSavedConversation target = impl_->conv_cache.take(idx_now);
-                park_outgoing(0, 0, target.bytes());
+                outgoing_parked = true;
+                (void)park_outgoing(0, 0, target.bytes());
                 std::string rerr;
                 if (restore_parked(target, (int)ram_m.tokens, ram_m.live, rerr)) {
                     ++impl_->conv_ram_hits;
                     return (int)ram_m.tokens;
                 }
+                std::fprintf(stderr, "[nc] conversation cache restore error: %s (falling back to cold prefill)\n",
+                             rerr.c_str());
+                reset_state();
+                return 0;
             }
         }
     } else if (prefer_spill && impl_->conv_spill) {
@@ -5110,15 +5212,26 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             std::string rerr;
             const auto limits = impl_->build_spill_read_limits(cfg_, opts_);
             if (nc_spill_read_file(entry->path, impl_->conv_identity, restored, rbytes, rerr, limits)) {
-                const bool is_borrow = impl_->conv_spill->borrows(spill_m);
-                park_outgoing(0, spill_m.serial, restored.bytes());
-                if (!is_borrow) impl_->conv_spill->consume(spill_m.serial);
-                std::string res_err;
-                if (restore_parked(restored, (int)spill_m.tokens, spill_m.live, res_err)) {
-                    ++impl_->conv_spill_hits;
-                    return (int)spill_m.tokens;
+                std::string verr;
+                if (!validate_parked(restored, (int)spill_m.tokens, spill_m.live, nullptr, verr)) {
+                    ++impl_->conv_spill_corrupt_drops;
+                    std::fprintf(stderr, "[nc] spill snapshot invalid (%s): %s (dropping and falling back)\n",
+                                 entry->path.c_str(), verr.c_str());
+                    impl_->conv_spill->drop(spill_m.serial);
+                } else {
+                    const bool is_borrow = impl_->conv_spill->borrows(spill_m);
+                    outgoing_parked = true;
+                    (void)park_outgoing(0, spill_m.serial, restored.bytes());
+                    if (!is_borrow) impl_->conv_spill->consume(spill_m.serial);
+                    std::string res_err;
+                    if (restore_parked(restored, (int)spill_m.tokens, spill_m.live, res_err)) {
+                        ++impl_->conv_spill_hits;
+                        return (int)spill_m.tokens;
+                    }
+                    std::fprintf(stderr, "[nc] spill restore error: %s (falling back to cold prefill)\n", res_err.c_str());
+                    reset_state();
+                    return 0;
                 }
-                std::fprintf(stderr, "[nc] spill restore error: %s (falling back)\n", res_err.c_str());
             } else {
                 // Fail-closed: corrupt, foreign, symlink, or truncated file -> drop and fall back cleanly.
                 ++impl_->conv_spill_corrupt_drops;
@@ -5129,17 +5242,25 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         }
     }
 
-    const Impl::PrefixCheckpoint* best = (best_active_idx >= 0) ? &impl_->checkpoints[(size_t)best_active_idx] : nullptr;
+    const bool have_best = (best_active_idx >= 0 && (size_t)best_active_idx < impl_->checkpoints.size());
 
-    if (!best) {
-        if (use_conv_cache) {
+    if (!have_best) {
+        if (use_conv_cache && !outgoing_parked) {
             ++impl_->conv_ram_misses;
-            park_outgoing(0, 0, 0);
+            (void)park_outgoing(0, 0, 0);
         }
         reset_state();
         return 0;
     }
 
+    // Preserve the outgoing conversation in RAM cache/spill before rewinding active state to best_active_idx,
+    // so alternating chats that share a system prompt do not clobber each other.
+    if (use_conv_cache && !outgoing_parked) {
+        ++impl_->conv_ram_misses;
+        (void)park_outgoing(0, 0, 0);
+    }
+
+    const Impl::PrefixCheckpoint* best = &impl_->checkpoints[(size_t)best_active_idx];
     impl_->checkpoints[(size_t)best_active_idx].used = ++impl_->ckpt_clock;
 
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {

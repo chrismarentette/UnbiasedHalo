@@ -295,8 +295,10 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
-    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (pinned entries resist eviction).
-    bool save_prefix_checkpoint(bool pinned = false);
+    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring.
+    // `pinned` protects the checkpoint from transient eviction inside the checkpoint ring (message-boundary retention).
+    // `cache_pinned` is a runtime-only RAM-cache pin (QFN pin=N) preventing eviction of the whole parked conversation.
+    bool save_prefix_checkpoint(bool pinned = false, bool cache_pinned = false);
 
     // Telemetry for the RAM conversation cache & NVMe spill tier (exposed on /slots and /metrics for lsmtop).
     NcConversationCacheTelemetry cache_telemetry() const;

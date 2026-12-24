@@ -3319,14 +3319,43 @@ static bool test_conv_cache_ram_parity() {
     ok &= (imgCache.best(qA, {{2, 0xDEADBEEFULL}}, true).tokens == 0);
     ok &= (imgCache.best(qA, {{2, 0xCAFEBABE12345678ULL ^ 404}}, true).tokens == (int64_t)tokA.size());
 
-    // 5) Pinned donor survives eviction; guard_blocked() fires when capacity is full of stays()
+    // 5) Guarded donor triggers guard_blocked() when slots=1; taking donor frees slot so outgoing re-parks in RAM.
     NcConversationCache small(64u << 20, 1, 0);
     ok &= small.put(make_synthetic_nc_conv(tokB, 5, 10, 202));
     auto mb = small.best(qSib);
     small.guard(mb.serial);
-    ok &= !small.make_room(1024);
+    NcSavedConversation outgoing = make_synthetic_nc_conv(tokA, 5, 10, 101);
+    ok &= !small.put(std::move(outgoing), 0);
     ok &= small.guard_blocked();
     small.unguard();
+    // Outgoing was NOT dropped/moved when put() refused; taking donor frees the slot for re-parking outgoing!
+    ok &= (outgoing.live.pos == (int32_t)tokA.size());
+    NcSavedConversation taken_donor = small.take(small.index_of(mb.serial));
+    ok &= (small.size() == 0 && small.put(std::move(outgoing), taken_donor.bytes()));
+    ok &= (small.size() == 1 && small.best(qA).tokens == (int64_t)tokA.size());
+
+    // 6) Message-boundary checkpoint retention (`pinned=true, cache_pinned=false`) MUST remain RAM-evictable,
+    //    whereas explicit runtime RAM pin (`cache_pinned=true`) MUST stay in RAM and resist eviction.
+    {
+        NcConversationCache pin_test(64u << 20, 1, 0);
+        NcSavedConversation msg_bound = make_synthetic_nc_conv(tokA, 5, 10, 701);
+        ok &= !msg_bound.pinned(); // message-boundary pinned != RAM-cache pinned
+        ok &= pin_test.put(std::move(msg_bound));
+        ok &= (pin_test.evictable_bytes() > 0 && pin_test.can_make_room(1024));
+        ok &= pin_test.put(make_synthetic_nc_conv(tokB, 5, 10, 702)); // evicts A cleanly!
+        ok &= (pin_test.size() == 1 && pin_test.evictions() == 1);
+
+        NcSavedConversation ram_pinned = make_synthetic_nc_conv(tokA, 5, 10, 703);
+        ram_pinned.checkpoints[0].cache_pinned = true;
+        ok &= ram_pinned.pinned();
+        NcConversationCache ram_pin_cache(64u << 20, 1, 0);
+        ok &= ram_pin_cache.put(std::move(ram_pinned));
+        ok &= (ram_pin_cache.evictable_bytes() == 0 && !ram_pin_cache.can_make_room(1024));
+        auto m_cp = ram_pin_cache.best(qSib);
+        ok &= (m_cp.tokens == 5 && !ram_pin_cache.borrows(m_cp)); // cache_pinned refuses borrow split
+        ok &= !ram_pin_cache.put(make_synthetic_nc_conv(tokB, 5, 10, 704));
+        ok &= (ram_pin_cache.size() == 1 && ram_pin_cache.evictions() == 0);
+    }
 
     std::printf("[%s] RAM conversation cache park->clobber->restore (8 DSA + 32 GDP + MTP + borrow + vision): %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
@@ -3347,10 +3376,10 @@ static bool test_conv_spill_nvme_parity_and_negatives() {
     const std::vector<int32_t> tokC = {1, 3, 50, 51, 4, 3, 60, 61, 62, 4, 63};
     const std::vector<int32_t> qA   = {1, 3, 10, 11, 4, 3, 20, 21, 22, 4, 23, 99};
 
-    // Use unpinned entries for RAM eviction -> NVMe spill-on-eviction.
-    NcSavedConversation origA = make_synthetic_nc_conv(tokA, 0, 0, 501);
-    NcSavedConversation origB = make_synthetic_nc_conv(tokB, 0, 0, 502);
-    NcSavedConversation origC = make_synthetic_nc_conv(tokC, 0, 0, 503);
+    // Chats with pinned=true message-boundary checkpoints MUST still evict from RAM and spill to NVMe!
+    NcSavedConversation origA = make_synthetic_nc_conv(tokA, 5, 10, 501);
+    NcSavedConversation origB = make_synthetic_nc_conv(tokB, 5, 10, 502);
+    NcSavedConversation origC = make_synthetic_nc_conv(tokC, 5, 10, 503);
 
     {
         NcSpillOptions sopt;
@@ -3367,10 +3396,10 @@ static bool test_conv_spill_nvme_parity_and_negatives() {
             std::string serr;
             ok &= spill.spill_image(victim, id, serr);
         };
-        ok &= ram.put(make_synthetic_nc_conv(tokA, 0, 0, 501), 0, on_evict);
+        ok &= ram.put(make_synthetic_nc_conv(tokA, 5, 10, 501), 0, on_evict);
         ok &= (spill.size() == 0);
-        // Parking B evicts A from RAM -> spills A to NVMe!
-        ok &= ram.put(make_synthetic_nc_conv(tokB, 0, 0, 502), 0, on_evict);
+        // Parking B evicts A from RAM -> spills A to NVMe even though A has pinned message-boundary checkpoints!
+        ok &= ram.put(make_synthetic_nc_conv(tokB, 5, 10, 502), 0, on_evict);
         ok &= (ram.size() == 1 && ram.evictions() == 1 && spill.size() == 1 && spill.writes() == 1);
 
         // RAM-only metadata index matches A cleanly
@@ -3469,23 +3498,56 @@ static bool test_conv_spill_nvme_parity_and_negatives() {
 }
 
 static bool test_msg_boundary_pinning_and_metrics() {
-    constexpr int BOS = 1, EOS = 2, INST = 3, INST_END = 4, THINK = 34, THINK_END = 35;
+    constexpr int BOS = 1, EOS = 2, INST = 3, INST_END = 4, SYS = 17, SYS_END = 18;
+    constexpr int TOOLS = 5, TOOLS_END = 6, SETTINGS = 36, SETTINGS_END = 37, THINK = 34, THINK_END = 35;
     bool ok = true;
 
-    // System/tool prompt followed by multi-turn conversation ending with [THINK][/THINK]
-    const std::vector<int> chat = {
-        BOS, INST, 10, 11, 12, INST_END,   // system/tool block -> boundary at 6
-        20, 21, EOS,
-        INST, 30, 31, INST_END, THINK, THINK_END // turn boundary at 13
+    // 1) Tekken v15 multi-turn with system/tools/settings preamble + [THINK][/THINK]
+    //    system_boundary MUST point right BEFORE the first [INST] (index 11), NOT after first [/INST]!
+    const std::vector<int> chat_v15 = {
+        BOS, SYS, 10, 11, SYS_END, TOOLS, 12, TOOLS_END, SETTINGS, 13, SETTINGS_END, // 0..10
+        INST, 20, 21, INST_END,                                                      // 11..14
+        22, 23, EOS,                                                                 // 15..17
+        INST, 30, 31, INST_END, THINK, THINK_END                                     // 18..23 (turn_boundary=22)
     };
     const NcPinnedBoundaries b_text = nc_find_pinned_boundaries(
-        chat.data(), (int)chat.size(), 0, EOS, INST, INST_END, /*has_images=*/false);
-    ok &= (b_text.system_boundary == 6 && b_text.turn_boundary == 13);
+        chat_v15.data(), (int)chat_v15.size(), 0, EOS, INST, INST_END, /*has_images=*/false);
+    ok &= (b_text.system_boundary == 11 && b_text.turn_boundary == 22);
+    const NcHttpSplitPlan plan_both = nc_http_plan_prefix_splits(
+        false, b_text.system_boundary, b_text.turn_boundary, 0, (int)chat_v15.size());
+    ok &= (plan_both.active() && plan_both.first == 11 && plan_both.second == 22);
 
-    // Vision safety guard: image requests disable text-only boundary pinning
+    // 2) Turn 1 with system prompt and reasoning_effort=low (turn_boundary == 0!):
+    //    nc_http_plan_prefix_splits MUST still split at sys_split (index 5)!
+    const std::vector<int> t1_sys_low = {
+        BOS, SYS, 10, 11, SYS_END, // 0..4
+        INST, 20, 21, INST_END     // 5..8
+    };
+    const NcPinnedBoundaries b_t1_sys = nc_find_pinned_boundaries(
+        t1_sys_low.data(), (int)t1_sys_low.size(), 0, EOS, INST, INST_END, /*has_images=*/false);
+    ok &= (b_t1_sys.system_boundary == 5 && b_t1_sys.turn_boundary == 0);
+    const NcHttpSplitPlan plan_sys_only = nc_http_plan_prefix_splits(
+        false, b_t1_sys.system_boundary, b_t1_sys.turn_boundary, 0, (int)t1_sys_low.size());
+    ok &= (plan_sys_only.active() && plan_sys_only.first == 5 && plan_sys_only.second == 0);
+
+    // 3) Multi-turn with NO system/tools/settings preamble (first [INST] at index 1):
+    //    system_boundary MUST be 0, turn_boundary MUST be deepest [/INST]/EOS + 1.
+    const std::vector<int> chat_no_sys = {
+        BOS, INST, 10, 11, 12, INST_END,
+        20, 21, EOS,
+        INST, 30, 31, INST_END, THINK, THINK_END
+    };
+    const NcPinnedBoundaries b_no_sys = nc_find_pinned_boundaries(
+        chat_no_sys.data(), (int)chat_no_sys.size(), 0, EOS, INST, INST_END, /*has_images=*/false);
+    ok &= (b_no_sys.system_boundary == 0 && b_no_sys.turn_boundary == 13);
+
+    // 4) Vision safety guard: image requests disable text-only boundary pinning & HTTP split planning
     const NcPinnedBoundaries b_img = nc_find_pinned_boundaries(
-        chat.data(), (int)chat.size(), 0, EOS, INST, INST_END, /*has_images=*/true);
+        chat_v15.data(), (int)chat_v15.size(), 0, EOS, INST, INST_END, /*has_images=*/true);
     ok &= (b_img.system_boundary == 0 && b_img.turn_boundary == 0);
+    const NcHttpSplitPlan plan_img = nc_http_plan_prefix_splits(
+        true, 11, 22, 0, (int)chat_v15.size());
+    ok &= (!plan_img.active() && plan_img.first == 0 && plan_img.second == 0);
 
     // Checkpoint ring retention: pinned system/turn checkpoints survive transient unpinned churn
     struct MockPinCp {

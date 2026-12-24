@@ -650,6 +650,21 @@ inline bool nc_http_should_split_prefix(bool has_images, int split_pos, int cach
     return !has_images && split_pos > cache_n && split_pos < prompt_len;
 }
 
+struct NcHttpSplitPlan {
+    int first = 0;
+    int second = 0;
+    bool active() const { return first > 0 || second > 0; }
+};
+
+inline NcHttpSplitPlan nc_http_plan_prefix_splits(bool has_images, int sys_split, int turn_split,
+                                                  int cache_n, int prompt_len) {
+    NcHttpSplitPlan plan;
+    if (has_images) return plan;
+    if (sys_split > cache_n && sys_split < prompt_len) plan.first = sys_split;
+    if (turn_split > cache_n && turn_split < prompt_len && turn_split > plan.first) plan.second = turn_split;
+    return plan;
+}
+
 inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
@@ -1038,26 +1053,30 @@ inline int run_openai_http_server(NcEngine& eng,
         const NcPinnedBoundaries bounds = nc_find_pinned_boundaries(
             prompt_ids.data(), (int)prompt_ids.size(), cache_n,
             TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END, has_images);
-        const int sys_split = bounds.system_boundary;
-        const int split_pos = bounds.turn_boundary;
-        if (nc_http_should_split_prefix(has_images, split_pos, cache_n, (int)prompt_ids.size())) {
+        const NcHttpSplitPlan split_plan = nc_http_plan_prefix_splits(
+            has_images, bounds.system_boundary, bounds.turn_boundary, cache_n, (int)prompt_ids.size());
+        const int branch_split = (split_plan.second > 0) ? split_plan.second : split_plan.first;
+        if (nc_http_should_split_prefix(has_images, branch_split, cache_n, (int)prompt_ids.size())) {
             int cur_off = cache_n;
-            if (sys_split > cur_off && sys_split < split_pos) {
-                if (!eng.forward_tokens(prompt_ids.data() + cur_off, sys_split - cur_off, false, nullptr, nullptr, err)) {
+            if (split_plan.first > cur_off) {
+                if (!eng.forward_tokens(prompt_ids.data() + cur_off, split_plan.first - cur_off, false, nullptr, nullptr, err)) {
                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                     nc_close_sock(cli);
                     return;
                 }
                 eng.save_prefix_checkpoint(/*pinned=*/true);
-                cur_off = sys_split;
+                cur_off = split_plan.first;
             }
-            if (!eng.forward_tokens(prompt_ids.data() + cur_off, split_pos - cur_off, false, nullptr, nullptr, err)) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                nc_close_sock(cli);
-                return;
+            if (split_plan.second > cur_off) {
+                if (!eng.forward_tokens(prompt_ids.data() + cur_off, split_plan.second - cur_off, false, nullptr, nullptr, err)) {
+                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                    nc_close_sock(cli);
+                    return;
+                }
+                eng.save_prefix_checkpoint(/*pinned=*/true);
+                cur_off = split_plan.second;
             }
-            eng.save_prefix_checkpoint(/*pinned=*/true);
-            if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+            if (!eng.forward_and_sample(prompt_ids.data() + cur_off, (int)prompt_ids.size() - cur_off,
                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
