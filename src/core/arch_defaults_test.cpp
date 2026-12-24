@@ -33,16 +33,24 @@ int main() {
     CHECK(arch_default_env("gfx11510").empty());   // not a prefix match
     CHECK(arch_default_env("").empty());
     CHECK(arch_default_env(nullptr).empty());
-    // gfx1151, plain and with its feature suffix: the table, and no bit-changing switch in it
+    // gfx1151, plain and with its feature suffix: the table, and no bit-changing switch in it EXCEPT the
+    // halo-opt-6a fast-prefill pair (STRATA_PF_GEMM, STRATA_HIPBLASLT_AUTO): on purpose, they carry the
+    // KLD/ABBA-gated Aurora profile into the defaults (docs/HALO-OPT6-STRIX-AUDIT.md Rank 1).  The rest of the
+    // bit-changing list stays forbidden, and the pair never enters the gfx12 table.
     for (const char* a : {"gfx1151", "gfx1151:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
-        CHECK(t.size() >= 10);
+        CHECK(t.size() >= 12);
+        bool pf_gemm = false, ltauto = false;
         for (const auto& kv : t) {
             CHECK(kv.first.rfind("STRATA_", 0) == 0);
-            for (const char* bits : {"STRATA_PF_GEMM", "STRATA_PF_FUSED", "STRATA_HC_UPMIX", "STRATA_PA_FAST", "STRATA_HIP_WMMA",
+            if (kv.first == "STRATA_PF_GEMM") { pf_gemm = true; CHECK(kv.second == "1"); }
+            if (kv.first == "STRATA_HIPBLASLT_AUTO") { ltauto = true; CHECK(kv.second == "1"); }
+            for (const char* bits : {"STRATA_PF_FUSED", "STRATA_HC_UPMIX", "STRATA_PA_FAST", "STRATA_HIP_WMMA",
                                      "STRATA_SELECT_WMMA", "STRATA_HC_Q8", "STRATA_PF_HCDOWN", "STRATA_WMMA_GEMM"})
                 CHECK(kv.first != bits);
         }
+        CHECK(pf_gemm);   // the fast-prefill switches are IN the gfx1151 table (halo-opt-6a)
+        CHECK(ltauto);
     }
     // gfx12: the five prompt switches only, no decode switch, no bit-changing one
     unset("STRATA_GFX12_DEFAULTS");
@@ -52,7 +60,7 @@ int main() {
         for (const auto& kv : t) CHECK(kv.first != "STRATA_HCD_EXACT");
         for (const auto& kv : t) {
             CHECK(kv.first != "STRATA_Q8_PACKED" && kv.first != "STRATA_SH_STREAM" && kv.first != "STRATA_PF_GEMM" &&
-                  kv.first != "STRATA_PF_FUSED");
+                  kv.first != "STRATA_HIPBLASLT_AUTO" && kv.first != "STRATA_PF_FUSED");
         }
     }
     CHECK(arch_default_env("gfx12010").empty());

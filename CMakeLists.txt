@@ -317,6 +317,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
   add_test(NAME model_family_test COMMAND model_family_test)
+  # halo-opt-6a-max-t: the pure STRATA_PF_Q8_INLINE_MAX_T parse table and the inline-route eligibility predicate
+  # behind the Q8_0 WMMA prefill gate (src/prefill/q8_inline_gate.hpp, no GPU, no HIP runtime - header-only)
+  add_executable(q8_inline_gate_test tests/core/q8_inline_gate_test.cpp)
+  target_include_directories(q8_inline_gate_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+  add_test(NAME q8_inline_gate_test COMMAND q8_inline_gate_test)
   # strata-poly's STPK v1 sparse logit records: the double-precision logsumexp/tail mass, the Top-K order and the
   # byte format, against a float64 reference (PolyStrata v0.2.20-poly.9; src/poly/sparse_logits.hpp, no GPU, no model)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
@@ -397,6 +402,16 @@ if(STRATA_BUILD_TESTS)
   add_executable(tuning_header_arch_family_test tests/prefill/tuning_header_arch_family_test.cpp)
   target_include_directories(tuning_header_arch_family_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
   add_test(NAME tuning_header_arch_family_test COMMAND tuning_header_arch_family_test)
+
+  # halo-opt-6a: the shipped gfx1151 calibration carries measured rows for the dense prefill shapes at every
+  # token bucket 128..16384 (no snapping to the 2047 bucket, no rocBLAS fallback by missing calibration):
+  # it parses the file, no GPU
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/hip/gfx1151-hipblaslt-100401.txt")
+    add_executable(tuning_table_coverage_test tests/prefill/tuning_table_coverage_test.cpp)
+    target_include_directories(tuning_table_coverage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    add_test(NAME tuning_table_coverage_test
+             COMMAND tuning_table_coverage_test "${CMAKE_CURRENT_SOURCE_DIR}/tools/hip/gfx1151-hipblaslt-100401.txt")
+  endif()
 
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
@@ -959,6 +974,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME hip_prefill_wmma_gemm_parity COMMAND hip_prefill_wmma_gemm_parity)
     set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
     list(APPEND _strata_hip_tests hip_prefill_wmma_gemm_parity)
+    # halo-opt-6a: the inline Q8_0 -> F16 WMMA prefill GEMM against dequant_f16 + strata_pf_gemm_f16_ld, bitwise
+    add_executable(hip_prefill_q8_inline_parity tests/hip/prefill_q8_inline_parity.cpp)
+    target_include_directories(hip_prefill_q8_inline_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    target_link_libraries(hip_prefill_q8_inline_parity PRIVATE strata_prefill strata_kernels strata_hip_runtime)
+    add_test(NAME hip_prefill_q8_inline_parity COMMAND hip_prefill_q8_inline_parity)
+    set_tests_properties(hip_prefill_q8_inline_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
+    list(APPEND _strata_hip_tests hip_prefill_q8_inline_parity)
     # S (STRATA_HCD_EXACT): the exact HC down kernel against hipBLASLt solution 1176 / 1177 (needs STRATA_HIPBLASLT_TUNING; exit 77 else)
     add_executable(hip_prefill_hcd_exact_parity tests/hip/prefill_hcd_exact_parity.cpp)
     target_link_libraries(hip_prefill_hcd_exact_parity PRIVATE strata_prefill strata_hip_runtime)
