@@ -2419,18 +2419,6 @@ struct NcEngine::Impl {
 
         if (w.fused_in_mode == 6) {
             nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
-            if (T == 1) {
-                p_q = g.d_gdp_fused;
-                p_k = p_q + dq;
-                p_v = p_k + dk;
-                p_g = p_v + dv;
-                p_d = p_g + dg;
-                p_b = p_d + dd;
-            } else {
-                nc_split_6_bf16(g.d_gdp_fused,
-                                g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv,
-                                g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
-            }
         } else if (w.fused_in_mode == 5) {
             nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             nc_linear(g.cublas, x_in, w.wv, g.d_gdp_v, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -2456,6 +2444,47 @@ struct NcEngine::Impl {
 
         const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
         uint8_t* onorm_q8 = (T <= 6 && nc_qtype_is_kquant(w.wo.qtype)) ? g.d_act_q8 : nullptr;
+        static const int env_wy_min_t = []() {
+            const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
+            return (e && *e) ? std::atoi(e) : -1;
+        }();
+#if defined(STRATA_USE_HIP)
+        // gfx11/gfx1151 Wave32 WMMA fused strided GDP prefill: eliminates nc_split_6_bf16,
+        // hipBLAS SGEMM fallback, and separate conv1d/onorm launches.
+        const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : 32;
+        if (w.fused_in_mode == 6 && T >= wy_min_t && !rec && onorm_q8 == nullptr &&
+            g.d_gdp_wy != nullptr &&
+            cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
+            cfg.gdp_num_householder == 3) {
+            if (nc_gdp_prefill_fused_strided_hip(
+                    g.d_gdp_wy, g.gdp_wy_bytes,
+                    g.d_gdp_fused,
+                    st.q_conv, st.k_conv, st.v_conv,
+                    w.q_conv1d, w.k_conv1d, w.v_conv1d,
+                    w.A_log, w.dt_bias, st.ssm, w.o_norm,
+                    g.d_gdp_o, g.d_gdp_onorm,
+                    g.d_gdp_q_c, (size_t)T * (size_t)cfg.gdp_q_dim(),
+                    T, cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, cfg.norm_eps, g.stream,
+                    cfg.is_gguf, cfg.gdp_hh_outer)) {
+                nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+                return;
+            }
+        }
+#endif
+        if (w.fused_in_mode == 6) {
+            if (T == 1) {
+                p_q = g.d_gdp_fused;
+                p_k = p_q + dq;
+                p_v = p_k + dk;
+                p_g = p_v + dv;
+                p_d = p_g + dg;
+                p_b = p_d + dd;
+            } else {
+                nc_split_6_bf16(g.d_gdp_fused,
+                                g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv,
+                                g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+            }
+        }
         if (T == 1 && !rec && onorm_q8 == nullptr &&
             cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
             cfg.gdp_num_householder == 3 && !cfg.gdp_hh_outer) {
@@ -2476,16 +2505,9 @@ struct NcEngine::Impl {
                                rec ? st.k_conv_hist : nullptr,
                                rec ? st.v_conv_hist : nullptr);
 
-        static const int env_wy_min_t = []() {
-            const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
-            return (e && *e) ? std::atoi(e) : -1;
-        }();
         // After warp-vectorized k_gdp_recurrence_warp128x8, register-resident recurrence beats chunked WY
         // on Turing/Ampere/Ada up through 1024-token chunks (+5.0% pp512, +1.0% pp4096 on RTX 3090).
-#if defined(STRATA_USE_HIP)
-        // On AMD gfx1151, rocBLAS FP32 SGEMM WY is ~2x slower than register-resident nc_gdp_recurrence.
-        const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (1 << 20);
-#else
+#if !defined(STRATA_USE_HIP)
         const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (g.sm_version >= 90 ? 512 : 2048);
 #endif
         const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
@@ -4324,6 +4346,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else {
                 err.clear(); // non-fatal: fall back seamlessly to sequential k_gdp_recurrence_128x8
             }
+#if !defined(STRATA_USE_HIP)
             // Warm cuBLAS strided-batched FP32 SGEMM handle once at load so first pp512 never pays ~50ms cold init!
             if (g.d_gdp_wy != nullptr && g.cublas != nullptr) {
                 float* wf = static_cast<float*>(g.d_gdp_wy);
@@ -4338,6 +4361,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                           wf + 512, 16, 256, 1);
                 cudaStreamSynchronize(g.stream);
             }
+#endif
         }
         if (opts.promote_thresh > 0 && impl_->max_eb_total > 0) {
             for (int ri = 0; ri < GpuCtx::PROMO_RING; ++ri) {

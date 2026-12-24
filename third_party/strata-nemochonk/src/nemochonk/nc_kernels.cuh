@@ -218,6 +218,20 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
                        bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
+// gfx11 Wave32 WMMA fused strided GDP prefill (in-place conv1d+SiLU + WY16 WMMA scan + gated o-norm,
+// reading/writing d_fused[T, H*772] directly; eliminates nc_split_6_bf16 and hipBLAS overhead).
+bool nc_gdp_prefill_fused_strided_hip(
+    void* workspace, size_t workspace_bytes,
+    __nv_bfloat16* d_fused,
+    __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
+    const __nv_bfloat16* q_w, const __nv_bfloat16* k_w, const __nv_bfloat16* v_w,
+    const float* A_log, const float* dt_bias,
+    float* ssm_state, const __nv_bfloat16* o_norm_w,
+    __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+    __nv_bfloat16* halo_scratch, size_t halo_elems,
+    int T, int n_heads, float decay_lower_bound, float eps, cudaStream_t stream,
+    bool neg_exp_a_prebaked = false, bool hh_outer = false);
+
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
