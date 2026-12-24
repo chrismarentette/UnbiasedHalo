@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17).
+// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17;
+// launch-fusion PreQ8 support ported from v1.2.39, cc01646f2, MIT).
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // src/ds4/ds4_gguf.cuh - a GGUF's weights on the device for maya-ds4 (unsloth's DeepSeek-V4.1-Flash-1017 GGUFs,
 // tools/ds4/pack_gguf.py): the dense matrices in BF16 and the routed experts in MXFP4.  They stand in for
@@ -56,10 +57,24 @@ bool type_on_device(int type);
 /// The per-stream scratch of the MXFP4 experts on the current device (once per stream, as x3::prepare).
 bool prepare(cudaStream_t s);
 
+/// (DS4_HC_FUSE / DS4_DECODE_TRIM) an F32 input x of k values already rounded to int8 as mv rounds a Q8_0 job's
+/// (q [rows][k], d [rows][k / 32]): a kFmtQ8_0 job whose xf is x, its k this k and ncol == rows reads them instead
+/// of rounding x again; every other job rounds its own as before.
+struct PreQ8 {
+    const float* x = nullptr;
+    const int8_t* q = nullptr;
+    const float* d = nullptr;
+    int k = 0;
+    int rows = 1;
+};
+
 /// x3::mv's contract for GGUF matrices (F32 activations): each job's m->fmt kFmtBF16 (raw = BF16 [n][ld], ld values a
 /// row), kFmtMXFP4 (raw = MXFP4 [n][k / 32] blocks, ld bytes a row; 0: mx_row_bytes(k)) - an expert's matrix in VRAM -
 /// or kFmtQ8_0 (raw = Q8_0 [n][k / 32] blocks, ld bytes a row; 0: q8_row_bytes(k)).
-bool mv(const x3::MvJob* jobs, int n, cudaStream_t s);
+bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre = nullptr);
+/// The int8 rounding mv gives a kFmtQ8_0 job's F32 input of `rows` rows of `k` values (k % 32 == 0) - what the
+/// launch-fusion load-time parity checks compare fused kernels' int8 outputs against.
+void q8_round(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s);
 /// The columns [c0, c0 + nc) of such a matrix: its rows c0 .. c0 + nc - 1, a contiguous range.
 x3::Mat view(const x3::Mat& m, int c0, int nc);
 /// x3::reconstruct_rows' layout from a BF16 or Q8_0 matrix: dst[r][c] = W[c][r] (n rows of k values), F16 or BF16
