@@ -122,10 +122,13 @@ struct Rows {
 /// The indexer's scores, row t: out[t][i] = sum_h relu(q[t][h] . k[p]) w[t][h] for i < n (the widest query's), p = i, or
 /// with candidates p = cand[t][i / blk] * blk + i % blk for i < lim.k[t] * blk; positions >= lim.n[t] (or past the
 /// query's candidates) -> -inf.  q rows heads * hd apart, w rows 64, cand rows cand_stride, out rows out_stride; the keys
-/// k rows of format kfmt (the cache's kKvFp4p, or kKvBf16).
+/// k rows of format kfmt (the cache's kKvFp4p, or kKvBf16).  For packed FP4 keys (`kKvFp4p`), `tc = true` selects the
+/// int8 WMMA/TC kernel when enabled: HIP defaults ON on gfx11 (`DS4_INDEX_TC=0` off; gfx12 opt-in via
+/// `DS4_INDEX_TC_GFX12=1`), CUDA opt-in via `DS4_INDEX_TC=1` (cc 8.0+).  `MAYA_DS4_INDEX_TC_MIN_N` (overriding
+/// `DS4_INDEX_TC_MIN_N`) gates the WMMA/TC path to calls with `n >= min_n`.  Same exact products, FP32 sums in another order.
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt = kKvFp4p);
+                 int kfmt = kKvFp4p, bool tc = true);
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (unordered; with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k).  r.k[t] >= r.n[t] takes them all.
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
