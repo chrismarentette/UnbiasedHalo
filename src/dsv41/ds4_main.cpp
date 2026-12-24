@@ -18,6 +18,7 @@
 // `pin=N` on a GEN marks the first N prompt tokens as a start other requests share (a system prompt and its tools): the
 // read stops there for a checkpoint, so a request behind the same start - another agent - goes back to it instead of
 // reading it again (also without slots).  STRATA_DS4_REUSE=0 turns every reuse off (each request reads its whole prompt).
+#include "ds4_head_vocab.hpp"
 #include "ds4_model.hpp"
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
@@ -87,7 +88,7 @@ void usage() {
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F]\n"
-                 "           [--vision on|off] [--mmap-experts on|off|auto]\n"
+                 "           [--vision on|off] [--mmap-experts on|off|auto] [--head-vocab FILE] [--head-vocab-fallback]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -214,6 +215,8 @@ struct Req {
                             // tools): the state at N is kept as a checkpoint, so another agent behind the same start
                             // goes back to it instead of reading it again
     float cum = -1.0f;      // dspark_cum=F: the cut on the product of the confidences (-1: the engine's, dspark_cum_default)
+    strata::ds4::hv::Mode head_mode = strata::ds4::hv::Mode::Auto;   // head_vocab=auto|subset|full
+    bool head_mode_bad = false;
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
 };
@@ -311,6 +314,9 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "pin") r.pin = std::atoll(v.c_str());
         else if (k == "dspark_cum" || k == "spec_cum") r.cum = std::strtof(v.c_str(), nullptr);
+        else if (k == "head_vocab") {
+            if (!strata::ds4::hv::parse_mode(v, r.head_mode)) r.head_mode_bad = true;
+        }
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
@@ -325,6 +331,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     in.start();
     std::string line;
     unsigned long long counter = 0;
+    long long hv_full_reqs = 0;
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
     SpanCache spans;
     const int img_tok = m.image_token();
@@ -657,6 +664,31 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
             std::fflush(stdout);
             continue;
+        }
+        {
+            std::string h_err, h_why;
+            bool use_sub = false, promoted = false;
+            const bool cov = m.head_vocab_covered(r.ids.data(), r.ids.size());
+            if (r.head_mode_bad) h_err = "invalid head_vocab mode (expected auto, subset, or full)";
+            else if (!strata::ds4::hv::resolve_mode(r.head_mode, m.head_vocab_size() > 0, m.head_vocab_fallback(), cov,
+                                                    use_sub, promoted, h_why, h_err)) {
+                // h_err set
+            }
+            if (!h_err.empty()) {
+                std::printf("ERR %s\n", h_err.c_str());
+                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+                std::fflush(stdout);
+                continue;
+            }
+            m.set_head_mode(use_sub);
+            if (m.head_vocab_size() > 0) {
+                std::fprintf(stderr, "strata-dsv41: head: %s\n", h_why.c_str());
+                if (promoted) {
+                    ++hv_full_reqs;
+                    std::printf("INFO head_vocab_full_head_requests=%lld\n", hv_full_reqs);
+                    std::fflush(stdout);
+                }
+            }
         }
         const double t0 = now_ms();
         std::vector<Pic> pics;
@@ -1232,6 +1264,8 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
         else if (a == "--threads") o.threads = val("--threads") != "off";
         else if (a == "--vision") o.vision = val("--vision") != "off";
+        else if (a == "--head-vocab") o.head_vocab = val("--head-vocab");
+        else if (a == "--head-vocab-fallback") o.head_vocab_fallback = true;
         else if (a == "--mmap-experts") {
             const std::string v = val("--mmap-experts");
             o.mmap_experts = v == "on" ? 1 : v == "off" ? 0 : -1;
@@ -1283,6 +1317,14 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+    {
+        std::string hv_err;
+        if (!strata::ds4::hv::validate_cli_flags(o.head_vocab, o.head_vocab_fallback,
+                                                 !dump.empty() || !score_ids.empty(), hv_err)) {
+            std::fprintf(stderr, "strata-dsv41: %s\n", hv_err.c_str());
+            return 2;
+        }
+    }
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();
     o.vision_only = !enc_rgb.empty();
@@ -1292,13 +1334,23 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
         return 1;
     }
+    if (m.head_vocab_size() > 0 && !m.head_vocab_fallback()) {
+        const std::vector<int> eos_ids = parse_ids(eos);
+        if (!m.head_vocab_covered(eos_ids.data(), eos_ids.size())) {
+            std::fprintf(stderr, "strata-dsv41: --eos token is outside --head-vocab subset\n");
+            return 1;
+        }
+    }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
     if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
     const int window_given = window;
     if (window == 0) window = 16;   // (the scoring / profiling runs; the plain run below takes the model's feed unit)
     if (!prof_ids.empty()) return profile_run(m, prof_ids, window);
     if (!spec_ids.empty()) return spec_eval(m, spec_ids, n, window, o.dspark_conf, spec);
-    if (!score_ids.empty()) return score(m, score_ids, score_out.empty() ? score_ids + ".tsv" : score_out, window, std::atoi(eos.c_str()));
+    if (!score_ids.empty()) {
+        if (m.head_vocab_size() > 0) m.set_head_mode(false);
+        return score(m, score_ids, score_out.empty() ? score_ids + ".tsv" : score_out, window, std::atoi(eos.c_str()));
+    }
 
     if (!enc_rgb.empty()) {   // the vision tower alone: a picture's span rows (BF16 [rows][dim]) into --dump-image
         std::vector<uint8_t> px((size_t) std::max(0, enc_w) * std::max(0, enc_h) * 3);
@@ -1354,6 +1406,7 @@ int main(int argc, char** argv) {
         m.set_images(std::move(imgs));
     }
     std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
+    if (df != nullptr && m.head_vocab_size() > 0) m.set_head_mode(false);
     std::vector<float> lg;
     if (window_given == 0) window = df != nullptr ? 16 : std::max(16, std::min(m.feed_unit(), 1 << 30));
     const double t0 = now_ms();

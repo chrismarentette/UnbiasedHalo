@@ -267,6 +267,8 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
+/// Remaps compact head-vocab ids in `ids[0..n)` to canonical token ids via `sub_to_id[0..sub_n)`.
+void hv_remap_ids(int* ids, int n, const int32_t* sub_to_id, int sub_n, cudaStream_t s);
 
 /// The pipeline's hand-offs and tensor parallelism, through host-mapped memory (these cards copy peer to peer only
 /// through the driver's staging).  xfer_put copies up to 4 segments (16-byte multiples, 16-byte aligned) device ->

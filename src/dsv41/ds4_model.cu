@@ -14,6 +14,7 @@
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
 #include "ds4_engram_io.hpp"
+#include "ds4_head_vocab.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
@@ -489,7 +490,7 @@ struct Dev {
     unsigned* xcnt = nullptr;
     // the head group's members (the last layer's group): each its columns (split128 of V) of the head and the norms;
     // logits_part: a member's share of the logits (the lead's: where the others' land before they join its rows)
-    x3::Mat head;
+    x3::Mat head, head_sub;
     float *norm_w = nullptr, *d_norm = nullptr, *logits_part = nullptr;
     unsigned head_seq = 0;
     // the drafter's markov bias over the head group (markov_share): this member's rows [mk_v0, mk_v0 + mk_vn) of the
@@ -877,6 +878,14 @@ struct Model::Impl {
     int head_dev = 0;
     x3::Mat head;
     float* norm_w = nullptr;          // on the head device
+    // --head-vocab runtime subset (compact LM head + DSpark markov shortlist)
+    hv::Subset hv_sub;
+    bool hv_fallback = false;
+    bool hv_active = false;
+    int32_t* d_hv_sub = nullptr;       // device [hv_sub.size()]: compact row -> canonical id
+    uint16_t* d_mk_head_sub = nullptr; // device F16 [hv_sub.size()][d_rank]
+    bool drafts_q_sub = false;         // head mode under which d_specq was written
+    int active_vocab() const { return (hv_active && hv_sub.loaded()) ? hv_sub.size() : g.vocab; }
     // the drafter: main_proj / main_norm (on its first block's device), its final norm, the markov head and the
     // confidence head (on the head device: the drafts' logits come from the trunk's head)
     x3::Mat d_main_proj;
@@ -1542,6 +1551,75 @@ struct Model::Impl {
         }
         return true;
     }
+    // gathers compact rows of a row-major GGUF/BF16 head.weight onto device
+    bool load_head_subset_mat(Dev& d, const Tensor& t, x3::Mat& m, std::string& err, size_t* acct) {
+        const bool is_bf16 = t.dtype == "BF16";
+        const bool is_q8 = t.dtype == "Q8_0";
+        const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
+        if (!is_bf16 && !is_q8 && ggt <= 0) {
+            err = "--head-vocab: unsupported head.weight dtype " + t.dtype + " (expected BF16/Q8_0/Q4_K/Q5_K/Q6_K)";
+            return false;
+        }
+        if (t.shape.size() != 2 || t.shape[0] != g.vocab) {
+            err = "--head-vocab: head.weight shape does not match vocab_size " + std::to_string(g.vocab);
+            return false;
+        }
+        const int k = (int) t.shape[1];
+        if ((ggt > 0 && k % 256 != 0) || (is_q8 && k % 32 != 0)) {
+            err = "--head-vocab: head.weight inner dim " + std::to_string(k) + " is not block-aligned";
+            return false;
+        }
+        const size_t rb = ggt > 0 ? gg::type_row_bytes(ggt, k) : (is_q8 ? (size_t) k / 32 * gg::kQ8Bytes : (size_t) k * 2);
+        if (t.bytes != (uint64_t) g.vocab * rb) {
+            err = "--head-vocab: head.weight byte size mismatch";
+            return false;
+        }
+        std::vector<uint8_t> full(t.bytes);
+        if (!pk.read(t, full.data())) {
+            err = "--head-vocab: failed reading head.weight";
+            return false;
+        }
+        std::vector<uint8_t> sub((size_t) hv_sub.size() * rb);
+        hv::gather_rows(full.data(), rb, hv_sub.sub_to_id, sub.data());
+        uint8_t* dp = nullptr;
+        if (!dalloc(d, dp, sub.size(), err, acct)) return false;
+        cudaSetDevice(d.id);
+        CK(cudaMemcpy(dp, sub.data(), sub.size(), cudaMemcpyHostToDevice));
+        m = x3::Mat{};
+        m.fmt = ggt > 0 ? gg::kFmtGG : (is_q8 ? gg::kFmtQ8_0 : gg::kFmtBF16);
+        m.K = ggt > 0 ? ggt : 0;
+        m.raw = dp;
+        m.k = k;
+        m.n = hv_sub.size();
+        m.ld = (ggt > 0 || is_q8) ? (int) rb : k;
+        return true;
+    }
+    // gathers compact rows of DSpark markov_head.head.weight (as F16) onto device
+    bool load_mk_head_subset(Dev& d, const Tensor& t, uint16_t*& p, std::string& err, size_t* acct) {
+        if (t.dtype != "F16" && t.dtype != "BF16") {
+            err = "--head-vocab: unsupported markov_head.head.weight dtype " + t.dtype + " (expected F16/BF16)";
+            return false;
+        }
+        const size_t row_elems = (size_t) g.d_rank;
+        const size_t rb = row_elems * 2;
+        if (t.bytes != (uint64_t) g.vocab * rb) {
+            err = "--head-vocab: markov_head.head.weight byte size mismatch";
+            return false;
+        }
+        std::vector<uint8_t> full(t.bytes);
+        if (!pk.read(t, full.data())) {
+            err = "--head-vocab: failed reading markov_head.head.weight";
+            return false;
+        }
+        std::vector<uint16_t> sub((size_t) hv_sub.size() * row_elems);
+        hv::gather_rows(full.data(), rb, hv_sub.sub_to_id, (uint8_t*) sub.data());
+        if (t.dtype == "BF16")
+            for (uint16_t& h : sub) h = strata::kernels::f16_from_f32(bf16_to_f32(h));
+        if (!dalloc(d, p, sub.size(), err, acct)) return false;
+        cudaSetDevice(d.id);
+        CK(cudaMemcpy(p, sub.data(), sub.size() * 2, cudaMemcpyHostToDevice));
+        return true;
+    }
     // a float tensor (F32 / F16 / BF16) as F32 on the device
     bool f32(Dev& d, const std::string& name, float*& p, std::string& err, size_t* acct, size_t want = 0) {
         const Tensor* t = pk.get(name);
@@ -1992,6 +2070,18 @@ struct Model::Impl {
             vt.release();
             img_tok = -1;
         }
+        if (!hv::validate_cli_flags(o.head_vocab, o.head_vocab_fallback, false, err)) return false;
+        if (!o.head_vocab.empty()) {
+            const Tensor* tw = pk.get("head.weight");
+            if (tw == nullptr || (tw->dtype != "BF16" && tw->dtype != "Q8_0" && tw->dtype != "Q4_K" &&
+                                  tw->dtype != "Q5_K" && tw->dtype != "Q6_K")) {
+                err = "--head-vocab requires a row-major head.weight (BF16/Q8_0/Q4_K/Q5_K/Q6_K)";
+                return false;
+            }
+            if (!hv_sub.load_file(o.head_vocab, g.vocab, err)) return false;
+            hv_fallback = o.head_vocab_fallback;
+            hv_active = true;
+        }
         if (o.vision_only) return true;
 
         // layers: roles and the sources they read
@@ -2068,7 +2158,12 @@ struct Model::Impl {
             b += (size_t) g.win * win_rb() + (2u << 20);
             l.dense_bytes = b;
         }
-        const size_t head_b = mat_bytes("head") + (size_t) g.vocab * 4 + (16u << 20);
+        const size_t full_head_b = mat_bytes("head");
+        const size_t sub_head_b = hv_sub.loaded()
+                                      ? align256(hv::compact_matrix_bytes(full_head_b, g.vocab, hv_sub.size()))
+                                      : 0;
+        const size_t head_b = (hv_sub.loaded() ? (hv_fallback ? full_head_b + sub_head_b : sub_head_b) : full_head_b) +
+                              (size_t) g.vocab * 4 + (16u << 20);
         const size_t per_dev_fixed = (size_t) o.reserve_mib << 20;
         const size_t kv_per_src_dev = 0;   // counted after the split
         (void) kv_per_src_dev;
@@ -3651,7 +3746,23 @@ struct Model::Impl {
           }
         if (d.grp == devs[(size_t) head_dev].grp) {   // the head: each member of its group a share of the columns
             const int hn = head_nm();
-            if (!mat(d, "head", d.head, err, acct, d.mi, hn, true) || !f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
+            if (hv_sub.loaded() && hn > 1) {
+                err = "--head-vocab currently requires a single-device head group (got " + std::to_string(hn) + ")";
+                return false;
+            }
+            if (hv_sub.loaded()) {
+                const Tensor* tw = pk.get("head.weight");
+                if (!load_head_subset_mat(d, *tw, d.head_sub, err, acct)) return false;
+                if (hv_fallback && !mat(d, "head", d.head, err, acct, d.mi, hn, true)) return false;
+                const size_t full_b = mat_bytes("head");
+                const size_t sub_b = hv::compact_matrix_bytes(full_b, g.vocab, hv_sub.size());
+                std::fprintf(stderr, "ds4: head-vocab: %d of %d rows gathered (%.1f MiB resident of %.1f MiB, fallback=%s)\n",
+                             hv_sub.size(), g.vocab, (double) (hv_fallback ? full_b + sub_b : sub_b) / (1024.0 * 1024.0),
+                             (double) full_b / (1024.0 * 1024.0), hv_fallback ? "on" : "off");
+            } else {
+                if (!mat(d, "head", d.head, err, acct, d.mi, hn, true)) return false;
+            }
+            if (!f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
                 return false;
             if (g.n_mtp > 0 && !f32(d, "mtp." + std::to_string(g.n_mtp - 1) + ".norm.weight", d.d_norm, err, acct, (size_t) g.dim))
                 return false;
@@ -3678,9 +3789,15 @@ struct Model::Impl {
             }
         }
         if (di == head_dev) {
-            head = d.head;
+            head = hv_sub.loaded() && !hv_fallback ? d.head_sub : d.head;
             norm_w = d.norm_w;
             d_norm = d.d_norm;
+            if (hv_sub.loaded()) {
+                if (!dalloc(d, d_hv_sub, hv_sub.sub_to_id.size(), err, acct)) return false;
+                cudaSetDevice(d.id);
+                CK(cudaMemcpy(d_hv_sub, hv_sub.sub_to_id.data(), hv_sub.sub_to_id.size() * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
+            }
             if (g.n_mtp > 0) {
                 const std::string Z = "mtp." + std::to_string(g.n_mtp - 1) + ".";
                 if (!f32(d, Z + "confidence_head.proj.weight", d_conf, err, acct, (size_t) (g.dim + g.d_rank)))
@@ -3691,9 +3808,17 @@ struct Model::Impl {
                     err = Z + "markov_head: not the BF16 embed and F16 / BF16 head expected";
                     return false;
                 }
-                if (!dalloc(d, d_mk_embed, te->bytes / 2, err, acct) || !upload(d, *te, d_mk_embed, err) ||
-                    !f16raw(d, Z + "markov_head.head.weight", d_mk_head, err, acct))
+                if (!dalloc(d, d_mk_embed, te->bytes / 2, err, acct) || !upload(d, *te, d_mk_embed, err))
                     return false;
+                if (hv_sub.loaded()) {
+                    if (!load_mk_head_subset(d, *th, d_mk_head_sub, err, acct)) return false;
+                    if (hv_fallback && !f16raw(d, Z + "markov_head.head.weight", d_mk_head, err, acct)) return false;
+                    std::fprintf(stderr, "ds4: dspark markov shortlist: %d of %d rows (%.1f MiB of %.1f MiB)\n",
+                                 hv_sub.size(), g.vocab, (double) hv_sub.size() * g.d_rank * 2 / (1024.0 * 1024.0),
+                                 (double) th->bytes / (1024.0 * 1024.0));
+                } else {
+                    if (!f16raw(d, Z + "markov_head.head.weight", d_mk_head, err, acct)) return false;
+                }
             }
         }
         if (g.n_mtp > 0 && di == d_dev) {
@@ -6457,7 +6582,8 @@ struct Model::Impl {
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err) {
         out.clear();
         conf.clear();
-        const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
+        const int T = g.d_block, D = g.dim, H = g.hc, V = active_vocab(), R = g.d_rank;
+        const bool use_sub = hv_active && hv_sub.loaded();
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
         int tk[kWin];
@@ -6560,13 +6686,16 @@ struct Model::Impl {
                 sp.min_p = dq_min_p;
                 sp.seed = dq_seed;
             }
+            uint16_t* mk_h = use_sub ? d_mk_head_sub : d_mk_head;
             for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
-                markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
+                markov_add(hd.logits + (size_t) i * V, d_mk_embed, mk_h, d_ints + i, V, R, hd.st);
                 if (drafts_q) {
                     sp.counter = dq_counter + (uint64_t) i;
                     strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
+                    drafts_q_sub = use_sub;
                 } else
                     strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
+                if (use_sub) hv_remap_ids(d_ints + i + 1, 1, d_hv_sub, V, hd.st);
             }
         }
         confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
@@ -6614,11 +6743,13 @@ struct Model::Impl {
         sp.seed = seed;
         sp.counter = counter;
         sp.logit_bias = bias;
-        strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, nullptr, 0, sp, d.tok, d.st);
+        const int V = active_vocab();
+        const bool use_sub = hv_active && hv_sub.loaded();
+        strata::dsv41k::sample_tokens(d.logits + (size_t) row * V, 1, V, nullptr, 0, sp, d.tok, d.st);
         int t = -1;
         cudaMemcpyAsync(&t, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
         cudaStreamSynchronize(d.st);
-        return t;
+        return use_sub ? hv_sub.to_canonical(t) : t;
     }
 
     // [y, drafts] at positions pos ..: the trunk's verdict, its next token, and the state back to what it kept.
@@ -6629,7 +6760,8 @@ struct Model::Impl {
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
-        const int T = n + 1, V = g.vocab;
+        const bool use_sub = hv_active && hv_sub.loaded();
+        const int T = n + 1, V = active_vocab();
         const int64_t p0 = pos;
         int tk[kWin];
         tk[0] = y;
@@ -6650,25 +6782,25 @@ struct Model::Impl {
             strata::dsv41k::sample_tokens(hd.logits, T, V, nullptr, 0, sp, d_ints + 16, hd.st);   // (the T rows at once)
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            next = h_idx[m];
+            while (m < n && (use_sub ? hv_sub.to_canonical(h_idx[m]) : h_idx[m]) == drafts[(size_t) m]) ++m;
+            next = use_sub ? hv_sub.to_canonical(h_idx[m]) : h_idx[m];
         } else {
             // row i keeps draft i with probability min(1, p(d) / q(d)), else draws from the residual max(0, p - q)
             // (never d itself): each row a token distributed as the model's own draw at that position, p through the
             // request's chain - the top_k / top_p / min_p cut included (the drafter's argmax can lie outside it: p(d) 0,
             // never kept); past the first rejection the rows do not count
-            const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
-                             dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
+            const bool own = drafts_q && drafts_q_sub == use_sub && dq_temp == temperature && dq_top_p == top_p &&
+                             dq_top_k == top_k && dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
             if (!own) {   // the drafter's argmax: q a point at each draft
                 for (int i = 0; i < n; ++i) {
                     h_specq[(size_t) i].n = 1;
-                    h_specq[(size_t) i].ids[0] = drafts[(size_t) i];
+                    h_specq[(size_t) i].ids[0] = use_sub ? hv_sub.to_compact(drafts[(size_t) i]) : drafts[(size_t) i];
                     h_specq[(size_t) i].p[0] = 1.0;
                 }
                 CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(strata::dsv41k::SpecList),
                                    cudaMemcpyHostToDevice, hd.st));
             }
-            for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
+            for (int i = 0; i < n; ++i) h_idx[i] = use_sub ? hv_sub.to_compact(drafts[(size_t) i]) : drafts[(size_t) i];
             CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
             strata::dsv41k::SamplerParams sp;
             sp.greedy = false;
@@ -6681,8 +6813,9 @@ struct Model::Impl {
             strata::dsv41k::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st);
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            next = m < n ? h_idx[m] : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, nullptr);
+            while (m < n && (use_sub ? hv_sub.to_canonical(h_idx[m]) : h_idx[m]) == drafts[(size_t) m]) ++m;
+            next = m < n ? (use_sub ? hv_sub.to_canonical(h_idx[m]) : h_idx[m])
+                         : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, nullptr);
         }
         drafts_q = false;
         rollback(p0, T, m + 1);
@@ -7303,13 +7436,14 @@ struct Model::Impl {
                     chunk_rec[(size_t) k].store(1, std::memory_order_release);
                 }
                 if (logits_all) {   // every row's logits (tests): the head over the chunk's rows, 16 at a time
-                    const size_t base = (size_t) (p0 - run.p0[0]) * g.vocab;
+                    const int V = active_vocab();
+                    const size_t base = (size_t) (p0 - run.p0[0]) * V;
                     for (int r0 = 0; r0 < T; r0 += kWin) {
                         const int nr = std::min(kWin, T - r0);
                         hc_pre_norm(c.h + (size_t) r0 * H * D, c.pre + (size_t) r0 * 8, d.norm_w, D, H, nr, g.eps, d.x, s);
                         if (!head_share(d, d.mi, d.x, nr, err)) return false;
-                        CK(cudaMemcpyAsync(chunk_logits.data() + base + (size_t) r0 * g.vocab, d.logits,
-                                           (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, s));
+                        CK(cudaMemcpyAsync(chunk_logits.data() + base + (size_t) r0 * V, d.logits,
+                                           (size_t) nr * V * 4, cudaMemcpyDeviceToHost, s));
                         CK(cudaStreamSynchronize(s));
                     }
                 } else if (last_k && n_logits > 0) {   // (the last rows' logits, into the window path's buffers)
@@ -7489,14 +7623,15 @@ struct Model::Impl {
             }
             if (d.grp == devs[(size_t) head_dev].grp) {   // the head group: each member its share of the logits
                 if (logits_all) {   // every row's logits (tests): the head over the chunk's rows, 16 at a time
-                    const size_t base = (size_t) (p0 - run.p0[0]) * g.vocab;
+                    const int V = active_vocab();
+                    const size_t base = (size_t) (p0 - run.p0[0]) * V;
                     for (int r0 = 0; r0 < T; r0 += kWin) {
                         const int nr = std::min(kWin, T - r0);
                         hc_pre_norm(c.h + (size_t) r0 * H * D, c.pre + (size_t) r0 * 8, d.norm_w, D, H, nr, g.eps, d.x, s);
                         if (!head_share(d, d.mi, d.x, nr, err)) return false;
                         if (di != head_dev) continue;
-                        CK(cudaMemcpyAsync(chunk_logits.data() + base + (size_t) r0 * g.vocab, d.logits,
-                                           (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, s));
+                        CK(cudaMemcpyAsync(chunk_logits.data() + base + (size_t) r0 * V, d.logits,
+                                           (size_t) nr * V * 4, cudaMemcpyDeviceToHost, s));
                         CK(cudaStreamSynchronize(s));
                     }
                 } else if (last_k && n_logits > 0) {   // (the last rows' logits, into the window path's buffers)
@@ -7928,7 +8063,7 @@ struct Model::Impl {
             run.cut_r = a - run.cut_k * per;
         }
         logits_all = logits_rows > kWin;
-        if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
+        if (logits_all) chunk_logits.resize((size_t) n * active_vocab());
         for (int t = 0; t < n; ++t) {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
@@ -8203,7 +8338,18 @@ struct Model::Impl {
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
     bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true) {
-        const int V = g.vocab, D = g.dim, nm = head_nm();
+        const bool use_sub = hv_active && hv_sub.loaded();
+        const int V = active_vocab(), D = g.dim, nm = head_nm();
+        if (use_sub && nm == 1) {
+            cudaSetDevice(d.id);
+            const int per = d.head_sub.fmt != 0 ? 4 : std::max(1, x3::mv_cols(d.head_sub));
+            for (int c = 0; c < rows; c += per)
+                if (!mv(d, {job(d.head_sub, xn + (size_t) c * D, d.logits + (size_t) c * V, std::min(per, rows - c), D,
+                                (size_t) V)},
+                        err))
+                    return false;
+            return true;
+        }
         int v0 = 0, vn = 0, Vmax = 0, z = 0;
         head_cols(nm, mi, v0, vn);
         head_cols(nm, 0, z, Vmax);
@@ -8974,12 +9120,14 @@ struct Model::Impl {
         sp.min_p = min_p;
         sp.seed = seed;
         sp.counter = counter;
-        strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, nullptr, 0,
-                                       sp, d.tok, d.st);
+        const int V = active_vocab();
+        const bool use_sub = hv_active && hv_sub.loaded();
+        strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * V, 1, V, nullptr, 0, sp, d.tok,
+                                      d.st);
         int t = -1;
         cudaMemcpyAsync(&t, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
         cudaStreamSynchronize(d.st);
-        return t;
+        return use_sub ? hv_sub.to_canonical(t) : t;
     }
 
     bool logits(std::vector<float>& out) {
@@ -8989,7 +9137,7 @@ struct Model::Impl {
         }
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
-        out.resize((size_t) std::max(1, n_logits) * g.vocab);
+        out.resize((size_t) std::max(1, n_logits) * active_vocab());
         return cudaMemcpy(out.data(), d.logits, out.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     }
 
@@ -9012,8 +9160,10 @@ struct Model::Impl {
         char b[512];
         // kv=fp4: DeepSeek's own cache layout (the compressed KV and the index keys FP4, the window FP8)
         std::snprintf(b, sizeof b, "INFO context=%lld kv=fp4 kv_resident=%lld expert_slots=%d engine_kind=ds4 "
-                                   "cpu_experts=%d ram_experts=%d engine=ds4-0.1",
-                      (long long) o.max_context, (long long) o.max_context, g.nl * g.n_exp - nh, nh, ram_held);
+                                   "cpu_experts=%d ram_experts=%d head_vocab=%d head_vocab_fallback=%d "
+                                   "head_vocab_full_head_requests=0 engine=ds4-0.1",
+                      (long long) o.max_context, (long long) o.max_context, g.nl * g.n_exp - nh, nh, ram_held,
+                      hv_sub.loaded() ? hv_sub.size() : 0, hv_fallback ? 1 : 0);
         v.push_back(b);
         if (commit_kept > 0) {   // (Windows, an integrated GPU: the commit kept experts off the GPU - the server says so)
             std::snprintf(b, sizeof b,
@@ -9111,6 +9261,22 @@ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, 
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
+int Model::active_vocab() const { return p_->active_vocab(); }
+int Model::head_vocab_size() const { return p_->hv_sub.loaded() ? p_->hv_sub.size() : 0; }
+bool Model::head_vocab_fallback() const { return p_->hv_fallback; }
+bool Model::head_vocab_covered(const int* ids, size_t n) const {
+    return !p_->hv_sub.loaded() || p_->hv_sub.prompt_covered(ids, n);
+}
+bool Model::head_using_subset() const { return p_->hv_active && p_->hv_sub.loaded(); }
+bool Model::set_head_mode(bool use_subset) {
+    if (!p_->hv_sub.loaded()) {
+        p_->hv_active = false;
+        return !use_subset;
+    }
+    if (!use_subset && !p_->hv_fallback) return false;
+    p_->hv_active = use_subset;
+    return true;
+}
 const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }

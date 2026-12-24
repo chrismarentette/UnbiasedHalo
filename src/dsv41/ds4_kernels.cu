@@ -1271,6 +1271,14 @@ __global__ void __launch_bounds__(1024) confidence_kernel(const float* __restric
     if (threadIdx.x == 0) out[t] = 1.0f / (1.0f + expf(-a));
 }
 
+__global__ void hv_remap_ids_kernel(int* __restrict__ ids, int n, const int32_t* __restrict__ sub_to_id, int sub_n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const int c = ids[i];
+        if (c >= 0 && c < sub_n) ids[i] = sub_to_id[c];
+    }
+}
+
 // ---------------------------------------------------------------- engram
 // ggml's IQ4_NL: a block of 32 values is 18 bytes, an fp16 d then 16 packed nibble bytes; the low nibble of qs[j] is
 // value j and its high nibble value j + 16, each an index into this codebook (ggml-common.h's kvalues_iq4nl,
@@ -2099,6 +2107,10 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s) {
     confidence_kernel<<<T, 1024, 0, s>>>(x, E, tok, w, dim, R, out);
+}
+void hv_remap_ids(int* ids, int n, const int32_t* sub_to_id, int sub_n, cudaStream_t s) {
+    if (n <= 0) return;
+    hv_remap_ids_kernel<<<cdiv(n, 64), 64, 0, s>>>(ids, n, sub_to_id, sub_n);
 }
 
 void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, float* out, cudaStream_t s, int fmt) {
