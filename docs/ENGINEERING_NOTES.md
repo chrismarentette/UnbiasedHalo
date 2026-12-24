@@ -161,3 +161,23 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     `--vram-state-file` lets the reserve outlive the restart the Python server forgets. The give-back round trip
     (`shrink` -> free-figure rise -> `grow` at unchanged addresses -> refill) is pinned by `vram_segment_test` with
     relative, polled assertions on a loaded box, vmm_test's 5a lesson.
+17. **halo-opt-6a Strix fast prefill (T = 256..4,095 cached-prefix turns, `halo-opt6a`):**
+    `STRATA_PF_GEMM_MIN_T` (default 64, the WMMA kernel floor) replaces `STRATA_PF_SWITCH_MIN_T`
+    as the gate of the dense FP16 WMMA GEMMs - the 4096 switch now gates only the
+    rounding-sensitive hyper-connection and padding switches, exactly as `docs/STRIX_HALO.md`
+    always said it did. Q8_0 dense projections gained an inline-dequant WMMA kernel
+    (`strata_pf_gemm_q8f16`, clean-room on the gufo DenseF16Gemm pattern, MIT): the misaligned
+    qs bytes are read as three covering dwords plus two funnel shifts, the dequant lands in the
+    same LDS slots as the scratch path, and `hip_prefill_q8_inline_parity` is bitwise against
+    dequant_f16 + `strata_pf_gemm_f16_ld` - the Q8_0 product is exact in FP32 (7 x 11 significand
+    bits), so the gfx1151 arithmetic-fed F32 -> F16 cvt quirk cannot split the paths; the test
+    carries a deliberate tie storm (scale 0x3C01, qs +-3). `STRATA_HIPBLASLT_AUTO=1` resolves
+    `gfx<arch>-hipblaslt-<version>.txt` beside the binary; with `STRATA_PF_GEMM=1` both joined
+    the gfx1151 default table - the deliberate first bit-changing entries there, carrying the
+    KLD/ABBA-gated Aurora profile (their tok/s claim of 989 -> 1,600-1,830 rides window
+    id:79896f, not this card). Re-tuned 48 cases (the audit's QFN + Qwen4 shapes x T 128..16,384,
+    `tune_hipblaslt` on node2, zero accuracy-gate rejects) -> 36 new rows, table 130 -> 164;
+    measured best-vs-hipBLAS speedups across the 48 cases ran 2.28-7.48x, and the small buckets
+    sometimes win with different solutions (f16 2388/2389, bf16 1174/1175/1176) than the big
+    buckets' 2390/1177 - which the snapped-to-2047 rows could never express.
+    `tuning_table_coverage_test` (host-only) pins the six shapes at all eight buckets.

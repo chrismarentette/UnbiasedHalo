@@ -398,6 +398,16 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(tuning_header_arch_family_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
   add_test(NAME tuning_header_arch_family_test COMMAND tuning_header_arch_family_test)
 
+  # halo-opt-6a: the shipped gfx1151 calibration carries measured rows for the dense prefill shapes at every
+  # token bucket 128..16384 (no snapping to the 2047 bucket, no rocBLAS fallback by missing calibration):
+  # it parses the file, no GPU
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/hip/gfx1151-hipblaslt-100401.txt")
+    add_executable(tuning_table_coverage_test tests/prefill/tuning_table_coverage_test.cpp)
+    target_include_directories(tuning_table_coverage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    add_test(NAME tuning_table_coverage_test
+             COMMAND tuning_table_coverage_test "${CMAKE_CURRENT_SOURCE_DIR}/tools/hip/gfx1151-hipblaslt-100401.txt")
+  endif()
+
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
@@ -959,6 +969,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME hip_prefill_wmma_gemm_parity COMMAND hip_prefill_wmma_gemm_parity)
     set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
     list(APPEND _strata_hip_tests hip_prefill_wmma_gemm_parity)
+    # halo-opt-6a: the inline Q8_0 -> F16 WMMA prefill GEMM against dequant_f16 + strata_pf_gemm_f16_ld, bitwise
+    add_executable(hip_prefill_q8_inline_parity tests/hip/prefill_q8_inline_parity.cpp)
+    target_include_directories(hip_prefill_q8_inline_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    target_link_libraries(hip_prefill_q8_inline_parity PRIVATE strata_prefill strata_kernels strata_hip_runtime)
+    add_test(NAME hip_prefill_q8_inline_parity COMMAND hip_prefill_q8_inline_parity)
+    set_tests_properties(hip_prefill_q8_inline_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
+    list(APPEND _strata_hip_tests hip_prefill_q8_inline_parity)
     # S (STRATA_HCD_EXACT): the exact HC down kernel against hipBLASLt solution 1176 / 1177 (needs STRATA_HIPBLASLT_TUNING; exit 77 else)
     add_executable(hip_prefill_hcd_exact_parity tests/hip/prefill_hcd_exact_parity.cpp)
     target_link_libraries(hip_prefill_hcd_exact_parity PRIVATE strata_prefill strata_hip_runtime)
