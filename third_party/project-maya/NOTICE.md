@@ -14,6 +14,10 @@ Later changes taken from Project Maya releases v1.1.18 to v1.1.26 (the same appr
 for example the long-prompt layer skip, the thinking budget, conversation slots) are covered by the same copyright
 and permission notice, in `LICENSE` beside this file.
 
+The `DS4_SKIP_UNPICKED` and `DS4_READAHEAD_PICKED` prefill streamer helpers in `src/dsv41/ds4_skip_unpicked.hpp`,
+`src/dsv41/ds4_model.cu`, and `tests/dsv41/skip_unpicked_test.cpp` are ported from Project Maya v1.2.39
+(`cc01646f2`, `src/ds4/ds4_model.cu:9454-9795` and `docs/ds4-skip-unpicked.md`) under the same MIT license.
+
 ## Inkling 2
 
 The engine in `src/ik2/` and the kernel parity test in `tests/ik2_kernels_test.cu` are adapted from

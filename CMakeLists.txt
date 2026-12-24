@@ -2393,6 +2393,11 @@ if(STRATA_BUILD_DSV41 AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRAT
   add_executable(ds4_head_vocab_test tests/dsv41/head_vocab_test.cpp)
   target_include_directories(ds4_head_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
   target_compile_features(ds4_head_vocab_test PRIVATE cxx_std_17)
+  # DS4_SKIP_UNPICKED and DS4_READAHEAD_PICKED policy and parity simulation (ds4_skip_unpicked.hpp): no GPU, no model
+  add_executable(ds4_skip_unpicked_test tests/dsv41/skip_unpicked_test.cpp)
+  target_include_directories(ds4_skip_unpicked_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
+  target_link_libraries(ds4_skip_unpicked_test PRIVATE Threads::Threads)
+  target_compile_features(ds4_skip_unpicked_test PRIVATE cxx_std_17)
   if(STRATA_ENABLE_HIP)
     foreach(_t strata_dsv41_kernels strata-dsv41 ds4_tq_test ds4_iq_test)
       target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
