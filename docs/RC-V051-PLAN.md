@@ -19,10 +19,13 @@ for current card state.
    `fix/kvgrow-1f7784` base). Merge into `rc-v051` only after the card closes with the
    exact `deep_context_T0_256` parity + kv-off banner gate. MTP targets from the
    A100 ground truth (id:0751ce) are recorded on the card, not here.
-3. **id:22731f — opt6a fast prefill re-admit.** Branches `halo-opt6a` @ `0a1fb9d`
-   plus the max-T cap `9a2ba65` (`STRATA_PF_Q8_INLINE_MAX_T`, default 4096). Root-cause
-   the k=63 T=0 drift and confirm the cap on the card FIRST; only then merge, cap
-   included.
+3. **LANDED — id:22731f — opt6a fast prefill re-admit.** Branches `halo-opt6a` @
+   `0a1fb9d` plus the max-T cap `9a2ba65` (`STRATA_PF_Q8_INLINE_MAX_T`, default 4096)
+   merged as `halo-opt6a-readmit-22731f`. Gate: exclusive-window `run_jig` PASS —
+   env-var routing isolation (candidate with `STRATA_PF_GEMM_MIN_T=4096` reproduces the
+   baseline hash bit-exact) + teacher-forced `STRATA_LOGPOS` margin probe showing the
+   k=63 split lands on a 0.147-nat near-tie after 63 bit-identical tokens; cap parity
+   confirmed 4/4 bit-exact outside the band. Finding: `docs/HALO-OPT6A-K63-DRIFT.md`.
 4. **operator-scheduled — dsv41 default + dspark drafter.** The flag flip and lane wiring
    already sit on `main` (window id:3f7f31 closed 2026-12-22); the remaining v0.5.1
    decision is whether the default serve lane switches to DeepSeek-V4.1. That is an
