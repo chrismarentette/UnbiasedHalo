@@ -138,6 +138,11 @@ void print_usage() {
         "  --mtp-dir PATH         External Safetensors dir or GGUF file supplying MTP head\n"
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
+        "  --mtp-draft-vocab PATH Headerless int32 token ID shortlist for MTP draft head\n"
+        "  --head-vocab PATH      Headerless int32 token ID shortlist for lm_head (QFN port)\n"
+        "  --head-vocab-fallback  Keep full lm_head resident with exact/margin fallback trigger\n"
+        "  --head-vocab-margin F  Shortlist top1-top2 margin threshold (0 = exact norm bound)\n"
+        "  --head-vocab-exact 0|1 Exact Cauchy-Schwarz tail norm certificate (default: 1 if margin==0)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
@@ -214,11 +219,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d "
+                "head_vocab=%d head_vocab_fallback=%d mtp_draft_vocab=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(),
+                pl.head_vocab_tokens, (int)pl.head_vocab_fallback, pl.mtp_draft_vocab_tokens);
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -804,6 +811,17 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--mtp-draft-vocab") opts.mtp_draft_vocab_path = nx();
+        else if (a == "--head-vocab") opts.head_vocab_path = nx();
+        else if (a == "--head-vocab-fallback") {
+            if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) {
+                opts.head_vocab_fallback = (std::atoi(argv[++i]) != 0);
+            } else {
+                opts.head_vocab_fallback = true;
+            }
+        }
+        else if (a == "--head-vocab-margin") opts.head_vocab_margin = std::strtof(nx().c_str(), nullptr);
+        else if (a == "--head-vocab-exact") opts.head_vocab_exact = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
@@ -1160,6 +1178,13 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+    }
+    if (st.head_vocab_hits > 0 || st.head_vocab_fallbacks > 0) {
+        const uint64_t tot = st.head_vocab_hits + st.head_vocab_fallbacks;
+        std::fprintf(stderr, "[nc] HeadVocab: hits=%llu/%llu (%.1f%%), fallbacks=%llu\n",
+                     (unsigned long long)st.head_vocab_hits, (unsigned long long)tot,
+                     100.0 * (double)st.head_vocab_hits / (double)tot,
+                     (unsigned long long)st.head_vocab_fallbacks);
     }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",

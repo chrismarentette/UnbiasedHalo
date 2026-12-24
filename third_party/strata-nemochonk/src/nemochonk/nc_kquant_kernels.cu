@@ -2073,4 +2073,428 @@ void nc_repack_f32_to_q8_0(const float* src_f32, uint8_t* dst_q8_0, int64_t tota
     k_repack_f32_to_q8_0<<<blocks, 256, 0, stream>>>(src_f32, dst_q8_0, n_blk);
 }
 
+// Forward-declared from nc_kernels.cu (reuses d_fp8_e4m3_to_f32 / d_e8m0_to_f32).
+void nc_fp8_tail_max_l2_norm_impl(const uint8_t* W_fp8, const uint8_t* W_e8m0,
+                                  int N, int K, int row_offset,
+                                  const uint8_t* d_in_shortlist, int full_vocab,
+                                  uint32_t* d_max_norm_bits, cudaStream_t stream);
+
+namespace {
+
+__device__ __forceinline__ bool row_excluded(int row, int row_offset,
+                                             const uint8_t* d_in_shortlist, int full_vocab) {
+    const int gid = row + row_offset;
+    return (gid >= 0 && gid < full_vocab && d_in_shortlist != nullptr && d_in_shortlist[gid] != 0);
+}
+
+__device__ __forceinline__ void warp_update_max_norm(float acc, int lane, uint32_t* d_max_norm_bits) {
+    acc = kq_warp_sum(acc);
+    if (lane == 0) {
+        if (!isfinite(acc)) {
+            atomicMax(d_max_norm_bits, 0x7F800000u); // +INFINITY forces safe full-head fallback
+        } else if (acc > 0.0f) {
+            atomicMax(d_max_norm_bits, __float_as_uint(sqrtf(acc)));
+        }
+    }
+}
+
+__global__ void k_tail_max_norm_set_inf(uint32_t* __restrict__ d_max_norm_bits) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        atomicMax(d_max_norm_bits, 0x7F800000u);
+    }
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_bf16(
+    const __nv_bfloat16* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const __nv_bfloat16* r = W + (int64_t)row * K;
+    float acc = 0.0f;
+    for (int i = lane; i < K; i += 32) {
+        const float v = kq_bf16_to_f32(r[i]);
+        acc = fmaf(v, v, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_f16(
+    const __half* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const __half* r = W + (int64_t)row * K;
+    float acc = 0.0f;
+    for (int i = lane; i < K; i += 32) {
+        const float v = __half2float(r[i]);
+        acc = fmaf(v, v, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_f32(
+    const float* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const float* r = W + (int64_t)row * K;
+    float acc = 0.0f;
+    for (int i = lane; i < K; i += 32) {
+        const float v = r[i];
+        acc = fmaf(v, v, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q8_0(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nb = K >> 5;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nb * 34;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = r + (int64_t)b * 34;
+        const float d = ld_f16_f32(p);
+        const float v = d * (float)(int8_t)__ldg(p + 2 + lane);
+        acc = fmaf(v, v, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q4k(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nsb = K >> 8;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nsb * 144;
+    float acc = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = r + (int64_t)sb * 144;
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(p));
+        const float d    = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
+        const float dmin = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t sh = (uint32_t)(g & 1) * 16u;
+            const bool hi = (g >= 2);
+            const uint32_t a0 = hdr.y >> sh, a1 = hdr.z >> sh, a2 = hdr.w >> sh;
+            const uint32_t scp = hi ? ((a2 & 0x0F0Fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3F3Fu);
+            const uint32_t mnp = hi ? (((a2 >> 4) & 0x0F0Fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3F3Fu);
+            const float d0 = d * (float)(scp & 0xFFu), n0 = dmin * (float)(mnp & 0xFFu);
+            const float d1 = d * (float)((scp >> 8) & 0xFFu), n1 = dmin * (float)((mnp >> 8) & 0xFFu);
+            const uint8_t v = __ldg(p + 16 + 32 * g + lane);
+            const float y0 = fmaf(d0, (float)(v & 15u), -n0);
+            const float y1 = fmaf(d1, (float)(v >> 4),  -n1);
+            acc = fmaf(y0, y0, acc);
+            acc = fmaf(y1, y1, acc);
+        }
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q5k(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nsb = K >> 8;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nsb * 176;
+    float acc = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = r + (int64_t)sb * 176;
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(p));
+        const float d    = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
+        const float dmin = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
+        const uint8_t hbyte = __ldg(p + 16 + lane);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t sh = (uint32_t)(g & 1) * 16u;
+            const bool hi = (g >= 2);
+            const uint32_t a0 = hdr.y >> sh, a1 = hdr.z >> sh, a2 = hdr.w >> sh;
+            const uint32_t scp = hi ? ((a2 & 0x0F0Fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3F3Fu);
+            const uint32_t mnp = hi ? (((a2 >> 4) & 0x0F0Fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3F3Fu);
+            const float d0 = d * (float)(scp & 0xFFu), n0 = dmin * (float)(mnp & 0xFFu);
+            const float d1 = d * (float)((scp >> 8) & 0xFFu), n1 = dmin * (float)((mnp >> 8) & 0xFFu);
+            const uint8_t v = __ldg(p + 48 + 32 * g + lane);
+            const int q0 = (int)(v & 15u) | (int)(((hbyte >> (2 * g)) & 1u) << 4);
+            const int q1 = (int)(v >> 4)  | (int)(((hbyte >> (2 * g + 1)) & 1u) << 4);
+            const float y0 = fmaf(d0, (float)q0, -n0);
+            const float y1 = fmaf(d1, (float)q1, -n1);
+            acc = fmaf(y0, y0, acc);
+            acc = fmaf(y1, y1, acc);
+        }
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q6k(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nsb = K >> 8;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nsb * 210;
+    const int is = lane >> 4;
+    float acc = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = r + (int64_t)sb * 210;
+        const float d = ld_f16_f32(p + 208);
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t ql0 = __ldg(p + 64 * n + lane);
+            const uint8_t ql1 = __ldg(p + 64 * n + 32 + lane);
+            const uint8_t qh  = __ldg(p + 128 + 32 * n + lane);
+            const int q1 = (int)((ql0 & 15u) | (((qh >> 0) & 3u) << 4)) - 32;
+            const int q2 = (int)((ql1 & 15u) | (((qh >> 2) & 3u) << 4)) - 32;
+            const int q3 = (int)((ql0 >> 4)  | (((qh >> 4) & 3u) << 4)) - 32;
+            const int q4 = (int)((ql1 >> 4)  | (((qh >> 6) & 3u) << 4)) - 32;
+            const int s0 = (int)(int8_t)__ldg(p + 192 + 8 * n + is + 0);
+            const int s2 = (int)(int8_t)__ldg(p + 192 + 8 * n + is + 2);
+            const int s4 = (int)(int8_t)__ldg(p + 192 + 8 * n + is + 4);
+            const int s6 = (int)(int8_t)__ldg(p + 192 + 8 * n + is + 6);
+            const float y1 = d * (float)(s0 * q1);
+            const float y2 = d * (float)(s2 * q2);
+            const float y3 = d * (float)(s4 * q3);
+            const float y4 = d * (float)(s6 * q4);
+            acc = fmaf(y1, y1, acc);
+            acc = fmaf(y2, y2, acc);
+            acc = fmaf(y3, y3, acc);
+            acc = fmaf(y4, y4, acc);
+        }
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q3k(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nsb = K >> 8;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nsb * 110;
+    const int sub = lane >> 4;
+    float acc = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = r + (int64_t)sb * 110;
+        const float d = ld_f16_f32(p + 108);
+        const uint8_t hm = __ldg(p + lane);
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t qbyte = __ldg(p + 32 + 32 * n + lane);
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int lo = (qbyte >> (2 * s)) & 3;
+                const int hb = (hm >> (4 * n + s)) & 1;
+                const int q  = hb ? lo : (lo - 4);
+                const int t  = 8 * n + 2 * s + sub;
+                const uint8_t sb_lo = __ldg(p + 96 + (t & 7));
+                const uint8_t sb_hi = __ldg(p + 104 + (t & 3));
+                const int lo4 = (t < 8) ? (sb_lo & 15) : (sb_lo >> 4);
+                const int hi2 = (sb_hi >> (2 * (t >> 2))) & 3;
+                const int sc  = (lo4 | (hi2 << 4)) - 32;
+                const float y = d * (float)(sc * q);
+                acc = fmaf(y, y, acc);
+            }
+        }
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q2k(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nsb = K >> 8;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nsb * 84;
+    const int sub = lane >> 4;
+    float acc = 0.0f;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = r + (int64_t)sb * 84;
+        const float d = ld_f16_f32(p + 80);
+        const float dmin = ld_f16_f32(p + 82);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t qbyte = __ldg(p + 16 + 32 * h + lane);
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const uint8_t sm = __ldg(p + 8 * h + 2 * s + sub);
+                const uint32_t q = (qbyte >> (2 * s)) & 3u;
+                const float y = (d * (float)(sm & 15u)) * (float)q - (dmin * (float)(sm >> 4));
+                acc = fmaf(y, y, acc);
+            }
+        }
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q4_0(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nb = K >> 5;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nb * 18;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = r + (int64_t)b * 18;
+        const float d = ld_f16_f32(p);
+        const int n = (lane < 16) ? (__ldg(p + 2 + lane) & 15) : (__ldg(p + 2 + lane - 16) >> 4);
+        const float y = d * (float)(n - 8);
+        acc = fmaf(y, y, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q4_1(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nb = K >> 5;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nb * 20;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = r + (int64_t)b * 20;
+        const float d = ld_f16_f32(p);
+        const float m = ld_f16_f32(p + 2);
+        const int n = (lane < 16) ? (__ldg(p + 4 + lane) & 15) : (__ldg(p + 4 + lane - 16) >> 4);
+        const float y = fmaf(d, (float)n, m);
+        acc = fmaf(y, y, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q5_0(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nb = K >> 5;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nb * 22;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = r + (int64_t)b * 22;
+        const float d = ld_f16_f32(p);
+        const uint32_t qh = ld_u32_a2(p + 2);
+        const int n = (lane < 16) ? (__ldg(p + 6 + lane) & 15) : (__ldg(p + 6 + lane - 16) >> 4);
+        const int x = (n | (int)(((qh >> lane) & 1u) << 4)) - 16;
+        const float y = d * (float)x;
+        acc = fmaf(y, y, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+__global__ void __launch_bounds__(128) k_tail_max_norm_q5_1(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nb = K >> 5;
+    const uint8_t* r = W + (int64_t)row * (int64_t)nb * 24;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = r + (int64_t)b * 24;
+        const float d = ld_f16_f32(p);
+        const float m = ld_f16_f32(p + 2);
+        const uint32_t qh = ld_u32_a2(p + 4);
+        const int n = (lane < 16) ? (__ldg(p + 8 + lane) & 15) : (__ldg(p + 8 + lane - 16) >> 4);
+        const int x = n | (int)(((qh >> lane) & 1u) << 4);
+        const float y = fmaf(d, (float)x, m);
+        acc = fmaf(y, y, acc);
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
+}  // namespace
+
+void nc_weight_tail_max_l2_norm(const NcLinearWeight& W, int row_offset,
+                                const uint8_t* d_in_shortlist, int full_vocab,
+                                uint32_t* d_max_norm_bits, cudaStream_t stream) {
+    if (W.N <= 0 || W.K <= 0 || !d_max_norm_bits) return;
+    const int blocks = (W.N + 3) / 4;
+    if (W.qtype == NcQuantType::FP8_B32 || W.is_fp8) {
+        if (W.fp8 && W.e8m0) {
+            nc_fp8_tail_max_l2_norm_impl(W.fp8, W.e8m0, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits, stream);
+        } else {
+            k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+        }
+        return;
+    }
+    switch (W.qtype) {
+        case NcQuantType::BF16:
+            if (W.bf16) k_tail_max_norm_bf16<<<blocks, 128, 0, stream>>>(W.bf16, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::F16:
+            if (W.raw) k_tail_max_norm_f16<<<blocks, 128, 0, stream>>>(reinterpret_cast<const __half*>(W.raw), W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::F32:
+            if (W.raw) k_tail_max_norm_f32<<<blocks, 128, 0, stream>>>(reinterpret_cast<const float*>(W.raw), W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q8_0:
+            if (W.raw) k_tail_max_norm_q8_0<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q4_K:
+            if (W.raw) k_tail_max_norm_q4k<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q5_K:
+            if (W.raw) k_tail_max_norm_q5k<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q6_K:
+            if (W.raw) k_tail_max_norm_q6k<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q3_K:
+            if (W.raw) k_tail_max_norm_q3k<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q2_K:
+            if (W.raw) k_tail_max_norm_q2k<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q4_0:
+            if (W.raw) k_tail_max_norm_q4_0<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q4_1:
+            if (W.raw) k_tail_max_norm_q4_1<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q5_0:
+            if (W.raw) k_tail_max_norm_q5_0<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        case NcQuantType::Q5_1:
+            if (W.raw) k_tail_max_norm_q5_1<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+        default:
+            // Unsupported quant type: report +INFINITY so exact fallback always triggers instead of silently passing norm=0.
+            k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
+            break;
+    }
+}
+
 }  // namespace strata::nemochonk

@@ -27,6 +27,8 @@ static inline uint16_t f32_to_bf16(float x) {
     u += 0x7FFFu + lsb;
     return (uint16_t)(u >> 16);
 }
+static inline uint16_t nc_ut_f2h_bits(float f) { _Float16 h = (_Float16)f; uint16_t b; std::memcpy(&b, &h, 2); return b; }
+static inline float nc_ut_h2f_bits(uint16_t b) { _Float16 h; std::memcpy(&h, &b, 2); return (float)h; }
 static inline float bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t)h << 16;
     float x; std::memcpy(&x, &u, 4);
@@ -3156,6 +3158,444 @@ static bool test_pixtral_l29_massive_activation() {
     return ok;
 }
 
+static bool test_head_vocab_shortlist_parity() {
+    std::mt19937 rng(2597);
+    const int V = 262144;
+    const int HEAD_N = 65536;
+    const int TAIL_N = V - HEAD_N;
+    const int K = 256; // multiple of 256 for Q8_0 -> Q6_K repack
+
+    // 1. Validate NcVocabSubset load/validation/intersection contract
+    {
+        std::string err;
+        NcVocabSubset s1, s2, inter;
+        bool ok_val = true;
+        ok_val &= !s1.load_ids({}, V, true, err);
+        ok_val &= !s1.load_ids({0, -1, 5}, V, true, err);
+        ok_val &= !s1.load_ids({0, V}, V, true, err);
+        ok_val &= !s1.load_ids({1, 5, 5}, V, true, err);
+        ok_val &= !s1.load_ids({1, 9, 5}, V, true, err);
+        ok_val &= s1.load_ids({1, 5, 9, 70000}, V, true, err);
+        ok_val &= s2.load_ids({70000, 5, 42, 5}, V, false, err); // unsorted+dup allowed when require_sorted=false
+        ok_val &= (s2.size() == 3 && s2.ids[0] == 5 && s2.ids[1] == 42 && s2.ids[2] == 70000);
+        ok_val &= s1.intersect(s2, inter, err);
+        ok_val &= (inter.size() == 2 && inter.ids[0] == 5 && inter.ids[1] == 70000);
+
+        const char* tmp_path = "/tmp/nc_test_head_vocab_25c97e.bin";
+        std::vector<int32_t> blob = {0, 1, 2, 1000, 65535, 65536, 123455};
+        {
+            std::FILE* fp = std::fopen(tmp_path, "wb");
+            if (!fp) { std::printf("[FAIL] head_vocab: cannot create temp file\n"); return false; }
+            std::fwrite(blob.data(), sizeof(int32_t), blob.size(), fp);
+            std::fclose(fp);
+        }
+        NcVocabSubset sf;
+        ok_val &= sf.load_file(tmp_path, V, true, err);
+        ok_val &= (sf.ids == blob);
+        std::remove(tmp_path);
+        if (!ok_val) {
+            std::printf("[FAIL] head_vocab subset validation/intersection\n");
+            return false;
+        }
+    }
+
+    // 2. Build synthetic 2-tier 262,144 x 256 output.weight:
+    //    rows [0, 65536) in Q8_0, rows [65536, 262144) repacked to Q6_K.
+    const int nb_row = K / 32;
+    const size_t q8_rb = (size_t)nb_row * 34u;
+    const size_t q6_rb = nc_qtype_row_bytes(NcQuantType::Q6_K, K);
+
+    std::vector<uint8_t> h_full_q8((size_t)V * q8_rb, 0);
+    auto write_q8_row = [&](int row, const std::vector<float>& vals) {
+        uint8_t* rp = h_full_q8.data() + (size_t)row * q8_rb;
+        for (int b = 0; b < nb_row; ++b) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(vals[(size_t)(b * 32 + j)]));
+            float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            uint16_t dh = nc_ut_f2h_bits((float)(d));
+            uint8_t* bp = rp + (size_t)b * 34u;
+            bp[0] = (uint8_t)(dh & 0xFFu);
+            bp[1] = (uint8_t)(dh >> 8);
+            float d_eff = nc_ut_h2f_bits(dh);
+            for (int j = 0; j < 32; ++j) {
+                int q = (d_eff > 0.0f) ? (int)std::lrintf(vals[(size_t)(b * 32 + j)] / d_eff) : 0;
+                q = std::clamp(q, -127, 127);
+                bp[2 + j] = (uint8_t)(int8_t)q;
+            }
+        }
+    };
+
+    std::uniform_real_distribution<float> ud(-0.08f, 0.08f);
+    std::vector<float> row_vals((size_t)K);
+    for (int r = 0; r < V; ++r) {
+        for (int k = 0; k < K; ++k) row_vals[(size_t)k] = ud(rng);
+        write_q8_row(r, row_vals);
+    }
+
+    // Plant a strong shortlist winner at row 1234 (in Q8_0 tier) for Case A.
+    const int hot_tok = 1234;
+    std::vector<float> h_hot_vec((size_t)K, 0.0f);
+    for (int k = 0; k < K; ++k) h_hot_vec[(size_t)k] = (k % 2 == 0) ? 0.5f : -0.5f;
+    write_q8_row(hot_tok, h_hot_vec);
+
+    // Plant a forced-fallback tail spike at token 123456 (> 65536, in Q6_K tier, NOT in shortlist).
+    const int tail_tok = 123456;
+    std::vector<float> h_tail_vec((size_t)K, 0.0f);
+    for (int k = 0; k < K; ++k) h_tail_vec[(size_t)k] = (k < 64) ? 1.5f : 0.0f;
+    write_q8_row(tail_tok, h_tail_vec);
+
+    // Also plant a secondary shortlist token aligned weakly with tail_vec so shortlist margin (top1-top2) is LARGE
+    // (~8x), proving pure margin alone would miss tail_tok while exact CS fallback catches it!
+    const int decoy_tok = 2000;
+    std::vector<float> h_decoy_vec((size_t)K, 0.0f);
+    for (int k = 0; k < K; ++k) h_decoy_vec[(size_t)k] = (k < 16) ? 0.4f : 0.0f;
+    write_q8_row(decoy_tok, h_decoy_vec);
+
+    // Build 16,384-token shortlist spanning both Q8_0 tier (<65536) and Q6_K tier (>=65536), excluding tail_tok=123456.
+    std::vector<int32_t> short_ids;
+    short_ids.reserve(16384);
+    for (int i = 0; i < 16000; ++i) short_ids.push_back(i);
+    for (int i = 65536; i < 65536 + 384; ++i) short_ids.push_back(i);
+    NcVocabSubset head_sub;
+    std::string err;
+    if (!head_sub.load_ids(short_ids, V, true, err)) {
+        std::printf("[FAIL] head_vocab load_ids: %s\n", err.c_str());
+        return false;
+    }
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    cublasHandle_t cublas = nullptr;
+    cublasCreate(&cublas);
+
+    uint8_t *d_head_q8 = nullptr, *d_tail_q8_tmp = nullptr, *d_tail_q6 = nullptr;
+    cudaMalloc(&d_head_q8, (size_t)HEAD_N * q8_rb);
+    cudaMalloc(&d_tail_q8_tmp, (size_t)TAIL_N * q8_rb);
+    cudaMalloc(&d_tail_q6, (size_t)TAIL_N * q6_rb);
+    cudaMemcpyAsync(d_head_q8, h_full_q8.data(), (size_t)HEAD_N * q8_rb, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_tail_q8_tmp, h_full_q8.data() + (size_t)HEAD_N * q8_rb, (size_t)TAIL_N * q8_rb, cudaMemcpyHostToDevice, stream);
+    nc_repack_q8_0_to_kquant(d_tail_q8_tmp, d_tail_q6, (int64_t)TAIL_N * K, NcQuantType::Q6_K, stream);
+    cudaStreamSynchronize(stream);
+    cudaFree(d_tail_q8_tmp);
+
+    NcLinearWeight w_full{}, w_tail{};
+    w_full.qtype = NcQuantType::Q8_0; w_full.raw = d_head_q8; w_full.N = HEAD_N; w_full.K = K;
+    w_tail.qtype = NcQuantType::Q6_K; w_tail.raw = d_tail_q6; w_tail.N = TAIL_N; w_tail.K = K;
+
+    NcShortlistHead sh;
+    if (!nc_build_shortlist_head(w_full, w_tail, HEAD_N, V, head_sub, true, sh, stream, err)) {
+        std::printf("[FAIL] nc_build_shortlist_head: %s\n", err.c_str());
+        cublasDestroy(cublas); cudaStreamDestroy(stream); cudaFree(d_head_q8); cudaFree(d_tail_q6);
+        return false;
+    }
+
+    const int Mmax = 4;
+    __nv_bfloat16* d_h = nullptr;
+    uint8_t* d_act_q8 = nullptr;
+    float* d_full_logits = nullptr;
+    float* d_short_logits = nullptr;
+    float* d_h_norm = nullptr;
+    int32_t* d_fb_flag = nullptr;
+    int32_t* d_arg_id = nullptr;
+    float* d_arg_val = nullptr;
+    float* d_trig_val = nullptr;
+    int32_t* d_trig_id = nullptr;
+    cudaMalloc(&d_h, (size_t)Mmax * K * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_act_q8, (size_t)Mmax * nc_act_img_col_bytes(K));
+    cudaMalloc(&d_full_logits, (size_t)Mmax * V * sizeof(float));
+    cudaMalloc(&d_short_logits, (size_t)Mmax * sh.total_n * sizeof(float));
+    cudaMalloc(&d_h_norm, (size_t)Mmax * sizeof(float));
+    cudaMalloc(&d_fb_flag, (size_t)Mmax * sizeof(int32_t));
+    cudaMalloc(&d_arg_id, 64 * sizeof(int32_t));
+    cudaMalloc(&d_arg_val, 64 * sizeof(float));
+    cudaMalloc(&d_trig_val, 64 * sizeof(float));
+    cudaMalloc(&d_trig_id, 32 * sizeof(int32_t));
+
+    auto run_full_argmax = [&](const std::vector<uint16_t>& h_bf16, int& out_id) {
+        cudaMemcpyAsync(d_h, h_bf16.data(), (size_t)K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, 1, K, stream);
+        nc_linear_f32(cublas, d_h, w_full, d_full_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_linear_f32(cublas, d_h, w_tail, d_full_logits + HEAD_N, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_argmax_f32(d_full_logits, V, d_arg_id, d_arg_val, stream);
+        int32_t id = 0;
+        cudaMemcpyAsync(&id, d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        out_id = id;
+    };
+
+    auto run_short_plus_fallback = [&](const std::vector<uint16_t>& h_bf16, float margin, bool exact,
+                                       int& out_id, int32_t& out_fb) {
+        cudaMemcpyAsync(d_h, h_bf16.data(), (size_t)K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, 1, K, stream);
+        if (exact) nc_bf16_row_norm_f32(d_h, K, d_h_norm, stream);
+        nc_project_shortlist_head_f32(cublas, d_h, sh, d_short_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0);
+        nc_head_shortlist_trigger_f32(d_short_logits, sh.total_n, sh.d_sub_to_id,
+                                      exact ? d_h_norm : nullptr, sh.tail_max_norm,
+                                      margin, exact, d_arg_id, d_arg_val, d_fb_flag,
+                                      d_trig_val, d_trig_id, stream);
+        int32_t sid = 0, fb = 0;
+        cudaMemcpyAsync(&sid, d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(&fb, d_fb_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        out_fb = fb;
+        if (fb == 0) {
+            out_id = sid;
+        } else {
+            nc_linear_f32(cublas, d_h, w_full, d_full_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+            nc_linear_f32(cublas, d_h, w_tail, d_full_logits + HEAD_N, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+            nc_argmax_f32(d_full_logits, V, d_arg_id, d_arg_val, stream);
+            int32_t fid = 0;
+            cudaMemcpyAsync(&fid, d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            out_id = fid;
+        }
+    };
+
+    bool ok = true;
+
+    // Case A: Forced fallback on tail token 123456 (> 65536, in Q6_K tier, absent from shortlist)
+    std::vector<uint16_t> h_tail_bf16((size_t)K);
+    for (int k = 0; k < K; ++k) h_tail_bf16[(size_t)k] = f32_to_bf16(h_tail_vec[(size_t)k]);
+    int full_id_b = -1, short_id_b = -1;
+    int32_t fb_b = 0;
+    run_full_argmax(h_tail_bf16, full_id_b);
+    run_short_plus_fallback(h_tail_bf16, 0.0f, true, short_id_b, fb_b);
+    if (full_id_b != tail_tok || fb_b != 1 || short_id_b != tail_tok) {
+        std::printf("[FAIL] head_vocab forced tail fallback: full=%d short=%d fb=%d (expected %d, fb=1)\n",
+                    full_id_b, short_id_b, fb_b, tail_tok);
+        ok = false;
+    }
+
+    // Case B: Margin-only trigger check (heuristic mode): decoy has large margin over rest of shortlist
+    {
+        int mid = -1;
+        int32_t fb_hi = 0, fb_lo = 0;
+        run_short_plus_fallback(h_tail_bf16, 1.0f, false, mid, fb_lo);
+        run_short_plus_fallback(h_tail_bf16, 100.0f, false, mid, fb_hi);
+        if (fb_lo != 0 || fb_hi != 1) {
+            std::printf("[FAIL] head_vocab margin trigger: fb_lo=%d (expect 0), fb_hi=%d (expect 1)\n", fb_lo, fb_hi);
+            ok = false;
+        }
+    }
+
+    // Case C: Exact shortlist hit path (hot_tok = 1234). Make tail_max_norm artificially smaller on a check
+    // of the trigger kernel AND verify real hot_tok parity.
+    std::vector<uint16_t> h_hot_bf16((size_t)K);
+    for (int k = 0; k < K; ++k) h_hot_bf16[(size_t)k] = f32_to_bf16(h_hot_vec[(size_t)k]);
+    {
+        int full_id_a = -1, short_id_a = -1;
+        int32_t fb_a = 0;
+        run_full_argmax(h_hot_bf16, full_id_a);
+        run_short_plus_fallback(h_hot_bf16, 0.0f, true, short_id_a, fb_a);
+        if (full_id_a != hot_tok || short_id_a != hot_tok) {
+            std::printf("[FAIL] head_vocab hot_tok parity: full=%d short=%d fb=%d (expected %d)\n",
+                        full_id_a, short_id_a, fb_a, hot_tok);
+            ok = false;
+        }
+        // Directly verify trigger accepts when top1 > tail_max_norm * h_norm
+        float saved_norm = sh.tail_max_norm;
+        sh.tail_max_norm = 0.01f;
+        int hit_id = -1;
+        int32_t fb_hit = 1;
+        run_short_plus_fallback(h_hot_bf16, 0.0f, true, hit_id, fb_hit);
+        sh.tail_max_norm = saved_norm;
+        if (fb_hit != 0 || hit_id != hot_tok) {
+            std::printf("[FAIL] head_vocab exact accept: id=%d fb=%d (expected %d, fb=0)\n", hit_id, fb_hit, hot_tok);
+            ok = false;
+        }
+    }
+
+    // Case D: 64 random vectors -> 100% exact greedy argmax parity vs full 262k 2-tier lm_head
+    int matches = 0, fallbacks = 0;
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<uint16_t> h_rand((size_t)K);
+    for (int t = 0; t < 64; ++t) {
+        for (int k = 0; k < K; ++k) h_rand[(size_t)k] = f32_to_bf16(nd(rng));
+        int fid = -1, sid = -1;
+        int32_t fb = 0;
+        run_full_argmax(h_rand, fid);
+        run_short_plus_fallback(h_rand, 0.0f, true, sid, fb);
+        if (fid == sid) matches++;
+        if (fb) fallbacks++;
+    }
+    if (matches != 64) {
+        std::printf("[FAIL] head_vocab 64-vec parity: %d/64\n", matches);
+        ok = false;
+    }
+
+    // Case E: Batched M=4 verify projection (out_stride = total_n) + 2-tier gather parity
+    {
+        const int M = 4;
+        std::vector<uint16_t> h_batch((size_t)M * K);
+        for (int k = 0; k < K; ++k) {
+            h_batch[(size_t)0 * K + k] = h_hot_bf16[(size_t)k];
+            h_batch[(size_t)1 * K + k] = h_tail_bf16[(size_t)k];
+            h_batch[(size_t)2 * K + k] = f32_to_bf16(nd(rng));
+            h_batch[(size_t)3 * K + k] = f32_to_bf16(nd(rng));
+        }
+        cudaMemcpyAsync(d_h, h_batch.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, M, K, stream);
+        nc_linear_f32(cublas, d_h, w_full, d_full_logits, M, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_linear_f32(cublas, d_h, w_tail, d_full_logits + HEAD_N, M, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_project_shortlist_head_f32(cublas, d_h, sh, d_short_logits, M, nullptr, stream, d_act_q8, d_act_q8, 0);
+        std::vector<float> h_fl((size_t)M * V), h_sl((size_t)M * sh.total_n);
+        cudaMemcpyAsync(h_fl.data(), d_full_logits, (size_t)M * V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_sl.data(), d_short_logits, (size_t)M * sh.total_n * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        float max_diff = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            for (int j = 0; j < sh.total_n; ++j) {
+                int cid = sh.h_sub_to_id[(size_t)j];
+                float diff = std::fabs(h_sl[(size_t)m * sh.total_n + j] - h_fl[(size_t)m * V + cid]);
+                max_diff = std::max(max_diff, diff);
+            }
+        }
+        if (max_diff > 1e-4f) {
+            std::printf("[FAIL] head_vocab M=4 2-tier shortlist logit diff=%.6f\n", max_diff);
+            ok = false;
+        }
+        // Check scatter puts -FLT_MAX on excluded tail_tok
+        nc_scatter_logits_f32(d_short_logits, sh.total_n, sh.d_sub_to_id, d_full_logits, V, stream);
+        float scat_tail = 0.0f, scat_hot = 0.0f;
+        cudaMemcpyAsync(&scat_tail, d_full_logits + tail_tok, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(&scat_hot, d_full_logits + hot_tok, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        if (scat_tail > -1e30f || std::fabs(scat_hot - h_sl[(size_t)hot_tok]) > 1e-5f) {
+            std::printf("[FAIL] head_vocab scatter: tail=%g hot=%g expect=%g\n", scat_tail, scat_hot, h_sl[(size_t)hot_tok]);
+            ok = false;
+        }
+    }
+
+    // Case F: hipGraph / cudaGraph capture + replay safety
+    bool graph_ok = false;
+    {
+        cudaMemcpyAsync(d_h, h_tail_bf16.data(), (size_t)K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, 1, K, stream);
+        cudaStreamSynchronize(stream);
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+            nc_bf16_row_norm_f32(d_h, K, d_h_norm, stream);
+            nc_project_shortlist_head_f32(cublas, d_h, sh, d_short_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0);
+            nc_head_shortlist_trigger_f32(d_short_logits, sh.total_n, sh.d_sub_to_id,
+                                          d_h_norm, sh.tail_max_norm, 0.0f, true,
+                                          d_arg_id, d_arg_val, d_fb_flag,
+                                          d_trig_val, d_trig_id, stream);
+            ce = cudaStreamEndCapture(stream, &graph);
+        }
+        if (ce == cudaSuccess && graph != nullptr) {
+            ce = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            if (ce == cudaSuccess && exec != nullptr) {
+                cudaMemsetAsync(d_fb_flag, 0, sizeof(int32_t), stream);
+                ce = cudaGraphLaunch(exec, stream);
+                int32_t gfb = 0;
+                cudaMemcpyAsync(&gfb, d_fb_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
+                graph_ok = (ce == cudaSuccess && gfb == 1);
+                cudaGraphExecDestroy(exec);
+            }
+            cudaGraphDestroy(graph);
+        }
+        if (!graph_ok) {
+            std::printf("[FAIL] head_vocab graph capture/replay failed (ce=%d)\n", (int)ce);
+            ok = false;
+        }
+    }
+
+    sh.free_all();
+    cudaFree(d_h); cudaFree(d_act_q8); cudaFree(d_full_logits); cudaFree(d_short_logits);
+    cudaFree(d_h_norm); cudaFree(d_fb_flag); cudaFree(d_arg_id); cudaFree(d_arg_val);
+    cudaFree(d_trig_val); cudaFree(d_trig_id);
+    cudaFree(d_head_q8); cudaFree(d_tail_q6);
+    cublasDestroy(cublas);
+    cudaStreamDestroy(stream);
+
+    // Case G: Verify nc_weight_tail_max_l2_norm parity for Q2_K/Q4_0/Q4_1/Q5_0/Q5_1 and +INF on unsupported qtype
+    {
+        const int TN = 8, TK = 256;
+        const NcQuantType qts[] = {
+            NcQuantType::Q2_K, NcQuantType::Q4_0, NcQuantType::Q4_1, NcQuantType::Q5_0, NcQuantType::Q5_1
+        };
+        uint32_t* d_bits = nullptr;
+        uint8_t* d_mask = nullptr;
+        cudaMalloc(&d_bits, sizeof(uint32_t));
+        cudaMalloc(&d_mask, TN);
+        std::vector<uint8_t> h_mask(TN, 0);
+        h_mask[0] = 1; h_mask[3] = 1; // exclude rows 0 and 3
+        cudaMemcpy(d_mask, h_mask.data(), TN, cudaMemcpyHostToDevice);
+        std::vector<float> deq(TK);
+        for (NcQuantType qt : qts) {
+            const size_t rb = nc_qtype_row_bytes(qt, TK);
+            std::vector<uint8_t> h_w((size_t)TN * rb);
+            for (auto& b : h_w) b = (uint8_t)(rng() & 0xFF);
+            // Set finite small FP16 scales in every block so norms are well-defined and positive.
+            const uint16_t d_fp16 = nc_ut_f2h_bits((float)(0.05f));
+            const uint16_t m_fp16 = nc_ut_f2h_bits((float)(0.01f));
+            const int blk_elems = nc_qtype_block_elems(qt);
+            const int blk_bytes = (int)nc_qtype_block_bytes(qt);
+            for (int r = 0; r < TN; ++r) {
+                for (int b = 0; b < TK / blk_elems; ++b) {
+                    uint8_t* p = h_w.data() + (size_t)r * rb + (size_t)b * blk_bytes;
+                    if (qt == NcQuantType::Q2_K) {
+                        std::memcpy(p + 80, &d_fp16, 2);
+                        std::memcpy(p + 82, &m_fp16, 2);
+                    } else if (qt == NcQuantType::Q4_0 || qt == NcQuantType::Q5_0) {
+                        std::memcpy(p, &d_fp16, 2);
+                    } else {
+                        std::memcpy(p, &d_fp16, 2);
+                        std::memcpy(p + 2, &m_fp16, 2);
+                    }
+                }
+            }
+            float ref_max = 0.0f;
+            for (int r = 0; r < TN; ++r) {
+                if (h_mask[(size_t)r]) continue;
+                nc_dq::dequant_row_f32(qt, h_w.data() + (size_t)r * rb, deq.data(), TK);
+                float acc = 0.0f;
+                for (int k = 0; k < TK; ++k) acc += deq[(size_t)k] * deq[(size_t)k];
+                ref_max = std::max(ref_max, std::sqrt(acc));
+            }
+            uint8_t* d_w = nullptr;
+            cudaMalloc(&d_w, h_w.size());
+            cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
+            cudaMemset(d_bits, 0, sizeof(uint32_t));
+            NcLinearWeight wq{};
+            wq.qtype = qt; wq.raw = d_w; wq.N = TN; wq.K = TK;
+            nc_weight_tail_max_l2_norm(wq, 0, d_mask, TN, d_bits, 0);
+            uint32_t bits = 0;
+            cudaMemcpy(&bits, d_bits, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+            cudaFree(d_w);
+            float gpu_max = 0.0f;
+            std::memcpy(&gpu_max, &bits, sizeof(gpu_max));
+            if (!std::isfinite(gpu_max) || std::fabs(gpu_max - ref_max) > 1e-4f) {
+                std::printf("[FAIL] tail_max_norm %s: gpu=%g ref=%g\n", nc_qtype_name(qt), gpu_max, ref_max);
+                ok = false;
+            }
+        }
+        // Unsupported qtype must report +INFINITY rather than silently leaving 0.
+        cudaMemset(d_bits, 0, sizeof(uint32_t));
+        NcLinearWeight wu{};
+        wu.qtype = NcQuantType::S4_K; wu.raw = d_mask; wu.N = TN; wu.K = TK;
+        nc_weight_tail_max_l2_norm(wu, 0, d_mask, TN, d_bits, 0);
+        uint32_t inf_bits = 0;
+        cudaMemcpy(&inf_bits, d_bits, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        float inf_val = 0.0f;
+        std::memcpy(&inf_val, &inf_bits, sizeof(inf_val));
+        if (!std::isinf(inf_val) || inf_val <= 0.0f) {
+            std::printf("[FAIL] tail_max_norm unsupported qtype: got %g (expected +inf)\n", inf_val);
+            ok = false;
+        }
+        cudaFree(d_mask);
+        cudaFree(d_bits);
+    }
+
+    std::printf("[%s] HeadVocab 262k 2-tier shortlist + exact fallback parity: matches=%d/64 tail_fb=%d graph=%d (fallbacks=%d/64)\n",
+                ok ? "PASS" : "FAIL", matches, (int)fb_b, (int)graph_ok, fallbacks);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3204,6 +3644,7 @@ int main() {
     ok &= test_gdp_halo_plan_11047();
     ok &= test_decode_serve_path();
     ok &= test_peer_direct_signal_mxfp4();
+    ok &= test_head_vocab_shortlist_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

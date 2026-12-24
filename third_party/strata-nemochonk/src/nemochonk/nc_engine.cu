@@ -434,6 +434,17 @@ struct GpuCtx {
     NcLinearWeight output_w;
     NcLinearWeight output_w_tail;
     int output_w_head_n = 0;
+    NcShortlistHead head_short;
+    NcShortlistHead draft_short;
+    bool head_vocab_active = false;
+    bool head_vocab_fallback = false;
+    bool head_vocab_exact = true;
+    float head_vocab_margin = 0.0f;
+    float*         d_short_logits = nullptr;
+    float*         d_head_h_norm = nullptr;
+    int32_t*       d_head_fb_flag = nullptr;
+    float*         d_head_trig_val = nullptr;
+    int32_t*       d_head_trig_id = nullptr;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
@@ -482,6 +493,10 @@ struct GpuCtx {
         cudaSetDevice(dev_id);
         if (copy_stream) cudaStreamSynchronize(copy_stream);
         if (stream) cudaStreamSynchronize(stream);
+        head_short.free_all();
+        draft_short.free_all();
+        head_vocab_active = false;
+        head_vocab_fallback = false;
         for (int i = 0; i < PROMO_RING; ++i) {
             if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
             if (h_promo_ring[i])  { cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
@@ -3230,6 +3245,310 @@ NcHostLink nc_probe_host_link(int dev) {
     return r;
 }
 
+bool NcVocabSubset::load_ids(std::vector<int32_t> in_ids, int32_t vocab, bool require_sorted, std::string& err) {
+    if (vocab <= 0) {
+        err = "vocab subset: n_vocab must be positive";
+        return false;
+    }
+    if (in_ids.empty()) {
+        err = "vocab subset: subset is empty";
+        return false;
+    }
+    for (size_t i = 0; i < in_ids.size(); ++i) {
+        if (in_ids[i] < 0 || in_ids[i] >= vocab) {
+            err = "vocab subset: id " + std::to_string(in_ids[i]) + " at index " + std::to_string(i) +
+                  " out of range [0, " + std::to_string(vocab) + ")";
+            return false;
+        }
+    }
+    if (require_sorted) {
+        for (size_t i = 1; i < in_ids.size(); ++i) {
+            if (in_ids[i] == in_ids[i - 1]) {
+                err = "vocab subset: duplicate id " + std::to_string(in_ids[i]) + " at index " + std::to_string(i);
+                return false;
+            }
+            if (in_ids[i] < in_ids[i - 1]) {
+                err = "vocab subset: ids are not strictly ascending at index " + std::to_string(i) +
+                      " (" + std::to_string(in_ids[i - 1]) + " > " + std::to_string(in_ids[i]) + ")";
+                return false;
+            }
+        }
+    } else {
+        std::sort(in_ids.begin(), in_ids.end());
+        auto it = std::unique(in_ids.begin(), in_ids.end());
+        if (it != in_ids.end()) {
+            in_ids.erase(it, in_ids.end());
+        }
+    }
+    ids = std::move(in_ids);
+    n_vocab = vocab;
+    return true;
+}
+
+bool NcVocabSubset::load_file(const char* path, int32_t vocab, bool require_sorted, std::string& err) {
+    if (!path || !*path) {
+        err = "vocab subset: empty path";
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        err = std::string("vocab subset: cannot open ") + path;
+        return false;
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz <= 0 || (sz % 4) != 0) {
+        err = std::string("vocab subset: ") + path + ": invalid byte size " + std::to_string((long long)sz) +
+              " (expected positive multiple of 4)";
+        return false;
+    }
+    const size_t n = (size_t)(sz / 4);
+    std::vector<uint8_t> raw((size_t)sz);
+    ifs.seekg(0, std::ios::beg);
+    if (!ifs.read(reinterpret_cast<char*>(raw.data()), sz)) {
+        err = std::string("vocab subset: ") + path + ": short read";
+        return false;
+    }
+    std::vector<int32_t> parsed(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = (uint32_t)raw[i * 4 + 0]
+                         | ((uint32_t)raw[i * 4 + 1] << 8)
+                         | ((uint32_t)raw[i * 4 + 2] << 16)
+                         | ((uint32_t)raw[i * 4 + 3] << 24);
+        int32_t v = 0;
+        std::memcpy(&v, &u, sizeof(v));
+        parsed[i] = v;
+    }
+    return load_ids(std::move(parsed), vocab, require_sorted, err);
+}
+
+bool NcVocabSubset::intersect(const NcVocabSubset& other, NcVocabSubset& out, std::string& err) const {
+    if (!loaded() || !other.loaded()) {
+        err = "vocab subset: cannot intersect unloaded subset";
+        return false;
+    }
+    if (n_vocab != other.n_vocab) {
+        err = "vocab subset: vocab size mismatch during intersection";
+        return false;
+    }
+    std::vector<int32_t> res;
+    res.reserve(std::min(ids.size(), other.ids.size()));
+    std::set_intersection(ids.begin(), ids.end(), other.ids.begin(), other.ids.end(), std::back_inserter(res));
+    if (res.empty()) {
+        err = "vocab subset: intersection with head_vocab is empty";
+        return false;
+    }
+    out.ids = std::move(res);
+    out.n_vocab = n_vocab;
+    return true;
+}
+
+void NcShortlistHead::free_all() {
+    for (void* p : owned_allocs) {
+        if (p) cudaFree(p);
+    }
+    owned_allocs.clear();
+    w_lo = NcLinearWeight{};
+    w_hi = NcLinearWeight{};
+    d_sub_to_id = nullptr;
+    lo_n = 0;
+    hi_n = 0;
+    total_n = 0;
+    full_vocab = 0;
+    tail_max_norm = 0.0f;
+    h_sub_to_id.clear();
+}
+
+static bool gather_linear_tier(const NcLinearWeight& src, const int32_t* d_ids, int n_rows, int row_offset,
+                               NcLinearWeight& dst, std::vector<void*>& owned_allocs,
+                               cudaStream_t stream, std::string& err) {
+    dst = NcLinearWeight{};
+    if (n_rows <= 0) return true;
+    const int K = src.K;
+    dst.qtype = src.qtype;
+    dst.N = n_rows;
+    dst.K = K;
+    dst.is_fp8 = src.is_fp8;
+
+    auto alloc_owned = [&](size_t bytes, const char* what) -> void* {
+        void* p = nullptr;
+        cudaError_t e = cudaMalloc(&p, bytes);
+        if (e != cudaSuccess) {
+            err = std::string("shortlist cudaMalloc(") + what + ", " +
+                  std::to_string(bytes / (1024 * 1024)) + " MiB) failed: " + cudaGetErrorString(e);
+            return nullptr;
+        }
+        owned_allocs.push_back(p);
+        return p;
+    };
+
+    if (src.qtype == NcQuantType::BF16 && !src.is_fp8) {
+        if (!src.bf16) { err = "shortlist: BF16 source weight is null"; return false; }
+        const size_t rb = (size_t)K * sizeof(__nv_bfloat16);
+        dst.bf16 = static_cast<__nv_bfloat16*>(alloc_owned((size_t)n_rows * rb, "bf16"));
+        if (!dst.bf16) return false;
+        nc_gather_rows_bytes(reinterpret_cast<const uint8_t*>(src.bf16), d_ids, row_offset,
+                             reinterpret_cast<uint8_t*>(dst.bf16), n_rows, rb, stream);
+        return true;
+    }
+    if (src.qtype == NcQuantType::FP8_B32 || src.is_fp8) {
+        if (!src.fp8 || !src.e8m0) { err = "shortlist: FP8_B32 source weight is null"; return false; }
+        const size_t wb = (size_t)K;
+        const size_t sb = (size_t)(K >> 5);
+        dst.fp8 = static_cast<uint8_t*>(alloc_owned((size_t)n_rows * wb, "fp8"));
+        if (!dst.fp8) return false;
+        dst.e8m0 = static_cast<uint8_t*>(alloc_owned((size_t)n_rows * sb, "fp8_e8m0"));
+        if (!dst.e8m0) return false;
+        nc_gather_rows_bytes(src.fp8, d_ids, row_offset, dst.fp8, n_rows, wb, stream);
+        nc_gather_rows_bytes(src.e8m0, d_ids, row_offset, dst.e8m0, n_rows, sb, stream);
+        return true;
+    }
+    if (!src.raw) { err = "shortlist: quantized source weight is null"; return false; }
+    const size_t rb = nc_qtype_row_bytes(src.qtype, K);
+    if (rb == 0) { err = "shortlist: unsupported source quant row_bytes=0"; return false; }
+    dst.raw = static_cast<uint8_t*>(alloc_owned((size_t)n_rows * rb, "raw"));
+    if (!dst.raw) return false;
+    nc_gather_rows_bytes(src.raw, d_ids, row_offset, dst.raw, n_rows, rb, stream);
+    return true;
+}
+
+bool nc_build_shortlist_head(const NcLinearWeight& full_w,
+                             const NcLinearWeight& full_tail_w,
+                             int split_n,
+                             int full_vocab,
+                             const NcVocabSubset& subset,
+                             bool compute_tail_norm,
+                             NcShortlistHead& out,
+                             cudaStream_t stream,
+                             std::string& err) {
+    out.free_all();
+    if (!subset.loaded()) {
+        err = "shortlist: subset is empty";
+        return false;
+    }
+    const bool has_tail = (full_tail_w.raw != nullptr && full_tail_w.N > 0 && split_n > 0);
+    const int eff_split = has_tail ? split_n : full_vocab;
+
+    std::vector<int32_t> lo_ids, hi_ids;
+    lo_ids.reserve(subset.ids.size());
+    for (int32_t id : subset.ids) {
+        if (id < 0 || id >= full_vocab) {
+            err = "shortlist: id out of range [0, " + std::to_string(full_vocab) + ")";
+            return false;
+        }
+        if (id < eff_split) lo_ids.push_back(id);
+        else hi_ids.push_back(id);
+    }
+
+    out.h_sub_to_id.reserve(lo_ids.size() + hi_ids.size());
+    out.h_sub_to_id.insert(out.h_sub_to_id.end(), lo_ids.begin(), lo_ids.end());
+    out.h_sub_to_id.insert(out.h_sub_to_id.end(), hi_ids.begin(), hi_ids.end());
+    out.lo_n = (int)lo_ids.size();
+    out.hi_n = (int)hi_ids.size();
+    out.total_n = out.lo_n + out.hi_n;
+    out.full_vocab = full_vocab;
+
+    void* p_ids = nullptr;
+    cudaError_t ce = cudaMalloc(&p_ids, (size_t)out.total_n * sizeof(int32_t));
+    if (ce != cudaSuccess) {
+        err = std::string("shortlist cudaMalloc(ids) failed: ") + cudaGetErrorString(ce);
+        out.free_all();
+        return false;
+    }
+    out.owned_allocs.push_back(p_ids);
+    out.d_sub_to_id = static_cast<int32_t*>(p_ids);
+    ce = cudaMemcpyAsync(out.d_sub_to_id, out.h_sub_to_id.data(),
+                         (size_t)out.total_n * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    if (ce != cudaSuccess) {
+        err = std::string("shortlist cudaMemcpy(ids) failed: ") + cudaGetErrorString(ce);
+        out.free_all();
+        return false;
+    }
+
+    if (out.lo_n > 0) {
+        if (!gather_linear_tier(full_w, out.d_sub_to_id, out.lo_n, 0, out.w_lo, out.owned_allocs, stream, err)) {
+            out.free_all();
+            return false;
+        }
+    }
+    if (out.hi_n > 0) {
+        if (!gather_linear_tier(full_tail_w, out.d_sub_to_id + out.lo_n, out.hi_n, eff_split, out.w_hi, out.owned_allocs, stream, err)) {
+            out.free_all();
+            return false;
+        }
+    }
+
+    if (compute_tail_norm && out.total_n < full_vocab) {
+        std::vector<uint8_t> h_mask((size_t)full_vocab, 0);
+        for (int32_t id : out.h_sub_to_id) h_mask[(size_t)id] = 1;
+        uint8_t* d_mask = nullptr;
+        uint32_t* d_bits = nullptr;
+        ce = cudaMalloc(&d_mask, (size_t)full_vocab);
+        if (ce == cudaSuccess) ce = cudaMalloc(&d_bits, sizeof(uint32_t));
+        if (ce != cudaSuccess) {
+            if (d_mask) cudaFree(d_mask);
+            if (d_bits) cudaFree(d_bits);
+            err = std::string("shortlist tail_norm cudaMalloc failed: ") + cudaGetErrorString(ce);
+            out.free_all();
+            return false;
+        }
+        cudaMemcpyAsync(d_mask, h_mask.data(), (size_t)full_vocab, cudaMemcpyHostToDevice, stream);
+        cudaMemsetAsync(d_bits, 0, sizeof(uint32_t), stream);
+        nc_weight_tail_max_l2_norm(full_w, 0, d_mask, full_vocab, d_bits, stream);
+        if (has_tail) {
+            nc_weight_tail_max_l2_norm(full_tail_w, eff_split, d_mask, full_vocab, d_bits, stream);
+        }
+        uint32_t bits = 0;
+        ce = cudaMemcpyAsync(&bits, d_bits, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+        cudaFree(d_mask);
+        cudaFree(d_bits);
+        if (ce != cudaSuccess) {
+            err = std::string("shortlist tail_norm failed: ") + cudaGetErrorString(ce);
+            out.free_all();
+            return false;
+        }
+        float max_norm = 0.0f;
+        std::memcpy(&max_norm, &bits, sizeof(max_norm));
+        // Add slack for float rounding / Q8_1 activation quantization so exact bound stays lossless.
+        const bool is_float_w =
+            (full_w.qtype == NcQuantType::BF16 || full_w.qtype == NcQuantType::F16 || full_w.qtype == NcQuantType::F32) &&
+            (!has_tail || full_tail_w.qtype == NcQuantType::BF16 || full_tail_w.qtype == NcQuantType::F16 || full_tail_w.qtype == NcQuantType::F32);
+        const float slack = is_float_w ? 1.001f : 1.02f;
+        out.tail_max_norm = std::isfinite(max_norm) ? (max_norm * slack + 1e-5f) : INFINITY;
+    } else {
+        cudaStreamSynchronize(stream);
+        out.tail_max_norm = 0.0f;
+    }
+    return true;
+}
+
+void nc_project_shortlist_head_f32(cublasHandle_t handle,
+                                   const __nv_bfloat16* A,
+                                   const NcShortlistHead& sh,
+                                   float* dst_logits,
+                                   int M,
+                                   __nv_bfloat16* scratch,
+                                   cudaStream_t stream,
+                                   const uint8_t* A_act_img,
+                                   uint8_t* act_scratch,
+                                   size_t scratch_elems,
+                                   int out_stride) {
+    if (!sh.valid() || M <= 0) return;
+    const int ld = (out_stride > 0) ? out_stride : sh.total_n;
+    const uint8_t* img = A_act_img;
+    if (sh.lo_n > 0 && sh.hi_n > 0 && img == nullptr &&
+        nc_qtype_is_kquant(sh.w_lo.qtype) && nc_qtype_is_kquant(sh.w_hi.qtype) && act_scratch != nullptr) {
+        nc_quant_bf16_to_act_img(A, act_scratch, M, sh.w_lo.K, stream);
+        img = act_scratch;
+    }
+    if (sh.lo_n > 0) {
+        nc_linear_f32(handle, A, sh.w_lo, dst_logits, M, scratch, stream, img, act_scratch, scratch_elems, ld);
+    }
+    if (sh.hi_n > 0) {
+        nc_linear_f32(handle, A, sh.w_hi, dst_logits + sh.lo_n, M, scratch, stream, img, act_scratch, scratch_elems, ld);
+    }
+}
+
 bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
     opts_ = opts;
@@ -4364,6 +4683,116 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
+    // ---- Runtime vocab shortlist (--head-vocab, --head-vocab-fallback, --mtp-draft-vocab) ----
+    // Built AFTER dense repacking so shortlist tiers inherit the exact 2-tier Q8_0 / Q6_K / Q4_K layout.
+    if (opts.head_vocab_fallback && opts.head_vocab_path.empty()) {
+        err = "--head-vocab-fallback requires --head-vocab PATH";
+        return false;
+    }
+    if (!opts.head_vocab_path.empty() || !opts.mtp_draft_vocab_path.empty()) {
+        auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        const int full_v = cfg_.vocab_size;
+        const bool has_tier2 = (gl.output_w_tail.raw != nullptr && gl.output_w_tail.N > 0);
+        const int split_n = has_tier2 ? gl.output_w_head_n : full_v;
+
+        NcVocabSubset head_sub;
+        if (!opts.head_vocab_path.empty()) {
+            if (!head_sub.load_file(opts.head_vocab_path.c_str(), full_v, true, err)) {
+                err = "--head-vocab: " + err;
+                return false;
+            }
+            const char* env_exact = std::getenv("STRATA_NC_HEAD_VOCAB_EXACT");
+            const char* env_margin = std::getenv("STRATA_NC_HEAD_VOCAB_MARGIN");
+            float eff_margin = opts.head_vocab_margin;
+            if (eff_margin <= 0.0f && env_margin && *env_margin) {
+                eff_margin = std::strtof(env_margin, nullptr);
+            }
+            const bool eff_exact = (opts.head_vocab_exact >= 0)
+                ? (opts.head_vocab_exact != 0)
+                : (env_exact && *env_exact ? std::atoi(env_exact) != 0 : (eff_margin <= 0.0f));
+
+            const bool need_tail_norm = opts.head_vocab_fallback && eff_exact;
+            if (!nc_build_shortlist_head(gl.output_w, gl.output_w_tail, split_n, full_v,
+                                         head_sub, need_tail_norm, gl.head_short, gl.stream, err)) {
+                err = "--head-vocab: " + err;
+                return false;
+            }
+            gl.head_vocab_active = true;
+            gl.head_vocab_fallback = opts.head_vocab_fallback;
+            gl.head_vocab_exact = eff_exact;
+            gl.head_vocab_margin = eff_margin;
+            placement_.head_vocab_tokens = gl.head_short.total_n;
+            placement_.head_vocab_fallback = opts.head_vocab_fallback;
+            if (!opts.quiet) {
+                std::fprintf(stderr,
+                             "[nc] --head-vocab %s: %d/%d rows (lo=%d hi=%d), fallback=%d exact=%d margin=%.3f tail_norm=%.4f\n",
+                             opts.head_vocab_path.c_str(), gl.head_short.total_n, full_v,
+                             gl.head_short.lo_n, gl.head_short.hi_n,
+                             opts.head_vocab_fallback ? 1 : 0, eff_exact ? 1 : 0,
+                             eff_margin, gl.head_short.tail_max_norm);
+            }
+        }
+
+        if (!opts.mtp_draft_vocab_path.empty()) {
+            NcVocabSubset draft_sub;
+            if (!draft_sub.load_file(opts.mtp_draft_vocab_path.c_str(), full_v, false, err)) {
+                err = "--mtp-draft-vocab: " + err;
+                return false;
+            }
+            if (gl.head_vocab_active && !gl.head_vocab_fallback) {
+                NcVocabSubset intersected;
+                const int orig_n = draft_sub.size();
+                if (!head_sub.intersect(draft_sub, intersected, err)) {
+                    err = "--mtp-draft-vocab: " + err;
+                    return false;
+                }
+                if (!opts.quiet && intersected.size() != orig_n) {
+                    std::fprintf(stderr, "[nc] --mtp-draft-vocab: intersected %d -> %d rows with compact --head-vocab\n",
+                                 orig_n, intersected.size());
+                }
+                draft_sub = std::move(intersected);
+            }
+            if (!nc_build_shortlist_head(gl.output_w, gl.output_w_tail, split_n, full_v,
+                                         draft_sub, false, gl.draft_short, gl.stream, err)) {
+                err = "--mtp-draft-vocab: " + err;
+                return false;
+            }
+            placement_.mtp_draft_vocab_tokens = gl.draft_short.total_n;
+            if (!opts.quiet) {
+                std::fprintf(stderr, "[nc] --mtp-draft-vocab %s: %d/%d rows (lo=%d hi=%d)\n",
+                             opts.mtp_draft_vocab_path.c_str(), gl.draft_short.total_n, full_v,
+                             gl.draft_short.lo_n, gl.draft_short.hi_n);
+            }
+        }
+
+        const int max_short = std::max(gl.head_short.total_n, gl.draft_short.total_n);
+        if (max_short > 0) {
+            if (!(gl.d_short_logits  = gl.dev_alloc<float>((size_t)6 * max_short, err))) return false;
+            if (!(gl.d_head_h_norm   = gl.dev_alloc<float>(6, err))) return false;
+            if (!(gl.d_head_fb_flag  = gl.dev_alloc<int32_t>(6, err))) return false;
+            if (!(gl.d_head_trig_val = gl.dev_alloc<float>(64, err))) return false;
+            if (!(gl.d_head_trig_id  = gl.dev_alloc<int32_t>(32, err))) return false;
+        }
+
+        // Compact-only mode (no fallback): release full output.weight rows after both shortlist heads are built.
+        if (gl.head_vocab_active && !gl.head_vocab_fallback) {
+            if (gl.output_w.qtype == NcQuantType::BF16 && !gl.output_w.is_fp8) {
+                gl.dev_free(gl.output_w.bf16);
+            } else {
+                gl.dev_free(gl.output_w.raw);
+                if (gl.output_w.e8m0) gl.dev_free(gl.output_w.e8m0);
+            }
+            gl.output_w = NcLinearWeight{};
+            if (gl.output_w_tail.raw) {
+                gl.dev_free(gl.output_w_tail.raw);
+                if (gl.output_w_tail.e8m0) gl.dev_free(gl.output_w_tail.e8m0);
+                gl.output_w_tail = NcLinearWeight{};
+            }
+            gl.output_w_head_n = 0;
+        }
+    }
+
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);
@@ -4889,7 +5318,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && (!token_ids || !impl_->mtp.loaded) &&
-                            nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
+                            nc_qtype_is_kquant(gl.head_vocab_active ? gl.head_short.w_lo.qtype : gl.output_w.qtype))
+                           ? gl.d_act_q8 : nullptr;
         nc_wide_read_rmsnorm(gl.d_streams, gl.d_readout_logit,
                              gl.d_final_norm_w, gl.d_final_h,
                              chunk, H, R, cfg_.norm_eps, gl.stream, cfg_.is_gguf, head_q8);
@@ -4926,18 +5356,76 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 impl_->taps_dumped = true;
             }
 
-            if (need_full_logits || out_greedy_id != nullptr) {
+            auto project_full_head_m1 = [&](const __nv_bfloat16* h_ptr, const uint8_t* hq8_in) {
                 if (gl.output_w_tail.raw != nullptr) {
-                    const uint8_t* hq8 = (chunk == 1) ? head_q8 : nullptr;
+                    const uint8_t* hq8 = hq8_in;
                     if (!hq8 && nc_qtype_is_kquant(gl.output_w.qtype)) {
-                        nc_quant_bf16_to_act_img(last_h, gl.d_act_q8, 1, cfg_.dim, gl.stream);
+                        nc_quant_bf16_to_act_img(h_ptr, gl.d_act_q8, 1, cfg_.dim, gl.stream);
                         hq8 = gl.d_act_q8;
                     }
-                    nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
-                    nc_linear_f32(gl.cublas, last_h, gl.output_w_tail, gl.d_logits + gl.output_w_head_n, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+                    nc_linear_f32(gl.cublas, h_ptr, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+                    nc_linear_f32(gl.cublas, h_ptr, gl.output_w_tail, gl.d_logits + gl.output_w_head_n, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
                 } else {
-                    nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, (chunk == 1) ? head_q8 : nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                    nc_linear_f32(gl.cublas, h_ptr, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, hq8_in, gl.d_act_q8, gl.fp8_deq_elems);
                 }
+            };
+
+            const uint8_t* hq8_1 = (chunk == 1) ? head_q8 : nullptr;
+            bool shortlist_greedy_done = false;
+            if (gl.head_vocab_active && (need_full_logits || out_greedy_id != nullptr)) {
+                if (!gl.head_vocab_fallback) {
+                    // Compact-only mode: always project shortlist; scatter -FLT_MAX outside subset if full logits needed.
+                    nc_project_shortlist_head_f32(gl.cublas, last_h, gl.head_short,
+                                                  gl.d_short_logits, 1, gl.d_fp8_deq, gl.stream,
+                                                  hq8_1, gl.d_act_q8, gl.fp8_deq_elems);
+                    if (need_full_logits) {
+                        nc_scatter_logits_f32(gl.d_short_logits, gl.head_short.total_n,
+                                              gl.head_short.d_sub_to_id, gl.d_logits, cfg_.vocab_size, gl.stream);
+                    } else if (out_greedy_id) {
+                        nc_argmax_remap_f32(gl.d_short_logits, gl.head_short.total_n,
+                                            gl.head_short.d_sub_to_id, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                        NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t),
+                                                      cudaMemcpyDeviceToHost, gl.stream));
+                        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                        stats_.head_vocab_hits++;
+                        shortlist_greedy_done = true;
+                    }
+                } else if (!need_full_logits && out_greedy_id != nullptr) {
+                    // Shortlist + fallback mode (greedy): project shortlist, check exact/margin trigger, fallback if needed.
+                    if (gl.head_vocab_exact) {
+                        nc_bf16_row_norm_f32(last_h, cfg_.dim, gl.d_head_h_norm, gl.stream);
+                    }
+                    nc_project_shortlist_head_f32(gl.cublas, last_h, gl.head_short,
+                                                  gl.d_short_logits, 1, gl.d_fp8_deq, gl.stream,
+                                                  hq8_1, gl.d_act_q8, gl.fp8_deq_elems);
+                    nc_head_shortlist_trigger_f32(gl.d_short_logits, gl.head_short.total_n,
+                                                  gl.head_short.d_sub_to_id,
+                                                  gl.head_vocab_exact ? gl.d_head_h_norm : nullptr,
+                                                  gl.head_short.tail_max_norm,
+                                                  gl.head_vocab_margin, gl.head_vocab_exact,
+                                                  gl.d_argmax_id, gl.d_argmax_val, gl.d_head_fb_flag,
+                                                  gl.d_head_trig_val, gl.d_head_trig_id, gl.stream);
+                    int32_t pred = 0, fb = 0;
+                    NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(&fb, gl.d_head_fb_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                    if (fb == 0) {
+                        *out_greedy_id = pred;
+                        stats_.head_vocab_hits++;
+                    } else {
+                        project_full_head_m1(last_h, hq8_1);
+                        nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                        NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                        stats_.head_vocab_fallbacks++;
+                    }
+                    shortlist_greedy_done = true;
+                } else {
+                    project_full_head_m1(last_h, hq8_1);
+                    stats_.head_vocab_fallbacks++;
+                }
+            } else if (need_full_logits || out_greedy_id != nullptr) {
+                project_full_head_m1(last_h, hq8_1);
             }
 
             if (need_full_logits && out_last_logits) {
@@ -4954,11 +5442,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     }
                     *out_greedy_id = best;
                 }
-            } else if (out_greedy_id) {
+            } else if (out_greedy_id && !shortlist_greedy_done) {
                 nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
                 NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-            } else if (!impl_->defer_final_sync) {
+            } else if (!shortlist_greedy_done && !impl_->defer_final_sync) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
             }
         }
@@ -5058,15 +5546,15 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
-        // Tekken v15 orders BPE ranks by merge frequency (0..999 special, 1000..33791 top 32k tokens).
-        // Evaluating only the contiguous prefix of output_w during MTP drafting cuts draft lm_head bandwidth ~7.7x
-        // while target verification still uses the full 262,144-row output_w (100% lossless exact spec decode).
+        // When --mtp-draft-vocab is provided, project the gathered shortlist rows and remap back to canonical IDs.
+        // Otherwise keep the existing Tekken v15 contiguous prefix heuristic (0..33791).
         static const int env_draft_v = []() {
             const char* e = std::getenv("STRATA_NC_DRAFT_VOCAB");
             return e ? std::atoi(e) : 33792;
         }();
+        const bool use_draft_short = gl.draft_short.valid();
         NcLinearWeight draft_out_w = gl.output_w;
-        if (env_draft_v > 0 && env_draft_v < draft_out_w.N && cfg_.vocab_size >= 131072) {
+        if (!use_draft_short && env_draft_v > 0 && env_draft_v < draft_out_w.N && cfg_.vocab_size >= 131072) {
             draft_out_w.N = env_draft_v;
         }
         for (int d = 0; d < req_depth; ++d) {
@@ -5074,8 +5562,22 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, draft_out_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, draft_out_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            if (use_draft_short) {
+                nc_project_shortlist_head_f32(gl.cublas, gl.d_final_h, gl.draft_short,
+                                              gl.d_short_logits, 1, gl.d_fp8_deq, gl.stream,
+                                              nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_remap_f32(gl.d_short_logits, gl.draft_short.total_n, gl.draft_short.d_sub_to_id,
+                                    gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            } else if (gl.head_vocab_active && !gl.head_vocab_fallback) {
+                nc_project_shortlist_head_f32(gl.cublas, gl.d_final_h, gl.head_short,
+                                              gl.d_short_logits, 1, gl.d_fp8_deq, gl.stream,
+                                              nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_remap_f32(gl.d_short_logits, gl.head_short.total_n, gl.head_short.d_sub_to_id,
+                                    gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            } else {
+                nc_linear_f32(gl.cublas, gl.d_final_h, draft_out_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_f32(gl.d_logits, draft_out_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            }
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
@@ -5104,25 +5606,87 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     m.loaded = old_mtp_flag;
     if (!ok) return false;
 
-    // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
+    // 3. Exact verification over all Vlen<=6 verify positions in ONE batched head read!
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-    const uint8_t* v_head_q8 = (Vlen <= 6 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
-    if (gl.output_w_tail.raw != nullptr) {
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w_tail, gl.d_logits + gl.output_w_head_n, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
-    } else {
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems);
-    }
+    auto project_verify_full_rows = [&](int rows) {
+        const uint8_t* v_head_q8 = (rows <= 6 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
+        if (gl.output_w_tail.raw != nullptr) {
+            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, rows, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w_tail, gl.d_logits + gl.output_w_head_n, rows, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+        } else {
+            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, rows, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems);
+        }
+    };
+    const uint8_t* v_short_q8 = (Vlen <= 6 && impl_->is_gguf && gl.head_vocab_active &&
+                                 nc_qtype_is_kquant(gl.head_short.w_lo.qtype)) ? gl.d_act_q8 : nullptr;
     int accepted = 0;
     if (!sp) {
-        for (int i = 0; i < Vlen; ++i) {
-            nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
-                          gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
-        }
         std::vector<int> target_ids((size_t)Vlen);
-        // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
-        NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (gl.head_vocab_active) {
+            if (gl.head_vocab_fallback && gl.head_vocab_exact) {
+                for (int i = 0; i < Vlen; ++i) {
+                    nc_bf16_row_norm_f32(gl.d_final_h + (size_t)i * H, H, gl.d_head_h_norm + i, gl.stream);
+                }
+            }
+            nc_project_shortlist_head_f32(gl.cublas, gl.d_final_h, gl.head_short,
+                                          gl.d_short_logits, Vlen, gl.d_fp8_deq, gl.stream,
+                                          v_short_q8, gl.d_act_q8, gl.fp8_deq_elems);
+            if (!gl.head_vocab_fallback) {
+                for (int i = 0; i < Vlen; ++i) {
+                    nc_argmax_remap_f32(gl.d_short_logits + (size_t)i * gl.head_short.total_n,
+                                        gl.head_short.total_n, gl.head_short.d_sub_to_id,
+                                        gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                }
+                NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                stats_.head_vocab_hits += (uint64_t)Vlen;
+            } else {
+                for (int i = 0; i < Vlen; ++i) {
+                    nc_head_shortlist_trigger_f32(gl.d_short_logits + (size_t)i * gl.head_short.total_n,
+                                                  gl.head_short.total_n, gl.head_short.d_sub_to_id,
+                                                  gl.head_vocab_exact ? (gl.d_head_h_norm + i) : nullptr,
+                                                  gl.head_short.tail_max_norm,
+                                                  gl.head_vocab_margin, gl.head_vocab_exact,
+                                                  gl.d_argmax_id + i, gl.d_argmax_val + i, gl.d_head_fb_flag + i,
+                                                  gl.d_head_trig_val, gl.d_head_trig_id, gl.stream);
+                }
+                std::vector<int32_t> fb_flags((size_t)Vlen, 0);
+                NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(fb_flags.data(), gl.d_head_fb_flag, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                for (int i = 0; i < Vlen; ++i) {
+                    if (fb_flags[(size_t)i] == 0) {
+                        stats_.head_vocab_hits++;
+                    } else {
+                        const __nv_bfloat16* row_h = gl.d_final_h + (size_t)i * H;
+                        if (gl.output_w_tail.raw != nullptr) {
+                            const uint8_t* hq8 = nullptr;
+                            if (nc_qtype_is_kquant(gl.output_w.qtype)) {
+                                nc_quant_bf16_to_act_img(row_h, gl.d_act_q8, 1, H, gl.stream);
+                                hq8 = gl.d_act_q8;
+                            }
+                            nc_linear_f32(gl.cublas, row_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+                            nc_linear_f32(gl.cublas, row_h, gl.output_w_tail, gl.d_logits + gl.output_w_head_n, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+                        } else {
+                            nc_linear_f32(gl.cublas, row_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                        }
+                        nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                        NC_CUDA_CHECK(cudaMemcpyAsync(&target_ids[(size_t)i], gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                        stats_.head_vocab_fallbacks++;
+                    }
+                }
+            }
+        } else {
+            project_verify_full_rows(Vlen);
+            for (int i = 0; i < Vlen; ++i) {
+                nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
+                              gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+            }
+            // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
+            NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        }
 
         for (int d = 0; d < (int)draft_ids.size(); ++d) {
             if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
@@ -5137,6 +5701,20 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
         }
     } else {
+        if (gl.head_vocab_active && !gl.head_vocab_fallback) {
+            nc_project_shortlist_head_f32(gl.cublas, gl.d_final_h, gl.head_short,
+                                          gl.d_short_logits, Vlen, gl.d_fp8_deq, gl.stream,
+                                          v_short_q8, gl.d_act_q8, gl.fp8_deq_elems);
+            for (int i = 0; i < Vlen; ++i) {
+                nc_scatter_logits_f32(gl.d_short_logits + (size_t)i * gl.head_short.total_n,
+                                      gl.head_short.total_n, gl.head_short.d_sub_to_id,
+                                      gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size, gl.stream);
+            }
+            stats_.head_vocab_hits += (uint64_t)Vlen;
+        } else {
+            project_verify_full_rows(Vlen);
+            if (gl.head_vocab_active) stats_.head_vocab_fallbacks += (uint64_t)Vlen;
+        }
         // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
         // so a rejected draft skips the rows behind it.
         const int V = cfg_.vocab_size;
