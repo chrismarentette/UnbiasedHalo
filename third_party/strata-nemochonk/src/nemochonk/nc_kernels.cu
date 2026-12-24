@@ -1413,13 +1413,13 @@ void nc_linear_f32(cublasHandle_t handle,
                    float* C, int M,
                    __nv_bfloat16* scratch, cudaStream_t stream,
                    const uint8_t* A_act_img, uint8_t* act_scratch,
-                   size_t scratch_elems) {
+                   size_t scratch_elems, int out_stride) {
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
     }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
-        nc_kquant_linear_f32(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems);
+        nc_kquant_linear_f32(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream, scratch_elems, out_stride);
         return;
     }
     if (!W.is_fp8 && W.qtype == NcQuantType::BF16) {
@@ -4245,6 +4245,48 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
     const int row      = blockIdx.x * 16 + sub_wid;
     const int cnt      = grp.count;
 
+    if (cnt == 1) {
+        if (row >= inter_dim) return;
+        const int tok0 = group_tok_ids[grp.tok_offset];
+        const int n_blocks = latent_dim >> 5;
+        const uint4* wp = reinterpret_cast<const uint4*>(grp.w1_packed + (int64_t)row * (latent_dim >> 1));
+        const uint8_t* sp = grp.w1_scale + (int64_t)row * n_blocks;
+        const uint4* xp = reinterpret_cast<const uint4*>(latent_in + (int64_t)tok0 * latent_dim);
+        float acc0 = 0.0f;
+        for (int blk = sub_lane; blk < n_blocks; blk += 8) {
+            const uint4 wv = __ldg(wp + blk);
+            const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+            const uint32_t wwords[4] = {wv.x, wv.y, wv.z, wv.w};
+            float bsum = 0.0f;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t p = wwords[u];
+                const uint4 xv = __ldg(xp + (blk << 2) + u);
+                const float2 x0 = nc_bf162_to_f32x2_dev(xv.x);
+                const float2 x1 = nc_bf162_to_f32x2_dev(xv.y);
+                const float2 x2 = nc_bf162_to_f32x2_dev(xv.z);
+                const float2 x3 = nc_bf162_to_f32x2_dev(xv.w);
+                bsum = fmaf(d_e2m1_2x_reg(p),       x0.x,
+                       fmaf(d_e2m1_2x_reg(p >> 4),  x0.y,
+                       fmaf(d_e2m1_2x_reg(p >> 8),  x1.x,
+                       fmaf(d_e2m1_2x_reg(p >> 12), x1.y,
+                       fmaf(d_e2m1_2x_reg(p >> 16), x2.x,
+                       fmaf(d_e2m1_2x_reg(p >> 20), x2.y,
+                       fmaf(d_e2m1_2x_reg(p >> 24), x3.x,
+                       fmaf(d_e2m1_2x_reg(p >> 28), x3.y, bsum))))))));
+            }
+            acc0 = fmaf(bsum, sc_half, acc0);
+        }
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 4);
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+        if (sub_lane == 0) {
+            inter_out[(int64_t)grp.tok_offset * inter_dim + row] =
+                nc_f32_to_bf16_dev(d_clamped_relu2(acc0, clamp_scale, inv_clamp));
+        }
+        return;
+    }
+
     __shared__ int32_t s_toks[8];
     if (threadIdx.x < cnt) s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
     __syncthreads();
@@ -4346,6 +4388,42 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
     const int n_blocks = inter_dim >> 5;
     const uint4* wp = reinterpret_cast<const uint4*>(grp.w2_packed + (int64_t)row * (inter_dim >> 1));
     const uint8_t* sp = grp.w2_scale + (int64_t)row * n_blocks;
+
+    if (cnt == 1) {
+        const uint4* xp = reinterpret_cast<const uint4*>(inter_in + (int64_t)grp.tok_offset * inter_dim);
+        float acc0 = 0.0f;
+        for (int blk = lane; blk < n_blocks; blk += 32) {
+            const uint4 wv = __ldg(wp + blk);
+            const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+            const uint32_t wwords[4] = {wv.x, wv.y, wv.z, wv.w};
+            float bsum = 0.0f;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t p = wwords[u];
+                const uint4 xv = __ldg(xp + (blk << 2) + u);
+                const float2 x0 = nc_bf162_to_f32x2_dev(xv.x);
+                const float2 x1 = nc_bf162_to_f32x2_dev(xv.y);
+                const float2 x2 = nc_bf162_to_f32x2_dev(xv.z);
+                const float2 x3 = nc_bf162_to_f32x2_dev(xv.w);
+                bsum = fmaf(d_e2m1_2x_reg(p),       x0.x,
+                       fmaf(d_e2m1_2x_reg(p >> 4),  x0.y,
+                       fmaf(d_e2m1_2x_reg(p >> 8),  x1.x,
+                       fmaf(d_e2m1_2x_reg(p >> 12), x1.y,
+                       fmaf(d_e2m1_2x_reg(p >> 16), x2.x,
+                       fmaf(d_e2m1_2x_reg(p >> 20), x2.y,
+                       fmaf(d_e2m1_2x_reg(p >> 24), x3.x,
+                       fmaf(d_e2m1_2x_reg(p >> 28), x3.y, bsum))))))));
+            }
+            acc0 = fmaf(bsum, sc_half, acc0);
+        }
+        const float s = warp_reduce_sum(acc0);
+        if (lane == 0) {
+            const int tok = group_tok_ids[grp.tok_offset];
+            const float wt = group_weights[grp.tok_offset];
+            atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], s * wt);
+        }
+        return;
+    }
 
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int blk = lane; blk < n_blocks; blk += 32) {

@@ -432,6 +432,8 @@ struct GpuCtx {
     float*         d_readout_logit = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
+    NcLinearWeight output_w_tail;
+    int output_w_head_n = 0;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
@@ -463,6 +465,17 @@ struct GpuCtx {
         }
         allocs.push_back(p);
         return static_cast<T*>(p);
+    }
+    void dev_free(void* p) {
+        if (!p) return;
+        for (size_t i = 0; i < allocs.size(); ++i) {
+            if (allocs[i] == p) {
+                allocs[i] = allocs.back();
+                allocs.pop_back();
+                break;
+            }
+        }
+        cudaFree(p);
     }
 
     void free_all() {
@@ -4193,6 +4206,164 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
+    // ---- Load-time selective GPU dense repacking (id:785076: Q8_0 -> Q4_K/Q5_K/Q6_K + 2-tier output.weight) ----
+    // Runs AFTER dense BF16 prefill cache so prefill (M > 6) stays 100% lossless original Q8_0 while
+    // decode (M <= 6) cuts UMA dense weight traffic by ~33-41% (~15-30 ms GPU repack at load time).
+    {
+        std::string rmode = opts.dense_repack;
+        if (const char* env_rm = std::getenv("STRATA_NC_DENSE_REPACK")) {
+            if (*env_rm) rmode = env_rm;
+        }
+        const bool do_balanced = (rmode == "balanced" || rmode == "q5k" || rmode == "1");
+        const bool do_fast     = (rmode == "fast" || rmode == "q4k" || rmode == "crucible");
+        if ((do_balanced || do_fast) && impl_->is_gguf) {
+            const NcQuantType qt_gdp_in  = NcQuantType::Q4_K;
+            const NcQuantType qt_ffn     = do_fast ? NcQuantType::Q4_K : NcQuantType::Q5_K;
+            const NcQuantType qt_attn_hi = do_fast ? NcQuantType::Q5_K : NcQuantType::Q6_K;
+            const NcQuantType qt_lm_tail = do_fast ? NcQuantType::Q4_K : NcQuantType::Q6_K;
+
+            for (int gi = 0; gi < n_gpus; ++gi) {
+                auto& g = impl_->gpus[(size_t)gi];
+                cudaSetDevice(g.dev_id);
+                int rep_cnt = 0;
+                size_t b_before = 0, b_after = 0;
+
+                auto try_repack = [&](NcLinearWeight& w, NcQuantType tgt) {
+                    if (w.qtype != NcQuantType::Q8_0 || w.raw == nullptr) return;
+                    if (w.N <= 0 || w.K <= 0 || (w.K & 255) != 0) return;
+                    if (tgt == NcQuantType::Q8_0) return;
+                    const size_t old_b = (size_t)w.N * nc_qtype_row_bytes(NcQuantType::Q8_0, w.K);
+                    const size_t new_b = (size_t)w.N * nc_qtype_row_bytes(tgt, w.K);
+                    std::string rerr;
+                    uint8_t* dst = g.dev_alloc<uint8_t>(new_b, rerr);
+                    if (!dst) return;
+                    nc_repack_q8_0_to_kquant(w.raw, dst, (int64_t)w.N * (int64_t)w.K, tgt, g.stream);
+                    if (cudaStreamSynchronize(g.stream) != cudaSuccess) { g.dev_free(dst); return; }
+                    g.dev_free(w.raw);
+                    w.raw = dst;
+                    w.qtype = tgt;
+                    b_before += old_b;
+                    b_after  += new_b;
+                    rep_cnt++;
+                };
+
+                for (auto& bw : impl_->blocks) {
+                    if (bw.gpu_slot != gi) continue;
+                    if (bw.spec.mixer == MixerKind::GDP) {
+                        try_repack(bw.gdp.w_fused_in, qt_gdp_in);
+                        try_repack(bw.gdp.wq, qt_gdp_in);
+                        try_repack(bw.gdp.wk, qt_gdp_in);
+                        try_repack(bw.gdp.wv, qt_gdp_in);
+                        try_repack(bw.gdp.wo_gate, qt_gdp_in);
+                        try_repack(bw.gdp.wo, qt_attn_hi);
+                    } else {
+                        // Keep DSA wk/wv & indexer projections lossless Q8_0; repack wq & wo only.
+                        try_repack(bw.dsa.wq, qt_attn_hi);
+                        try_repack(bw.dsa.wo, qt_attn_hi);
+                    }
+                    if (bw.spec.ffn == FfnKind::DENSE) {
+                        try_repack(bw.dense.w1, qt_ffn);
+                        try_repack(bw.dense.w2, qt_ffn);
+                    } else {
+                        // Repack F32 MoE router -> Q8_0 (3.76x smaller, cos > 0.99997; Crucible Q8_G64 rule).
+                        if (bw.moe.gate.qtype == NcQuantType::F32 && bw.moe.gate.raw != nullptr && (bw.moe.gate.K & 31) == 0) {
+                            const size_t old_b = (size_t)bw.moe.gate.N * (size_t)bw.moe.gate.K * sizeof(float);
+                            const size_t new_b = (size_t)bw.moe.gate.N * nc_qtype_row_bytes(NcQuantType::Q8_0, bw.moe.gate.K);
+                            std::string rerr;
+                            uint8_t* dst = g.dev_alloc<uint8_t>(new_b, rerr);
+                            if (dst) {
+                                nc_repack_f32_to_q8_0(reinterpret_cast<const float*>(bw.moe.gate.raw), dst,
+                                                      (int64_t)bw.moe.gate.N * (int64_t)bw.moe.gate.K, g.stream);
+                                if (cudaStreamSynchronize(g.stream) == cudaSuccess) {
+                                    g.dev_free(bw.moe.gate.raw);
+                                    bw.moe.gate.raw   = dst;
+                                    bw.moe.gate.qtype = NcQuantType::Q8_0;
+                                    b_before += old_b; b_after += new_b; rep_cnt++;
+                                } else { g.dev_free(dst); }
+                            }
+                        }
+                        // Keep MoE latent down/up (Q8_0) lossless; repack shared FFN.
+                        try_repack(bw.moe.shared_w1, qt_ffn);
+                        try_repack(bw.moe.shared_w2, qt_ffn);
+                    }
+                }
+
+                // MTP layer 40 dense weights (run 3-5x per verify step!)
+                if (impl_->mtp.loaded && impl_->mtp.gpu_slot == gi) {
+                    try_repack(impl_->mtp.linear, qt_ffn);
+                    try_repack(impl_->mtp.dsa.wq, qt_attn_hi);
+                    try_repack(impl_->mtp.dsa.wo, qt_attn_hi);
+                    try_repack(impl_->mtp.moe.shared_w1, qt_ffn);
+                    try_repack(impl_->mtp.moe.shared_w2, qt_ffn);
+                    if (impl_->mtp.moe.gate.qtype == NcQuantType::F32 && impl_->mtp.moe.gate.raw != nullptr && (impl_->mtp.moe.gate.K & 31) == 0) {
+                        const size_t old_b = (size_t)impl_->mtp.moe.gate.N * (size_t)impl_->mtp.moe.gate.K * sizeof(float);
+                        const size_t new_b = (size_t)impl_->mtp.moe.gate.N * nc_qtype_row_bytes(NcQuantType::Q8_0, impl_->mtp.moe.gate.K);
+                        std::string rerr;
+                        uint8_t* dst = g.dev_alloc<uint8_t>(new_b, rerr);
+                        if (dst) {
+                            nc_repack_f32_to_q8_0(reinterpret_cast<const float*>(impl_->mtp.moe.gate.raw), dst,
+                                                  (int64_t)impl_->mtp.moe.gate.N * (int64_t)impl_->mtp.moe.gate.K, g.stream);
+                            if (cudaStreamSynchronize(g.stream) == cudaSuccess) {
+                                g.dev_free(impl_->mtp.moe.gate.raw);
+                                impl_->mtp.moe.gate.raw   = dst;
+                                impl_->mtp.moe.gate.qtype = NcQuantType::Q8_0;
+                                b_before += old_b; b_after += new_b; rep_cnt++;
+                            } else { g.dev_free(dst); }
+                        }
+                    }
+                }
+
+                // 2-tier output.weight split: top 65,536 Tekken rows stay lossless Q8_0; tail 196,608 rows -> Q6_K/Q4_K
+                if (gi == n_gpus - 1 && g.output_w.qtype == NcQuantType::Q8_0 && g.output_w.raw != nullptr &&
+                    g.output_w.N > 65536 && (g.output_w.K & 255) == 0) {
+                    const int head_n = 65536;
+                    const int tail_n = g.output_w.N - head_n;
+                    const int K = g.output_w.K;
+                    const size_t q8_rb  = nc_qtype_row_bytes(NcQuantType::Q8_0, K);
+                    const size_t old_b  = (size_t)g.output_w.N * q8_rb;
+                    const size_t head_b = (size_t)head_n * q8_rb;
+                    const size_t tail_b = (size_t)tail_n * nc_qtype_row_bytes(qt_lm_tail, K);
+                    std::string rerr;
+                    uint8_t* d_head = g.dev_alloc<uint8_t>(head_b, rerr);
+                    uint8_t* d_tail = d_head ? g.dev_alloc<uint8_t>(tail_b, rerr) : nullptr;
+                    if (d_head && d_tail) {
+                        NC_CUDA_CHECK(cudaMemcpyAsync(d_head, g.output_w.raw, head_b, cudaMemcpyDeviceToDevice, g.stream));
+                        nc_repack_q8_0_to_kquant(g.output_w.raw + head_b, d_tail, (int64_t)tail_n * (int64_t)K, qt_lm_tail, g.stream);
+                        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+                        g.dev_free(g.output_w.raw);
+                        g.output_w.raw   = d_head;
+                        g.output_w.N     = head_n;
+                        g.output_w.qtype = NcQuantType::Q8_0;
+                        g.output_w_tail       = NcLinearWeight{};
+                        g.output_w_tail.raw   = d_tail;
+                        g.output_w_tail.N     = tail_n;
+                        g.output_w_tail.K     = K;
+                        g.output_w_tail.qtype = qt_lm_tail;
+                        g.output_w_head_n     = head_n;
+                        b_before += old_b;
+                        b_after  += head_b + tail_b;
+                        rep_cnt++;
+                    } else {
+                        if (d_head) g.dev_free(d_head);
+                        if (d_tail) g.dev_free(d_tail);
+                    }
+                }
+
+                if (rep_cnt > 0) {
+                    const double saved_gib = (double)(b_before - b_after) / (1024.0 * 1024.0 * 1024.0);
+                    placement_.dense_gib[(size_t)gi] = std::max(0.0, placement_.dense_gib[(size_t)gi] - saved_gib);
+                    if (!opts.quiet) {
+                        std::fprintf(stderr, "[nc]   GPU %d: dense repack (%s) = %d weights (%.2f -> %.2f GiB, -%.1f%% decode BW)\n",
+                                     g.dev_id, rmode.c_str(), rep_cnt,
+                                     (double)b_before / (1024.0 * 1024.0 * 1024.0),
+                                     (double)b_after / (1024.0 * 1024.0 * 1024.0),
+                                     100.0 * (double)(b_before - b_after) / (double)b_before);
+                    }
+                }
+            }
+        }
+    }
+
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);
@@ -4755,7 +4926,17 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
 
             if (need_full_logits || out_greedy_id != nullptr) {
-                nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, (chunk == 1) ? head_q8 : nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                if (gl.output_w_tail.raw != nullptr) {
+                    const uint8_t* hq8 = (chunk == 1) ? head_q8 : nullptr;
+                    if (!hq8 && nc_qtype_is_kquant(gl.output_w.qtype)) {
+                        nc_quant_bf16_to_act_img(last_h, gl.d_act_q8, 1, cfg_.dim, gl.stream);
+                        hq8 = gl.d_act_q8;
+                    }
+                    nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+                    nc_linear_f32(gl.cublas, last_h, gl.output_w_tail, gl.d_logits + gl.output_w_head_n, 1, gl.d_fp8_deq, gl.stream, hq8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+                } else {
+                    nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, (chunk == 1) ? head_q8 : nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                }
             }
 
             if (need_full_logits && out_last_logits) {
@@ -4917,7 +5098,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     const uint8_t* v_head_q8 = (Vlen <= 6 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
-    nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems);
+    if (gl.output_w_tail.raw != nullptr) {
+        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w_tail, gl.d_logits + gl.output_w_head_n, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems, cfg_.vocab_size);
+    } else {
+        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems);
+    }
     int accepted = 0;
     if (!sp) {
         for (int i = 0; i < Vlen; ++i) {

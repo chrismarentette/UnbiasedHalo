@@ -146,7 +146,7 @@ void nc_linear_f32(cublasHandle_t handle,
                    float* C, int M,
                    __nv_bfloat16* scratch, cudaStream_t stream,
                    const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
-                   size_t scratch_elems = 0);
+                   size_t scratch_elems = 0, int out_stride = 0);
 
 bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
 void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
@@ -174,7 +174,13 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           const __nv_bfloat16* A, const uint8_t* A_act_img,
                           const NcLinearWeight& W, float* C, int M,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                          cudaStream_t stream, size_t scratch_elems = 0);
+                          cudaStream_t stream, size_t scratch_elems = 0, int out_stride = 0);
+
+// Load-time GPU dense repacking: Q8_0 (34B/32w) -> Q4_K (144B/256w), Q5_K (176B/256w), or Q6_K (210B/256w).
+// total_elems must be a multiple of 256.
+void nc_repack_q8_0_to_kquant(const uint8_t* src_q8_0, uint8_t* dst_kq,
+                              int64_t total_elems, NcQuantType dst_qt, cudaStream_t stream);
+void nc_repack_f32_to_q8_0(const float* src_f32, uint8_t* dst_q8_0, int64_t total_elems, cudaStream_t stream);
 
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,

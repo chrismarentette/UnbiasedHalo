@@ -733,7 +733,7 @@ __global__ void __launch_bounds__(WPB * 32, 4)
 k_kquant_gemv(const uint8_t* __restrict__ W,
               const uint8_t* __restrict__ act_img,
               OutT* __restrict__ C,
-              int M, int N, int K, size_t col_bytes, size_t dsz) {
+              int M, int N, int K, size_t col_bytes, size_t dsz, int out_stride = 0) {
     const int warp_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int row0    = (blockIdx.x * WPB + warp_id) * R;
@@ -771,10 +771,11 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
                 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
                     if (j < M) {
+                        const int ldc = (out_stride > 0) ? out_stride : N;
                         if constexpr (sizeof(OutT) == 4) {
-                            C[(int64_t)j * N + row] = acc[r][j];
+                            C[(int64_t)j * ldc + row] = acc[r][j];
                         } else {
-                            C[(int64_t)j * N + row] = kq_f32_to_bf16(acc[r][j]);
+                            C[(int64_t)j * ldc + row] = kq_f32_to_bf16(acc[r][j]);
                         }
                     }
                 }
@@ -1375,23 +1376,23 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
 
 template <NcQuantType QT, typename OutT>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
-                          int M, int N, int K, cudaStream_t stream) {
+                          int M, int N, int K, cudaStream_t stream, int out_stride = 0) {
     const size_t dsz = nc_act_img_dsz(K);
     const size_t cs  = nc_act_img_col_bytes(K);
     if (M == 1) {
         if (N >= 1024) {
             const int blocks = (N + 7) / 8;
-            k_kquant_gemv<QT, 1, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+            k_kquant_gemv<QT, 1, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz, out_stride);
         } else {
             const int blocks = (N + 1) / 2;
-            k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+            k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz, out_stride);
         }
     } else if (M <= 4) {
         const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz, out_stride);
     } else {
         const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz, out_stride);
     }
 }
 
@@ -1576,7 +1577,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           const __nv_bfloat16* A, const uint8_t* A_act_img,
                           const NcLinearWeight& W, float* C, int M,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                          cudaStream_t stream, size_t scratch_elems) {
+                          cudaStream_t stream, size_t scratch_elems, int out_stride) {
     const int N = W.N, K = W.K;
     if (W.qtype == NcQuantType::F16) {
         int dev = 0;
@@ -1639,16 +1640,16 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             img = act_scratch;
         }
         switch (W.qtype) {
-            case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, float>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q5_0:    launch_kquant_gemv_t<NcQuantType::Q5_0, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q5_1:    launch_kquant_gemv_t<NcQuantType::Q5_1, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             default: break;
         }
         return;
@@ -1836,6 +1837,240 @@ void nc_kquant_experts_gpu_grouped(
         case NcQuantType::Q5_1:    k_kquant_moe_w2_grouped<NcQuantType::Q5_1><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         default: break;
     }
+}
+
+
+// ============================================================================
+// Load-time GPU Dense Repacking: Q8_0 -> Q4_K / Q5_K / Q6_K (0 spills, 0 SMEM)
+// ============================================================================
+template <bool IS_Q5K>
+__global__ void __launch_bounds__(256) k_repack_q8_0_to_q45k(
+    const uint8_t* __restrict__ src_q8_0,
+    uint8_t* __restrict__ dst_kq,
+    int64_t n_sb) {
+    // 8 threads per 256-element super-block (1 thread per 32-element Q8_0 sub-block), 32 super-blocks / block.
+    const int tid = threadIdx.x;
+    const int sub = tid & 7;                           // 0..7
+    const int64_t sb = (int64_t)blockIdx.x * 32 + (tid >> 3);
+    if (sb >= n_sb) return;
+
+    const uint8_t* b8 = src_q8_0 + (sb * 8 + sub) * 34;
+    const uint16_t d8_bits = (uint16_t)b8[0] | ((uint16_t)b8[1] << 8);
+    const float d8 = __half2float(__ushort_as_half(d8_bits));
+    const int8_t* q8 = reinterpret_cast<const int8_t*>(b8 + 2);
+
+    // Pass 1: find exact min/max over 32 elements (clamped so vmin <= 0 <= vmax -> scale >= 0, min >= 0)
+    float vmin = 0.0f;
+    float vmax = 0.0f;
+    #pragma unroll 4
+    for (int l = 0; l < 32; ++l) {
+        const float v = d8 * (float)q8[l];
+        vmin = fminf(vmin, v);
+        vmax = fmaxf(vmax, v);
+    }
+    constexpr float kMaxQ = IS_Q5K ? 31.0f : 15.0f;
+    constexpr int   kMaxQi = IS_Q5K ? 31 : 15;
+    const float sc_f = (vmax - vmin) * (1.0f / kMaxQ);
+    const float mn_f = -vmin;
+
+    // 8-lane sub-warp max reduction for super-block d & dmin
+    float max_sc = sc_f;
+    float max_mn = mn_f;
+    max_sc = fmaxf(max_sc, __shfl_xor_sync(0xFFFFFFFFu, max_sc, 4));
+    max_sc = fmaxf(max_sc, __shfl_xor_sync(0xFFFFFFFFu, max_sc, 2));
+    max_sc = fmaxf(max_sc, __shfl_xor_sync(0xFFFFFFFFu, max_sc, 1));
+    max_mn = fmaxf(max_mn, __shfl_xor_sync(0xFFFFFFFFu, max_mn, 4));
+    max_mn = fmaxf(max_mn, __shfl_xor_sync(0xFFFFFFFFu, max_mn, 2));
+    max_mn = fmaxf(max_mn, __shfl_xor_sync(0xFFFFFFFFu, max_mn, 1));
+
+    const __half dh = __float2half(max_sc * (1.0f / 63.0f));
+    const __half dmh = __float2half(max_mn * (1.0f / 63.0f));
+    const float d_sb = __half2float(dh);
+    const float dmin_sb = __half2float(dmh);
+
+    int sc_q = (d_sb > 0.0f) ? __float2int_rn(sc_f / d_sb) : 0;
+    sc_q = (sc_q < 0) ? 0 : ((sc_q > 63) ? 63 : sc_q);
+    int mn_q = (dmin_sb > 0.0f) ? __float2int_rn(mn_f / dmin_sb) : 0;
+    mn_q = (mn_q < 0) ? 0 : ((mn_q > 63) ? 63 : mn_q);
+
+    uint8_t* dst = dst_kq + sb * (IS_Q5K ? 176 : 144);
+
+    // Pack header: d (2B), dmin (2B), scales[12] (exact inverse of k4_scale_min)
+    const int sc_hi = __shfl_xor_sync(0xFFFFFFFFu, sc_q, 4);
+    const int mn_hi = __shfl_xor_sync(0xFFFFFFFFu, mn_q, 4);
+    if (sub == 0) {
+        const uint16_t db = __half_as_ushort(dh);
+        const uint16_t dmb = __half_as_ushort(dmh);
+        dst[0] = (uint8_t)(db & 0xFFu);
+        dst[1] = (uint8_t)(db >> 8);
+        dst[2] = (uint8_t)(dmb & 0xFFu);
+        dst[3] = (uint8_t)(dmb >> 8);
+    }
+    if (sub < 4) {
+        uint8_t* s = dst + 4;
+        s[sub]     = (uint8_t)((sc_q & 0x3F) | ((sc_hi >> 4) << 6));
+        s[4 + sub] = (uint8_t)((mn_q & 0x3F) | ((mn_hi >> 4) << 6));
+        s[8 + sub] = (uint8_t)((sc_hi & 0x0F) | ((mn_hi & 0x0F) << 4));
+    }
+
+    // Pass 2: quantize 32 elements using exact fp16-rounded super-block d_sb & dmin_sb
+    const float eff_s = d_sb * (float)sc_q;
+    const float eff_m = dmin_sb * (float)mn_q;
+    const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+
+    uint8_t* qs = dst + (IS_Q5K ? 48 : 16);
+    uint8_t* qh = IS_Q5K ? (dst + 16) : nullptr;
+    const int pair_base = (sub >> 1) << 5;
+    const bool is_even = ((sub & 1) == 0);
+
+    #pragma unroll 4
+    for (int l = 0; l < 32; ++l) {
+        const float v = d8 * (float)q8[l];
+        int q = __float2int_rn((v + eff_m) * inv_s);
+        q = (q < 0) ? 0 : ((q > kMaxQi) ? kMaxQi : q);
+        const int lo4 = q & 15;
+        const int peer_lo4 = __shfl_xor_sync(0xFFFFFFFFu, lo4, 1);
+        if (is_even) {
+            qs[pair_base + l] = (uint8_t)(lo4 | (peer_lo4 << 4));
+        }
+        if constexpr (IS_Q5K) {
+            uint32_t hb = (uint32_t)((q >> 4) & 1) << sub;
+            hb |= __shfl_xor_sync(0xFFFFFFFFu, hb, 1);
+            hb |= __shfl_xor_sync(0xFFFFFFFFu, hb, 2);
+            hb |= __shfl_xor_sync(0xFFFFFFFFu, hb, 4);
+            if (sub == 0) qh[l] = (uint8_t)hb;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_repack_q8_0_to_q6k(
+    const uint8_t* __restrict__ src_q8_0,
+    uint8_t* __restrict__ dst_kq,
+    int64_t n_sb) {
+    // 16 threads per 256-element super-block (1 thread per 16-element Q6_K sub-block), 16 super-blocks / block.
+    const int tid = threadIdx.x;
+    const int sub = tid & 15;                          // 0..15
+    const int64_t sb = (int64_t)blockIdx.x * 16 + (tid >> 4);
+    if (sb >= n_sb) return;
+
+    const uint8_t* b8 = src_q8_0 + (sb * 8 + (sub >> 1)) * 34;
+    const uint16_t d8_bits = (uint16_t)b8[0] | ((uint16_t)b8[1] << 8);
+    const float d8 = __half2float(__ushort_as_half(d8_bits));
+    const int8_t* q8 = reinterpret_cast<const int8_t*>(b8 + 2 + ((sub & 1) << 4));
+
+    float amax = 0.0f;
+    #pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+        amax = fmaxf(amax, fabsf(d8 * (float)q8[i]));
+    }
+    const float sc_f = amax * (1.0f / 31.0f);
+
+    float max_sc = sc_f;
+    max_sc = fmaxf(max_sc, __shfl_xor_sync(0xFFFFFFFFu, max_sc, 8));
+    max_sc = fmaxf(max_sc, __shfl_xor_sync(0xFFFFFFFFu, max_sc, 4));
+    max_sc = fmaxf(max_sc, __shfl_xor_sync(0xFFFFFFFFu, max_sc, 2));
+    max_sc = fmaxf(max_sc, __shfl_xor_sync(0xFFFFFFFFu, max_sc, 1));
+
+    const __half dh = __float2half(max_sc * (1.0f / 127.0f));
+    const float d_sb = __half2float(dh);
+    int sc_q = (d_sb > 0.0f) ? __float2int_rn(sc_f / d_sb) : 0;
+    sc_q = (sc_q < 0) ? 0 : ((sc_q > 127) ? 127 : sc_q);
+
+    uint8_t* dst = dst_kq + sb * 210;
+    uint8_t* ql  = dst;
+    uint8_t* qh  = dst + 128;
+    int8_t*  sc  = reinterpret_cast<int8_t*>(dst + 192);
+    sc[sub] = (int8_t)sc_q;
+    if (sub == 0) {
+        const uint16_t db = __half_as_ushort(dh);
+        dst[208] = (uint8_t)(db & 0xFFu);
+        dst[209] = (uint8_t)(db >> 8);
+    }
+
+    const float eff_s = d_sb * (float)sc_q;
+    const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+    const int h = sub >> 3;           // 0 or 1
+    const int s = (sub >> 1) & 3;     // 0..3
+    const int l0 = (sub & 1) << 4;    // 0 or 16
+    const int ql_base = (h << 6) + l0 + ((s & 1) << 5);
+    const int qh_base = (h << 5) + l0;
+
+    #pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+        const float v = d8 * (float)q8[i];
+        int q = __float2int_rn(v * inv_s);
+        q = (q < -32) ? -32 : ((q > 31) ? 31 : q);
+        const int uq = q + 32;        // 0..63
+        const int lo4 = uq & 15;
+        const int hi2 = (uq >> 4) & 3;
+
+        const int peer_lo4 = __shfl_xor_sync(0xFFFFFFFFu, lo4, 4);
+        if (s < 2) {
+            ql[ql_base + i] = (uint8_t)(lo4 | (peer_lo4 << 4));
+        }
+        uint32_t hb = (uint32_t)hi2 << (2 * s);
+        hb |= __shfl_xor_sync(0xFFFFFFFFu, hb, 2);
+        hb |= __shfl_xor_sync(0xFFFFFFFFu, hb, 4);
+        if (s == 0) {
+            qh[qh_base + i] = (uint8_t)hb;
+        }
+    }
+}
+
+void nc_repack_q8_0_to_kquant(const uint8_t* src_q8_0, uint8_t* dst_kq,
+                              int64_t total_elems, NcQuantType dst_qt, cudaStream_t stream) {
+    if (!src_q8_0 || !dst_kq || total_elems <= 0 || (total_elems & 255) != 0) return;
+    const int64_t n_sb = total_elems >> 8;
+    if (dst_qt == NcQuantType::Q4_K) {
+        const int blocks = (int)((n_sb + 31) / 32);
+        k_repack_q8_0_to_q45k<false><<<blocks, 256, 0, stream>>>(src_q8_0, dst_kq, n_sb);
+    } else if (dst_qt == NcQuantType::Q5_K) {
+        const int blocks = (int)((n_sb + 31) / 32);
+        k_repack_q8_0_to_q45k<true><<<blocks, 256, 0, stream>>>(src_q8_0, dst_kq, n_sb);
+    } else if (dst_qt == NcQuantType::Q6_K) {
+        const int blocks = (int)((n_sb + 15) / 16);
+        k_repack_q8_0_to_q6k<<<blocks, 256, 0, stream>>>(src_q8_0, dst_kq, n_sb);
+    }
+}
+
+
+__global__ void __launch_bounds__(256) k_repack_f32_to_q8_0(
+    const float* __restrict__ src_f32,
+    uint8_t* __restrict__ dst_q8_0,
+    int64_t n_blk) {
+    // 1 warp (32 lanes) per 32-element Q8_0 block -> 8 blocks per 256-thread CTA, 0 spills, 0 SMEM.
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int64_t blk = (int64_t)blockIdx.x * 8 + (tid >> 5);
+    if (blk >= n_blk) return;
+
+    const float v = src_f32[blk * 32 + lane];
+    float amax = fabsf(v);
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 16));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+
+    const __half dh = __float2half(amax * (1.0f / 127.0f));
+    const float d = __half2float(dh);
+    int q = (d > 0.0f) ? __float2int_rn(v / d) : 0;
+    q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+
+    uint8_t* dst = dst_q8_0 + blk * 34;
+    if (lane == 0) {
+        const uint16_t db = __half_as_ushort(dh);
+        dst[0] = (uint8_t)(db & 0xFFu);
+        dst[1] = (uint8_t)(db >> 8);
+    }
+    dst[2 + lane] = (uint8_t)(int8_t)q;
+}
+
+void nc_repack_f32_to_q8_0(const float* src_f32, uint8_t* dst_q8_0, int64_t total_elems, cudaStream_t stream) {
+    if (!src_f32 || !dst_q8_0 || total_elems <= 0 || (total_elems & 31) != 0) return;
+    const int64_t n_blk = total_elems >> 5;
+    const int blocks = (int)((n_blk + 7) / 8);
+    k_repack_f32_to_q8_0<<<blocks, 256, 0, stream>>>(src_f32, dst_q8_0, n_blk);
 }
 
 }  // namespace strata::nemochonk

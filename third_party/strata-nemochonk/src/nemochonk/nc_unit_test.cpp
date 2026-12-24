@@ -3017,6 +3017,116 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+
+static bool test_dense_repack_q8_0() {
+    const int N = 128, K = 768, M = 4;
+    std::mt19937 rng(20261223);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> Wf((size_t)N * K), Af((size_t)M * K);
+    for (auto& x : Wf) x = nd(rng);
+    for (auto& x : Af) x = nd(rng);
+
+    // Pack Wf -> Q8_0 on host
+    const size_t q8_rb = nc_qtype_row_bytes(NcQuantType::Q8_0, K);
+    std::vector<uint8_t> h_q8((size_t)N * q8_rb);
+    for (int r = 0; r < N; ++r) {
+        for (int b = 0; b < K / 32; ++b) {
+            const float* src = &Wf[(size_t)r * K + b * 32];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
+            float d = amax / 127.0f;
+            uint16_t dh = 0; _Float16 fh = (_Float16)d; std::memcpy(&dh, &fh, 2);
+            float df = nc_dq::fp16_to_f32(dh);
+            uint8_t* dst = &h_q8[(size_t)r * q8_rb + b * 34];
+            dst[0] = (uint8_t)(dh & 0xFFu);
+            dst[1] = (uint8_t)(dh >> 8);
+            for (int i = 0; i < 32; ++i) {
+                int q = (df > 0.0f) ? (int)std::lrint(src[i] / df) : 0;
+                q = std::max(-127, std::min(127, q));
+                dst[2 + i] = (uint8_t)(int8_t)q;
+            }
+        }
+    }
+
+    // Reference C = A * W^T in FP32
+    std::vector<float> C_ref((size_t)M * N, 0.0f);
+    for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N; ++n) {
+            double s = 0.0;
+            for (int k = 0; k < K; ++k) s += (double)Af[(size_t)m * K + k] * (double)Wf[(size_t)n * K + k];
+            C_ref[(size_t)m * N + n] = (float)s;
+        }
+
+    std::vector<uint16_t> h_Abf((size_t)M * K);
+    for (size_t i = 0; i < Af.size(); ++i) h_Abf[i] = nc_dq::f32_to_bf16_rn(Af[i]);
+
+    uint8_t *d_q8 = nullptr, *d_act = nullptr;
+    __nv_bfloat16* d_A = nullptr;
+    float* d_C = nullptr;
+    cudaMalloc(&d_q8, h_q8.size());
+    cudaMalloc(&d_A, h_Abf.size() * 2);
+    cudaMalloc(&d_act, (size_t)M * nc_act_img_col_bytes(K));
+    cudaMalloc(&d_C, (size_t)M * N * sizeof(float));
+    cudaMemcpy(d_q8, h_q8.data(), h_q8.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_A, h_Abf.data(), h_Abf.size() * 2, cudaMemcpyHostToDevice);
+
+    const NcQuantType qts[3] = {NcQuantType::Q4_K, NcQuantType::Q5_K, NcQuantType::Q6_K};
+    const double min_cos[3]  = {0.994, 0.9985, 0.9995};
+    bool ok = true;
+    for (int qi = 0; qi < 3; ++qi) {
+        NcQuantType qt = qts[qi];
+        const size_t dst_b = (size_t)N * nc_qtype_row_bytes(qt, K);
+        uint8_t* d_dst = nullptr;
+        cudaMalloc(&d_dst, dst_b);
+        nc_repack_q8_0_to_kquant(d_q8, d_dst, (int64_t)N * K, qt, 0);
+        cudaDeviceSynchronize();
+
+        // Check host dequant round-trip cosine
+        std::vector<uint8_t> h_dst(dst_b);
+        cudaMemcpy(h_dst.data(), d_dst, dst_b, cudaMemcpyDeviceToHost);
+        double dot_w = 0, nw1 = 0, nw2 = 0;
+        std::vector<float> row_f(K);
+        const size_t rb = nc_qtype_row_bytes(qt, K);
+        for (int r = 0; r < N; ++r) {
+            for (int sb = 0; sb < K / 256; ++sb) {
+                if (qt == NcQuantType::Q4_K)      nc_dq::dequant_q4_k_block(&h_dst[(size_t)r * rb + sb * 144], &row_f[sb * 256]);
+                else if (qt == NcQuantType::Q5_K) nc_dq::dequant_q5_k_block(&h_dst[(size_t)r * rb + sb * 176], &row_f[sb * 256]);
+                else                              nc_dq::dequant_q6_k_block(&h_dst[(size_t)r * rb + sb * 210], &row_f[sb * 256]);
+            }
+            for (int k = 0; k < K; ++k) {
+                double a = Wf[(size_t)r * K + k], b = row_f[k];
+                dot_w += a * b; nw1 += a * a; nw2 += b * b;
+            }
+        }
+        double w_cos = dot_w / (std::sqrt(nw1 * nw2) + 1e-12);
+
+        // Check GPU GEMV with 2-tier out_stride split (first 64 rows Q8_0 + last 64 rows repacked!)
+        NcLinearWeight wh{}; wh.raw = d_q8; wh.N = 64; wh.K = K; wh.qtype = NcQuantType::Q8_0;
+        NcLinearWeight wt{}; wt.raw = d_dst + 64 * rb; wt.N = 64; wt.K = K; wt.qtype = qt;
+        cudaMemset(d_C, 0, (size_t)M * N * sizeof(float));
+        nc_quant_bf16_to_act_img(d_A, d_act, M, K, 0);
+        nc_kquant_linear_f32(nullptr, d_A, d_act, wh, d_C, M, nullptr, d_act, 0, 0, N);
+        nc_kquant_linear_f32(nullptr, d_A, d_act, wt, d_C + 64, M, nullptr, d_act, 0, 0, N);
+        cudaDeviceSynchronize();
+
+        std::vector<float> h_C((size_t)M * N);
+        cudaMemcpy(h_C.data(), d_C, h_C.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        double dot_c = 0, nc1 = 0, nc2 = 0;
+        for (size_t i = 0; i < C_ref.size(); ++i) {
+            double a = C_ref[i], b = h_C[i];
+            dot_c += a * b; nc1 += a * a; nc2 += b * b;
+        }
+        double c_cos = dot_c / (std::sqrt(nc1 * nc2) + 1e-12);
+        bool pass = (w_cos >= min_cos[qi] && c_cos >= min_cos[qi]);
+        std::printf("[%s] GPU Dense Repack Q8_0->%s (N=%d,K=%d,M=%d + 2-tier out_stride): w_cos=%.6f gemv_cos=%.6f\n",
+                    pass ? "PASS/CHECK" : "FAIL", nc_qtype_name(qt), N, K, M, w_cos, c_cos);
+        if (!pass) ok = false;
+        cudaFree(d_dst);
+    }
+    cudaFree(d_C); cudaFree(d_act); cudaFree(d_A); cudaFree(d_q8);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3046,6 +3156,7 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
+    ok &= test_dense_repack_q8_0();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
