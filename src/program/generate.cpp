@@ -101,6 +101,8 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <cerrno>
 #include <sys/stat.h>
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
@@ -112,6 +114,7 @@
 
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <algorithm>
 #include <memory>
 #include <iostream>
@@ -744,6 +747,7 @@ struct Options {
     int conversation_spill_slots = 16;
     int64_t conversation_spill_min_free_mib = 16384; // free space to leave on the spill disk
     int conversation_spill_durable = 0;              // 1: flush file and folder before each spill publish
+    bool conversation_spill_persist = false;         // opt-in: persist across restarts under <dir>/fp-<model>/ + SIGTERM flush
     bool session_save_reclaim = false;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
@@ -918,6 +922,9 @@ void usage() {
                  "  --conversation-spill-min-free-mib N  --serve: free disk space a spill write must leave (default 16384)\n"
                  "  --conversation-spill-durable 0|1  --serve: 1 flushes each spill file and folder before publishing\n"
                  "                       (default 0: spill entries are reconstructible by cold prefill)\n"
+                 "  --conversation-spill-persist  --serve (opt-in): keep validated spill files across restarts in a\n"
+                 "                       per-model subdir (<dir>/fp-<model-fp>/), re-index headers on boot, and flush\n"
+                 "                       RAM-cached + live conversations on SIGTERM/SIGINT/QUIT (default off)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --vram-elastic       --serve (#533, opt-in, one GPU): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
@@ -2566,6 +2573,7 @@ int main(int argc, char** argv) {
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
+        else if (a == "--conversation-spill-persist") o.conversation_spill_persist = true;
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" ||
@@ -9117,27 +9125,6 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
-        // The NVMe tier under the RAM cache.  Whole-session parking and session files need a single GPU, no
-        // batch and a checkpoint chain: with a layer split or --batch the store disables itself at startup
-        // with a clear line rather than half-spilling.
-        strata::core::SpillOptions spill_opt;
-        spill_opt.dir = o.conversation_spill_dir;
-        spill_opt.budget_bytes = (uint64_t) std::max<int64_t>(o.conversation_spill_mib, 0) << 20;
-        spill_opt.slots = (size_t) std::max(0, o.conversation_spill_slots);
-        spill_opt.min_free_bytes = (uint64_t) std::max<int64_t>(o.conversation_spill_min_free_mib, 0) << 20;
-        spill_opt.durable = o.conversation_spill_durable != 0;
-        if (!spill_opt.dir.empty() &&
-            (!stages.empty() || multi_gpu || o.batch > 0 || o.peer_device >= 1 || o.prompt_cache <= 0)) {
-            std::fprintf(stderr, "strata serve: conversation spill: --conversation-spill-dir is not supported with "
-                                 "--layer-split, --peer-device or --batch, or with --prompt-cache 0; spill disabled\n");
-            spill_opt.dir.clear();
-        }
-        strata::core::ConversationSpillStore spill_store{spill_opt};
-        if (spill_store.enabled())
-            std::fprintf(stderr, "strata serve: conversation spill: %s, budget %lld MiB, %d slots, leave %lld MiB "
-                                 "free on the disk, durable=%d\n",
-                         spill_opt.dir.c_str(), (long long) (spill_opt.budget_bytes >> 20), (int) spill_opt.slots,
-                         (long long) (spill_opt.min_free_bytes >> 20), spill_opt.durable ? 1 : 0);
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -9218,9 +9205,62 @@ int main(int argc, char** argv) {
             id.config = *config_fp;
             return true;
         };
+        // The NVMe tier under the RAM cache.  Whole-session parking and session files need a single GPU, no
+        // batch and a checkpoint chain: with a layer split or --batch the store disables itself at startup
+        // with a clear line rather than half-spilling.
+        std::optional<strata::core::SessionFileIdentity> spill_id;
+        strata::core::SpillOptions spill_opt;
+        spill_opt.dir = o.conversation_spill_dir;
+        spill_opt.budget_bytes = (uint64_t) std::max<int64_t>(o.conversation_spill_mib, 0) << 20;
+        spill_opt.slots = (size_t) std::max(0, o.conversation_spill_slots);
+        spill_opt.min_free_bytes = (uint64_t) std::max<int64_t>(o.conversation_spill_min_free_mib, 0) << 20;
+        spill_opt.durable = o.conversation_spill_durable != 0;
+        if (!spill_opt.dir.empty() &&
+            (!stages.empty() || multi_gpu || o.batch > 0 || o.peer_device >= 1 || o.prompt_cache <= 0)) {
+            std::fprintf(stderr, "strata serve: conversation spill: --conversation-spill-dir is not supported with "
+                                 "--layer-split, --peer-device or --batch, or with --prompt-cache 0; spill disabled\n");
+            spill_opt.dir.clear();
+        }
+        if (o.conversation_spill_persist && !spill_opt.dir.empty() && spill_opt.budget_bytes != 0 &&
+            spill_opt.slots != 0) {
+            strata::core::SessionFileIdentity pid;
+            std::string id_err;
+            if (session_identity(pid, id_err, {})) {
+                spill_id = pid;
+                spill_opt.dir = spill_opt.dir + "/" + strata::core::spill_model_subdir(pid.model);
+                spill_opt.persist = true;
+                spill_opt.identity = pid;
+                std::string lim_err;
+                if (!strata::core::conversation_session_read_limits(
+                        spill_opt.reindex_limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), lim_err)) {
+                    std::fprintf(stderr, "strata serve: conversation spill: persist re-index limits unavailable (%s); "
+                                         "header+fingerprint checks still enforced\n", lim_err.c_str());
+                    spill_opt.reindex_limits = {};
+                }
+            } else {
+                std::fprintf(stderr, "strata serve: conversation spill: --conversation-spill-persist disabled "
+                                     "(model/config fingerprint failed: %s)\n", id_err.c_str());
+            }
+        }
+        const auto spill_boot_t0 = Clock::now();
+        strata::core::ConversationSpillStore spill_store{spill_opt};
+        if (spill_store.enabled()) {
+            const double spill_boot_ms = std::chrono::duration<double, std::milli>(Clock::now() - spill_boot_t0).count();
+            if (spill_store.persistent())
+                std::fprintf(stderr, "strata serve: conversation spill: %s, budget %lld MiB, %d slots, leave %lld MiB "
+                                     "free on the disk, durable=%d, persist=1 (reindexed=%zu swept=%zu bytes=%zu in %.1f ms)\n",
+                             spill_opt.dir.c_str(), (long long) (spill_opt.budget_bytes >> 20), (int) spill_opt.slots,
+                             (long long) (spill_opt.min_free_bytes >> 20), spill_opt.durable ? 1 : 0,
+                             spill_store.reindexed(), spill_store.swept(), spill_store.bytes(), spill_boot_ms);
+            else
+                std::fprintf(stderr, "strata serve: conversation spill: %s, budget %lld MiB, %d slots, leave %lld MiB "
+                                     "free on the disk, durable=%d\n",
+                             spill_opt.dir.c_str(), (long long) (spill_opt.budget_bytes >> 20), (int) spill_opt.slots,
+                             (long long) (spill_opt.min_free_bytes >> 20), spill_opt.durable ? 1 : 0);
+        }
         // Spill-tier helpers.  The identity is sampled once and cached; a failure leaves it uncached so a
         // later attempt retries (non-fatal: without an identity the store simply stays unused).
-        std::optional<strata::core::SessionFileIdentity> spill_id;
         auto spill_identity = [&]() -> const strata::core::SessionFileIdentity* {
             if (!spill_store.enabled()) return nullptr;
             if (!spill_id) {
@@ -10859,7 +10899,54 @@ int main(int argc, char** argv) {
         std::condition_variable& in_cv = in_shared->cv;
         std::deque<std::string>& in_lines = in_shared->lines;
         bool& in_eof = in_shared->eof;
-        std::thread([st = in_shared] {
+        // Graceful SIGTERM/SIGINT flush is armed ONLY when --conversation-spill-persist is active, so default
+        // signal handling is untouched.  Async-signal-safe: only sets a sig_atomic_t flag and writes 1 byte to a
+        // non-blocking self-pipe that wakes the stdin reader thread's poll().
+        static volatile std::sig_atomic_t g_spill_shutdown_sig = 0;
+#if !defined(_WIN32)
+        static int g_spill_sig_pipe[2] = {-1, -1};
+        static auto spill_sig_handler = [](int sig) {
+            g_spill_shutdown_sig = sig ? sig : 1;
+            if (g_spill_sig_pipe[1] >= 0) {
+                const char b = 1;
+                const ssize_t r = ::write(g_spill_sig_pipe[1], &b, 1);
+                (void) r;
+            }
+        };
+        const bool spill_sig_armed = spill_store.enabled() && spill_store.persistent();
+        if (spill_sig_armed) {
+            g_spill_shutdown_sig = 0;
+            if (::pipe(g_spill_sig_pipe) == 0) {
+                for (int fd : g_spill_sig_pipe) {
+                    const int fl = ::fcntl(fd, F_GETFL);
+                    if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+                }
+            } else {
+                g_spill_sig_pipe[0] = g_spill_sig_pipe[1] = -1;
+            }
+            struct sigaction sa {};
+            sa.sa_handler = spill_sig_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = 0;   // no SA_RESTART so blocking syscalls return promptly
+            ::sigaction(SIGTERM, &sa, nullptr);
+            ::sigaction(SIGINT, &sa, nullptr);
+        }
+#else
+        const bool spill_sig_armed = spill_store.enabled() && spill_store.persistent();
+        if (spill_sig_armed) {
+            g_spill_shutdown_sig = 0;
+            std::signal(SIGTERM, [](int sig) { g_spill_shutdown_sig = sig ? sig : 1; });
+            std::signal(SIGINT, [](int sig) { g_spill_shutdown_sig = sig ? sig : 1; });
+        }
+#endif
+        std::thread([st = in_shared, sig_fd =
+#if !defined(_WIN32)
+                     spill_sig_armed ? g_spill_sig_pipe[0] : -1
+#else
+                     -1
+#endif
+                    ] {
             strata::aux_cpus::pin_current_thread();
             // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
             // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
@@ -10877,6 +10964,12 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
                     const int n = _read(0, chunk, (unsigned) sizeof chunk);
 #else
+                    if (sig_fd >= 0) {
+                        struct pollfd pfds[2] = {{0, POLLIN, 0}, {sig_fd, POLLIN, 0}};
+                        const int pr = ::poll(pfds, 2, -1);
+                        if (pr < 0 && errno == EINTR) continue;
+                        if (pr > 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) return false;
+                    }
                     const ssize_t n = ::read(0, chunk, sizeof chunk);
                     if (n < 0 && errno == EINTR) continue;
 #endif
@@ -10908,7 +11001,7 @@ int main(int argc, char** argv) {
             in_lines.pop_front();
             return true;
         };
-        sp.should_stop = [&] { return stop_req.load(); };
+        sp.should_stop = [&] { return stop_req.load() || g_spill_shutdown_sig != 0; };
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
         auto tr = [&](const char* what, long long a = -1, long long b = -1) {
@@ -11828,6 +11921,7 @@ int main(int argc, char** argv) {
             return true;
         };
         for (;;) {
+            if (g_spill_shutdown_sig != 0) break;
             line_drain_ms = 0.0;
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
@@ -11855,6 +11949,7 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+            if (g_spill_shutdown_sig != 0) break;
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -15802,6 +15897,51 @@ int main(int argc, char** argv) {
                 helper_blobs_before = blobs;
                 helper_bytes_before = bytes;
             }
+        }
+        if (spill_store.enabled() && spill_store.persistent()) {
+            const auto flush_t0 = Clock::now();
+            const int sig = (int) g_spill_shutdown_sig;
+            const char* reason = sig == SIGTERM ? "SIGTERM" : sig == SIGINT ? "SIGINT" : sig != 0 ? "signal" : "exit";
+            if (nan_flush) {
+                nan_flush = false;
+                live_ok = false;
+                checks.clear();
+                tail_ckpt_len = -1;
+                const size_t n_parked = conversations.clear();
+                const size_t n_spilled = spill_store.clear();   // #879: never persist poisoned state across restart
+                std::fprintf(stderr, "strata serve: conversation spill: persist shutdown skipped after non-finite "
+                                     "logits (#879, %s): cleared %zu parked and %zu spilled conversation%s\n",
+                             reason, n_parked, n_spilled, n_spilled == 1 ? "" : "s");
+            } else {
+                size_t ram_flushed = 0;
+                bool live_flushed = false;
+                std::string ferr;
+                if (const strata::core::SessionFileIdentity* sid = spill_identity()) {
+                    ram_flushed = spill_store.flush_cache(conversations, *sid, ferr);
+                    (void) conversations.take_reuse();   // free retained KV copy before direct live spill preflight
+                    if (live_ok && !live.empty() && stages.empty() && conversations.wants((int64_t) live.size())) {
+                        spill_store.drop_superseded(live, live_imgs, checks, cvec_cached, loop_passes_cached);
+                        const strata::core::ConversationView lview{live, live_imgs, checks, cvec_cached,
+                                                                   loop_passes_cached};
+                        live_flushed = spill_direct_from(lview);
+                    }
+                }
+                const double flush_ms = std::chrono::duration<double, std::milli>(Clock::now() - flush_t0).count();
+                std::fprintf(stderr, "strata serve: conversation spill: persist shutdown flush (%s): ram_flushed=%zu "
+                                     "live_flushed=%d spilled=%zu bytes=%zu in %.1f ms%s%s\n",
+                             reason, ram_flushed, live_flushed ? 1 : 0, spill_store.size(), spill_store.bytes(), flush_ms,
+                             ferr.empty() ? "" : "; last_err=", ferr.empty() ? "" : ferr.c_str());
+            }
+#if !defined(_WIN32)
+            struct sigaction dsa {};
+            dsa.sa_handler = SIG_DFL;
+            sigemptyset(&dsa.sa_mask);
+            ::sigaction(SIGTERM, &dsa, nullptr);
+            ::sigaction(SIGINT, &dsa, nullptr);
+#else
+            std::signal(SIGTERM, SIG_DFL);
+            std::signal(SIGINT, SIG_DFL);
+#endif
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         return 0;
