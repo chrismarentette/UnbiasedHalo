@@ -2,9 +2,9 @@
 
 ## Human generated message
 
-Started based on Bobs engine, a fork of PolyStrata as a base that stripped nonsense and is a build yourself solution.
+Started based on Unbiased Bob's engine, a fork of PolyStrata, which is a fork of Strata, and serves as a base, stripped of nonsense and is a build yourself solution, so I am not gonna hold yer hand.
 
-We use multiple heads with llama-swap to serve models with the best option.
+We use llama-swap to serve models with the best backend for the model.
 
 We strive to pull in any and all tricks and ideas from any and all engines we can find. Focused on running the best model options for the hardware.
 
@@ -12,9 +12,21 @@ Features we have added:
 - Runtime pruning
 - Zero-reload per request looping
 - Metrics support
-- Highly optimized over strix-llama.cpp, Strata, etc.
+- Custom zero spill kernels
+- Multiple stage speculative drafting
+- Unified memory page cache hygiene
+- Streaming tool-call healing
+- Thinking token caps
+- Live elastic VRAM
+- Zero-thrash expert loading
+- Native dual CCD tuning
+- Multiple chat KV cache protection
+- Persistent NVMe KV cache across model swaps
+- Dedicated multi-model heads
 
-Llama.cpp supports more models OOB. Gufo is faster to a point at lower context limits. We may add a head for hrx-loom which has faster raw Inkling speeds. Unbiased Halo uses unconstrained tool calls, use llama is you want safer choice.
+Llama.cpp supports more models OOB. Gufo can be faster to a point.
+
+Unbiased Halo uses unconstrained tool calls, use llama if you want a safer choice.
 
 ##  AI Generated: Read Me First
 
