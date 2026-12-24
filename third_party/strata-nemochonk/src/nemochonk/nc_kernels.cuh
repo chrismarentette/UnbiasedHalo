@@ -445,6 +445,29 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
                           float* d_cand_val, int32_t* d_cand_id, int max_cands,
                           cudaStream_t stream);
 
+// ---- Vocab Shortlist Projection & Exact Fallback Trigger (QFN --head-vocab / --mtp-draft-vocab port) ----
+void nc_gather_rows_bytes(const uint8_t* src, const int32_t* d_row_ids, int row_offset,
+                          uint8_t* dst, int n_rows, size_t row_bytes, cudaStream_t stream);
+
+void nc_bf16_row_norm_f32(const __nv_bfloat16* h, int K, float* d_out_norm, cudaStream_t stream);
+
+void nc_weight_tail_max_l2_norm(const NcLinearWeight& W, int row_offset,
+                                const uint8_t* d_in_shortlist, int full_vocab,
+                                uint32_t* d_max_norm_bits, cudaStream_t stream);
+
+void nc_argmax_remap_f32(const float* logits, int n_short, const int32_t* d_sub_to_id,
+                         int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+
+void nc_head_shortlist_trigger_f32(const float* logits, int n_short, const int32_t* d_sub_to_id,
+                                   const float* d_h_norm, float tail_max_norm,
+                                   float margin_thresh, bool check_exact_bound,
+                                   int32_t* d_out_id, float* d_out_val, int32_t* d_fallback_flag,
+                                   float* d_scratch_val, int32_t* d_scratch_id,
+                                   cudaStream_t stream);
+
+void nc_scatter_logits_f32(const float* src, int n_short, const int32_t* d_sub_to_id,
+                           float* dst, int full_vocab, cudaStream_t stream);
+
 // Asymmetric Peer Experts direct hardware signaling (mapped portable host flags, zero host sync)
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
