@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 #include <float.h>
 
@@ -5422,6 +5423,387 @@ void nc_mxfp4_experts_gpu_grouped(
     k_mxfp4_w2_accum_grouped<<<g2, 128, 0, stream>>>(
         inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
         latent_dim, inter_dim);
+}
+
+// Load-time GPU repack: GGUF 17B block_mxfp4 W1 [I, nb1, 17] -> 16B-aligned planar nibbles [I, L/2]
+// + delta-packed UE8M0 scales [I, g1_row] (12x2b delta + 8b base, lossless 0xffff0000u escape).
+__global__ void k_repack_mxfp4_blk_to_w1_planar(
+    const uint8_t* __restrict__ raw_w1,
+    uint8_t* __restrict__ dst_w1_packed,
+    uint32_t* __restrict__ dst_w1_scale_dp,
+    uint8_t* __restrict__ dst_w1_esc,
+    uint32_t* __restrict__ d_esc_cnt,
+    uint32_t max_esc_slots,
+    int I, int L) {
+
+    const int nb1 = L >> 5;
+    const int g1_row = (nb1 + NC_W1_SCALE_GRP - 1) / NC_W1_SCALE_GRP;
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= I) return;
+
+    const uint8_t* srow = raw_w1 + (int64_t)r * (int64_t)nb1 * 17;
+    uint4* prow = reinterpret_cast<uint4*>(dst_w1_packed + (int64_t)r * (int64_t)(L >> 1));
+    uint32_t* wrow = dst_w1_scale_dp + (int64_t)r * (int64_t)g1_row;
+
+    // 1. Split 17B GGUF block_mxfp4 (1B scale + 16B split lo[0..15]/hi[16..31]) -> 16B planar interleaved nibbles.
+    for (int b = 0; b < nb1; ++b) {
+        const uint8_t* blk = srow + b * 17;
+        uint8_t out_b[16];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t a0 = blk[1 + 2 * j] & 0x0Fu;
+            const uint8_t a1 = blk[1 + 2 * j + 1] & 0x0Fu;
+            out_b[j] = (uint8_t)(a0 | (a1 << 4));
+            const uint8_t h0 = (blk[1 + 2 * j] >> 4) & 0x0Fu;
+            const uint8_t h1 = (blk[1 + 2 * j + 1] >> 4) & 0x0Fu;
+            out_b[j + 8] = (uint8_t)(h0 | (h1 << 4));
+        }
+        uint4 v;
+        memcpy(&v, out_b, 16);
+        prow[b] = v;
+    }
+
+    // 2. Pack UE8M0 scales: 12 x 2-bit deltas + 8-bit base per uint32_t (lossless escape 0xffff0000u).
+    for (int g = 0; g < g1_row; ++g) {
+        const int base = g * NC_W1_SCALE_GRP;
+        const uint8_t pad = (base < nb1) ? srow[base * 17] : 120u;
+        uint8_t tmp[NC_W1_SCALE_GRP];
+        #pragma unroll
+        for (int i = 0; i < NC_W1_SCALE_GRP; ++i) {
+            tmp[i] = (base + i < nb1) ? srow[(base + i) * 17] : pad;
+        }
+        uint32_t w = 0u;
+        if (!nc_ue8m0_try_pack_w1(tmp, w)) {
+            const uint32_t idx = atomicAdd(d_esc_cnt, 1u);
+            if (idx < max_esc_slots && idx < NC_UE8M0_MAX_ESC && dst_w1_esc != nullptr) {
+                uint8_t* ep = dst_w1_esc + (size_t)idx * NC_W1_SCALE_GRP;
+                #pragma unroll
+                for (int i = 0; i < NC_W1_SCALE_GRP; ++i) ep[i] = tmp[i];
+                w = NC_UE8M0_ESC | idx;
+            } else {
+                // Overflow sentinel: caller checks *d_esc_cnt >= min(max_esc_slots, 65536).
+                w = NC_UE8M0_ESC | 0xffffu;
+            }
+        }
+        wrow[g] = w;
+    }
+}
+
+// Load-time GPU repack: GGUF 17B block_mxfp4 W2 [L, nb2, 17] -> column-major 16B-aligned planar E2M1 nibbles
+// [I, L/2] + column-major 16x2b fixed-palette [119..122] UE8M0 scales [nb2, g2_col].
+// One thread per (column pair, row pair) or one thread per output column `c`?
+// Using 16x16 tiled blocks transposes 32 cols x 32 rows cleanly with coalesced loads/stores!
+__global__ void k_repack_mxfp4_blk_to_w2_colmajor_nibbles(
+    const uint8_t* __restrict__ raw_w2,
+    uint8_t* __restrict__ dst_w2_col_packed,
+    int L, int I) {
+
+    const int nb2 = I >> 5;
+    const int col_bytes = L >> 1;
+    // Grid: x = ceil(I / 32) (column blocks), y = ceil(L / 32) (row blocks)
+    // Block: 16 x 16 = 256 threads; thread (tx, ty) handles 2 cols x 2 rows per sub-tile.
+    const int b = blockIdx.x;
+    const int rb = blockIdx.y;
+    if (b >= nb2 || (rb << 5) >= L) return;
+
+    __shared__ uint8_t s_tile[32][32]; // [local_col][local_row] unpacked 4-bit nibbles
+
+    const int tid = threadIdx.x; // 0..255
+    const int r_loc0 = tid >> 4; // 0..15
+    const int k_loc  = tid & 15; // 0..15
+
+    // Each thread reads 2 rows x 2 nibbles (lo = k_loc, hi = k_loc + 16) from the 17B MXFP4_BLK.
+    #pragma unroll
+    for (int step = 0; step < 2; ++step) {
+        const int r_loc = r_loc0 + step * 16;
+        const int r = (rb << 5) + r_loc;
+        if (r < L) {
+            const uint8_t byte_v = raw_w2[((int64_t)r * (int64_t)nb2 + (int64_t)b) * 17 + 1 + k_loc];
+            s_tile[k_loc][r_loc]      = byte_v & 0x0Fu;
+            s_tile[k_loc + 16][r_loc] = byte_v >> 4;
+        }
+    }
+    __syncthreads();
+
+    // Write column-major packed bytes: 32 cols x 16 row-pairs = 512 bytes (2 bytes/thread).
+    const int c_loc0 = tid >> 4; // 0..15
+    const int r2_loc = tid & 15; // 0..15 (rows 2*r2_loc, 2*r2_loc+1)
+    const int r_out  = (rb << 4) + r2_loc;
+    if (r_out < col_bytes) {
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            const int c_loc = c_loc0 + step * 16;
+            const int c = (b << 5) + c_loc;
+            const uint8_t n0 = s_tile[c_loc][r2_loc * 2];
+            const uint8_t n1 = s_tile[c_loc][r2_loc * 2 + 1];
+            dst_w2_col_packed[(int64_t)c * (int64_t)col_bytes + (int64_t)r_out] = (uint8_t)(n0 | (n1 << 4));
+        }
+    }
+}
+
+__global__ void k_repack_mxfp4_blk_to_w2_colmajor_scales(
+    const uint8_t* __restrict__ raw_w2,
+    uint32_t* __restrict__ dst_w2_scale_dp,
+    uint8_t* __restrict__ dst_w2_esc,
+    uint32_t* __restrict__ d_esc_cnt,
+    uint32_t max_esc_slots,
+    int L, int I) {
+
+    const int nb2 = I >> 5;
+    const int g2_col = (L + NC_W2_SCALE_GRP - 1) / NC_W2_SCALE_GRP;
+    const int idx_all = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = nb2 * g2_col;
+    if (idx_all >= total) return;
+
+    const int b  = idx_all / g2_col;
+    const int rg = idx_all - b * g2_col;
+    const int r0 = rg * NC_W2_SCALE_GRP;
+
+    uint8_t tmp[NC_W2_SCALE_GRP];
+    #pragma unroll
+    for (int i = 0; i < NC_W2_SCALE_GRP; ++i) {
+        const int r = r0 + i;
+        tmp[i] = (r < L) ? raw_w2[((int64_t)r * (int64_t)nb2 + (int64_t)b) * 17] : NC_W2_SCALE_BASE;
+    }
+
+    uint32_t w = 0u;
+    if (!nc_ue8m0_try_pack_w2(tmp, w)) {
+        const uint32_t eidx = atomicAdd(d_esc_cnt, 1u);
+        if (eidx < max_esc_slots && eidx < NC_UE8M0_MAX_ESC && dst_w2_esc != nullptr) {
+            uint8_t* ep = dst_w2_esc + (size_t)eidx * NC_W2_SCALE_GRP;
+            #pragma unroll
+            for (int i = 0; i < NC_W2_SCALE_GRP; ++i) ep[i] = tmp[i];
+            w = NC_UE8M0_ESC | eidx;
+        } else {
+            w = NC_UE8M0_ESC | 0xffffu;
+        }
+    }
+    dst_w2_scale_dp[idx_all] = w;
+}
+
+// Load-time / LRU-promotion GPU repack: row-major OCP MXFP4 -> planar + delta-packed + col-major W2.
+__global__ void k_repack_mxfp4_ocp_to_w1_scales(
+    const uint8_t* __restrict__ src_w1_scale,
+    uint32_t* __restrict__ dst_w1_scale_dp,
+    uint8_t* __restrict__ dst_w1_esc,
+    uint32_t* __restrict__ d_esc_cnt,
+    uint32_t max_esc_slots,
+    int I, int L) {
+
+    const int nb1 = L >> 5;
+    const int g1_row = (nb1 + NC_W1_SCALE_GRP - 1) / NC_W1_SCALE_GRP;
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= I) return;
+
+    const uint8_t* srow = src_w1_scale + (int64_t)r * (int64_t)nb1;
+    uint32_t* wrow = dst_w1_scale_dp + (int64_t)r * (int64_t)g1_row;
+    for (int g = 0; g < g1_row; ++g) {
+        const int base = g * NC_W1_SCALE_GRP;
+        const uint8_t pad = (base < nb1) ? srow[base] : 120u;
+        uint8_t tmp[NC_W1_SCALE_GRP];
+        #pragma unroll
+        for (int i = 0; i < NC_W1_SCALE_GRP; ++i) {
+            tmp[i] = (base + i < nb1) ? srow[base + i] : pad;
+        }
+        uint32_t w = 0u;
+        if (!nc_ue8m0_try_pack_w1(tmp, w)) {
+            const uint32_t eidx = atomicAdd(d_esc_cnt, 1u);
+            if (eidx < max_esc_slots && eidx < NC_UE8M0_MAX_ESC && dst_w1_esc != nullptr) {
+                uint8_t* ep = dst_w1_esc + (size_t)eidx * NC_W1_SCALE_GRP;
+                #pragma unroll
+                for (int i = 0; i < NC_W1_SCALE_GRP; ++i) ep[i] = tmp[i];
+                w = NC_UE8M0_ESC | eidx;
+            } else {
+                w = NC_UE8M0_ESC | 0xffffu;
+            }
+        }
+        wrow[g] = w;
+    }
+}
+
+__global__ void k_repack_mxfp4_ocp_to_w2_colmajor_nibbles(
+    const uint8_t* __restrict__ src_w2_packed,
+    uint8_t* __restrict__ dst_w2_col_packed,
+    int L, int I) {
+
+    const int src_rb = I >> 1;
+    const int col_bytes = L >> 1;
+    const int b = blockIdx.x;
+    const int rb = blockIdx.y;
+    if ((b << 5) >= I || (rb << 5) >= L) return;
+
+    __shared__ uint8_t s_tile[32][32]; // [local_col][local_row]
+    const int tid = threadIdx.x;
+    const int r_loc0 = tid >> 4;
+    const int k_pair = tid & 15; // 2 adjacent columns (2*k_pair, 2*k_pair+1)
+
+    #pragma unroll
+    for (int step = 0; step < 2; ++step) {
+        const int r_loc = r_loc0 + step * 16;
+        const int r = (rb << 5) + r_loc;
+        if (r < L) {
+            const uint8_t byte_v = src_w2_packed[(int64_t)r * (int64_t)src_rb + (int64_t)(b << 4) + k_pair];
+            s_tile[2 * k_pair][r_loc]     = byte_v & 0x0Fu;
+            s_tile[2 * k_pair + 1][r_loc] = byte_v >> 4;
+        }
+    }
+    __syncthreads();
+
+    const int c_loc0 = tid >> 4;
+    const int r2_loc = tid & 15;
+    const int r_out  = (rb << 4) + r2_loc;
+    if (r_out < col_bytes) {
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            const int c_loc = c_loc0 + step * 16;
+            const int c = (b << 5) + c_loc;
+            const uint8_t n0 = s_tile[c_loc][r2_loc * 2];
+            const uint8_t n1 = s_tile[c_loc][r2_loc * 2 + 1];
+            dst_w2_col_packed[(int64_t)c * (int64_t)col_bytes + (int64_t)r_out] = (uint8_t)(n0 | (n1 << 4));
+        }
+    }
+}
+
+__global__ void k_repack_mxfp4_ocp_to_w2_colmajor_scales(
+    const uint8_t* __restrict__ src_w2_scale,
+    uint32_t* __restrict__ dst_w2_scale_dp,
+    uint8_t* __restrict__ dst_w2_esc,
+    uint32_t* __restrict__ d_esc_cnt,
+    uint32_t max_esc_slots,
+    int L, int I) {
+
+    const int nb2 = I >> 5;
+    const int g2_col = (L + NC_W2_SCALE_GRP - 1) / NC_W2_SCALE_GRP;
+    const int idx_all = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx_all >= nb2 * g2_col) return;
+
+    const int b  = idx_all / g2_col;
+    const int rg = idx_all - b * g2_col;
+    const int r0 = rg * NC_W2_SCALE_GRP;
+
+    uint8_t tmp[NC_W2_SCALE_GRP];
+    #pragma unroll
+    for (int i = 0; i < NC_W2_SCALE_GRP; ++i) {
+        const int r = r0 + i;
+        tmp[i] = (r < L) ? src_w2_scale[(int64_t)r * (int64_t)nb2 + (int64_t)b] : NC_W2_SCALE_BASE;
+    }
+
+    uint32_t w = 0u;
+    if (!nc_ue8m0_try_pack_w2(tmp, w)) {
+        const uint32_t eidx = atomicAdd(d_esc_cnt, 1u);
+        if (eidx < max_esc_slots && eidx < NC_UE8M0_MAX_ESC && dst_w2_esc != nullptr) {
+            uint8_t* ep = dst_w2_esc + (size_t)eidx * NC_W2_SCALE_GRP;
+            #pragma unroll
+            for (int i = 0; i < NC_W2_SCALE_GRP; ++i) ep[i] = tmp[i];
+            w = NC_UE8M0_ESC | eidx;
+        } else {
+            w = NC_UE8M0_ESC | 0xffffu;
+        }
+    }
+    dst_w2_scale_dp[idx_all] = w;
+}
+
+void nc_repack_mxfp4_blk_to_planar_gpu(
+    const uint8_t* d_raw_w1, const uint8_t* d_raw_w2,
+    uint8_t* d_dst_slot, int latent_dim, int inter_dim,
+    uint8_t* d_w1_esc_scratch, uint32_t* d_w1_esc_cnt,
+    uint8_t* d_w2_esc_scratch, uint32_t* d_w2_esc_cnt,
+    uint32_t max_esc_slots, cudaStream_t stream) {
+    const NcPlanarMxfp4Layout pl = nc_planar_mxfp4_layout(latent_dim, inter_dim);
+    uint8_t*  dst_w1_p = d_dst_slot;
+    uint32_t* dst_w1_s = reinterpret_cast<uint32_t*>(dst_w1_p + pl.w1_packed_bytes);
+    uint8_t*  dst_w2_p = reinterpret_cast<uint8_t*>(dst_w1_s) + pl.w1_scale_bytes;
+    uint32_t* dst_w2_s = reinterpret_cast<uint32_t*>(dst_w2_p + pl.w2_packed_bytes);
+
+    k_repack_mxfp4_blk_to_w1_planar<<<(inter_dim + 127) / 128, 128, 0, stream>>>(
+        d_raw_w1, dst_w1_p, dst_w1_s, d_w1_esc_scratch, d_w1_esc_cnt, max_esc_slots,
+        inter_dim, latent_dim);
+
+    dim3 gw2((inter_dim + 31) / 32, (latent_dim + 31) / 32);
+    k_repack_mxfp4_blk_to_w2_colmajor_nibbles<<<gw2, 256, 0, stream>>>(
+        d_raw_w2, dst_w2_p, latent_dim, inter_dim);
+
+    const int n_w2_words = pl.nb2 * pl.g2_col;
+    k_repack_mxfp4_blk_to_w2_colmajor_scales<<<(n_w2_words + 127) / 128, 128, 0, stream>>>(
+        d_raw_w2, dst_w2_s, d_w2_esc_scratch, d_w2_esc_cnt, max_esc_slots,
+        latent_dim, inter_dim);
+}
+
+void nc_repack_mxfp4_ocp_to_planar_gpu(
+    const uint8_t* d_ocp_slot,
+    size_t w1p_off, size_t w1s_off, size_t w2p_off, size_t w2s_off,
+    uint8_t* d_dst_slot, int latent_dim, int inter_dim,
+    uint8_t* d_w1_esc_scratch, uint32_t* d_w1_esc_cnt,
+    uint8_t* d_w2_esc_scratch, uint32_t* d_w2_esc_cnt,
+    uint32_t max_esc_slots, cudaStream_t stream) {
+    const NcPlanarMxfp4Layout pl = nc_planar_mxfp4_layout(latent_dim, inter_dim);
+    uint8_t*  dst_w1_p = d_dst_slot;
+    uint32_t* dst_w1_s = reinterpret_cast<uint32_t*>(dst_w1_p + pl.w1_packed_bytes);
+    uint8_t*  dst_w2_p = reinterpret_cast<uint8_t*>(dst_w1_s) + pl.w1_scale_bytes;
+    uint32_t* dst_w2_s = reinterpret_cast<uint32_t*>(dst_w2_p + pl.w2_packed_bytes);
+
+    // W1 packed nibbles are already 16B-aligned row-major OCP E2M1 -> straight D2D copy.
+    cudaMemcpyAsync(dst_w1_p, d_ocp_slot + w1p_off,
+                    (size_t)inter_dim * (size_t)(latent_dim >> 1),
+                    cudaMemcpyDeviceToDevice, stream);
+
+    k_repack_mxfp4_ocp_to_w1_scales<<<(inter_dim + 127) / 128, 128, 0, stream>>>(
+        d_ocp_slot + w1s_off, dst_w1_s, d_w1_esc_scratch, d_w1_esc_cnt, max_esc_slots,
+        inter_dim, latent_dim);
+
+    dim3 gw2((inter_dim + 31) / 32, (latent_dim + 31) / 32);
+    k_repack_mxfp4_ocp_to_w2_colmajor_nibbles<<<gw2, 256, 0, stream>>>(
+        d_ocp_slot + w2p_off, dst_w2_p, latent_dim, inter_dim);
+
+    const int n_w2_words = pl.nb2 * pl.g2_col;
+    k_repack_mxfp4_ocp_to_w2_colmajor_scales<<<(n_w2_words + 127) / 128, 128, 0, stream>>>(
+        d_ocp_slot + w2s_off, dst_w2_s, d_w2_esc_scratch, d_w2_esc_cnt, max_esc_slots,
+        latent_dim, inter_dim);
+}
+
+void nc_mxfp4_experts_planar_grouped(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups,
+    const GpuExpertEsc* d_group_esc,
+    int n_groups, int max_group_count,
+    const int32_t* d_group_tok_ids, const float* d_group_weights,
+    __nv_bfloat16* inter_scratch, float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    if (n_groups <= 0 || max_group_count <= 0) return;
+
+    const float inv_clamp = 1.0f / clamp_scale;
+    const dim3 g1((inter_dim + 15) / 16, n_groups);
+    const int nb2 = inter_dim >> 5;
+    // Choose split-K across CUs so low-group-count decode (T=1, 8-16 experts) saturates all 40 gfx1151 CUs.
+    int split_k = 1;
+    if (n_groups <= 16 && nb2 >= 16) split_k = 4;
+    else if (n_groups <= 32 && nb2 >= 8) split_k = 2;
+    const dim3 g2((latent_dim + 255) / 256, n_groups, split_k);
+
+    const bool has_esc = (d_group_esc != nullptr);
+    auto launch = [&](auto cnt_tag, auto esc_tag) {
+        constexpr int CNT = decltype(cnt_tag)::value;
+        constexpr bool HAS_ESC = decltype(esc_tag)::value;
+        k_mxfp4_w1_planar_grouped<CNT, HAS_ESC><<<g1, 128, 0, stream>>>(
+            latent_in, d_groups, d_group_esc, d_group_tok_ids, inter_scratch,
+            inter_dim, latent_dim, clamp_scale, inv_clamp);
+        k_mxfp4_w2_sparse_grouped<CNT, HAS_ESC><<<g2, 128, 0, stream>>>(
+            inter_scratch, d_groups, d_group_esc, d_group_tok_ids, d_group_weights,
+            latent_accum, latent_dim, inter_dim);
+    };
+
+    const int c = std::min(4, max_group_count);
+    if (!has_esc) {
+        if (c == 1)      launch(std::integral_constant<int, 1>{}, std::false_type{});
+        else if (c == 2) launch(std::integral_constant<int, 2>{}, std::false_type{});
+        else if (c == 3) launch(std::integral_constant<int, 3>{}, std::false_type{});
+        else             launch(std::integral_constant<int, 4>{}, std::false_type{});
+    } else {
+        if (c == 1)      launch(std::integral_constant<int, 1>{}, std::true_type{});
+        else if (c == 2) launch(std::integral_constant<int, 2>{}, std::true_type{});
+        else if (c == 3) launch(std::integral_constant<int, 3>{}, std::true_type{});
+        else             launch(std::integral_constant<int, 4>{}, std::true_type{});
+    }
 }
 
 // ============================================================================

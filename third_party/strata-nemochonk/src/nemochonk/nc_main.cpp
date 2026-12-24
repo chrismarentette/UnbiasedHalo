@@ -143,6 +143,8 @@ void print_usage() {
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
+        "  --dense-repack MODE    Load-time Q8_0 dense repack: off | balanced | fast (default: off)\n"
+        "  --planar-mxfp4         Load-time planar MXFP4 + UE8M0 delta-pack + sparse col-major W2 decode\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
@@ -810,6 +812,19 @@ int main(int argc, char** argv) {
         else if (a == "--mmproj") opts.mmproj_path = nx();
         else if (a == "--image") image_path = nx();
         else if (a == "--dense-repack") opts.dense_repack = nx();
+        else if (a == "--planar-mxfp4") {
+            if (i + 1 < argc) {
+                std::string nv = argv[i + 1];
+                if (nv == "0" || nv == "1" || nv == "on" || nv == "off" || nv == "true" || nv == "false") {
+                    ++i;
+                    opts.planar_mxfp4 = (nv == "1" || nv == "on" || nv == "true");
+                } else {
+                    opts.planar_mxfp4 = true;
+                }
+            } else {
+                opts.planar_mxfp4 = true;
+            }
+        }
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();

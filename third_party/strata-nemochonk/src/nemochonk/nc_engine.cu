@@ -168,6 +168,14 @@ struct MoeLayerWeights {
     bool pinned_mxfp4_no_host = false;
 
     // GPU VRAM resident pool for MXFP4 or K-quant experts (each slot = m.eb.total() bytes)
+    bool is_planar_mxfp4 = false;
+    bool has_planar_esc = false;
+    uint64_t planar_w1_esc_total = 0;
+    uint64_t planar_w2_esc_total = 0;
+    std::vector<uint8_t*> d_w1_esc_slots;
+    std::vector<uint8_t*> d_w2_esc_slots;
+    std::vector<uint8_t*> d_peer_w1_esc_slots;
+    std::vector<uint8_t*> d_peer_w2_esc_slots;
     uint8_t* d_expert_pool = nullptr;
     int vram_slots = 0;
 
@@ -188,9 +196,11 @@ struct MoeLayerWeights {
     // Async g.copy_stream LRU promotion state (zero g.stream stall; batches up to 6 hot experts/prefill chunk!)
     static constexpr int MAX_PROMO_BATCH = 6;
     bool promo_in_flight = false;
+    bool promo_is_planar = false;
     int  promo_count = 0;
     int  promo_cands[MAX_PROMO_BATCH] = {};
     int  promo_slots[MAX_PROMO_BATCH] = {};
+    uint32_t promo_max_esc = 0;
     cudaEvent_t promo_ev = nullptr;
 
     const uint8_t* host_w1_p(int e) const { return host_arena.get() + slices[(size_t)e].w1_off; }
@@ -390,6 +400,9 @@ struct GpuCtx {
     int32_t*        d_task_tok = nullptr;
     float*          d_task_wt = nullptr;
     GpuExpertGroup* d_groups = nullptr;
+    GpuExpertEsc*   d_group_esc = nullptr;
+    GpuExpertEsc*   h_group_esc = nullptr;
+    size_t          group_esc_cap = 0;
 
     int32_t* h_topk_ids = nullptr;
     float*   h_topk_wts = nullptr;
@@ -424,6 +437,24 @@ struct GpuCtx {
     size_t rb_max_bytes = 0;
     cudaEvent_t     ev_h2d_groups = nullptr;
     bool            h2d_groups_pending = false;
+    cudaEvent_t     ev_h2d_esc = nullptr;
+    bool            h2d_esc_pending = false;
+
+    // Reusable staging for non-blocking planar MXFP4 LRU promotion (no per-promotion malloc/sync/free)
+    uint8_t*    d_promo_ocp = nullptr;
+    size_t      promo_ocp_cap = 0;
+    uint8_t*    d_promo_e1 = nullptr;
+    uint8_t*    d_promo_e2 = nullptr;
+    uint32_t    promo_max_esc_cap = 0;
+    uint32_t*   d_promo_ecnt = nullptr;
+    uint32_t*   h_promo_ecnt = nullptr;
+    bool        planar_promo_active = false;
+
+    struct DeferredDevFree {
+        void* ptr = nullptr;
+        cudaEvent_t ev = nullptr;
+    };
+    std::vector<DeferredDevFree> deferred_frees;
     float*         h_latent_cpu_ring[CPU_OUT_RING] = {};
     cudaEvent_t    cpu_ring_ev[CPU_OUT_RING] = {};
     bool           cpu_ring_busy[CPU_OUT_RING] = {};
@@ -477,6 +508,31 @@ struct GpuCtx {
         }
         cudaFree(p);
     }
+    void defer_dev_free(void* p) {
+        if (!p) return;
+        cudaEvent_t ev = nullptr;
+        if (stream && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventRecord(ev, stream) == cudaSuccess) {
+            deferred_frees.push_back({p, ev});
+        } else {
+            if (ev) cudaEventDestroy(ev);
+            if (stream) cudaStreamSynchronize(stream);
+            dev_free(p);
+        }
+    }
+    void reap_deferred_frees() {
+        size_t w = 0;
+        for (size_t i = 0; i < deferred_frees.size(); ++i) {
+            auto& df = deferred_frees[i];
+            if (df.ev == nullptr || cudaEventQuery(df.ev) == cudaSuccess) {
+                if (df.ev) cudaEventDestroy(df.ev);
+                dev_free(df.ptr);
+            } else {
+                deferred_frees[w++] = df;
+            }
+        }
+        deferred_frees.resize(w);
+    }
 
     void free_all() {
         cudaSetDevice(dev_id);
@@ -497,8 +553,16 @@ struct GpuCtx {
             d_cold_tok[i] = nullptr; d_cold_wt[i] = nullptr;
         }
         cold_stage_slots = 0;
+        for (auto& df : deferred_frees) {
+            if (df.ev) cudaEventDestroy(df.ev);
+        }
+        deferred_frees.clear();
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
+        d_group_esc = nullptr;
+        d_promo_ocp = nullptr; promo_ocp_cap = 0;
+        d_promo_e1 = nullptr; d_promo_e2 = nullptr; promo_max_esc_cap = 0;
+        d_promo_ecnt = nullptr; planar_promo_active = false;
         elastic_exp_vmm.release();
         elastic_moes.clear();
         elastic_moe_off.clear();
@@ -512,6 +576,9 @@ struct GpuCtx {
         free_host(h_w2_ptrs); free_host(h_s2_ptrs);
         free_host(h_task_tok); free_host(h_task_wt);
         free_host(h_groups);
+        free_host(h_group_esc);
+        group_esc_cap = 0;
+        free_host(h_promo_ecnt);
         free_host(h_task_pkt);
         free_host(h_group_pkt);
         free_host(h_router_d2h);
@@ -529,6 +596,8 @@ struct GpuCtx {
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
         h2d_groups_pending = false;
+        if (ev_h2d_esc) { cudaEventDestroy(ev_h2d_esc); ev_h2d_esc = nullptr; }
+        h2d_esc_pending = false;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (d_cublas_ws) { cudaFree(d_cublas_ws); d_cublas_ws = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
@@ -547,6 +616,8 @@ struct PeerCtx {
     cudaEvent_t done_ev = nullptr;
     cudaEvent_t ev_h2d_groups = nullptr;
     bool h2d_groups_pending = false;
+    cudaEvent_t ev_h2d_esc = nullptr;
+    bool h2d_esc_pending = false;
     std::vector<void*> allocs;
 
     __nv_bfloat16* d_latent_in = nullptr;
@@ -562,6 +633,9 @@ struct PeerCtx {
     int32_t* d_task_tok = nullptr;
     float* d_task_wt = nullptr;
     GpuExpertGroup* d_groups = nullptr;
+    GpuExpertEsc*   d_group_esc = nullptr;
+    GpuExpertEsc*   h_group_esc = nullptr;
+    size_t          group_esc_cap = 0;
     GpuTaskPacket* d_task_pkt = nullptr;
     GpuGroupPacket* d_group_pkt = nullptr;
     int* d_blocks_finished = nullptr;
@@ -611,6 +685,17 @@ struct PeerCtx {
         allocs.push_back(p);
         return static_cast<T*>(p);
     }
+    void dev_free(void* p) {
+        if (!p) return;
+        for (size_t i = 0; i < allocs.size(); ++i) {
+            if (allocs[i] == p) {
+                allocs[i] = allocs.back();
+                allocs.pop_back();
+                break;
+            }
+        }
+        cudaFree(p);
+    }
 
     void free_all(int main_dev_id = 0) {
         if (dev_id >= 0) {
@@ -623,8 +708,11 @@ struct PeerCtx {
             if (done_ev) { cudaEventDestroy(done_ev); done_ev = nullptr; }
             if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
             h2d_groups_pending = false;
+            if (ev_h2d_esc) { cudaEventDestroy(ev_h2d_esc); ev_h2d_esc = nullptr; }
+            h2d_esc_pending = false;
             for (void* p : allocs) cudaFree(p);
             allocs.clear();
+            d_group_esc = nullptr;
             if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         }
         cudaSetDevice(main_dev_id);
@@ -642,7 +730,7 @@ struct PeerCtx {
         free_host(h_w1_ptrs); free_host(h_s1_ptrs);
         free_host(h_w2_ptrs); free_host(h_s2_ptrs);
         free_host(h_task_tok); free_host(h_task_wt);
-        free_host(h_groups); free_host(h_task_pkt); free_host(h_group_pkt);
+        free_host(h_groups); free_host(h_group_esc); group_esc_cap = 0; free_host(h_task_pkt); free_host(h_group_pkt);
         free_host(h_done_flag);
         d_done_flag_peer = nullptr;
         d_done_flag_main = nullptr;
@@ -723,6 +811,7 @@ struct NcEngine::Impl {
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
     int sk_expert_count = 0;
+    bool planar_mxfp4_enabled = false;
     std::string eprof_path;
     std::vector<uint64_t> eprof_counts; // [num_moe_layers * num_experts]
 
@@ -891,20 +980,9 @@ struct NcEngine::Impl {
         cudaStreamSynchronize(g.stream);
         if (g.copy_stream) cudaStreamSynchronize(g.copy_stream);
         for (MoeLayerWeights* mp : g.elastic_moes) {
-            if (mp->promo_in_flight) {
-                for (int pi = 0; pi < mp->promo_count; ++pi) {
-                    const int c = mp->promo_cands[pi];
-                    const int sl = mp->promo_slots[pi];
-                    if (sl >= 0 && sl < mp->vram_slots && c >= 0 && c < (int)mp->expert_to_slot.size()) {
-                        mp->expert_to_slot[(size_t)c] = sl;
-                        mp->slot_to_expert[(size_t)sl] = c;
-                        mp->slot_last_use[(size_t)sl] = ++mp->lru_clock;
-                    }
-                }
-                mp->promo_in_flight = false;
-                mp->promo_count = 0;
-            }
+            commit_moe_promotions(g, *mp);
         }
+        g.reap_deferred_frees();
     }
 
     bool ensure_kv_mapped(int need_tokens, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats, std::string& err) {
@@ -1882,7 +1960,16 @@ struct NcEngine::Impl {
             m.is_kquant = false;
             m.w1_qtype  = NcQuantType::MXFP4_OCP;
             m.w2_qtype  = NcQuantType::MXFP4_OCP;
-            m.eb = eb;
+            if (planar_mxfp4_enabled && (L & 31) == 0 && (I & 31) == 0) {
+                const NcPlanarMxfp4Layout pl = nc_planar_mxfp4_layout(L, I);
+                m.is_planar_mxfp4 = true;
+                m.eb.w1_packed = pl.w1_packed_bytes;
+                m.eb.w1_scale  = pl.w1_scale_bytes;
+                m.eb.w2_packed = pl.w2_packed_bytes;
+                m.eb.w2_scale  = pl.w2_scale_bytes;
+            } else {
+                m.eb = eb;
+            }
             m.eb.raw_w1 = (size_t)I * nc_qtype_row_bytes(q1, L);
             m.eb.raw_w2 = (size_t)L * nc_qtype_row_bytes(q2, I);
         } else if (nc_qtype_is_kquant(q1) && nc_qtype_is_kquant(q2)) {
@@ -1980,6 +2067,8 @@ struct NcEngine::Impl {
             if (!m.d_peer_expert_pool) return false;
         }
 
+        const bool is_pl = m.is_planar_mxfp4;
+        const ExpertBytes& host_eb = is_pl ? eb : m.eb;
         size_t cur_off = 0;
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
@@ -1988,10 +2077,11 @@ struct NcEngine::Impl {
                 continue;
             }
             sl.w1_off = cur_off;
-            sl.s1_off = cur_off + m.eb.w1_packed;
-            sl.w2_off = cur_off + m.eb.w1_packed + m.eb.w1_scale;
-            sl.s2_off = cur_off + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed;
-            cur_off = (cur_off + m.eb.total() + 63u) & ~size_t(63);
+            sl.s1_off = cur_off + host_eb.w1_packed;
+            sl.w2_off = cur_off + host_eb.w1_packed + host_eb.w1_scale;
+            sl.s2_off = cur_off + host_eb.w1_packed + host_eb.w1_scale + host_eb.w2_packed;
+            sl.nbytes = host_eb.total();
+            cur_off = (cur_off + host_eb.total() + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
         if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
@@ -2006,7 +2096,22 @@ struct NcEngine::Impl {
                     for (int e = t; e < E; e += n_thr) {
                         if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
                         std::string lerr;
-                        if (!gguf_read_one_expert(m, e, cfg, m.host_arena.get() + m.slices[(size_t)e].w1_off, lerr)) {
+                        if (is_pl) {
+                            // Keep host_arena in standard OCP MXFP4 for CPU fallback / dynamic LRU promotion.
+                            const NcGgufDir& src = m.gguf_src ? *m.gguf_src : gguf;
+                            std::vector<uint8_t> r1(m.eb.raw_w1), r2(m.eb.raw_w2);
+                            if (!src.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, r1.data(), m.eb.raw_w1, lerr) ||
+                                !src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, r2.data(), m.eb.raw_w2, lerr)) {
+                                terrs[(size_t)t] = lerr; return;
+                            }
+                            uint8_t* dst = m.host_arena.get() + m.slices[(size_t)e].w1_off;
+                            nc_dq::convert_mxfp4_blk_to_ocp(r1.data(), dst, dst + host_eb.w1_packed,
+                                                            cfg.expert_hidden_dim, cfg.expert_latent_dim);
+                            nc_dq::convert_mxfp4_blk_to_ocp(r2.data(),
+                                                            dst + host_eb.w1_packed + host_eb.w1_scale,
+                                                            dst + host_eb.w1_packed + host_eb.w1_scale + host_eb.w2_packed,
+                                                            cfg.expert_latent_dim, cfg.expert_hidden_dim);
+                        } else if (!gguf_read_one_expert(m, e, cfg, m.host_arena.get() + m.slices[(size_t)e].w1_off, lerr)) {
                             terrs[(size_t)t] = lerr; return;
                         }
                     }
@@ -2016,9 +2121,127 @@ struct NcEngine::Impl {
             for (const auto& te : terrs) if (!te.empty()) { err = te; return false; }
         }
 
+        // Helper: load-time GPU repack of raw 17B MXFP4_BLK experts into planar + UE8M0 delta-packed VRAM slots.
+        auto load_planar_slots = [&](auto& ctx, uint8_t* pool_base, int n_slots,
+                                     const std::vector<int>& slot_to_exp,
+                                     std::vector<uint8_t*>& esc_w1_vec,
+                                     std::vector<uint8_t*>& esc_w2_vec) -> bool {
+            if (n_slots <= 0) return true;
+            cudaSetDevice(ctx.dev_id);
+            const int L = cfg.expert_latent_dim;
+            const int I = cfg.expert_hidden_dim;
+            const NcPlanarMxfp4Layout pl = nc_planar_mxfp4_layout(L, I);
+            const uint32_t max_w1_esc = std::min<uint32_t>(65535u, (uint32_t)I * (uint32_t)pl.g1_row);
+            const uint32_t max_w2_esc = std::min<uint32_t>(65535u, (uint32_t)pl.nb2 * (uint32_t)pl.g2_col);
+            const uint32_t max_esc    = std::max(max_w1_esc, max_w2_esc);
+            esc_w1_vec.assign((size_t)n_slots, nullptr);
+            esc_w2_vec.assign((size_t)n_slots, nullptr);
+
+            uint8_t *d_r1 = nullptr, *d_r2 = nullptr, *d_e1 = nullptr, *d_e2 = nullptr;
+            uint32_t* d_ecnt = nullptr;
+            auto cleanup = [&]() {
+                if (d_r1) cudaFree(d_r1);
+                if (d_r2) cudaFree(d_r2);
+                if (d_e1) cudaFree(d_e1);
+                if (d_e2) cudaFree(d_e2);
+                if (d_ecnt) cudaFree(d_ecnt);
+            };
+            if (cudaMalloc(&d_r1, m.eb.raw_w1) != cudaSuccess ||
+                cudaMalloc(&d_r2, m.eb.raw_w2) != cudaSuccess ||
+                cudaMalloc(&d_e1, std::max<size_t>(16u, (size_t)max_esc * NC_W1_SCALE_GRP)) != cudaSuccess ||
+                cudaMalloc(&d_e2, std::max<size_t>(16u, (size_t)max_esc * NC_W2_SCALE_GRP)) != cudaSuccess ||
+                cudaMalloc(&d_ecnt, 2u * sizeof(uint32_t)) != cudaSuccess) {
+                cleanup();
+                err = "planar MXFP4 staging cudaMalloc failed";
+                return false;
+            }
+            const NcGgufDir& src = m.gguf_src ? *m.gguf_src : gguf;
+            constexpr int BATCH = 8;
+            std::vector<std::vector<uint8_t>> r1_buf(BATCH), r2_buf(BATCH);
+            for (int j = 0; j < BATCH; ++j) {
+                r1_buf[(size_t)j].resize(m.eb.raw_w1);
+                r2_buf[(size_t)j].resize(m.eb.raw_w2);
+            }
+            for (int s0 = 0; s0 < n_slots; s0 += BATCH) {
+                const int cnt = std::min(BATCH, n_slots - s0);
+                std::vector<std::string> berrs((size_t)cnt);
+                std::vector<std::thread> bths;
+                bths.reserve((size_t)cnt);
+                for (int j = 0; j < cnt; ++j) {
+                    bths.emplace_back([&, j]() {
+                        const int e = slot_to_exp[(size_t)(s0 + j)];
+                        std::string lerr;
+                        if (!src.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, r1_buf[(size_t)j].data(), m.eb.raw_w1, lerr) ||
+                            !src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, r2_buf[(size_t)j].data(), m.eb.raw_w2, lerr)) {
+                            berrs[(size_t)j] = lerr;
+                        }
+                    });
+                }
+                for (auto& th : bths) th.join();
+                for (const auto& be : berrs) if (!be.empty()) { cleanup(); err = be; return false; }
+
+                for (int j = 0; j < cnt; ++j) {
+                    const int slot = s0 + j;
+                    if (cudaMemcpyAsync(d_r1, r1_buf[(size_t)j].data(), m.eb.raw_w1, cudaMemcpyHostToDevice, ctx.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(d_r2, r2_buf[(size_t)j].data(), m.eb.raw_w2, cudaMemcpyHostToDevice, ctx.stream) != cudaSuccess ||
+                        cudaMemsetAsync(d_ecnt, 0, 2u * sizeof(uint32_t), ctx.stream) != cudaSuccess) {
+                        cleanup();
+                        err = "planar MXFP4 staging H2D failed";
+                        return false;
+                    }
+                    uint8_t* dst_slot = pool_base + (size_t)slot * m.eb.total();
+                    nc_repack_mxfp4_blk_to_planar_gpu(
+                        d_r1, d_r2, dst_slot, L, I,
+                        d_e1, d_ecnt + 0, d_e2, d_ecnt + 1, max_esc, ctx.stream);
+                    uint32_t h_ecnt[2] = {0u, 0u};
+                    if (cudaMemcpyAsync(h_ecnt, d_ecnt, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost, ctx.stream) != cudaSuccess ||
+                        cudaStreamSynchronize(ctx.stream) != cudaSuccess) {
+                        cleanup();
+                        err = "planar MXFP4 repack sync failed";
+                        return false;
+                    }
+                    if (h_ecnt[0] > max_esc || h_ecnt[1] > max_esc ||
+                        h_ecnt[0] >= NC_UE8M0_MAX_ESC || h_ecnt[1] >= NC_UE8M0_MAX_ESC) {
+                        cleanup();
+                        err = "planar MXFP4 UE8M0 escape table overflow";
+                        return false;
+                    }
+                    if (h_ecnt[0] > 0u) {
+                        const size_t eb1 = (size_t)h_ecnt[0] * NC_W1_SCALE_GRP;
+                        uint8_t* p1 = ctx.template dev_alloc<uint8_t>(eb1, err);
+                        if (!p1) { cleanup(); return false; }
+                        if (cudaMemcpyAsync(p1, d_e1, eb1, cudaMemcpyDeviceToDevice, ctx.stream) != cudaSuccess ||
+                            cudaStreamSynchronize(ctx.stream) != cudaSuccess) {
+                            cleanup(); err = "planar MXFP4 W1 escape copy failed"; return false;
+                        }
+                        esc_w1_vec[(size_t)slot] = p1;
+                        m.planar_w1_esc_total += h_ecnt[0];
+                        m.has_planar_esc = true;
+                    }
+                    if (h_ecnt[1] > 0u) {
+                        const size_t eb2 = (size_t)h_ecnt[1] * NC_W2_SCALE_GRP;
+                        uint8_t* p2 = ctx.template dev_alloc<uint8_t>(eb2, err);
+                        if (!p2) { cleanup(); return false; }
+                        if (cudaMemcpyAsync(p2, d_e2, eb2, cudaMemcpyDeviceToDevice, ctx.stream) != cudaSuccess ||
+                            cudaStreamSynchronize(ctx.stream) != cudaSuccess) {
+                            cleanup(); err = "planar MXFP4 W2 escape copy failed"; return false;
+                        }
+                        esc_w2_vec[(size_t)slot] = p2;
+                        m.planar_w2_esc_total += h_ecnt[1];
+                        m.has_planar_esc = true;
+                    }
+                }
+            }
+            cleanup();
+            return true;
+        };
+
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
-            if (!skip_host_for_vram) {
+            if (is_pl) {
+                if (!load_planar_slots(g, m.d_expert_pool, m.vram_slots, m.slot_to_expert,
+                                       m.d_w1_esc_slots, m.d_w2_esc_slots)) return false;
+            } else if (!skip_host_for_vram) {
                 for (int s = 0; s < m.vram_slots; ++s) {
                     int e = m.slot_to_expert[(size_t)s];
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice));
@@ -2049,26 +2272,31 @@ struct NcEngine::Impl {
         }
         if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
             cudaSetDevice(peer_p->dev_id);
-            constexpr int BATCH = 16;
-            std::vector<uint8_t> stage((size_t)BATCH * m.eb.total());
-            for (int s0 = 0; s0 < m.peer_vram_slots; s0 += BATCH) {
-                int cnt = std::min(BATCH, m.peer_vram_slots - s0);
-                std::vector<std::string> berrs((size_t)cnt);
-                std::vector<std::thread> bths;
-                bths.reserve((size_t)cnt);
-                for (int j = 0; j < cnt; ++j) {
-                    bths.emplace_back([&, j]() {
-                        int e = m.peer_slot_to_expert[(size_t)(s0 + j)];
-                        std::string lerr;
-                        if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
-                            berrs[(size_t)j] = lerr;
-                        }
-                    });
+            if (is_pl) {
+                if (!load_planar_slots(*peer_p, m.d_peer_expert_pool, m.peer_vram_slots, m.peer_slot_to_expert,
+                                       m.d_peer_w1_esc_slots, m.d_peer_w2_esc_slots)) return false;
+            } else {
+                constexpr int BATCH = 16;
+                std::vector<uint8_t> stage((size_t)BATCH * m.eb.total());
+                for (int s0 = 0; s0 < m.peer_vram_slots; s0 += BATCH) {
+                    int cnt = std::min(BATCH, m.peer_vram_slots - s0);
+                    std::vector<std::string> berrs((size_t)cnt);
+                    std::vector<std::thread> bths;
+                    bths.reserve((size_t)cnt);
+                    for (int j = 0; j < cnt; ++j) {
+                        bths.emplace_back([&, j]() {
+                            int e = m.peer_slot_to_expert[(size_t)(s0 + j)];
+                            std::string lerr;
+                            if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                                berrs[(size_t)j] = lerr;
+                            }
+                        });
+                    }
+                    for (auto& th : bths) th.join();
+                    for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
+                    NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(s0, m.eb), stage.data(),
+                                             (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice));
                 }
-                for (auto& th : bths) th.join();
-                for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
-                NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(s0, m.eb), stage.data(),
-                                         (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice));
             }
             cudaSetDevice(g.dev_id);
         }
@@ -2288,6 +2516,10 @@ struct NcEngine::Impl {
         int  n_gpu_groups = 0;
         int  n_peer_tasks = 0;
         int  n_peer_groups = 0;
+        int  max_gpu_group_count = 0;
+        int  max_peer_group_count = 0;
+        bool g_esc_ok = true;
+        bool p_esc_ok = true;
         int  pkt_slot = -1;
         int  peer_pkt_slot = -1;
         int  grp_pkt_slot = -1;
@@ -2314,18 +2546,82 @@ struct NcEngine::Impl {
     }
 
     // Commit completed async copy_stream LRU promotion batch (non-blocking poll, zero g.stream stall!)
-    void commit_moe_promotions(MoeLayerWeights& m) {
-        if (m.promo_in_flight && m.promo_ev != nullptr && cudaEventQuery(m.promo_ev) == cudaSuccess) {
-            for (int pi = 0; pi < m.promo_count; ++pi) {
-                int c = m.promo_cands[pi];
-                int sl = m.promo_slots[pi];
+    static void commit_moe_promotions(GpuCtx& g, MoeLayerWeights& m) {
+        if (!m.promo_in_flight || m.promo_ev == nullptr || cudaEventQuery(m.promo_ev) != cudaSuccess) return;
+        if (m.promo_is_planar) {
+            const int c = m.promo_cands[0];
+            const int sl = m.promo_slots[0];
+            const uint32_t ec0 = g.h_promo_ecnt ? g.h_promo_ecnt[0] : UINT32_MAX;
+            const uint32_t ec1 = g.h_promo_ecnt ? g.h_promo_ecnt[1] : UINT32_MAX;
+            const uint32_t max_esc = m.promo_max_esc;
+            // Defer-free old escape buffers only after g.stream passes all work queued before commit.
+            if (sl >= 0 && (size_t)sl < m.d_w1_esc_slots.size() && m.d_w1_esc_slots[(size_t)sl]) {
+                g.defer_dev_free(m.d_w1_esc_slots[(size_t)sl]);
+                m.d_w1_esc_slots[(size_t)sl] = nullptr;
+            }
+            if (sl >= 0 && (size_t)sl < m.d_w2_esc_slots.size() && m.d_w2_esc_slots[(size_t)sl]) {
+                g.defer_dev_free(m.d_w2_esc_slots[(size_t)sl]);
+                m.d_w2_esc_slots[(size_t)sl] = nullptr;
+            }
+            bool ok = (sl >= 0 && sl < m.vram_slots && c >= 0 && c < (int)m.expert_to_slot.size()) &&
+                      (ec0 <= max_esc && ec1 <= max_esc && ec0 < NC_UE8M0_MAX_ESC && ec1 < NC_UE8M0_MAX_ESC);
+            uint8_t* p1 = nullptr;
+            uint8_t* p2 = nullptr;
+            if (ok && (ec0 > 0u || ec1 > 0u)) {
+                std::string aerr;
+                if (ec0 > 0u) {
+                    const size_t eb1 = (size_t)ec0 * NC_W1_SCALE_GRP;
+                    p1 = g.dev_alloc<uint8_t>(eb1, aerr);
+                    if (!p1 || cudaMemcpyAsync(p1, g.d_promo_e1, eb1, cudaMemcpyDeviceToDevice, g.copy_stream) != cudaSuccess) {
+                        ok = false;
+                    }
+                }
+                if (ok && ec1 > 0u) {
+                    const size_t eb2 = (size_t)ec1 * NC_W2_SCALE_GRP;
+                    p2 = g.dev_alloc<uint8_t>(eb2, aerr);
+                    if (!p2 || cudaMemcpyAsync(p2, g.d_promo_e2, eb2, cudaMemcpyDeviceToDevice, g.copy_stream) != cudaSuccess) {
+                        ok = false;
+                    }
+                }
+                if (ok && cudaStreamSynchronize(g.copy_stream) != cudaSuccess) ok = false;
+                if (!ok) {
+                    g.dev_free(p1); p1 = nullptr;
+                    g.dev_free(p2); p2 = nullptr;
+                }
+            }
+            if (ok) {
+                if (p1 && (size_t)sl < m.d_w1_esc_slots.size()) {
+                    m.d_w1_esc_slots[(size_t)sl] = p1;
+                    m.has_planar_esc = true;
+                }
+                if (p2 && (size_t)sl < m.d_w2_esc_slots.size()) {
+                    m.d_w2_esc_slots[(size_t)sl] = p2;
+                    m.has_planar_esc = true;
+                }
                 m.expert_to_slot[(size_t)c] = sl;
                 m.slot_to_expert[(size_t)sl] = c;
                 m.slot_last_use[(size_t)sl]  = ++m.lru_clock;
+            } else {
+                std::fprintf(stderr,
+                             "[nc] WARN: planar LRU promotion failed for expert=%d slot=%d (esc=%u,%u max=%u); slot left empty\n",
+                             c, sl, ec0, ec1, max_esc);
             }
+            g.planar_promo_active = false;
+            m.promo_is_planar = false;
+            m.promo_max_esc = 0;
             m.promo_in_flight = false;
             m.promo_count = 0;
+            return;
         }
+        for (int pi = 0; pi < m.promo_count; ++pi) {
+            int c = m.promo_cands[pi];
+            int sl = m.promo_slots[pi];
+            m.expert_to_slot[(size_t)c] = sl;
+            m.slot_to_expert[(size_t)sl] = c;
+            m.slot_last_use[(size_t)sl]  = ++m.lru_clock;
+        }
+        m.promo_in_flight = false;
+        m.promo_count = 0;
     }
 
     // Phase 1 (100% async, ZERO host sync!): queue router + latent down_proj + D2H copies + ev_router
@@ -2337,7 +2633,7 @@ struct NcEngine::Impl {
         const int K = cfg.num_experts_per_tok;
 
         // Host-side; inside a --cuda-graph capture the caller commits before the graph launch (a capture may not query events).
-        if (!capturing) commit_moe_promotions(m);
+        if (!capturing) commit_moe_promotions(g, m);
 
         const bool single_d2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
         const size_t ids_b = single_d2h ? single_d2h_ids_bytes(T, K) : 0u;
@@ -2399,6 +2695,10 @@ struct NcEngine::Impl {
         plan.n_gpu_groups = 0;
         plan.n_peer_tasks = 0;
         plan.n_peer_groups = 0;
+        plan.max_gpu_group_count = 0;
+        plan.max_peer_group_count = 0;
+        plan.g_esc_ok = true;
+        plan.p_esc_ok = true;
         plan.pkt_slot = -1;
         plan.peer_pkt_slot = -1;
         plan.grp_pkt_slot = -1;
@@ -2406,7 +2706,7 @@ struct NcEngine::Impl {
         plan.peer_out_slot = -1;
         plan.cpu_slot = -1;
         plan.peer_wait_seq = 0;
-        plan.use_grouped_gpu = (T > 1);
+        plan.use_grouped_gpu = (T > 1 || m.is_planar_mxfp4);
         plan.use_task_pkt = (!plan.use_grouped_gpu && K <= GpuTaskPacket::MAX_K);
         plan.use_group_pkt = false;
         plan.use_peer_group_pkt = false;
@@ -2596,8 +2896,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 16 && nc_mxfp4_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 16 && peer.active() && nc_mxfp4_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = m.is_planar_mxfp4 ? 4u : ((T >= 16 && nc_mxfp4_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g);
+            const size_t max_peer_g = m.is_planar_mxfp4 ? 4u : ((T >= 16 && peer.active() && nc_mxfp4_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g);
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -2626,14 +2926,60 @@ struct NcEngine::Impl {
             int p_tok_off = 0, p_grp_cnt = 0;
             const bool use_pcie_cold =
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
-                !m.pinned_mxfp4_no_host && !m.slices.empty() &&
+                !m.pinned_mxfp4_no_host && !m.is_planar_mxfp4 && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
+            auto ensure_esc_buf = [](auto& ctx, size_t need) -> bool {
+                if (need <= ctx.group_esc_cap && ctx.h_group_esc && ctx.d_group_esc) return true;
+                if (ctx.stream) cudaStreamSynchronize(ctx.stream);
+                const size_t cap = std::max<size_t>(64u, need);
+                GpuExpertEsc* new_h = nullptr;
+                if (cudaMallocHost(&new_h, cap * sizeof(GpuExpertEsc)) != cudaSuccess) return false;
+                std::string aerr;
+                GpuExpertEsc* new_d = ctx.template dev_alloc<GpuExpertEsc>(cap, aerr);
+                if (!new_d) {
+                    cudaFreeHost(new_h);
+                    return false;
+                }
+                if (ctx.h_group_esc) cudaFreeHost(ctx.h_group_esc);
+                if (ctx.d_group_esc) ctx.dev_free(ctx.d_group_esc);
+                ctx.h_group_esc = new_h;
+                ctx.d_group_esc = new_d;
+                ctx.group_esc_cap = cap;
+                return true;
+            };
+            const bool need_g_esc = (m.is_planar_mxfp4 && m.has_planar_esc);
+            const bool need_p_esc = (m.is_planar_mxfp4 && m.has_planar_esc && peer.active());
+            if (need_g_esc) {
+                if (g.h2d_esc_pending && !capturing && g.ev_h2d_esc) {
+                    cudaEventSynchronize(g.ev_h2d_esc);
+                    g.h2d_esc_pending = false;
+                }
+                plan.g_esc_ok = ensure_esc_buf(g, (size_t)T * (size_t)K + 16u);
+                if (!plan.g_esc_ok) {
+                    std::fprintf(stderr, "[nc] ERROR: planar MXFP4 escape buffer alloc failed on GPU %d (need=%zu)\n",
+                                 g.dev_id, (size_t)T * (size_t)K + 16u);
+                }
+            }
+            if (need_p_esc) {
+                cudaSetDevice(peer.dev_id);
+                if (peer.h2d_esc_pending && !capturing && peer.ev_h2d_esc) {
+                    cudaEventSynchronize(peer.ev_h2d_esc);
+                    peer.h2d_esc_pending = false;
+                }
+                plan.p_esc_ok = ensure_esc_buf(peer, (size_t)T * (size_t)K + 16u);
+                if (!plan.p_esc_ok) {
+                    std::fprintf(stderr, "[nc] ERROR: planar MXFP4 escape buffer alloc failed on peer GPU %d (need=%zu)\n",
+                                 peer.dev_id, (size_t)T * (size_t)K + 16u);
+                }
+                cudaSetDevice(g.dev_id);
+            }
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
                     int slot = m.expert_to_slot[(size_t)e];
                     for (size_t i = 0; i < gb.size(); i += max_gpu_g) {
                         int c = (int)std::min<size_t>(max_gpu_g, gb.size() - i);
+                        if (c > plan.max_gpu_group_count) plan.max_gpu_group_count = c;
                         GpuExpertGroup grp;
                         grp.w1_packed  = m.gpu_w1_p(slot, m.eb);
                         grp.w1_scale   = m.gpu_w1_s(slot, m.eb);
@@ -2641,6 +2987,10 @@ struct NcEngine::Impl {
                         grp.w2_scale   = m.gpu_w2_s(slot, m.eb);
                         grp.tok_offset = tok_off;
                         grp.count      = c;
+                        if (need_g_esc && g.h_group_esc && (size_t)grp_cnt < g.group_esc_cap) {
+                            g.h_group_esc[grp_cnt].w1_esc = ((size_t)slot < m.d_w1_esc_slots.size()) ? m.d_w1_esc_slots[(size_t)slot] : nullptr;
+                            g.h_group_esc[grp_cnt].w2_esc = ((size_t)slot < m.d_w2_esc_slots.size()) ? m.d_w2_esc_slots[(size_t)slot] : nullptr;
+                        }
                         g_grps_dst[grp_cnt++] = grp;
                         for (int j = 0; j < c; ++j) {
                             g_toks_dst[tok_off + j] = gb[i + j].first;
@@ -2655,6 +3005,7 @@ struct NcEngine::Impl {
                         int pslot = m.peer_expert_to_slot[(size_t)e];
                         for (size_t i = 0; i < pb.size(); i += max_peer_g) {
                             int c = (int)std::min<size_t>(max_peer_g, pb.size() - i);
+                            if (c > plan.max_peer_group_count) plan.max_peer_group_count = c;
                             GpuExpertGroup grp;
                             grp.w1_packed  = m.peer_w1_p(pslot, m.eb);
                             grp.w1_scale   = m.peer_w1_s(pslot, m.eb);
@@ -2662,6 +3013,10 @@ struct NcEngine::Impl {
                             grp.w2_scale   = m.peer_w2_s(pslot, m.eb);
                             grp.tok_offset = p_tok_off;
                             grp.count      = c;
+                            if (need_p_esc && peer.h_group_esc && (size_t)p_grp_cnt < peer.group_esc_cap) {
+                                peer.h_group_esc[p_grp_cnt].w1_esc = ((size_t)pslot < m.d_peer_w1_esc_slots.size()) ? m.d_peer_w1_esc_slots[(size_t)pslot] : nullptr;
+                                peer.h_group_esc[p_grp_cnt].w2_esc = ((size_t)pslot < m.d_peer_w2_esc_slots.size()) ? m.d_peer_w2_esc_slots[(size_t)pslot] : nullptr;
+                            }
                             p_grps_dst[p_grp_cnt++] = grp;
                             for (int j = 0; j < c; ++j) {
                                 p_toks_dst[p_tok_off + j] = pb[i + j].first;
@@ -2701,6 +3056,14 @@ struct NcEngine::Impl {
             plan.n_peer_tasks = p_tok_off;
             plan.n_peer_groups = p_grp_cnt;
             if (grp_cnt > 0) {
+                if (need_g_esc && plan.g_esc_ok && g.d_group_esc && g.h_group_esc) {
+                    cudaMemcpyAsync(g.d_group_esc, g.h_group_esc, (size_t)grp_cnt * sizeof(GpuExpertEsc),
+                                    cudaMemcpyHostToDevice, g.stream);
+                    if (g.ev_h2d_esc) {
+                        cudaEventRecord(g.ev_h2d_esc, g.stream);
+                        g.h2d_esc_pending = true;
+                    }
+                }
                 if (hgp) {
                     cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
                                     cudaMemcpyHostToDevice, g.stream);
@@ -2805,6 +3168,25 @@ struct NcEngine::Impl {
                         p_toks, p_wts, peer.d_moe_inter,
                         peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                } else if (m.is_planar_mxfp4) {
+                    if (m.has_planar_esc && !plan.p_esc_ok) {
+                        std::fprintf(stderr, "[nc] ERROR: skipping peer planar MoE launch due to escape buffer OOM\n");
+                    } else {
+                        if (m.has_planar_esc && peer.d_group_esc && peer.h_group_esc) {
+                            cudaMemcpyAsync(peer.d_group_esc, peer.h_group_esc,
+                                            (size_t)plan.n_peer_groups * sizeof(GpuExpertEsc),
+                                            cudaMemcpyHostToDevice, peer.stream);
+                            if (peer.ev_h2d_esc) {
+                                cudaEventRecord(peer.ev_h2d_esc, peer.stream);
+                                peer.h2d_esc_pending = true;
+                            }
+                        }
+                        nc_mxfp4_experts_planar_grouped(
+                            peer.d_latent_in, p_grps, m.has_planar_esc ? peer.d_group_esc : nullptr,
+                            plan.n_peer_groups, plan.max_peer_group_count,
+                            p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
+                            L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                    }
                 } else {
                     nc_mxfp4_experts_gpu_grouped(
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
@@ -2886,6 +3268,16 @@ struct NcEngine::Impl {
                     g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
                     plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+            } else if (m.is_planar_mxfp4) {
+                if (m.has_planar_esc && !plan.g_esc_ok) {
+                    std::fprintf(stderr, "[nc] ERROR: skipping planar MoE launch due to escape buffer OOM\n");
+                } else {
+                    nc_mxfp4_experts_planar_grouped(
+                        g.d_latent_in, dg_grps, m.has_planar_esc ? g.d_group_esc : nullptr,
+                        plan.n_gpu_groups, plan.max_gpu_group_count,
+                        dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
+                        L, I, cfg.clamp_scale, g.stream);
+                }
             } else {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
@@ -3005,8 +3397,11 @@ struct NcEngine::Impl {
         nc_linear(g.cublas, g.d_latent_normed, m.up_proj, routed_out, T, g.d_fp8_deq, g.stream, lat_q8, g.d_act_q8, g.fp8_deq_elems);
 
         // Async non-blocking LRU promotion batch over pinned ring + g.copy_stream (zero g.stream compute stall!)
+        g.reap_deferred_frees();
         if (!plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
-            const int max_b = (T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1;
+            const int max_b = m.is_planar_mxfp4
+                ? 1
+                : ((T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1);
             const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
                                                    : std::min(plan.pre_chunk_lru, m.lru_clock > 40 ? (m.lru_clock - 40) : 0);
             int launched = 0;
@@ -3015,6 +3410,7 @@ struct NcEngine::Impl {
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
                 int ri = g.promo_ring_cur;
                 if (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                if (m.is_planar_mxfp4 && g.planar_promo_active) break;
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
@@ -3033,13 +3429,79 @@ struct NcEngine::Impl {
                     }
                 }
                 if (victim_slot < 0) break;
-                int old_e = m.slot_to_expert[(size_t)victim_slot];
-                if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
-                m.slot_to_expert[(size_t)victim_slot] = -1;
-                std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
-                cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                g.h_promo_ring[ri], m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
+                if (m.is_planar_mxfp4) {
+                    const size_t ocp_bytes = eb.total();
+                    const NcPlanarMxfp4Layout pl = nc_planar_mxfp4_layout(L, I);
+                    const uint32_t max_esc = std::min<uint32_t>(
+                        65535u, std::max<uint32_t>((uint32_t)I * (uint32_t)pl.g1_row,
+                                                   (uint32_t)pl.nb2 * (uint32_t)pl.g2_col));
+                    // Lazily allocate reusable per-GPU planar promotion staging (no per-promotion malloc/free/sync).
+                    bool stage_ok = (g.d_promo_ocp != nullptr && ocp_bytes <= g.promo_ocp_cap &&
+                                     g.d_promo_e1 != nullptr && g.d_promo_e2 != nullptr &&
+                                     max_esc <= g.promo_max_esc_cap &&
+                                     g.d_promo_ecnt != nullptr && g.h_promo_ecnt != nullptr);
+                    if (!stage_ok) {
+                        std::string aerr;
+                        const size_t new_ocp_cap = std::max(ocp_bytes, g.promo_ocp_cap);
+                        const uint32_t new_esc_cap = std::max(max_esc, g.promo_max_esc_cap);
+                        uint8_t* n_ocp = g.d_promo_ocp;
+                        if (!n_ocp || new_ocp_cap > g.promo_ocp_cap) {
+                            n_ocp = g.dev_alloc<uint8_t>(new_ocp_cap, aerr);
+                        }
+                        uint8_t* n_e1 = g.d_promo_e1;
+                        uint8_t* n_e2 = g.d_promo_e2;
+                        if (n_ocp && (!n_e1 || !n_e2 || new_esc_cap > g.promo_max_esc_cap)) {
+                            n_e1 = g.dev_alloc<uint8_t>(std::max<size_t>(16u, (size_t)new_esc_cap * NC_W1_SCALE_GRP), aerr);
+                            n_e2 = g.dev_alloc<uint8_t>(std::max<size_t>(16u, (size_t)new_esc_cap * NC_W2_SCALE_GRP), aerr);
+                        }
+                        uint32_t* n_dc = g.d_promo_ecnt;
+                        if (n_ocp && n_e1 && n_e2 && !n_dc) n_dc = g.dev_alloc<uint32_t>(2u, aerr);
+                        uint32_t* n_hc = g.h_promo_ecnt;
+                        if (n_ocp && n_e1 && n_e2 && n_dc && !n_hc) {
+                            if (cudaMallocHost(&n_hc, 2u * sizeof(uint32_t)) != cudaSuccess) n_hc = nullptr;
+                        }
+                        if (n_ocp && n_e1 && n_e2 && n_dc && n_hc) {
+                            if (n_ocp != g.d_promo_ocp) { g.defer_dev_free(g.d_promo_ocp); g.d_promo_ocp = n_ocp; g.promo_ocp_cap = new_ocp_cap; }
+                            if (n_e1 != g.d_promo_e1)   { g.defer_dev_free(g.d_promo_e1);  g.d_promo_e1  = n_e1; }
+                            if (n_e2 != g.d_promo_e2)   { g.defer_dev_free(g.d_promo_e2);  g.d_promo_e2  = n_e2; }
+                            g.promo_max_esc_cap = new_esc_cap;
+                            g.d_promo_ecnt = n_dc;
+                            g.h_promo_ecnt = n_hc;
+                            stage_ok = true;
+                        } else {
+                            if (n_ocp && n_ocp != g.d_promo_ocp) g.dev_free(n_ocp);
+                            if (n_e1 && n_e1 != g.d_promo_e1)    g.dev_free(n_e1);
+                            if (n_e2 && n_e2 != g.d_promo_e2)    g.dev_free(n_e2);
+                            if (n_dc && n_dc != g.d_promo_ecnt)  g.dev_free(n_dc);
+                            if (n_hc && n_hc != g.h_promo_ecnt)  cudaFreeHost(n_hc);
+                        }
+                    }
+                    if (!stage_ok) break; // Leave old_e and victim_slot untouched!
+                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), ocp_bytes);
+                    if (cudaMemcpyAsync(g.d_promo_ocp, g.h_promo_ring[ri], ocp_bytes, cudaMemcpyHostToDevice, g.copy_stream) != cudaSuccess ||
+                        cudaMemsetAsync(g.d_promo_ecnt, 0, 2u * sizeof(uint32_t), g.copy_stream) != cudaSuccess) {
+                        break; // Leave old_e and victim_slot untouched!
+                    }
+                    int old_e = m.slot_to_expert[(size_t)victim_slot];
+                    if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
+                    m.slot_to_expert[(size_t)victim_slot] = -1;
+                    nc_repack_mxfp4_ocp_to_planar_gpu(
+                        g.d_promo_ocp, 0, eb.w1_packed, eb.w1_packed + eb.w1_scale, eb.w1_packed + eb.w1_scale + eb.w2_packed,
+                        m.gpu_slot_base(victim_slot, m.eb), L, I,
+                        g.d_promo_e1, g.d_promo_ecnt + 0, g.d_promo_e2, g.d_promo_ecnt + 1, max_esc, g.copy_stream);
+                    cudaMemcpyAsync(g.h_promo_ecnt, g.d_promo_ecnt, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost, g.copy_stream);
+                    m.promo_is_planar = true;
+                    m.promo_max_esc = max_esc;
+                    g.planar_promo_active = true;
+                } else {
+                    int old_e = m.slot_to_expert[(size_t)victim_slot];
+                    if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
+                    m.slot_to_expert[(size_t)victim_slot] = -1;
+                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
+                                    g.h_promo_ring[ri], m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                }
                 cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                 g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                 m.promo_cands[launched] = cand;
@@ -3330,6 +3792,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->kquant_linear_count = 0;
     impl_->kquant_expert_count = 0;
     impl_->sk_expert_count = 0;
+    impl_->planar_mxfp4_enabled = opts.planar_mxfp4;
+    if (const char* env_pm = std::getenv("STRATA_NC_PLANAR_MXFP4")) {
+        if (*env_pm) impl_->planar_mxfp4_enabled = (std::atoi(env_pm) != 0);
+    }
 
     int dev_cnt = 0;
     NC_CUDA_CHECK(cudaGetDeviceCount(&dev_cnt));
@@ -3620,6 +4086,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_esc, cudaEventDisableTiming));
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
             NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
@@ -3985,6 +4452,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.done_ev, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_h2d_groups, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_h2d_esc, cudaEventDisableTiming));
 
         if (!(p.d_latent_in       = p.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(p.d_moe_inter       = p.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
@@ -4150,6 +4618,49 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_peer_experts = total_peer_exp;
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
+    if (impl_->planar_mxfp4_enabled) {
+        int pl_layers = 0;
+        size_t old_b = 0, new_b = 0;
+        uint64_t esc_w1 = 0, esc_w2 = 0;
+        bool any_esc = false;
+        for (const auto& bw : impl_->blocks) {
+            if (bw.spec.ffn != FfnKind::MOE || !bw.moe.is_planar_mxfp4) continue;
+            pl_layers++;
+            const size_t nslot = (size_t)bw.moe.vram_slots + (size_t)bw.moe.peer_vram_slots;
+            old_b += nslot * impl_->eb.total();
+            new_b += nslot * bw.moe.eb.total();
+            esc_w1 += bw.moe.planar_w1_esc_total;
+            esc_w2 += bw.moe.planar_w2_esc_total;
+            if (bw.moe.has_planar_esc) any_esc = true;
+        }
+        if (impl_->mtp.loaded && impl_->mtp.moe.is_planar_mxfp4 && impl_->mtp.moe.has_planar_esc) any_esc = true;
+        if (any_esc) {
+            const size_t esc_cap = std::max<size_t>(64u, (size_t)Tmax * (size_t)K + 16u);
+            for (auto& g : impl_->gpus) {
+                cudaSetDevice(g.dev_id);
+                if (!g.h_group_esc) NC_CUDA_CHECK(cudaMallocHost(&g.h_group_esc, esc_cap * sizeof(GpuExpertEsc)));
+                if (!g.d_group_esc && !(g.d_group_esc = g.dev_alloc<GpuExpertEsc>(esc_cap, err))) return false;
+                g.group_esc_cap = esc_cap;
+            }
+            if (impl_->peer.active()) {
+                auto& p = impl_->peer;
+                cudaSetDevice(p.dev_id);
+                if (!p.h_group_esc) NC_CUDA_CHECK(cudaMallocHost(&p.h_group_esc, esc_cap * sizeof(GpuExpertEsc)));
+                if (!p.d_group_esc && !(p.d_group_esc = p.dev_alloc<GpuExpertEsc>(esc_cap, err))) return false;
+                p.group_esc_cap = esc_cap;
+            }
+            if (!impl_->gpus.empty()) cudaSetDevice(impl_->gpus[0].dev_id);
+        }
+        if (!opts.quiet && pl_layers > 0 && old_b > 0) {
+            const double og = (double)old_b / (1024.0 * 1024.0 * 1024.0);
+            const double ng = (double)new_b / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr,
+                         "[nc]   planar MXFP4 + UE8M0 delta-pack: %d MoE layers (%.2f -> %.2f GiB, saved %.2f GiB / -%.2f%%, esc W1=%llu W2=%llu)\n",
+                         pl_layers, og, ng, og - ng,
+                         100.0 * (double)(old_b - new_b) / (double)old_b,
+                         (unsigned long long)esc_w1, (unsigned long long)esc_w2);
+        }
+    }
 
     // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
@@ -4860,7 +5371,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump) {
                     const uint64_t key = (uint64_t)b | ((uint64_t)chunk << 16) |
                                          ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25);
-                    if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
+                    if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(g, bw.moe);
                     if (!impl_->run_segment(g, key, pre_dispatch, err)) return false;
                 } else {
                     pre_dispatch();

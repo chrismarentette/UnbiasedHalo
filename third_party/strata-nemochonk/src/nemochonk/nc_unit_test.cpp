@@ -3156,6 +3156,429 @@ static bool test_pixtral_l29_massive_activation() {
     return ok;
 }
 
+static bool test_planar_mxfp4_scale_roundtrip() {
+    bool ok = true;
+    std::mt19937 rng(0x27C131u);
+
+    // Layout geometry & 16B alignment check for Nano-95B (L=768, I=4096).
+    const NcPlanarMxfp4Layout pl = nc_planar_mxfp4_layout(768, 4096);
+    const size_t old_bytes = (size_t)4096 * 384 + (size_t)4096 * 24 + (size_t)768 * 2048 + (size_t)768 * 128;
+    const bool align_ok = (pl.w1_packed_bytes % 16u == 0) && (pl.w1_scale_bytes % 16u == 0) &&
+                          (pl.w2_packed_bytes % 16u == 0) && (pl.w2_scale_bytes % 16u == 0) &&
+                          (pl.w1_scale_bytes == 32768u) && (pl.w2_scale_bytes == 24576u) &&
+                          (pl.total() == 3203072u) && (old_bytes == 3342336u);
+    if (!align_ok) ok = false;
+
+    auto check_w1 = [&](const char* label, const std::vector<uint8_t>& scales, int rows, int nb1,
+                        bool expect_zero_esc, bool expect_3x) -> bool {
+        const int g1_row = (nb1 + NC_W1_SCALE_GRP - 1) / NC_W1_SCALE_GRP;
+        std::vector<uint32_t> words((size_t)rows * (size_t)g1_row, 0u);
+        std::vector<uint8_t> esc((size_t)rows * (size_t)g1_row * NC_W1_SCALE_GRP, 0u);
+        uint32_t n_esc = 0;
+        if (!nc_ue8m0_encode_w1_host(scales.data(), rows, nb1, words.data(), esc.data(),
+                                     (uint32_t)rows * (uint32_t)g1_row, n_esc)) {
+            std::printf("[FAIL] W1 scale encode (%s)\n", label);
+            return false;
+        }
+        int bad = 0;
+        for (int r = 0; r < rows; ++r) {
+            const uint32_t* wrow = words.data() + (size_t)r * (size_t)g1_row;
+            for (int b = 0; b < nb1; ++b) {
+                const uint8_t got = nc_ue8m0_decode_w1(wrow, esc.data(), b);
+                const uint8_t exp = scales[(size_t)r * (size_t)nb1 + (size_t)b];
+                if (got != exp) bad++;
+            }
+        }
+        const bool esc_ok = !expect_zero_esc || (n_esc == 0u);
+        const bool ratio_ok = !expect_3x || (words.size() * 4u * 3u == scales.size());
+        const bool pass = (bad == 0) && esc_ok && ratio_ok;
+        std::printf("[%s] Planar W1 scale round-trip (%s): esc=%u bad=%d\n",
+                    pass ? "PASS/CHECK" : "FAIL", label, n_esc, bad);
+        return pass;
+    };
+
+    auto check_w2 = [&](const char* label, const std::vector<uint8_t>& scales, int L, int nb2,
+                        bool expect_zero_esc, bool expect_4x) -> bool {
+        const int g2_col = (L + NC_W2_SCALE_GRP - 1) / NC_W2_SCALE_GRP;
+        std::vector<uint32_t> words((size_t)nb2 * (size_t)g2_col, 0u);
+        std::vector<uint8_t> esc((size_t)nb2 * (size_t)g2_col * NC_W2_SCALE_GRP, 0u);
+        uint32_t n_esc = 0;
+        if (!nc_ue8m0_encode_w2_colmajor_host(scales.data(), L, nb2, words.data(), esc.data(),
+                                              (uint32_t)nb2 * (uint32_t)g2_col, n_esc)) {
+            std::printf("[FAIL] W2 scale encode (%s)\n", label);
+            return false;
+        }
+        int bad = 0;
+        for (int r = 0; r < L; ++r) {
+            for (int b = 0; b < nb2; ++b) {
+                const uint32_t* wcol = words.data() + (size_t)b * (size_t)g2_col;
+                const uint8_t got = nc_ue8m0_decode_w2(wcol, esc.data(), r);
+                const uint8_t exp = scales[(size_t)r * (size_t)nb2 + (size_t)b];
+                if (got != exp) bad++;
+            }
+        }
+        const bool esc_ok = !expect_zero_esc || (n_esc == 0u);
+        const bool ratio_ok = !expect_4x || (words.size() * 4u * 4u == scales.size());
+        const bool pass = (bad == 0) && esc_ok && ratio_ok;
+        std::printf("[%s] Planar W2 scale round-trip (%s): esc=%u bad=%d\n",
+                    pass ? "PASS/CHECK" : "FAIL", label, n_esc, bad);
+        return pass;
+    };
+
+    // W1: real-like [119..122], shifted ranges, all-255 boundary, non-mult-12, and 100% random escape stress.
+    {
+        std::vector<uint8_t> s(4096 * 24);
+        for (auto& v : s) v = (uint8_t)(119 + (rng() % 4));
+        ok &= check_w1("119..122 3.00x", s, 4096, 24, true, true);
+
+        for (size_t i = 0; i < s.size(); ++i) s[i] = (uint8_t)(252 + (i & 3));
+        ok &= check_w1("252..255 boundary", s, 4096, 24, true, true);
+
+        std::fill(s.begin(), s.end(), (uint8_t)255);
+        ok &= check_w1("all-255 no-esc-collision", s, 4096, 24, true, true);
+
+        for (auto& v : s) v = (uint8_t)(rng() & 0xFF);
+        ok &= check_w1("full-random escape stress", s, 4096, 24, false, false);
+
+        std::vector<uint8_t> s_odd(37 * 13);
+        for (size_t i = 0; i < s_odd.size(); ++i) {
+            s_odd[i] = (i % 5 == 0) ? (uint8_t)(rng() & 0xFF) : (uint8_t)(119 + (i & 3));
+        }
+        ok &= check_w1("odd nb1=13 mixed esc", s_odd, 37, 13, false, false);
+    }
+
+    // W2: real-like [119..122], direct 0xffff0000u collision stress, all-122, and 100% random escape stress.
+    {
+        std::vector<uint8_t> s(768 * 128);
+        for (size_t r = 0; r < 768; ++r)
+            for (size_t b = 0; b < 128; ++b)
+                s[r * 128 + b] = (uint8_t)(119 + ((r + b) & 3));
+        ok &= check_w2("119..122 4.00x", s, 768, 128, true, true);
+
+        // Force literal 0xffff0000u collision ([119 x 8, 122 x 8]) and 0xffffffffu ([122 x 16]) in col-blocks!
+        for (size_t r = 0; r < 768; ++r) {
+            for (size_t b = 0; b < 128; ++b) {
+                if ((b & 3) == 0)      s[r * 128 + b] = ((r & 15) < 8) ? 119 : 122; // literal 0xffff0000u!
+                else if ((b & 3) == 1) s[r * 128 + b] = 122;                         // literal 0xffffffffu!
+                else if ((b & 3) == 2) s[r * 128 + b] = (uint8_t)(119 + (r & 3));
+                else                   s[r * 128 + b] = (uint8_t)((r & 1) ? 0 : 255);
+            }
+        }
+        ok &= check_w2("0xffff0000u collision + escape stress", s, 768, 128, false, false);
+
+        for (auto& v : s) v = (uint8_t)(rng() & 0xFF);
+        ok &= check_w2("full-random escape stress", s, 768, 128, false, false);
+    }
+
+    return ok;
+}
+
+static bool test_planar_mxfp4_gpu_parity() {
+    // End-to-end GPU test: raw 17B MXFP4_BLK -> nc_repack_mxfp4_blk_to_planar_gpu ->
+    // k_mxfp4_w1_planar_grouped + k_mxfp4_w2_sparse_grouped (1..4 routes, 0-escape & escape stress,
+    // high ReLU^2 sparsity, all-zero early-skip, L<256 tail lanes, and OCP->planar LRU repack).
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    auto e8m0_to_f32 = [](uint8_t e) -> float {
+        if (e == 0u) return 0.0f;
+        uint32_t u = (uint32_t)e << 23;
+        float f = 0.0f; std::memcpy(&f, &u, 4); return f;
+    };
+    auto dequant_blk_row = [&](const uint8_t* raw, int row, int K, std::vector<float>& out) {
+        out.resize((size_t)K);
+        const int nb = K / 32;
+        const uint8_t* srow = raw + (size_t)row * (size_t)nb * 17u;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = srow + (size_t)b * 17u;
+            const float sc = e8m0_to_f32(blk[0]);
+            for (int j = 0; j < 16; ++j) {
+                out[(size_t)(b * 32 + j)]      = kE2M1[blk[1 + j] & 0x0Fu] * sc;
+                out[(size_t)(b * 32 + j + 16)] = kE2M1[blk[1 + j] >> 4] * sc;
+            }
+        }
+    };
+    auto clamped_relu2_ref = [](float x, float cs) -> float {
+        if (x <= 0.0f) return 0.0f;
+        float c = bf16_to_f32(f32_to_bf16(cs * std::tanh(x / cs)));
+        return (c > 0.0f) ? (c * c) : 0.0f;
+    };
+
+    bool ok = true;
+    auto run_case = [&](const char* label, int L, int I, int cnt, bool with_escapes, bool all_zero_inter) -> bool {
+        std::mt19937 rng(0x5A1700u + (uint32_t)(L * 13 + I + cnt * 97 + (with_escapes ? 1 : 0)));
+        const int nb1 = L / 32, nb2 = I / 32;
+        std::vector<uint8_t> raw_w1((size_t)I * nb1 * 17), raw_w2((size_t)L * nb2 * 17);
+        for (int r = 0; r < I; ++r) {
+            for (int b = 0; b < nb1; ++b) {
+                uint8_t* blk = &raw_w1[((size_t)r * nb1 + b) * 17];
+                if (with_escapes && ((r + b) % 7 == 0)) blk[0] = (uint8_t)(114 + (rng() % 14));
+                else                                    blk[0] = (uint8_t)(119 + ((r + b) & 3));
+                for (int j = 0; j < 16; ++j) blk[1 + j] = (uint8_t)(rng() & 0xFF);
+            }
+        }
+        for (int r = 0; r < L; ++r) {
+            for (int b = 0; b < nb2; ++b) {
+                uint8_t* blk = &raw_w2[((size_t)r * nb2 + b) * 17];
+                if (with_escapes && (b % 5 == 0)) {
+                    // Explicitly inject 0xffff0000u collision + out-of-palette scales!
+                    blk[0] = ((b & 1) == 0) ? (((r & 15) < 8) ? 119 : 122) : (uint8_t)(115 + (rng() % 15));
+                } else {
+                    blk[0] = (uint8_t)(119 + ((r + b) & 3));
+                }
+                for (int j = 0; j < 16; ++j) blk[1 + j] = (uint8_t)(rng() & 0xFF);
+            }
+        }
+
+        // Convert to OCP MXFP4 for reference comparison & LRU repack check.
+        std::vector<uint8_t> w1p((size_t)I * (L / 2)), w1s((size_t)I * nb1);
+        std::vector<uint8_t> w2p((size_t)L * (I / 2)), w2s((size_t)L * nb2);
+        nc_dq::convert_mxfp4_blk_to_ocp(raw_w1.data(), w1p.data(), w1s.data(), I, L);
+        nc_dq::convert_mxfp4_blk_to_ocp(raw_w2.data(), w2p.data(), w2s.data(), L, I);
+
+        // Bias latent activations slightly negative so W1+ReLU^2 produces ~70-85% exact zeros (or 100% zeros!).
+        std::normal_distribution<float> nd(all_zero_inter ? -2.0f : -0.05f, 0.25f);
+        std::vector<uint16_t> lat_u16((size_t)cnt * L);
+        std::vector<float> lat_f32((size_t)cnt * L);
+        for (int i = 0; i < cnt * L; ++i) {
+            float v = all_zero_inter ? 0.0f : nd(rng);
+            lat_u16[i] = f32_to_bf16(v);
+            lat_f32[i] = bf16_to_f32(lat_u16[i]);
+        }
+        std::vector<int32_t> tok_ids(cnt);
+        std::vector<float> wts(cnt);
+        for (int m = 0; m < cnt; ++m) { tok_ids[m] = m; wts[m] = 0.25f + 0.17f * (float)m; }
+        const float clamp_scale = 16.0f;
+
+        // Allocate device buffers & repack via GPU kernel.
+        const NcPlanarMxfp4Layout pl = nc_planar_mxfp4_layout(L, I);
+        const uint32_t max_esc = std::min<uint32_t>(
+            65535u, std::max<uint32_t>((uint32_t)I * pl.g1_row, (uint32_t)pl.nb2 * pl.g2_col));
+
+        uint8_t *d_r1 = nullptr, *d_r2 = nullptr, *d_slot = nullptr, *d_e1 = nullptr, *d_e2 = nullptr;
+        uint8_t *d_ocp = nullptr, *d_slot_ocp = nullptr, *d_e1_ocp = nullptr, *d_e2_ocp = nullptr;
+        uint32_t *d_ecnt = nullptr, *d_ecnt_ocp = nullptr;
+        const size_t e1_cap_bytes = std::max<size_t>(16u, (size_t)max_esc * NC_W1_SCALE_GRP);
+        const size_t e2_cap_bytes = std::max<size_t>(16u, (size_t)max_esc * NC_W2_SCALE_GRP);
+        cudaMalloc(&d_r1, raw_w1.size());
+        cudaMalloc(&d_r2, raw_w2.size());
+        cudaMalloc(&d_slot, pl.total());
+        cudaMalloc(&d_slot_ocp, pl.total());
+        cudaMalloc(&d_e1, e1_cap_bytes);
+        cudaMalloc(&d_e2, e2_cap_bytes);
+        cudaMalloc(&d_e1_ocp, e1_cap_bytes);
+        cudaMalloc(&d_e2_ocp, e2_cap_bytes);
+        cudaMalloc(&d_ecnt, 2u * sizeof(uint32_t));
+        cudaMalloc(&d_ecnt_ocp, 2u * sizeof(uint32_t));
+        cudaMemcpy(d_r1, raw_w1.data(), raw_w1.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_r2, raw_w2.data(), raw_w2.size(), cudaMemcpyHostToDevice);
+        cudaMemset(d_ecnt, 0, 2u * sizeof(uint32_t));
+        nc_repack_mxfp4_blk_to_planar_gpu(d_r1, d_r2, d_slot, L, I, d_e1, d_ecnt, d_e2, d_ecnt + 1, max_esc, 0);
+        uint32_t h_ecnt[2] = {0, 0};
+        cudaMemcpy(h_ecnt, d_ecnt, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+
+        // Verify OCP -> planar LRU repack into separate escape buffers (never clobbering d_e1/d_e2).
+        const size_t ocp_tot = w1p.size() + w1s.size() + w2p.size() + w2s.size();
+        cudaMalloc(&d_ocp, ocp_tot);
+        cudaMemcpy(d_ocp, w1p.data(), w1p.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ocp + w1p.size(), w1s.data(), w1s.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ocp + w1p.size() + w1s.size(), w2p.data(), w2p.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ocp + w1p.size() + w1s.size() + w2p.size(), w2s.data(), w2s.size(), cudaMemcpyHostToDevice);
+        cudaMemset(d_ecnt_ocp, 0, 2u * sizeof(uint32_t));
+        nc_repack_mxfp4_ocp_to_planar_gpu(
+            d_ocp, 0, w1p.size(), w1p.size() + w1s.size(), w1p.size() + w1s.size() + w2p.size(),
+            d_slot_ocp, L, I, d_e1_ocp, d_ecnt_ocp, d_e2_ocp, d_ecnt_ocp + 1, max_esc, 0);
+        uint32_t h_ecnt_ocp[2] = {0, 0};
+        cudaMemcpy(h_ecnt_ocp, d_ecnt_ocp, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        cudaDeviceSynchronize();
+
+        std::vector<uint8_t> h_slot(pl.total()), h_slot_ocp(pl.total());
+        cudaMemcpy(h_slot.data(), d_slot, pl.total(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_slot_ocp.data(), d_slot_ocp, pl.total(), cudaMemcpyDeviceToHost);
+
+        const bool ecnt_ok = (h_ecnt[0] <= max_esc) && (h_ecnt[1] <= max_esc) &&
+                             (h_ecnt[0] < NC_UE8M0_MAX_ESC) && (h_ecnt[1] < NC_UE8M0_MAX_ESC) &&
+                             (h_ecnt_ocp[0] == h_ecnt[0]) && (h_ecnt_ocp[1] == h_ecnt[1]);
+        std::vector<uint8_t> h_e1(e1_cap_bytes), h_e2(e2_cap_bytes);
+        std::vector<uint8_t> h_e1_ocp(e1_cap_bytes), h_e2_ocp(e2_cap_bytes);
+        if (ecnt_ok && h_ecnt[0] > 0) {
+            cudaMemcpy(h_e1.data(), d_e1, (size_t)h_ecnt[0] * NC_W1_SCALE_GRP, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_e1_ocp.data(), d_e1_ocp, (size_t)h_ecnt_ocp[0] * NC_W1_SCALE_GRP, cudaMemcpyDeviceToHost);
+        }
+        if (ecnt_ok && h_ecnt[1] > 0) {
+            cudaMemcpy(h_e2.data(), d_e2, (size_t)h_ecnt[1] * NC_W2_SCALE_GRP, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_e2_ocp.data(), d_e2_ocp, (size_t)h_ecnt_ocp[1] * NC_W2_SCALE_GRP, cudaMemcpyDeviceToHost);
+        }
+
+        // Packed nibbles must be byte-identical; delta-packed scales must decode identically
+        // (GPU atomicAdd escape slot indices are intentionally non-deterministic when escapes exist).
+        const size_t w1s_off = pl.w1_packed_bytes;
+        const size_t w2p_off = w1s_off + pl.w1_scale_bytes;
+        const size_t w2s_off = w2p_off + pl.w2_packed_bytes;
+        bool ocp_repack_match = ecnt_ok &&
+            (std::memcmp(h_slot.data(), h_slot_ocp.data(), pl.w1_packed_bytes) == 0) &&
+            (std::memcmp(h_slot.data() + w2p_off, h_slot_ocp.data() + w2p_off, pl.w2_packed_bytes) == 0);
+        if (ocp_repack_match) {
+            const uint32_t* blk_s1 = reinterpret_cast<const uint32_t*>(h_slot.data() + w1s_off);
+            const uint32_t* ocp_s1 = reinterpret_cast<const uint32_t*>(h_slot_ocp.data() + w1s_off);
+            for (int r = 0; r < I && ocp_repack_match; ++r) {
+                const uint32_t* bw = blk_s1 + (size_t)r * pl.g1_row;
+                const uint32_t* ow = ocp_s1 + (size_t)r * pl.g1_row;
+                for (int g = 0; g < pl.g1_row; ++g) {
+                    const bool be = ((bw[g] & 0xffff0000u) == NC_UE8M0_ESC);
+                    const bool oe = ((ow[g] & 0xffff0000u) == NC_UE8M0_ESC);
+                    if (be != oe || (!be && bw[g] != ow[g])) { ocp_repack_match = false; break; }
+                }
+                for (int b = 0; b < nb1 && ocp_repack_match; ++b) {
+                    const uint8_t d_blk = nc_ue8m0_decode_w1(bw, h_e1.data(), b);
+                    const uint8_t d_ocp = nc_ue8m0_decode_w1(ow, h_e1_ocp.data(), b);
+                    const uint8_t exp   = w1s[(size_t)r * nb1 + b];
+                    if (d_blk != exp || d_ocp != exp) { ocp_repack_match = false; break; }
+                }
+            }
+            const uint32_t* blk_s2 = reinterpret_cast<const uint32_t*>(h_slot.data() + w2s_off);
+            const uint32_t* ocp_s2 = reinterpret_cast<const uint32_t*>(h_slot_ocp.data() + w2s_off);
+            for (int b = 0; b < nb2 && ocp_repack_match; ++b) {
+                const uint32_t* bw = blk_s2 + (size_t)b * pl.g2_col;
+                const uint32_t* ow = ocp_s2 + (size_t)b * pl.g2_col;
+                for (int rg = 0; rg < pl.g2_col; ++rg) {
+                    const bool be = ((bw[rg] & 0xffff0000u) == NC_UE8M0_ESC);
+                    const bool oe = ((ow[rg] & 0xffff0000u) == NC_UE8M0_ESC);
+                    if (be != oe || (!be && bw[rg] != ow[rg])) { ocp_repack_match = false; break; }
+                }
+                for (int r = 0; r < L && ocp_repack_match; ++r) {
+                    const uint8_t d_blk = nc_ue8m0_decode_w2(bw, h_e2.data(), r);
+                    const uint8_t d_ocp = nc_ue8m0_decode_w2(ow, h_e2_ocp.data(), r);
+                    const uint8_t exp   = w2s[(size_t)r * nb2 + b];
+                    if (d_blk != exp || d_ocp != exp) { ocp_repack_match = false; break; }
+                }
+            }
+        }
+
+        // Verify GPU w2_col_packed matches CPU transpose bit-for-bit.
+        std::vector<uint8_t> ref_w2_col((size_t)I * (L / 2));
+        nc_transpose_mxfp4_ocp_to_colmajor_host(w2p.data(), ref_w2_col.data(), L, I);
+        const uint8_t* gpu_w2_col = h_slot.data() + pl.w1_packed_bytes + pl.w1_scale_bytes;
+        const bool w2_tr_ok = (std::memcmp(ref_w2_col.data(), gpu_w2_col, ref_w2_col.size()) == 0);
+
+        // Run planar W1 + sparse W2 on GPU.
+        __nv_bfloat16 *d_lat = nullptr, *d_inter_p = nullptr, *d_inter_r = nullptr;
+        int32_t* d_tok = nullptr;
+        float *d_wt = nullptr, *d_acc_p = nullptr, *d_acc_r = nullptr;
+        GpuExpertGroup *d_grp_p = nullptr, *d_grp_r = nullptr;
+        GpuExpertEsc* d_esc_ptr = nullptr;
+        uint8_t *dw1p = nullptr, *dw1s = nullptr, *dw2p = nullptr, *dw2s = nullptr;
+
+        cudaMalloc(&d_lat, (size_t)cnt * L * 2);
+        cudaMalloc(&d_inter_p, (size_t)cnt * I * 2);
+        cudaMalloc(&d_inter_r, (size_t)cnt * I * 2);
+        cudaMalloc(&d_tok, (size_t)cnt * 4);
+        cudaMalloc(&d_wt, (size_t)cnt * 4);
+        cudaMalloc(&d_acc_p, (size_t)cnt * L * 4);
+        cudaMalloc(&d_acc_r, (size_t)cnt * L * 4);
+        cudaMalloc(&d_grp_p, sizeof(GpuExpertGroup));
+        cudaMalloc(&d_grp_r, sizeof(GpuExpertGroup));
+        cudaMemcpy(d_lat, lat_u16.data(), (size_t)cnt * L * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tok, tok_ids.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wt, wts.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice);
+        cudaMemset(d_acc_p, 0, (size_t)cnt * L * 4);
+        cudaMemset(d_acc_r, 0, (size_t)cnt * L * 4);
+
+        GpuExpertGroup hgrp_p{
+            d_slot,
+            d_slot + pl.w1_packed_bytes,
+            d_slot + pl.w1_packed_bytes + pl.w1_scale_bytes,
+            d_slot + pl.w1_packed_bytes + pl.w1_scale_bytes + pl.w2_packed_bytes,
+            0, cnt
+        };
+        cudaMemcpy(d_grp_p, &hgrp_p, sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        if (h_ecnt[0] > 0 || h_ecnt[1] > 0) {
+            GpuExpertEsc hesc{h_ecnt[0] ? d_e1 : nullptr, h_ecnt[1] ? d_e2 : nullptr};
+            cudaMalloc(&d_esc_ptr, sizeof(GpuExpertEsc));
+            cudaMemcpy(d_esc_ptr, &hesc, sizeof(GpuExpertEsc), cudaMemcpyHostToDevice);
+        }
+        nc_mxfp4_experts_planar_grouped(
+            d_lat, d_grp_p, d_esc_ptr, 1, cnt, d_tok, d_wt, d_inter_p, d_acc_p, L, I, clamp_scale, 0);
+
+        // Run existing reference GPU path (non-planar OCP MXFP4).
+        cudaMalloc(&dw1p, w1p.size()); cudaMalloc(&dw1s, w1s.size());
+        cudaMalloc(&dw2p, w2p.size()); cudaMalloc(&dw2s, w2s.size());
+        cudaMemcpy(dw1p, w1p.data(), w1p.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw1s, w1s.data(), w1s.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw2p, w2p.data(), w2p.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw2s, w2s.data(), w2s.size(), cudaMemcpyHostToDevice);
+        GpuExpertGroup hgrp_r{dw1p, dw1s, dw2p, dw2s, 0, cnt};
+        cudaMemcpy(d_grp_r, &hgrp_r, sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        nc_mxfp4_experts_gpu_grouped(
+            d_lat, d_grp_r, 1, d_tok, d_wt, d_inter_r, d_acc_r, L, I, clamp_scale, 0);
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> inter_p((size_t)cnt * I), inter_r((size_t)cnt * I);
+        std::vector<float> acc_p((size_t)cnt * L), acc_r((size_t)cnt * L);
+        cudaMemcpy(inter_p.data(), d_inter_p, inter_p.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(inter_r.data(), d_inter_r, inter_r.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(acc_p.data(), d_acc_p, acc_p.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(acc_r.data(), d_acc_r, acc_r.size() * 4, cudaMemcpyDeviceToHost);
+
+        float max_w1_err = 0.0f, max_w2_err = 0.0f;
+        int nz_cnt = 0;
+        for (size_t i = 0; i < inter_p.size(); ++i) {
+            if ((inter_p[i] & 0x7FFFu) != 0u) nz_cnt++;
+            max_w1_err = std::max(max_w1_err, std::fabs(bf16_to_f32(inter_p[i]) - bf16_to_f32(inter_r[i])));
+        }
+        for (size_t i = 0; i < acc_p.size(); ++i) {
+            max_w2_err = std::max(max_w2_err, std::fabs(acc_p[i] - acc_r[i]));
+        }
+
+        // Also cross-check W1/W2 on row 0 against direct CPU FP32 dequant of raw 17B MXFP4_BLK.
+        std::vector<float> row_w, cpu_inter((size_t)I, 0.0f);
+        float max_cpu_w1 = 0.0f;
+        for (int r = 0; r < I; ++r) {
+            dequant_blk_row(raw_w1.data(), r, L, row_w);
+            double s = 0.0;
+            for (int k = 0; k < L; ++k) s += (double)row_w[k] * (double)lat_f32[k];
+            const float y = bf16_to_f32(f32_to_bf16(clamped_relu2_ref((float)s, clamp_scale)));
+            cpu_inter[(size_t)r] = y;
+            max_cpu_w1 = std::max(max_cpu_w1, std::fabs(bf16_to_f32(inter_p[(size_t)r]) - y));
+        }
+        dequant_blk_row(raw_w2.data(), 0, I, row_w);
+        double w2_r0 = 0.0;
+        for (int k = 0; k < I; ++k) w2_r0 += (double)row_w[k] * (double)cpu_inter[(size_t)k];
+        const float w2_r0_err = std::fabs(acc_p[0] - (float)(w2_r0 * (double)wts[0]));
+        const float sparsity = 100.0f * (1.0f - (float)nz_cnt / (float)inter_p.size());
+
+        const bool esc_expect_ok = with_escapes ? (h_ecnt[0] > 0 && h_ecnt[1] > 0) : (h_ecnt[0] == 0 && h_ecnt[1] == 0);
+        const bool pass = ocp_repack_match && w2_tr_ok && esc_expect_ok &&
+                          (max_w1_err < 1e-4f) && (max_w2_err < 1e-4f) && (w2_r0_err < 1e-4f);
+        std::printf("[%s] Planar MXFP4 GPU (%s, L=%d I=%d cnt=%d): sp=%.1f%% esc=(%u,%u) "
+                    "w1_err=%.2e w2_err=%.2e cpu_r0_err=%.2e tr=%d ocp_eq=%d\n",
+                    pass ? "PASS/CHECK" : "FAIL", label, L, I, cnt, sparsity,
+                    h_ecnt[0], h_ecnt[1], max_w1_err, max_w2_err, w2_r0_err,
+                    w2_tr_ok ? 1 : 0, ocp_repack_match ? 1 : 0);
+
+        cudaFree(d_r1); cudaFree(d_r2); cudaFree(d_slot); cudaFree(d_slot_ocp);
+        cudaFree(d_e1); cudaFree(d_e2); cudaFree(d_e1_ocp); cudaFree(d_e2_ocp);
+        cudaFree(d_ecnt); cudaFree(d_ecnt_ocp); cudaFree(d_ocp);
+        cudaFree(d_lat); cudaFree(d_inter_p); cudaFree(d_inter_r);
+        cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_acc_p); cudaFree(d_acc_r);
+        cudaFree(d_grp_p); cudaFree(d_grp_r);
+        if (d_esc_ptr) cudaFree(d_esc_ptr);
+        cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
+        return pass;
+    };
+
+    ok &= run_case("0-esc", 768, 4096, 1, false, false);
+    ok &= run_case("0-esc", 768, 4096, 2, false, false);
+    ok &= run_case("0-esc", 768, 4096, 3, false, false);
+    ok &= run_case("0-esc", 768, 4096, 4, false, false);
+    ok &= run_case("esc-stress", 768, 4096, 1, true, false);
+    ok &= run_case("esc-stress", 768, 4096, 4, true, false);
+    ok &= run_case("all-zero-skip", 768, 4096, 4, false, true);
+    ok &= run_case("tail-L128", 128, 256, 3, true, false);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3163,6 +3586,8 @@ int main() {
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
+    ok &= test_planar_mxfp4_scale_roundtrip();
+    ok &= test_planar_mxfp4_gpu_parity();
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();

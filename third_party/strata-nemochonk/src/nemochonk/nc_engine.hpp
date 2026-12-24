@@ -48,6 +48,7 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string dense_repack = "off";   // --dense-repack: off | balanced | fast (load-time Q8_0 -> Q4_K/Q5_K/Q6_K)
+    bool planar_mxfp4 = false;          // --planar-mxfp4: load-time planar MXFP4 + UE8M0 delta-pack + sparse W2
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;

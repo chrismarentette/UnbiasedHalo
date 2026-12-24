@@ -302,6 +302,11 @@ struct GpuExpertGroup {
     int32_t count;        // 1..8 tokens in this group
 };
 
+// Include planar MXFP4 header at global scope after GpuExpertGroup is complete.
+}  // namespace strata::nemochonk
+#include "nc_mxfp4_planar.cuh"
+namespace strata::nemochonk {
+
 void nc_mxfp4_w1_act_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
@@ -318,6 +323,38 @@ void nc_mxfp4_experts_gpu_grouped(
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, bool use_tc = false);
+
+// ---- Planar MXFP4 + UE8M0 delta-packing + column-major sparse W2 zero-skipping decode ----
+// Load-time GPU repack from raw GGUF 17B MXFP4_BLK buffers into a 16B-aligned planar expert slot.
+void nc_repack_mxfp4_blk_to_planar_gpu(
+    const uint8_t* d_raw_w1, const uint8_t* d_raw_w2,
+    uint8_t* d_dst_slot, int latent_dim, int inter_dim,
+    uint8_t* d_w1_esc_scratch, uint32_t* d_w1_esc_cnt,
+    uint8_t* d_w2_esc_scratch, uint32_t* d_w2_esc_cnt,
+    uint32_t max_esc_slots, cudaStream_t stream);
+
+// GPU repack from an existing OCP MXFP4 slot (for dynamic LRU promotions) into a planar expert slot.
+void nc_repack_mxfp4_ocp_to_planar_gpu(
+    const uint8_t* d_ocp_slot,
+    size_t w1p_off, size_t w1s_off, size_t w2p_off, size_t w2s_off,
+    uint8_t* d_dst_slot, int latent_dim, int inter_dim,
+    uint8_t* d_w1_esc_scratch, uint32_t* d_w1_esc_cnt,
+    uint8_t* d_w2_esc_scratch, uint32_t* d_w2_esc_cnt,
+    uint32_t max_esc_slots, cudaStream_t stream);
+
+// Planar MXFP4 W1 + column-major sparse W2 zero-skipping decode (1..4 routes/group).
+// `d_group_esc` may be nullptr when zero escapes exist (100% hit on UD-Q4_K_XL).
+void nc_mxfp4_experts_planar_grouped(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups,
+    const GpuExpertEsc* d_group_esc,
+    int n_groups, int max_group_count,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
