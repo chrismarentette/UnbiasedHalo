@@ -2399,6 +2399,11 @@ if(STRATA_BUILD_DSV41 AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRAT
   target_include_directories(ds4_attn_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                              ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41 ${_strata_gpu_include_directories})
   target_link_libraries(ds4_attn_wmma_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
+  # DS4_SKIP_UNPICKED and DS4_READAHEAD_PICKED policy and parity simulation (ds4_skip_unpicked.hpp): no GPU, no model
+  add_executable(ds4_skip_unpicked_test tests/dsv41/skip_unpicked_test.cpp)
+  target_include_directories(ds4_skip_unpicked_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
+  target_link_libraries(ds4_skip_unpicked_test PRIVATE Threads::Threads)
+  target_compile_features(ds4_skip_unpicked_test PRIVATE cxx_std_17)
   if(STRATA_ENABLE_HIP)
   # the DS4_INDEX_TC / MAYA_DS4_INDEX_TC_MIN_N admission policy (ds4_index_tc_policy.hpp): no GPU, no model
   add_executable(ds4_index_tc_policy_test tests/dsv41/ds4_index_tc_policy_test.cpp)

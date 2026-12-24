@@ -15,6 +15,7 @@
 #include "ds4_model.hpp"
 #include "ds4_engram_io.hpp"
 #include "ds4_head_vocab.hpp"
+#include "ds4_skip_unpicked.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
@@ -934,6 +935,7 @@ struct Model::Impl {
     // the CPU lane's experts read in place from the model's files (one part, the files' layout; the page cache keeps
     // what fits) instead of copied into RAM, and how much of them the load reads ahead (the most-routed first)
     bool file_experts = false;
+    int run_sur = 0;   // DS4_SKIP_UNPICKED row threshold resolved once per forward_chunks run
     uint64_t warm_bytes = 0;
     static constexpr uint64_t kRamMargin = 8ull << 30;   // RAM left to the rest (the system, the page cache's churn)
     uint8_t* file_part(const Layer& l, int e) const {
@@ -3157,15 +3159,37 @@ struct Model::Impl {
         std::vector<Batch> b;
         size_t cp = 0, kp = 0;        // the next batch to copy, to compute
         std::atomic<size_t> done{0};  // cp, for read_ahead's thread
+        int routed_layer = -1, routed_chunk = -1;
+        std::vector<char> skip_k;   // chunk k streams only its picks (skip_unpicked_rows)
+        bool skips(int k) const { return k >= 0 && (size_t) k < skip_k.size() && skip_k[(size_t) k]; }
+        std::vector<int> routed_bounds;
+        // (DS4_READAHEAD_PICKED) batch q's experts read_ahead advises - its routed layer's picked ones that are read
+        // from the files - written by the device's thread (ra_publish), then ra_routed past q (release)
+        std::vector<std::vector<int>> ra_pick;
+        std::atomic<size_t> ra_routed{0};
+        size_t skipped = 0, copied = 0;
     };
+    // Ported from mw00/project-maya v1.2.39 (cc01646f2, MIT) src/ds4/ds4_model.cu:9454-9795 & docs/ds4-skip-unpicked.md.
     // in place (file_experts): the batches' file regions read ahead of their copies - POSIX_FADV_WILLNEED, the kernel
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
-    // at most DS4_READAHEAD_MB (2048) beyond the batch being copied; each region by its layer's first member alone
+    // at most DS4_READAHEAD_MB (2048) beyond the batch being copied; each region by its layer's first member alone.
+    // With DS4_READAHEAD_PICKED=1 on a skipped chunk (S.skips), read_ahead waits for each layer's routing and advises
+    // only the picked experts (ra_publish).
     void read_ahead(const Streamer& S, int di, const std::atomic<bool>& stop) const {
         static const double cap = (std::getenv("DS4_READAHEAD_MB") ? std::atof(std::getenv("DS4_READAHEAD_MB")) : 2048.0) *
                                   1048576.0;
         std::deque<std::pair<size_t, double>> issued;   // (batch, bytes) not yet copied
         double ahead = 0;
+        const auto advise = [&](const Layer& l0, int e) -> double {
+            if (l0.lay.fmt == gg::kFmtMXFP4) {
+                if (copy_mode && l0.ram[(size_t) e] >= 0) return 0;   // (in RAM: nothing to read)
+                for (int r = 0; r < 3; ++r)
+                    os::advise(pk.fds[(size_t) l0.mx_file[r]], (l0.mx_off[r] + (uint64_t) e * l0.mx_stride[r]), mx_part_bytes(l0, r), true);
+                return (double) l0.blob;
+            }
+            os::advise(pk.fds[(size_t) l0.region_file[(size_t) e]], l0.region_off[(size_t) e], l0.region_bytes[(size_t) e], true);
+            return (double) l0.region_bytes[(size_t) e];
+        };
         for (size_t q = 0; q < S.b.size() && !stop.load(std::memory_order_relaxed);) {
             const size_t done = S.done.load(std::memory_order_relaxed);
             while (!issued.empty() && issued.front().first < done) {
@@ -3178,40 +3202,81 @@ struct Model::Impl {
             }
             const Batch& bt = S.b[q];
             const Layer& l0 = L[(size_t) bt.il];
+            const bool picked = !S.ra_pick.empty() && S.skips(bt.k);
+            if (picked && l0.dev == di && S.ra_routed.load(std::memory_order_acquire) <= q) {   // (not routed yet)
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+                continue;
+            }
             double nb = 0;
-            if (l0.dev == di)
-                for (int i = 0; i < bt.n; ++i) {
-                    const int e = l0.host_list[(size_t) (bt.j0 + i)];
-                    if (l0.lay.fmt == gg::kFmtMXFP4) {
-                        if (copy_mode && l0.ram[(size_t) e] >= 0) continue;   // (in RAM: nothing to read)
-                        for (int r = 0; r < 3; ++r)
-                            os::advise(pk.fds[(size_t) l0.mx_file[r]], (l0.mx_off[r] + (uint64_t) e * l0.mx_stride[r]), mx_part_bytes(l0, r), true);
-                        nb += (double) l0.blob;
-                        continue;
-                    }
-                    os::advise(pk.fds[(size_t) l0.region_file[(size_t) e]], l0.region_off[(size_t) e], l0.region_bytes[(size_t) e], true);
-                    nb += (double) l0.region_bytes[(size_t) e];
-                }
+            if (l0.dev == di) {
+                if (picked)
+                    for (const int e : S.ra_pick[q]) nb += advise(l0, e);
+                else
+                    for (int i = 0; i < bt.n; ++i) nb += advise(l0, l0.host_list[(size_t) (bt.j0 + i)]);
+            }
             issued.push_back({q++, nb});
             ahead += nb;
         }
+    }
+    // DS4_READAHEAD_PICKED=1 (opt-in; unset / 0: as before): where a chunk copies only the streamed experts its rows
+    // picked (DS4_SKIP_UNPICKED: on HIP whenever experts are read from the files), read_ahead waits for each layer's
+    // routing and advises only those - not every streamed expert of the layer from the files, picked or not.
+    static bool ra_picked() {
+        static const bool on = skip_unpicked::parse_readahead_picked(std::getenv("DS4_READAHEAD_PICKED"));
+        return on;
+    }
+    // (DS4_READAHEAD_PICKED, the device's thread) chunk k's layer L0 routed: publish its batches' picked experts
+    // (exact same virtual-slot bounds predicate as copy_ahead) for read_ahead.
+    void ra_publish(Streamer& S, const Layer& L0, int k, const std::vector<int>& b) const {
+        if (S.ra_pick.empty()) return;
+        size_t q = S.kp;
+        while (q < S.b.size() && !(S.b[q].il == L0.il && S.b[q].k == k)) ++q;
+        if (q == S.b.size()) return;   // (no batch of this layer here)
+        for (; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == k; ++q) {
+            const Batch& bt = S.b[q];
+            skip_unpicked::collect_ra_picks(L0.n_slots, bt.j0, bt.n, L0.host_list, b, S.ra_pick[q]);
+        }
+        if (q > S.ra_routed.load(std::memory_order_relaxed)) S.ra_routed.store(q, std::memory_order_release);
+    }
+    // DS4_SKIP_UNPICKED: HIP defaults to kSkipFiles (ON whenever file_experts is true, else OFF); CUDA defaults to
+    // chunks up to DS4_SKIP_UNPICKED_ROWS (1536). DS4_SKIP_UNPICKED=1 skips every chunk, 0 none, alt toggles per run.
+    static int skip_unpicked_rows() {
+        static const int n = [] {
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+            constexpr bool kIsHip = true;
+#else
+            constexpr bool kIsHip = false;
+#endif
+            return skip_unpicked::parse_rows(std::getenv("DS4_SKIP_UNPICKED"),
+                                             std::getenv("DS4_SKIP_UNPICKED_ROWS"), kIsHip);
+        }();
+        return n;
     }
     bool copy_ahead(Dev& d, Chunk& c, Streamer& S, int di, std::string& err) {
         const int P = Chunk::kParts;
         while (S.cp < S.b.size() && S.cp < S.kp + P) {
             const Batch& bt = S.b[S.cp];
+            const bool skip_unpicked_on = S.skips(bt.k);
+            // Wait for this layer's routing rather than staging every expert speculatively.
+            if (skip_unpicked::must_wait_for_routing(skip_unpicked_on, bt.il, bt.k, S.routed_layer, S.routed_chunk))
+                break;
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
+            // Preserve the original virtual slots, batches and accumulation order.
+            const auto picked = [&](int i) {
+                return skip_unpicked::batch_item_picked(skip_unpicked_on, bt.il, bt.k, S.routed_layer, S.routed_chunk,
+                                                        l0.n_slots, bt.j0, i, S.routed_bounds);
+            };
             int mi = 0;
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) mi = m;
-            if (S.cp >= (size_t) P) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
             uint8_t* sb = nullptr;   // in place: the batch's regions in the part's staging slots
             if (c.stage != nullptr) {
                 if (S.cp >= (size_t) P) CK(cudaEventSynchronize(c.filled[half]));   // (its last batch's copies out)
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 std::atomic<bool> bad{false};
                 c.readers->run(bt.n, [&](int i) {
+                    if (!picked(i)) return;   // (DS4_SKIP_UNPICKED: an expert no token routed to)
                     const int e = l0.host_list[(size_t) (bt.j0 + i)];
                     if (l0.lay.fmt == gg::kFmtMXFP4 ? !read_mx(l0, e, sb + (size_t) i * c.stage_stride)
                                                     : !pk.read_at(l0.region_file[(size_t) e], l0.region_off[(size_t) e],
@@ -3224,7 +3289,11 @@ struct Model::Impl {
                     return false;
                 }
             }
+            // Queue the GPU ring dependency after the host staging wait (matches Project Maya v1.2.39).
+            if (S.cp >= (size_t) P) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
             for (int i = 0; i < bt.n; ++i) {
+                if (!picked(i)) { ++S.skipped; continue; }
+                if (skip_unpicked_on) ++S.copied;
                 uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + i) * c.ring_stride;
                 if (!stream_expert(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], dst, c.cs, err,
                                    sb != nullptr ? sb + (size_t) i * c.stage_stride : nullptr))
@@ -7248,6 +7317,13 @@ struct Model::Impl {
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
         // in shares between them (the device works while the copies run)
         const int di = l.dev, P = Chunk::kParts;
+        if (S.skips(wp.k)) {
+            S.routed_layer = L0.il;
+            S.routed_chunk = wp.k;
+            S.routed_bounds = b;
+            ra_publish(S, L0, wp.k, b);
+            if (!copy_ahead(d, c, S, di, err)) return false;
+        }
         int nb = 0;
         for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) ++nb;
         int v_done = 0;
@@ -7497,6 +7573,7 @@ struct Model::Impl {
             }
             if (c.lm) return run_dev_layers(di, run, err);
         }
+        if (!c.flow) S.skip_k = skip_unpicked::make_skip_mask(run.T, run_sur);
         for (int k = 0; k < nk && !c.flow; ++k)
             for (int il = 0; il < g.nl; ++il) {
                 if (!run.runs(k, il) || run.kv_only(k, il)) continue;   // (a long prompt's skip: no experts there)
@@ -7507,6 +7584,7 @@ struct Model::Impl {
                 for (int j0 = 0; j0 < (int) L0.host_list.size(); j0 += B)
                     S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0)});
             }
+        if (ra_picked() && file_experts) S.ra_pick.assign(S.b.size(), {});   // (before read_ahead's thread starts)
         if (!S.b.empty() && c.ring == nullptr) {
             err = "no slots to stream experts into on CUDA" + std::to_string(d.id);
             return false;
@@ -7645,6 +7723,9 @@ struct Model::Impl {
                 }
             }
         }
+        if (!c.flow && S.copied + S.skipped > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
+            std::fprintf(stderr, "ds4 prompt batches, CUDA%d: %zu experts copied, %zu unpicked experts skipped\n",
+                         devs[(size_t) di].id, S.copied, S.skipped);
         return true;
     }
 
@@ -8073,6 +8154,14 @@ struct Model::Impl {
             ctoks.push_back(ctok(pos + t, tk[t]));
         }
         plan_streams();
+        {
+            static std::atomic<unsigned> alt_runs{0};
+            bool alt_toggled = false;
+            run_sur = skip_unpicked::resolve_rows(skip_unpicked_rows(), file_experts, alt_runs, &alt_toggled);
+            if (alt_toggled)
+                std::fprintf(stderr, "ds4: this run's chunks stream %s (DS4_SKIP_UNPICKED=alt)\n",
+                             run_sur > 0 ? "only the experts their rows picked" : "every CPU-lane expert");
+        }
         if (snap_slot >= 0) {   // feed_mark: the state before the run's last row, kept by its layers on the way
             run.snap_pos = pos + n - 1;
             for (int il = 0; il < g.nl; ++il) {

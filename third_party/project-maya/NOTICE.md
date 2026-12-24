@@ -19,6 +19,10 @@ Additional MIT files ported from Project Maya v1.2.39 (`cc01646f2`):
 - `src/dsv41/ds4_kernels.cu` `index_score_tc_kernel` / `DS4_INDEX_TC` dispatch (from `src/ds4/ds4_kernels.cu`)
 - `tests/dsv41/ds4_index_tc_policy_test.cpp` (from `tests/ds4_index_tc_policy_test.cpp`)
 
+The `DS4_SKIP_UNPICKED` and `DS4_READAHEAD_PICKED` prefill streamer helpers in `src/dsv41/ds4_skip_unpicked.hpp`,
+`src/dsv41/ds4_model.cu`, and `tests/dsv41/skip_unpicked_test.cpp` are ported from Project Maya v1.2.39
+(`cc01646f2`, `src/ds4/ds4_model.cu:9454-9795` and `docs/ds4-skip-unpicked.md`) under the same MIT license.
+
 ## Inkling 2
 
 The engine in `src/ik2/` and the kernel parity test in `tests/ik2_kernels_test.cu` are adapted from
