@@ -3,6 +3,7 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_kernels.cuh"
+#include "ds4_index_tc_policy.hpp"
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_attn_split.cuh"
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <cstdio>
@@ -573,6 +575,330 @@ __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
 }
 
 // ---------------------------------------------------------------- the indexer
+// the same scores on the tensor cores (packed FP4 keys, hd 128, at most 32 heads), in integers: a key's 32 values are
+// E2M1 codes times a power of two, and so are a query head's (quant 3) - twice each code an integer of at most 12, so a
+// 32-value block's dot is an exact integer (mma.sync m16n8k32, int8 in, int32 out) times the two powers of two; the
+// four blocks' sums in FP32 (index_score_kernel's FP32 sum of 128 products rounds more than this).  A tile of 128 key
+// slots at a time, QT queries' 32 heads each (the shared rows: 1-6 queries a block; with candidates 1, each query its
+// own rows), relu and the head weights' sum by lanes; a block loops over tiles (the queries converted once).
+// RDNA 3 (gfx11, wave32): the same integers through v_wmma_i32_16x16x16_iu8, a block's 32 values two WMMAs; the heads
+// are A (lane m and m + 16 head m's 16 values), the keys B (lane n and n + 16 key n's), so D's element i is head
+// 2i + lane / 16 of key lane % 16 - a warp 16 keys, a lane's 8 heads summed in place and the other 8 a shuffle away.
+// Ported from mw00/project-maya v1.2.39 (cc01646f2, MIT) src/ds4/ds4_kernels.cu.
+#if defined(STRATA_USE_HIP) && (defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+                                defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+                                defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define DS4_INDEX_WMMA 1
+typedef int ds4_i4 __attribute__((ext_vector_type(4)));
+typedef int ds4_i8 __attribute__((ext_vector_type(8)));
+typedef int ds4_i2 __attribute__((ext_vector_type(2)));   // (gfx12: a lane holds 8 values = 2 dwords of its row)
+#endif
+template <int QT>
+__global__ void __launch_bounds__(256) index_score_tc_kernel(const float* __restrict__ q, const float* __restrict__ w,
+                                                             const uint8_t* __restrict__ kp, int heads, int n, int T,
+                                                             const int* __restrict__ cand, int cand_stride, int blk,
+                                                             Rows lim, float* __restrict__ out, long long out_stride,
+                                                             int ntiles) {
+#if (!defined(STRATA_USE_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)) || defined(DS4_INDEX_WMMA)
+    constexpr int HD = 128, KT = 128, LD = HD + 16, NQ = QT * 32, NB = HD / 32;
+    constexpr size_t RB = kv_row_bytes(kKvFp4p, HD);   // (a packed key row: its codes, its scales, padded to 16)
+    extern __shared__ __align__(16) int8_t tc_smem[];   // Ks [KT][LD], Qs [NQ][LD] (int8), ek [KT][NB], eq [NQ][NB]
+    int8_t* Ks = tc_smem;
+    int8_t* Qs = Ks + KT * LD;
+    int* ek = (int*) (Qs + NQ * LD);
+    int* eq = ek + KT * NB;
+    __shared__ float ws[NQ];
+    __shared__ int ln_s[QT], lk_s[QT];
+#if !defined(DS4_INDEX_WMMA)
+    __shared__ uint16_t lut256[256];
+    {
+        const uint32_t b = threadIdx.x;
+        const uint32_t c0 = b & 15u, c1 = b >> 4;
+        const uint32_t v0 = (uint32_t) (0x0C08060403020100ull >> (8 * (c0 & 7u))) & 0xffu;
+        const uint32_t v1 = (uint32_t) (0x0C08060403020100ull >> (8 * (c1 & 7u))) & 0xffu;
+        const uint32_t s0 = (c0 & 8u ? 0u - v0 : v0) & 0xffu;
+        const uint32_t s1 = (c1 & 8u ? 0u - v1 : v1) & 0xffu;
+        lut256[b] = (uint16_t) (s0 | (s1 << 8));
+    }
+#endif
+    const int t0 = blockIdx.y * QT;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tg = lane & 3;
+    // the queries to integers: a warp 4 heads of a query at a time, a lane 4 values of each (its loads all at once),
+    // a block's 32 values on 8 lanes (their largest by shuffles: a = m 2^e, m in [0.5, 1) - the block's values times
+    // 2^(4 - e) are integers of at most 12)
+    for (int r0 = warp * 4; r0 < NQ; r0 += (blockDim.x >> 5) * 4) {
+        float4 v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int r = r0 + u, t = t0 + r / 32, h = r % 32;
+            v[u] = t < T && h < heads ? *(const float4*) (q + ((size_t) t * heads + h) * HD + lane * 4)
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            float a = fmaxf(fmaxf(fabsf(v[u].x), fabsf(v[u].y)), fmaxf(fabsf(v[u].z), fabsf(v[u].w)));
+            for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            // (a = m 2^e, m in [0.5, 1): e from its exponent bits; 0 for none - and its powers of two exactly)
+            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 126 : 0;
+            const float sc = __int_as_float((127 + 4 - e) << 23);
+            const uint32_t b0 = (uint8_t) (int8_t) __float2int_rn(v[u].x * sc),
+                           b1 = (uint8_t) (int8_t) __float2int_rn(v[u].y * sc),
+                           b2 = (uint8_t) (int8_t) __float2int_rn(v[u].z * sc),
+                           b3 = (uint8_t) (int8_t) __float2int_rn(v[u].w * sc);
+            *(uint32_t*) (Qs + (r0 + u) * LD + lane * 4) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#if defined(DS4_INDEX_WMMA)
+            // (2^(e - 4): gfx11 at [..][tile][head % 2][head % 16 / 2] = D's order; gfx12's D element i is head 8*hi + i)
+            const int r = r0 + u;
+            if ((lane & 7) == 0)
+#if defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
+                ((float*) eq)[lane / 8 * NQ + (r & ~15) + (r & 15)] = ldexpf(1.0f, e - 4);
+#else
+                ((float*) eq)[lane / 8 * NQ + (r & ~15) + (r & 1) * 8 + (r & 15) / 2] = ldexpf(1.0f, e - 4);
+#endif
+#else
+            if ((lane & 7) == 0) eq[(lane / 8) * NQ + (r0 + u)] = (127 + e - 4) << 23;
+#endif
+        }
+    }
+    for (int i = threadIdx.x; i < NQ; i += blockDim.x) {
+        const int t = t0 + i / 32, h = i % 32;
+        ws[i] = t < T && h < heads ? w[(size_t) t * 64 + h] : 0.0f;
+    }
+    if ((int) threadIdx.x < QT) {
+        int a = 0, b = 0;
+        if (t0 + (int) threadIdx.x < T) rows_at(lim, t0 + (int) threadIdx.x, a, b);
+        ln_s[threadIdx.x] = a, lk_s[threadIdx.x] = b;
+    }
+    __syncthreads();
+    const int* cd = cand != nullptr ? cand + (size_t) t0 * cand_stride : nullptr;   // (QT 1 with candidates)
+    // slot i's key position for query tq, or -1 (none: -inf)
+    auto pos_of = [&](int i, int tq) -> int {
+        if (i >= n) return -1;
+        int p = i;
+        if (cd != nullptr) {
+            if (i >= lk_s[tq] * blk) return -1;
+            p = cd[i / blk] * blk + i % blk;
+        }
+        return p < ln_s[tq] ? p : -1;
+    };
+    // a tile's rows: a thread 8 words of 8 codes (and their blocks' scale bytes) - fetched a tile ahead, into registers
+    // while the tile before computes, then made integers in Ks (twice the E2M1 values: 0 1 2 3 4 6 8 12, signed)
+    constexpr int NW = KT * (HD / 8) / 256;
+    uint32_t rw[NW], sb[NW];
+    auto fetch = [&](int tile) {
+#pragma unroll
+        for (int u = 0; u < NW; ++u) {
+            const int x = threadIdx.x + u * 256, j = x / (HD / 8), c = (x % (HD / 8)) * 8, i = tile * KT + j;
+            const int p = cd != nullptr ? pos_of(i, 0) : i < n ? i : -1;   // (shared rows: every slot below n)
+            if (p >= 0) {
+                const uint8_t* kr = kp + (size_t) p * RB;
+#if !defined(STRATA_USE_HIP)
+                rw[u] = __ldg((const uint32_t*) (kr + c / 2));
+                sb[u] = (c & 31) == 0 ? __ldg(kr + HD / 2 + c / 32) : 0u;
+#else
+                rw[u] = *(const uint32_t*) (kr + c / 2);
+                sb[u] = (c & 31) == 0 ? kr[HD / 2 + c / 32] : 0u;
+#endif
+            } else
+                rw[u] = 0u, sb[u] = 128u;   // (no row: zeros, its blocks' scale 2^0)
+        }
+    };
+    auto stage = [&]() {
+#pragma unroll
+        for (int u = 0; u < NW; ++u) {
+            const int x = threadIdx.x + u * 256, j = x / (HD / 8), c = (x % (HD / 8)) * 8;
+#if !defined(DS4_INDEX_WMMA)
+            const uint32_t w0 = rw[u];
+            const uint32_t lo = (uint32_t) lut256[w0 & 255u] | ((uint32_t) lut256[(w0 >> 8) & 255u] << 16);
+            const uint32_t hi = (uint32_t) lut256[(w0 >> 16) & 255u] | ((uint32_t) lut256[(w0 >> 24) & 255u] << 16);
+            *(uint2*) (Ks + j * LD + c) = make_uint2(lo, hi);
+            if ((c & 31) == 0) ek[(c / 32) * KT + j] = ((int) sb[u] - 128) << 23;
+#else
+            uint32_t lo = 0u, hi = 0u;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const uint32_t cc = (rw[u] >> (4 * e)) & 15u;
+                const uint32_t v = (uint32_t) (0x0C08060403020100ull >> (8 * (cc & 7u))) & 0xffu;
+                const uint32_t byte = (cc & 8u ? 0u - v : v) & 0xffu;
+                if (e < 4) lo |= byte << (8 * e);
+                else hi |= byte << (8 * (e - 4));
+            }
+            *(uint2*) (Ks + j * LD + c) = make_uint2(lo, hi);
+            // (2^(sb - 128): ue8m0_val(sb) / 2 - 0 for a byte 0, subnormal for 1)
+            if ((c & 31) == 0) ek[j * NB + c / 32] = __float_as_int(sb[u] != 0u ? ldexpf(1.0f, (int) sb[u] - 128) : 0.0f);
+#endif
+        }
+    };
+    if (blockIdx.x < ntiles) fetch(blockIdx.x);
+    for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+        const int i0 = tile * KT;
+        stage();
+        __syncthreads();
+        if (tile + (int) gridDim.x < ntiles) fetch(tile + gridDim.x);   // (in flight beside the MMAs below)
+#if defined(DS4_INDEX_WMMA)
+#if defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
+        // RDNA 4 (gfx12, wave32): the same integers through the _gfx12 iu8 WMMA; a lane holds 8 values of its row.
+        const int kc = warp * 16 + (lane & 15), hi = lane >> 4;
+        (void) g, (void) tg;
+        float acc[QT * 2][8];
+#pragma unroll
+        for (int ht = 0; ht < QT * 2; ++ht)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[ht][i] = 0.0f;
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const int8_t* kr = Ks + kc * LD + b * 32;
+            const uint2 kk0 = *(const uint2*) (kr + 8 * hi), kk1 = *(const uint2*) (kr + 16 + 8 * hi);
+            const ds4_i2 bk0 = {(int) kk0.x, (int) kk0.y}, bk1 = {(int) kk1.x, (int) kk1.y};
+            const float sk = __int_as_float(ek[kc * NB + b]);
+            const float* sq = (const float*) eq + b * NQ + 8 * hi;
+#pragma unroll
+            for (int ht = 0; ht < QT * 2; ++ht) {
+                const int8_t* qr = Qs + (ht * 16 + (lane & 15)) * LD + b * 32;
+                const uint2 q0 = *(const uint2*) (qr + 8 * hi), q1 = *(const uint2*) (qr + 16 + 8 * hi);
+                const ds4_i2 a0 = {(int) q0.x, (int) q0.y}, a1 = {(int) q1.x, (int) q1.y};
+                ds4_i8 c = {0, 0, 0, 0, 0, 0, 0, 0};
+                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, bk0, c, false);
+                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, bk1, c, false);
+                const float4 s0 = *(const float4*) (sq + ht * 16), s1 = *(const float4*) (sq + ht * 16 + 4);
+                const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[ht][i] = fmaf((float) c[i] * sv[i], sk, acc[ht][i]);   // (c sv exact)
+            }
+        }
+#pragma unroll
+        for (int tq = 0; tq < QT; ++tq) {
+            float s = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 2; ++u)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s += fmaxf(acc[tq * 2 + u][i], 0.0f) * ws[tq * 32 + u * 16 + 8 * hi + i];
+            s += __shfl_xor_sync(0xffffffffu, s, 16);
+            const int t = t0 + tq, ia = i0 + kc;
+            if (hi == 0 && t < T && ia < n) out[(long long) t * out_stride + ia] = pos_of(ia, tq) >= 0 ? s : -INFINITY;
+        }
+#else
+        // RDNA 3 / 3.5 (gfx11, wave32): warp owns keys warp*16 .. +15 (B), lane's key kc; QT x 2 tiles of 16 heads (A);
+        // acc[tile][i]: head 2*i + hi.
+        const int kc = warp * 16 + (lane & 15), hi = lane >> 4;
+        (void) g, (void) tg;
+        float acc[QT * 2][8];
+#pragma unroll
+        for (int ht = 0; ht < QT * 2; ++ht)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[ht][i] = 0.0f;
+        // Avoid unrolling b across all 4 blocks on gfx11: prevents LLVM from hoisting all blocks'
+        // WMMA loads/results live at once (which spills 190/330 VGPRs at QT=3/4 on gfx1151).
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) {
+            const uint4 k0 = *(const uint4*) (Ks + kc * LD + b * 32), k1 = *(const uint4*) (Ks + kc * LD + b * 32 + 16);
+            const ds4_i4 bk0 = {(int) k0.x, (int) k0.y, (int) k0.z, (int) k0.w},
+                         bk1 = {(int) k1.x, (int) k1.y, (int) k1.z, (int) k1.w};
+            const float sk = __int_as_float(ek[kc * NB + b]);
+            const float* sq = (const float*) eq + b * NQ + hi * 8;
+#pragma unroll
+            for (int ht = 0; ht < QT * 2; ++ht) {
+                const int8_t* qr = Qs + (ht * 16 + (lane & 15)) * LD + b * 32;
+                const uint4 q0 = *(const uint4*) qr, q1 = *(const uint4*) (qr + 16);
+                const ds4_i4 a0 = {(int) q0.x, (int) q0.y, (int) q0.z, (int) q0.w},
+                             a1 = {(int) q1.x, (int) q1.y, (int) q1.z, (int) q1.w};
+                ds4_i8 c = {0, 0, 0, 0, 0, 0, 0, 0};
+                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, bk0, c, false);
+                c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, bk1, c, false);
+                const float4 s0 = *(const float4*) (sq + ht * 16), s1 = *(const float4*) (sq + ht * 16 + 4);
+                const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[ht][i] = fmaf((float) c[i] * sv[i], sk, acc[ht][i]);   // (c sv exact)
+            }
+        }
+        // relu, the head weights: a lane's 8 heads of each tile, then the other half-warp's 8 (lane ^ 16)
+#pragma unroll
+        for (int tq = 0; tq < QT; ++tq) {
+            float s = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 2; ++u)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s += fmaxf(acc[tq * 2 + u][i], 0.0f) * ws[tq * 32 + u * 16 + 2 * i + hi];
+            s += __shfl_xor_sync(0xffffffffu, s, 16);
+            const int t = t0 + tq, ia = i0 + kc;
+            if (hi == 0 && t < T && ia < n) out[(long long) t * out_stride + ia] = pos_of(ia, tq) >= 0 ? s : -INFINITY;
+        }
+#endif
+#else
+        float acc[QT * 4][4];
+#pragma unroll
+        for (int nt = 0; nt < QT * 4; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+        const int ra = warp * 16 + g;   // (this thread's rows: ra and ra + 8)
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const int8_t* kr0 = Ks + ra * LD + b * 32 + tg * 4;
+            const uint32_t a0 = *(const uint32_t*) kr0, a1 = *(const uint32_t*) (kr0 + 8 * LD),
+                           a2 = *(const uint32_t*) (kr0 + 16), a3 = *(const uint32_t*) (kr0 + 8 * LD + 16);
+            const int ea = ek[b * KT + ra], eb = ek[b * KT + ra + 8];
+            const int* eqb = eq + b * NQ;
+#pragma unroll
+            for (int nt = 0; nt < QT * 4; ++nt) {
+                const int col = nt * 8 + tg * 2;
+                const int8_t* qr = Qs + (nt * 8 + g) * LD + b * 32 + tg * 4;
+                const uint32_t b0 = *(const uint32_t*) qr, b1 = *(const uint32_t*) (qr + 16);
+                int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                             "{%0,%1,%2,%3};\n"
+                             : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                const int2 qq = *(const int2*) (eqb + col);
+                acc[nt][0] = fmaf((float) c0, __int_as_float(ea + qq.x), acc[nt][0]);
+                acc[nt][1] = fmaf((float) c1, __int_as_float(ea + qq.y), acc[nt][1]);
+                acc[nt][2] = fmaf((float) c2, __int_as_float(eb + qq.x), acc[nt][2]);
+                acc[nt][3] = fmaf((float) c3, __int_as_float(eb + qq.y), acc[nt][3]);
+            }
+        }
+        // rows ra (c0, c1) and ra + 8 (c2, c3); columns nt*8 + tg*2 + {0, 1}: query nt / 4, head (nt % 4)*8 + ..
+#pragma unroll
+        for (int tq = 0; tq < QT; ++tq) {
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float* wh = ws + tq * 32 + u * 8 + tg * 2;
+                const float* av = acc[tq * 4 + u];
+                s0 += fmaxf(av[0], 0.0f) * wh[0] + fmaxf(av[1], 0.0f) * wh[1];
+                s1 += fmaxf(av[2], 0.0f) * wh[0] + fmaxf(av[3], 0.0f) * wh[1];
+            }
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+            const int t = t0 + tq;
+            if (tg == 0 && t < T) {
+                float* o = out + (long long) t * out_stride;
+                const int ia = i0 + ra, ib = ia + 8;
+                if (ia < n) o[ia] = pos_of(ia, tq) >= 0 ? s0 : -INFINITY;
+                if (ib < n) o[ib] = pos_of(ib, tq) >= 0 ? s1 : -INFINITY;
+            }
+        }
+#endif
+        __syncthreads();   // (the next tile's rows over these)
+    }
+#elif defined(STRATA_USE_HIP)
+    __builtin_trap();   // (index_score takes it on CUDA cc 8.0+, and RDNA 3 / opted-in RDNA 4, alone)
+#else
+    __trap();
+#endif
+}
+
+template <int QT>
+constexpr size_t index_tc_smem() {
+    return (size_t) (128 + QT * 32) * (128 + 16) + (size_t) (128 + QT * 32) * 4 * 4;
+}
+
+template <int QT>
+void index_tc_launch(int gx, int gy, cudaStream_t s, const float* q, const float* w, const uint8_t* kp, int heads, int n,
+                     int T, const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                     int ntiles) {
+    index_score_tc_kernel<QT><<<dim3(gx, gy), 256, index_tc_smem<QT>(), s>>>(
+        q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles);
+}
+
 // a thread a position: its key row (KF: kKvFp4p packed, or BF16) against every head's query (shared memory), relu,
 // weighted sum
 template <int HD, int KF>
@@ -1956,14 +2282,122 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
     compress_kernel<<<1, 512, 0, s>>>(kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
 }
 
+namespace {
+int index_tc_env_val() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_INDEX_TC");
+        return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+    }();
+    return v;
+}
+int index_tc_min_n() {
+    static const int v = resolve_index_tc_min_n(std::getenv("MAYA_DS4_INDEX_TC_MIN_N"),
+                                                std::getenv("DS4_INDEX_TC_MIN_N"));
+    return v;
+}
+bool index_tc_want() {
+    const int tc_env = index_tc_env_val();
+#if defined(STRATA_USE_HIP)
+    return tc_env != 0;
+#else
+    return tc_env == 1;
+#endif
+}
+}  // namespace
+
+static int sm_count();
+
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt) {
+                 int kfmt, bool tc) {
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
         return;
     }
-    if (n <= 0) return;
+    if (n <= 0 || T <= 0) return;
+    // The tensor cores' kernel (RDNA 3 / 3.5: its WMMAs) sums the same exact products in another order than the scalar
+    // kernel: the last bits differ, the quality is the same, and long prompts read faster.
+    // HIP: on by default on gfx11 (RDNA 3 / 3.5; gfx12 / RDNA 4 opt-in with DS4_INDEX_TC_GFX12=1; other archs keep
+    // the scalar kernel), DS4_INDEX_TC=0 turns it off.
+    // CUDA: explicit opt-in via DS4_INDEX_TC=1 (compute capability 8.0+).
+    // MAYA_DS4_INDEX_TC_MIN_N (overriding DS4_INDEX_TC_MIN_N) gates the WMMA/TC path to n >= min_n.
+    const int tc_env = index_tc_env_val();
+    const bool tc_ok = index_tc_want();
+    const int min_n = index_tc_min_n();
+#if defined(STRATA_USE_HIP)
+    if (tc_env == 0 && tc && kfmt == kKvFp4p) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "ds4: the indexer's scores on the scalar kernel (DS4_INDEX_TC=0)\n");
+    }
+#endif
+    if (tc && index_tc_admits(tc_ok, n, min_n) && kfmt == kKvFp4p) {
+        static std::atomic<uint64_t> opted{0}, capable{0};
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64) {
+            if (!(opted.load(std::memory_order_relaxed) >> dev & 1u)) {
+#if !defined(STRATA_USE_HIP)
+                int major = 0;
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+                if (major >= 8) {
+                    cudaFuncSetAttribute(index_score_tc_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<1>());
+                    cudaFuncSetAttribute(index_score_tc_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<2>());
+                    cudaFuncSetAttribute(index_score_tc_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<3>());
+                    cudaFuncSetAttribute(index_score_tc_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<4>());
+                    cudaFuncSetAttribute(index_score_tc_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<5>());
+                    cudaFuncSetAttribute(index_score_tc_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<6>());
+                    capable.fetch_or(1ull << dev);
+                    if (min_n > 0)
+                        std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1, min_N=%d)\n", dev, min_n);
+                    else
+                        std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
+                } else {
+                    std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
+                }
+#else
+                cudaDeviceProp p{};
+                const char* g12 = std::getenv("DS4_INDEX_TC_GFX12");
+                const bool gfx12_on = g12 && std::atoi(g12) == 1;
+                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                    (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ||
+                     (gfx12_on && std::strncmp(p.gcnArchName, "gfx12", 5) == 0))) {
+                    capable.fetch_or(1ull << dev);
+                    const char* mode_str = std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ? "DS4_INDEX_TC_GFX12=1"
+                                         : tc_env == 1 ? "DS4_INDEX_TC=1" : "the default on RDNA 3";
+                    if (min_n > 0)
+                        std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off, min_N=%d)\n",
+                                     dev, p.gcnArchName, mode_str, min_n);
+                    else
+                        std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off)\n",
+                                     dev, p.gcnArchName, mode_str);
+                }
+#endif
+                opted.fetch_or(1ull << dev);
+            }
+            if (capable.load(std::memory_order_relaxed) >> dev & 1u) {
+#if defined(STRATA_USE_HIP)
+                // (RDNA 3: 5 or 6 queries in one block - 10 or 12 head tiles' accumulators a lane - loses to 3; split instead)
+                const int qt = cand != nullptr ? 1 : T <= 4 ? T : T <= 6 ? 3 : 4;
+#else
+                const int qt = cand != nullptr ? 1 : T <= 6 ? T : 4;
+#endif
+                const int qg = (T + qt - 1) / qt, ntiles = (n + 127) / 128;
+                const int gx = std::max(1, std::min(ntiles, 2 * sm_count() / qg));
+                const uint8_t* kp = (const uint8_t*) k;
+                switch (qt) {
+                case 1: index_tc_launch<1>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+                case 2: index_tc_launch<2>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+                case 3: index_tc_launch<3>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+#if !defined(STRATA_USE_HIP)
+                case 5: index_tc_launch<5>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+                case 6: index_tc_launch<6>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+#endif
+                default: index_tc_launch<4>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
+                }
+                return;
+            }
+        }
+    }
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)

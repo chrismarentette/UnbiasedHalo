@@ -2393,8 +2393,18 @@ if(STRATA_BUILD_DSV41 AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRAT
   add_executable(ds4_head_vocab_test tests/dsv41/head_vocab_test.cpp)
   target_include_directories(ds4_head_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
   target_compile_features(ds4_head_vocab_test PRIVATE cxx_std_17)
+  # the DS4_INDEX_TC / MAYA_DS4_INDEX_TC_MIN_N admission policy (ds4_index_tc_policy.hpp): no GPU, no model
+  add_executable(ds4_index_tc_policy_test tests/dsv41/ds4_index_tc_policy_test.cpp)
+  target_include_directories(ds4_index_tc_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
+  target_compile_features(ds4_index_tc_policy_test PRIVATE cxx_std_17)
+  # the int8 Wave32 WMMA / TC indexer (index_score_tc_kernel) against CPU double ref and scalar kernel; needs a GPU
+  set_source_files_properties(tests/dsv41/index_score_tc_test.cu PROPERTIES LANGUAGE ${_ds4_test_lang})
+  add_executable(ds4_index_tc_test tests/dsv41/index_score_tc_test.cu src/dsv41/ds4_kernels.cu)
+  target_include_directories(ds4_index_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41
+                             ${_strata_gpu_include_directories})
+  target_link_libraries(ds4_index_tc_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
   if(STRATA_ENABLE_HIP)
-    foreach(_t strata_dsv41_kernels strata-dsv41 ds4_tq_test ds4_iq_test)
+    foreach(_t strata_dsv41_kernels strata-dsv41 ds4_tq_test ds4_iq_test ds4_index_tc_test)
       target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
     endforeach()
   endif()

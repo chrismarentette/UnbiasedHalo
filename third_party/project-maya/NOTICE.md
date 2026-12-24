@@ -14,6 +14,11 @@ Later changes taken from Project Maya releases v1.1.18 to v1.1.26 (the same appr
 for example the long-prompt layer skip, the thinking budget, conversation slots) are covered by the same copyright
 and permission notice, in `LICENSE` beside this file.
 
+Additional MIT files ported from Project Maya v1.2.39 (`cc01646f2`):
+- `src/dsv41/ds4_index_tc_policy.hpp` (from `src/ds4/ds4_index_tc_policy.hpp`, #2108)
+- `src/dsv41/ds4_kernels.cu` `index_score_tc_kernel` / `DS4_INDEX_TC` dispatch (from `src/ds4/ds4_kernels.cu`)
+- `tests/dsv41/ds4_index_tc_policy_test.cpp` (from `tests/ds4_index_tc_policy_test.cpp`)
+
 ## Inkling 2
 
 The engine in `src/ik2/` and the kernel parity test in `tests/ik2_kernels_test.cu` are adapted from
