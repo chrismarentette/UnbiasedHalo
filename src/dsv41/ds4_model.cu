@@ -986,6 +986,10 @@ struct Model::Impl {
     std::thread service;
     std::atomic<bool> quit{false};
     bool sync_decode = std::getenv("DS4_SYNC") != nullptr;
+    // DS4_ATTN_WMMA_DEC=1|2 (opt-in): route decode sparse attention on FP4 KV caches to the RDNA3/4 WMMA kernel
+    // (16 heads/block sharing each unpacked KV row in LDS, skipping unpack_sel_kernel); 1: T >= 2, 2: T >= 1,
+    // >= 16: T >= 2 && max_nsel >= DS4_ATTN_WMMA_DEC.  Ported from mw00/project-maya v1.2.26 (1bce4ec, MIT).
+    int attn_wmma_dec = std::getenv("DS4_ATTN_WMMA_DEC") != nullptr ? std::atoi(std::getenv("DS4_ATTN_WMMA_DEC")) : 0;
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
@@ -8868,8 +8872,14 @@ struct Model::Impl {
             iota_rows(d.topk, T, T, (int) topk_stride(), s);
         }
         if (NHL > 0) {
+            int max_nsel = 0;
+            for (int t = 0; t < T; ++t) max_nsel = std::max(max_nsel, ar.nsel[t]);
+            const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
+                                 (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
+                                                      : T >= (attn_wmma_dec >= 2 ? 1 : 2));
+            const int sp_mode = wmma_ok ? kAttnWmma : 0;
             sparse_attn(d.q, d.ext, ckv, d.topk, (int) topk_stride(), ar, l.sink, NHL, HD, T,
-                        1.0f / std::sqrt((float) HD), d.o, s, ckv_fmt, 0, &d.attn_scr);
+                        1.0f / std::sqrt((float) HD), d.o, s, ckv_fmt, sp_mode, &d.attn_scr);
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) p0;

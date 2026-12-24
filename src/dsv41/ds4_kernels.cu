@@ -928,6 +928,313 @@ __device__ __forceinline__ void unpack32(const uint8_t* rr, int part, uint4* dst
     dst[3] = make_uint4(o[12], o[13], o[14], o[15]);
 }
 
+// unpack32's dst[k] alone (values part * 32 + k * 8 .. + 8) from its 4 code bytes cw = rr[part * 16 + k * 4 ..] and
+// its scale byte sb = rr[256 + part * 2 + k / 2]: the same values, bit for bit.
+// Ported from Project Maya (mw00/project-maya, v1.2.26, commit 1bce4ec, MIT).
+__device__ __forceinline__ uint4 unpack8(uint32_t cw, uint32_t sb) {
+    const float ks = e4m3_value((uint8_t) sb) * 16384.0f;
+    uint32_t o[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t b = cw >> (8 * i);
+        const float lo = e2m1_val14(b) * ks, hi = e2m1_val14(b >> 4) * ks;
+        o[i] = (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+    }
+    return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+// ---------------------------------------------------------------- sparse attention on RDNA 3 / 4's matrix cores
+// Ported from Project Maya (mw00/project-maya, v1.2.26, commit 1bce4ec, MIT; src/ds4/ds4_kernels.cu).
+// kAttnWmma: 16 heads of one query a block; each tile of 16 selected rows staged once as BF16 in LDS (skipping
+// unpack_sel_kernel), the dots and the weighted sums as v_wmma_f32_16x16x16_bf16 with the query and the probabilities
+// each a BF16 high and low part (two products: ~16 bits of mantissa), the rows exact.  Warp w: the dots over
+// dimensions w * 64 .. + 64 (the warps' parts summed in shared memory, in warp order), the online softmax a thread a
+// (head, row), then output dimensions w * 64 .. + 64 (A: lane m and m + 16 hold head m's 16 values; B: lane n and
+// n + 16 column n's; D's element i: head 2i + lane / 16 on gfx11, 8 * (lane / 16) + i on gfx12; column lane % 16).
+// gfx12 takes only dimensions 8 * (lane / 16) .. + 7 of each operand, rather than gfx11's duplicated 16-value
+// operands.
+#if defined(STRATA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
+#define DS4_ATTN_WMMA 1
+typedef short ds4_s16 __attribute__((ext_vector_type(16)));
+typedef float ds4_f8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ ds4_f8 attn_wmma(ds4_s16 a, ds4_s16 b, ds4_f8 c) {
+#if defined(__GFX12__)
+    using s8 = short __attribute__((ext_vector_type(8)));
+    const int k0 = (threadIdx.x & 31) / 16 * 8;
+    s8 aa, bb;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        aa[i] = a[k0 + i];
+        bb[i] = b[k0 + i];
+    }
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, bb, c);
+#else
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#endif
+}
+__device__ __forceinline__ int attn_wmma_row(int i, int hi) {
+#if defined(__GFX12__)
+    return 8 * hi + i;
+#else
+    return 2 * i + hi;
+#endif
+}
+// a block's barrier for its shared memory alone (the kernel's global loads are each thread's own: they need not land
+// at it - the next tile's stay in flight under this tile's sums)
+__device__ __forceinline__ void lds_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+#endif
+__device__ __forceinline__ uint16_t f2bf_rn(float x) {   // (round to nearest even; no NaN in these values)
+    uint32_t u = __float_as_uint(x);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+// G > 1 (a prompt chunk on gfx11): G of those groups of 16 heads a block (kThreads a group), each tile of rows
+// staged once for all G (a thread a quarter or half of a row part's 32 values, its bytes loaded a tile ahead) - every
+// group's arithmetic the G = 1 kernel's, operation for operation, on the same tile (the same bits).  PAD (gfx11): the
+// tile's rows PAD values apart beyond 512 and the probabilities' rows 4 apart beyond 16, so the dots' 16-byte reads
+// and the weighted sums' reads of 16 heads' probabilities fall on distinct banks (the same values: the same bits).
+template <int G, int PAD = 0>
+__global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const float* __restrict__ q,
+                                                                        const uint16_t* __restrict__ win,
+                                                                        const uint8_t* __restrict__ ckv,
+                                                                        const int* __restrict__ sel, int sel_stride,
+                                                                        AttnRows ar, const float* __restrict__ sink,
+                                                                        int heads, float scale,
+                                                                        float* __restrict__ out) {
+#if defined(DS4_ATTN_WMMA)
+    static_assert(G == 1 || G == 2 || G == 4, "a row part's 4 x 8 values split over the G groups");
+    constexpr int d = 512, R = 16, DS = d + PAD, PS = PAD ? R + 4 : R;   // (DS, PS: the row strides)
+    const int g = G == 1 ? 0 : (int) (threadIdx.x / kThreads);
+    const int lt = G == 1 ? (int) threadIdx.x : (int) (threadIdx.x % kThreads);
+    const int hb = (blockIdx.x * G + g) * R, t = blockIdx.y;
+    int n_win, n_sel, w0;
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
+    }
+    const uint16_t* wbase = win + (size_t) w0 * d;
+    const int* sl = sel + (size_t) t * sel_stride;
+    const size_t crow = kv_row_bytes(kKvFp4, d);
+    __shared__ __align__(16) uint16_t tile[R * DS];
+    __shared__ float sp_[G][kThreads / 32][R * R];
+    __shared__ float pr_[G][R * PS];
+    __shared__ const uint8_t* rows[R];
+    __shared__ float m_run_[G][R], den_[G][R], tsc_[G][R];
+    float(*sp)[R * R] = sp_[g];
+    float* pr = pr_[g];
+    float *m_run = m_run_[g], *den = den_[g], *tsc = tsc_[g];
+    const int lane = lt & 31, wp = lt >> 5, m16 = lane & 15, hi = lane >> 4;
+    ds4_s16 qa[4], qb[4];   // A of the dots: head hb + m16, dimensions wp * 64 + kk * 16 .. + 15
+    const float* qh = q + ((size_t) t * heads + hb + m16) * d + wp * 64;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            const float v = qh[kk * 16 + e];
+            const uint16_t h = f2bf_rn(v);
+            qa[kk][e] = (short) h;
+            qb[kk][e] = (short) f2bf_rn(v - bf16f(h));
+        }
+    if (lt < R) {
+        m_run[lt] = -1e30f;
+        den[lt] = 0.0f;
+    }
+    ds4_f8 acc[4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) acc[nt] = ds4_f8{};
+    const int sr = lt >> 4, part = lt & 15;   // the staging: a thread's row and 32 values (G > 1: 32 / G of them)
+    const int total = n_win + n_sel;
+    // G > 1: a thread's uint4s k = g * KQ .. + KQ of its row part, their bytes loaded a tile ahead (a window row's
+    // values, or a packed row's code bytes in .x and scale byte in .y; nk: 0 past the rows - zeros -, 1 window, 2 packed)
+    constexpr int KQ = 4 / G;
+    uint4 nx[KQ];
+    int nk = 0;
+    auto fetch = [&](int f0) {
+        const int j = f0 + sr;
+        nk = j >= total ? 0 : j < n_win ? 1 : 2;
+        if (nk == 1) {
+            const uint4* src = (const uint4*) ((const uint8_t*) (wbase + (size_t) j * d) + part * 64);
+#pragma unroll
+            for (int kq = 0; kq < KQ; ++kq) nx[kq] = src[g * KQ + kq];
+        } else if (nk == 2) {
+            const uint8_t* rr = ckv + (size_t) sl[j - n_win] * crow;
+#pragma unroll
+            for (int kq = 0; kq < KQ; ++kq) {
+                const int k = g * KQ + kq;
+                nx[kq].x = *(const uint32_t*) (rr + part * 16 + k * 4);
+                nx[kq].y = rr[256 + part * 2 + (k >> 1)];
+            }
+        }
+    };
+    auto sync = [] {   // (G > 1: shared memory's barrier alone - the next tile's loads stay in flight)
+        if constexpr (G > 1) lds_sync();
+        else __syncthreads();
+    };
+    if constexpr (G > 1) fetch(0);
+    for (int t0 = 0; t0 < total; t0 += R) {
+        const int n = min(R, total - t0);
+        if constexpr (G > 1) {   // this tile from the registers (its readers before: done at the loop's last barrier)
+            uint4* dst = (uint4*) (tile + sr * DS + part * 32);
+#pragma unroll
+            for (int kq = 0; kq < KQ; ++kq)
+                dst[g * KQ + kq] = nk == 0 ? make_uint4(0u, 0u, 0u, 0u) : nk == 1 ? nx[kq] : unpack8(nx[kq].x, nx[kq].y);
+            sync();
+            if (t0 + R < total) fetch(t0 + R);   // (the next tile's loads in flight under this one's sums)
+        } else {
+            if (threadIdx.x < n) {
+                const int j = t0 + threadIdx.x;
+                rows[threadIdx.x] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * d) : ckv + (size_t) sl[j - n_win] * crow;
+            }
+            __syncthreads();
+            uint4* dst = (uint4*) (tile + sr * DS + part * 32);
+            if (sr >= n) {
+                dst[0] = dst[1] = dst[2] = dst[3] = make_uint4(0u, 0u, 0u, 0u);
+            } else if (t0 + sr < n_win) {
+                const uint4* src = (const uint4*) (rows[sr] + part * 64);
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = src[3];
+            } else {
+                unpack32(rows[sr], part, dst);
+            }
+            __syncthreads();
+        }
+        ds4_f8 s = {};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {   // B: row m16, dimensions wp * 64 + kk * 16 .. + 15
+            const uint4* kr = (const uint4*) (tile + m16 * DS + wp * 64 + kk * 16);
+            const uint4 x0 = kr[0], x1 = kr[1];
+            const uint32_t w[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            ds4_s16 kb;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kb[2 * e] = (short) (w[e] & 0xffffu);
+                kb[2 * e + 1] = (short) (w[e] >> 16);
+            }
+            s = attn_wmma(qa[kk], kb, s);
+            s = attn_wmma(qb[kk], kb, s);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sp[wp][attn_wmma_row(i, hi) * R + m16] = s[i];
+        sync();
+        {   // thread (head e / 16, row e % 16): the tile's score, the head's running max and denominator
+            const int e = lt, h = e >> 4, r = e & 15;
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kThreads / 32; ++w) v += sp[w][e];
+            v = r < n ? v * scale : -INFINITY;
+            float mx = v;
+#pragma unroll
+            for (int k = 8; k >= 1; k >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, k));
+            const float m_old = m_run[h], m_new = fmaxf(m_old, mx);
+            const float p = r < n ? expf(v - m_new) : 0.0f;
+            float sum = p;
+#pragma unroll
+            for (int k = 8; k >= 1; k >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, k);
+            pr[h * PS + r] = p;
+            if (r == 0) {   // (the head's 16 lanes read m_run above, in this same instruction stream)
+                const float ts = expf(m_old - m_new);
+                tsc[h] = ts;
+                den[h] = den[h] * ts + sum;
+                m_run[h] = m_new;
+            }
+        }
+        sync();
+        ds4_s16 pa, pb;   // A of the weighted sums: head m16's probabilities of the tile's rows
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float p = pr[m16 * PS + r];
+            const uint16_t h = f2bf_rn(p);
+            pa[r] = (short) h;
+            pb[r] = (short) f2bf_rn(p - bf16f(h));
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {   // B: output dimension wp * 64 + nt * 16 + m16 of the tile's rows
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[nt][i] *= tsc[attn_wmma_row(i, hi)];
+            const uint16_t* vc = tile + wp * 64 + nt * 16 + m16;
+            ds4_s16 vb;
+#pragma unroll
+            for (int r = 0; r < R; ++r) vb[r] = (short) vc[r * DS];
+            acc[nt] = attn_wmma(pa, vb, acc[nt]);
+            acc[nt] = attn_wmma(pb, vb, acc[nt]);
+        }
+        sync();
+    }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = attn_wmma_row(i, hi);
+            const float dn = den[h] + expf(sink[hb + h] - m_run[h]);
+            out[((size_t) t * heads + hb + h) * d + wp * 64 + nt * 16 + m16] = acc[nt][i] / dn;
+        }
+#else
+    (void) q, (void) win, (void) ckv, (void) sel, (void) sel_stride, (void) ar, (void) sink, (void) heads,
+        (void) scale, (void) out;
+    __trap();
+#endif
+}
+
+// sparse_attn_wmma_kernel's device: an RDNA 3 / 4 GPU (gfx11 / gfx12), unless DS4_ATTN_WMMA=0 (cached a device)
+static bool attn_wmma_now() {
+#if defined(STRATA_USE_HIP)
+    static const bool off = std::getenv("DS4_ATTN_WMMA") != nullptr && std::atoi(std::getenv("DS4_ATTN_WMMA")) == 0;
+    static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
+    int dev = 0;
+    if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        v = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                    (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0)
+                ? 2 : 1;
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+#else
+    return false;
+#endif
+}
+
+// sparse_attn_wmma_kernel's form: 0 the plain one (16 heads a block), 1 its padded rows, 4 the padded rows with 4 groups
+// of 16 heads a block (one staged tile for all 64).  gfx11: 4 from kAttnShareT queries (64 heads), else 1; gfx12: 0.
+// DS4_ATTN_SHARE=0|1|4 forces one (the device's arch cached a device).
+constexpr int kAttnShareT = 64;   // (fewer queries: a quarter of the blocks would leave the GPU idle)
+static int attn_wmma_mode(int heads, int T) {
+#if defined(STRATA_USE_HIP)
+    static const int forced = std::getenv("DS4_ATTN_SHARE") != nullptr ? std::atoi(std::getenv("DS4_ATTN_SHARE")) : -1;
+    static std::atomic<int> known[64];   // 0: not asked yet, 1: not gfx11, 2: gfx11
+    int mode = 0, dev = 0;
+    if (forced >= 0) {
+        mode = forced >= 2 ? 4 : forced;
+    } else {
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+        int v = known[dev].load(std::memory_order_relaxed);
+        if (v == 0) {
+            cudaDeviceProp p{};
+            v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ? 2 : 1;
+            known[dev].store(v, std::memory_order_relaxed);
+        }
+        mode = v == 2 ? (T >= kAttnShareT ? 4 : 1) : 0;
+    }
+    return mode == 4 && heads % 64 != 0 ? 1 : mode;
+#else
+    (void) heads, (void) T;
+    return 0;
+#endif
+}
+
 // a few queries' attention (a decode step, a short window): the rows each query selects decoded once to BF16 rows -
 // out[t * cap + i] = ckv[sel[t][i]] for i < the query's n_sel - for the BF16 kernel reading them in place (once a
 // query, not once a head)
@@ -2010,6 +2317,10 @@ static int sm_count() {
     return v;
 }
 
+bool sparse_attn_wmma_ready(int heads, int d) {
+    return d == 512 && heads > 0 && (heads % 16) == 0 && attn_wmma_now();
+}
+
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
@@ -2021,6 +2332,21 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         sparse_attn_kernel<false><<<dim3(heads, T), kThreads, 0, s>>>(q, win, (const uint16_t*) ckv, sel, sel_stride, a,
                                                                        sink, heads, d, scale, out);
         return;
+    }
+    if (heads_per_block == kAttnWmma) {   // (DS4_ATTN_WMMA_DEC: matrix cores where available, else fall back to 0)
+        static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
+        if (attn_wmma_now() && heads % 16 == 0) {
+            const int mode = attn_wmma_mode(heads, T);
+            auto go = [&](auto kern, int g) {
+                kern<<<dim3(heads / (16 * g), T), kThreads * g, 0, s>>>(q, win, (const uint8_t*) ckv, sel, sel_stride,
+                                                                        a, sink, heads, scale, out);
+            };
+            if (mode == 4) go(sparse_attn_wmma_kernel<4, 8>, 4);
+            else if (mode == 1) go(sparse_attn_wmma_kernel<1, 8>, 1);
+            else go(sparse_attn_wmma_kernel<1, 0>, 1);
+            return;
+        }
+        heads_per_block = 0;
     }
     // a decode step / short verify window of packed rows: the split-KV kernel (Strata's CUDA lab, ds4_attn_split.cuh; 2.9x at
     // one query on an A4000).  The same inputs; the merge sums the chunks in another order, so the bits differ in the last

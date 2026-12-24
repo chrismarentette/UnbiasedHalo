@@ -2393,8 +2393,14 @@ if(STRATA_BUILD_DSV41 AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRAT
   add_executable(ds4_head_vocab_test tests/dsv41/head_vocab_test.cpp)
   target_include_directories(ds4_head_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
   target_compile_features(ds4_head_vocab_test PRIVATE cxx_std_17)
+  # RDNA 3/4 sparse attention WMMA parity test (kAttnWmma vs unpack_sel_kernel + BF16/double ref); needs a GPU, no model
+  set_source_files_properties(tests/dsv41/attn_wmma_test.cpp PROPERTIES LANGUAGE ${_ds4_test_lang})
+  add_executable(ds4_attn_wmma_test tests/dsv41/attn_wmma_test.cpp src/dsv41/ds4_kernels.cu)
+  target_include_directories(ds4_attn_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41 ${_strata_gpu_include_directories})
+  target_link_libraries(ds4_attn_wmma_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
   if(STRATA_ENABLE_HIP)
-    foreach(_t strata_dsv41_kernels strata-dsv41 ds4_tq_test ds4_iq_test)
+    foreach(_t strata_dsv41_kernels strata-dsv41 ds4_tq_test ds4_iq_test ds4_attn_wmma_test)
       target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
     endforeach()
   endif()
