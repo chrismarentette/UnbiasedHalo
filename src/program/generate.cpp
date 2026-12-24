@@ -15902,24 +15902,36 @@ int main(int argc, char** argv) {
             const auto flush_t0 = Clock::now();
             const int sig = (int) g_spill_shutdown_sig;
             const char* reason = sig == SIGTERM ? "SIGTERM" : sig == SIGINT ? "SIGINT" : sig != 0 ? "signal" : "exit";
-            size_t ram_flushed = 0;
-            bool live_flushed = false;
-            std::string ferr;
-            if (const strata::core::SessionFileIdentity* sid = spill_identity()) {
-                ram_flushed = spill_store.flush_cache(conversations, *sid, ferr);
-                (void) conversations.take_reuse();   // free retained KV copy before direct live spill preflight
-                if (live_ok && !live.empty() && stages.empty() && conversations.wants((int64_t) live.size())) {
-                    spill_store.drop_superseded(live, live_imgs, checks, cvec_cached, loop_passes_cached);
-                    const strata::core::ConversationView lview{live, live_imgs, checks, cvec_cached,
-                                                               loop_passes_cached};
-                    live_flushed = spill_direct_from(lview);
+            if (nan_flush) {
+                nan_flush = false;
+                live_ok = false;
+                checks.clear();
+                tail_ckpt_len = -1;
+                const size_t n_parked = conversations.clear();
+                const size_t n_spilled = spill_store.clear();   // #879: never persist poisoned state across restart
+                std::fprintf(stderr, "strata serve: conversation spill: persist shutdown skipped after non-finite "
+                                     "logits (#879, %s): cleared %zu parked and %zu spilled conversation%s\n",
+                             reason, n_parked, n_spilled, n_spilled == 1 ? "" : "s");
+            } else {
+                size_t ram_flushed = 0;
+                bool live_flushed = false;
+                std::string ferr;
+                if (const strata::core::SessionFileIdentity* sid = spill_identity()) {
+                    ram_flushed = spill_store.flush_cache(conversations, *sid, ferr);
+                    (void) conversations.take_reuse();   // free retained KV copy before direct live spill preflight
+                    if (live_ok && !live.empty() && stages.empty() && conversations.wants((int64_t) live.size())) {
+                        spill_store.drop_superseded(live, live_imgs, checks, cvec_cached, loop_passes_cached);
+                        const strata::core::ConversationView lview{live, live_imgs, checks, cvec_cached,
+                                                                   loop_passes_cached};
+                        live_flushed = spill_direct_from(lview);
+                    }
                 }
+                const double flush_ms = std::chrono::duration<double, std::milli>(Clock::now() - flush_t0).count();
+                std::fprintf(stderr, "strata serve: conversation spill: persist shutdown flush (%s): ram_flushed=%zu "
+                                     "live_flushed=%d spilled=%zu bytes=%zu in %.1f ms%s%s\n",
+                             reason, ram_flushed, live_flushed ? 1 : 0, spill_store.size(), spill_store.bytes(), flush_ms,
+                             ferr.empty() ? "" : "; last_err=", ferr.empty() ? "" : ferr.c_str());
             }
-            const double flush_ms = std::chrono::duration<double, std::milli>(Clock::now() - flush_t0).count();
-            std::fprintf(stderr, "strata serve: conversation spill: persist shutdown flush (%s): ram_flushed=%zu "
-                                 "live_flushed=%d spilled=%zu bytes=%zu in %.1f ms%s%s\n",
-                         reason, ram_flushed, live_flushed ? 1 : 0, spill_store.size(), spill_store.bytes(), flush_ms,
-                         ferr.empty() ? "" : "; last_err=", ferr.empty() ? "" : ferr.c_str());
 #if !defined(_WIN32)
             struct sigaction dsa {};
             dsa.sa_handler = SIG_DFL;

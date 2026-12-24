@@ -353,6 +353,8 @@ int main() {
         { std::filesystem::resize_file(mdir + "/spill-52.strsess", wbytes - 4, ec); }
         { std::ofstream f(mdir + "/spill-abc.strsess"); f << "malformed name"; }
         { std::ofstream f(mdir + "/spill-01.strsess"); f << "leading zero"; }
+        check(session_file_write(mdir + "/spill-18446744073709551615.strsess", good, kId, wbytes, err),
+              "write UINT64_MAX serial file");
         { std::ofstream f(mdir + "/.spill-9.strsess.deadbeef.tmp"); f << "orphaned tmp"; }
         { std::ofstream f(mdir + "/keep.txt"); f << "unrelated"; }
         check(session_file_write(outside, good, kId, wbytes, err), "write symlink target outside dir");
@@ -364,7 +366,8 @@ int main() {
         check(std::filesystem::exists(mdir + "/spill-10.strsess"), "matching valid file survived");
         for (const char* gone : {"spill-11.strsess", "spill-12.strsess", "spill-13.strsess",
                                  "spill-50.strsess", "spill-51.strsess", "spill-52.strsess",
-                                 "spill-abc.strsess", "spill-01.strsess", ".spill-9.strsess.deadbeef.tmp"}) {
+                                 "spill-abc.strsess", "spill-01.strsess", "spill-18446744073709551615.strsess",
+                                 ".spill-9.strsess.deadbeef.tmp"}) {
             check(!std::filesystem::exists(mdir + "/" + gone), gone);
         }
         check(std::filesystem::exists(mdir + "/keep.txt"), "unrelated file is preserved");
@@ -409,6 +412,15 @@ int main() {
             check(s2.reindexed() == 2, "flushed RAM cache (pinned + newest) re-indexed across restart");
             check(s2.best(std::vector<int32_t>{9,8,7,6,5}, {}, true).tokens == 4, "pinned entry survived flush + restart");
             check(s2.best(std::vector<int32_t>{1,2,3,4,5,6,7}, {}, true).tokens == 6, "newest entry survived flush + restart");
+        }
+        {
+            ConversationCache kept_cache(64ull << 20, 4, 0);
+            check(kept_cache.put(image({5,6,7}, 4096)), "cache put for disabled flush_cache");
+            SpillOptions disabled_opt;
+            ConversationSpillStore off_store(disabled_opt);
+            std::string ferr;
+            check(!off_store.enabled() && off_store.flush_cache(kept_cache, kId, ferr) == 0 && kept_cache.size() == 1,
+                  "disabled flush_cache returns 0 without draining cache");
         }
     }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <system_error>
@@ -30,7 +31,7 @@ bool parse_spill_serial(const std::string& name, uint64_t& serial) {
     if (mid.empty() || mid[0] == '0') return false;
     uint64_t v = 0;
     const auto r = std::from_chars(mid.data(), mid.data() + mid.size(), v);
-    if (r.ec != std::errc{} || r.ptr != mid.data() + mid.size() || v == 0) return false;
+    if (r.ec != std::errc{} || r.ptr != mid.data() + mid.size() || v == 0 || v == UINT64_MAX) return false;
     serial = v;
     return true;
 }
@@ -262,9 +263,10 @@ size_t ConversationSpillStore::clear() {
 
 size_t ConversationSpillStore::flush_cache(ConversationCache& cache, const SessionFileIdentity& id,
                                            std::string& last_error) {
+    if (!enabled()) return 0;
     size_t flushed = 0;
     while (auto victim = cache.pop_oldest_any()) {
-        if (!enabled() || !victim->stage_images.empty() || victim->live.ids.empty()) continue;
+        if (!victim->stage_images.empty() || victim->live.ids.empty()) continue;
         drop_superseded(victim->live.ids, victim->live.imgs, victim->checkpoints, victim->cvec, victim->loop_passes);
         std::string err;
         if (spill_image(*victim, id, err)) {
