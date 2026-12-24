@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "nc_config.hpp"
+#include "nc_conversation_cache.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
@@ -51,6 +52,16 @@ struct NcEngineOpts {
     bool planar_mxfp4 = false;          // --planar-mxfp4: load-time planar MXFP4 + UE8M0 delta-pack + sparse W2
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    // Conversation RAM cache & NVMe spill tier (cleanroom port of QFN)
+    int conversation_cache_slots = 4;               // --conversation-cache-slots N (default 4; 0 = off)
+    int64_t conversation_cache_mib = 0;             // --conversation-cache-mib N (default 0 = off)
+    int64_t conversation_cache_min_free_mib = 2048; // --conversation-cache-min-free-mib N (default 2048)
+    int64_t conversation_cache_min_tokens = 0;      // --conversation-cache-min-tokens N (default 0)
+    std::string conversation_spill_dir;             // --conversation-spill-dir PATH (empty = off)
+    int64_t conversation_spill_mib = 32768;         // --conversation-spill-mib N (default 32768; 0 = off)
+    int conversation_spill_slots = 16;              // --conversation-spill-slots N (default 16)
+    int64_t conversation_spill_min_free_mib = 16384;// --conversation-spill-min-free-mib N (default 16384)
+    bool conversation_spill_durable = false;        // --conversation-spill-durable 0|1 (default 0)
     bool quiet = false;
 };
 
@@ -285,8 +296,14 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
-    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
-    bool save_prefix_checkpoint();
+    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring.
+    // `pinned` protects the checkpoint from transient eviction inside the checkpoint ring (message-boundary retention).
+    // `cache_pinned` is a runtime-only RAM-cache pin (QFN pin=N) preventing eviction of the whole parked conversation.
+    bool save_prefix_checkpoint(bool pinned = false, bool cache_pinned = false);
+
+    // Telemetry for the RAM conversation cache & NVMe spill tier (exposed on /slots and /metrics for lsmtop).
+    NcConversationCacheTelemetry cache_telemetry() const;
+    bool active_has_images() const { return active_has_images_; }
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
@@ -365,6 +382,8 @@ private:
     PrefillProgressFn prefill_cb_ = nullptr;
     void* prefill_cb_user_ = nullptr;
     std::vector<int> active_tokens_;
+    std::vector<NcImageKey> active_images_;
+    bool active_has_images_ = false;
 };
 
 

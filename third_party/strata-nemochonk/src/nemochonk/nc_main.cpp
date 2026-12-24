@@ -158,6 +158,15 @@ void print_usage() {
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
+        "  --conversation-cache-mib N       RAM budget for parked conversations in MiB (default: 0 = off)\n"
+        "  --conversation-cache-slots N     Max parked conversations in RAM (default: 4)\n"
+        "  --conversation-cache-min-free-mib N  Physical RAM floor in MiB before parking (default: 2048)\n"
+        "  --conversation-cache-min-tokens N    Min conversation tokens eligible to park (default: 0)\n"
+        "  --conversation-spill-dir PATH    NVMe spill-on-eviction directory (empty = off)\n"
+        "  --conversation-spill-mib N       Total NVMe spill budget in MiB (default: 32768; 0 = off)\n"
+        "  --conversation-spill-slots N     Max spilled conversations on disk (default: 16)\n"
+        "  --conversation-spill-min-free-mib N  Free disk floor in MiB for spill writes (default: 16384)\n"
+        "  --conversation-spill-durable 0|1 Flush spill file+dir before rename publish (default: 0)\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
 }
@@ -215,12 +224,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
+    const auto ct = eng.cache_telemetry();
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d "
+                "conv_cache_slots=%zu conv_cache_mib=%llu conv_spill_slots=%zu conv_spill_mib=%llu\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(),
+                ct.slots_max, (unsigned long long)(ct.ram_budget_bytes >> 20),
+                ct.spill_slots_max, (unsigned long long)(ct.spill_budget_bytes >> 20));
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -560,9 +573,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 const int delta = (int)ids.size() - reused;
-                const int split_pos = nc_prefix_split_pos(
+                const NcPinnedBoundaries bounds = nc_find_pinned_boundaries(
                     ids.data(), (int)ids.size(), reused,
-                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END,
+                    !image_paths.empty());
+                const int sys_split = bounds.system_boundary;
+                const int split_pos = bounds.turn_boundary;
 
                 eng.reset_stats();
                 auto t0 = std::chrono::steady_clock::now();
@@ -573,6 +589,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     int chunk = std::min(delta - off, step_chunk);
+                    if (sys_split > reused + off && reused + off + chunk > sys_split) {
+                        chunk = sys_split - (reused + off);
+                    }
                     if (split_pos > reused + off && reused + off + chunk > split_pos) {
                         chunk = split_pos - (reused + off);
                     }
@@ -587,8 +606,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
-                        eng.save_prefix_checkpoint();
+                    if (sys_split > 0 && reused + off == sys_split && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint(/*pinned=*/true);
+                    } else if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint(/*pinned=*/true);
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -828,6 +849,15 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--conversation-cache-slots") opts.conversation_cache_slots = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-mib") opts.conversation_cache_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-cache-min-free-mib") opts.conversation_cache_min_free_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-cache-min-tokens") opts.conversation_cache_min_tokens = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-spill-dir") opts.conversation_spill_dir = nx();
+        else if (a == "--conversation-spill-mib") opts.conversation_spill_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-spill-slots") opts.conversation_spill_slots = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-spill-min-free-mib") opts.conversation_spill_min_free_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-spill-durable") opts.conversation_spill_durable = (std::atoi(nx().c_str()) != 0);
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
