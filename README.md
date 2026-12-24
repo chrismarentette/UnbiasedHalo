@@ -8,26 +8,28 @@ We use llama-swap to serve models with the best backend for the model.
 
 We strive to pull in any and all tricks and ideas from any and all engines we can find. Focused on running the best Qwen, Mistral (NemoChonk), Inkling, and DeepSeek models for the hardware.
 
-Features we have added:
-- Runtime language pruning
+Standout features:
+- Streaming tool-call healing
+- Thinking-token caps (stops runaway loops)
+- Persistent NVMe KV cache across llama-swap model swaps
+- Runtime language/vocab pruning (--head-vocab + exact fallback)
+- Native llama.cpp-compatible /slots and /metrics (lsmtop-ready)
+
+Features we have copped:
 - Zero-reload per request looping
-- Metrics support
 - Custom zero spill, sparse attention and long ctx indexer kernels
 - Multiple stage speculative drafting
 - Unified memory page cache hygiene
-- Streaming tool-call healing
-- Thinking token caps
 - Live elastic VRAM
 - Zero-thrash expert loading
 - Native dual CCD tuning
 - Multiple chat KV cache protection
-- Load-time smart dense weight repack & exact-fallback vocab shortlists
-- Persistent NVMe KV cache across model swaps
+- Load-time smart dense weight repack
 - Optional Q4_0 and Lloyd-Max bias-corrected low-bit KV cache
 - DeepSeek-V4 pp/gen streaming optz
 - Native NemoChonk backend with MTP-5 and Pixtral vision
 
-Llama.cpp supports more models OOB. Gufo can be faster to a point. Also hrx-loom is cool.
+Crucible is FAST with EXL3 packs, Llama.cpp supports more models OOB, Gufo can be faster to a point. Also hrx-loom is cool.
 
 Unbiased Halo uses unconstrained tool calls, use llama if you want a safer choice.
 
