@@ -11,9 +11,9 @@ We strive to pull in any and all tricks and ideas from any and all engines we ca
 Standout features:
 - Streaming tool-call healing
 - Thinking-token caps (stops runaway loops)
-- Persistent NVMe KV cache across llama-swap model swaps
-- Runtime language/vocab pruning (--head-vocab + exact fallback)
-- Native llama.cpp-compatible /slots and /metrics (lsmtop-ready)
+- Persistent NVMe KV cache across model swaps
+- Runtime language/vocab pruning
+- Native llama.cpp-compatible /slots and /metrics
 
 Features we have copped:
 - Zero-reload per request looping
