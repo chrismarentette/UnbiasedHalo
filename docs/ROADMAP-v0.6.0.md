@@ -76,6 +76,12 @@ Release mechanics are fixed by `docs/RELEASE_SOP.md` (four steps: sanitized gate
 
 **Target.** A curated `src/kernels/` gfx1151 (RDNA3.5) Wave32 kernel library — WMMA (int8/bf16/fp4 paths), DPP reductions, dense-repack-aware GEMV/GEMM — under one CMake/Make build surface per engine subtree, with the existing per-kernel parity + microbench harness pattern (`src/kernels/*_parity.cpp`, `fused_gr_bench`, `expdec_bench`, `b6_mmvq_bench`, `tools/h2d_bench.cu`, `tools/piped_read_join_bench.py`) formalized into a library contract: every kernel ships parity + microbench + 0-spill ELF receipt.
 
+**Bare-metal AMDGCN ROI order (gfx1151 Wave32, Clang 23 / HIP 7.14).** Follow a strict escalating ladder for hot kernels rather than blind rewrites:
+1. **Profile & disassemble first (`rocprofv3` + `llvm-objdump -d` on `.hip_fatbin`):** Separate compute/stall/spill-bound kernels (`src/prefill/wmma_gemm.cu`, `src/prefill/gdn_chunk_wmma.cuh`, `src/kernels/cuda/qsa_prompt_attn.cu`, `src/kernels/cuda/qsa_decode_attn.cu`, `src/dsv41/ds4_tq.cu`/`ds4_iq.cu`, `src/hy4flash/`) from pure LPDDR5X-8000 bandwidth-bound decode GEMVs before tuning instruction mix.
+2. **Clang-guided bare-metal tier (highest ROI):** Stay in HIP C++ + `__builtin_amdgcn_*` (`wmma_*_w32`, `perm`, `permlanex16`, `readfirstlane`, `fdot2`) + `__builtin_amdgcn_sched_group_barrier` to lock-step interleave `VMEM_READ` / `DS_READ` / `WMMA` / `VALU` without blinding LLVM's register allocator.
+3. **Occupancy-cliff, spill & Wave32 DPP passes + surgical inline asm:** Clear residual `.hip_fatbin` spills and kernels sitting just above Wave32 VGPR occupancy cliffs (64/96/128 VGPRs) via SGPR promotion (`readfirstlane`), packed dequant ops (`v_pk_fma_f16`, `v_dot2_f32_f16`), and direct Wave32 DPP reductions (`row_shr`/`row_xmask`, guarded by `tools/amd_audit/check_wave32_dpp_guard.py`). Drop to 1–3 line inline `asm volatile` *only* where `llvm-objdump` proves Clang missed a specific `s_waitcnt` overlap, DPP encoding, or ABBA-gated streaming cache hint (`global_load_b128` `dlc`/`nt`).
+4. **Respect the bandwidth wall:** Once a decode GEMV is coalesced 128-bit and 0-spill near bus saturation, stop instruction-level tuning and attack bytes-per-token instead (Pillars 4, 6, 7).
+
 **Falsifiable gate (EXIT_IF).** Every library kernel compiles gfx1151-native with 0 fatbin spills (`llvm-objcopy`/`llvm-readelf --notes` receipts per RELEASE_SOP step 3); parity bit-exact against the reference dequant/ggml path; per-kernel microbench JSON archived under `bench/results/` (sanitized); aggregate decode/prefill win >= 0.5% on the target model's ABBA. Negative control: an intentionally broken kernel variant must fail the parity gate by name.
 
 **License.** Project-maya MIT-core ports (`src/hy4/`, `src/ds4/`, `src/prefill/`, `src/ngram/`, `src/spec/`) with attribution per NOTICE (already-merged pattern: `f77112`, `55c3dc`, `9ae860`); **zero** `LicenseRef-Maya-Attribution-1.0` files — `src/qwen4moe/`/`src/nemochonk/` content is clean-room design-reference only (patch-mining verdict, §6). Crucible (Apache-2.0) source-only, pinned tag, `install.sh`/prebuilt paths banned. Gufo-cohort ADOPT-verify applies, including the wave-fence-before-shared-mem-read correctness class (`921c5acd4`) for every DPP/shuffle-reduce kernel shipped.
@@ -197,6 +203,8 @@ Each phase transition carries its own falsifiable gate; no phase carries `LOCKED
 - No brute-force gate sweeps: routine exclusive windows <= 15 min, changed targets + one negative control only.
 - No public tag without a matching GitHub Release; manifest versions untouched during dev.
 - No weight downloads, no opaque installers, no phone-home binaries.
+- No full hand-written `.s` AMDGCN assembly kernel rewrites or broad `asm volatile` blocks that break `STRATA_GEOMETRY` compile-time specialization or blind LLVM's register allocator.
+- No Triton production/runtime kernels (RDNA3.5/Wave32 spill and `.hsaco`/Python integration tax; prototype-only) and no host-CPU language rewrites (e.g., pre-alpha LLVM-backed CPU languages) targeting GPU- or DRAM-bandwidth-bound hot paths.
 
 ---
 
