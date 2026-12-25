@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chrismarentette/UnbiasedHalo/bench/notebook/schema.json",
+  "title": "UnbiasedHalo Results Notebook Entry",
+  "description": "Machine-verifiable benchmark, parity, or quality ledger row aligned with docs/REPORTING_ETHIC.md Section 4 and docs/RELEASE_SOP.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "entry_id",
+    "source_kind",
+    "source_path",
+    "receipt_sha256",
+    "parity_class",
+    "parity_status",
+    "date_utc",
+    "release_tag",
+    "commit",
+    "engine",
+    "arm",
+    "model",
+    "quant",
+    "ctx_bin",
+    "workload",
+    "hardware",
+    "metrics",
+    "verdict"
+  ],
+  "properties": {
+    "entry_id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 160,
+      "pattern": "^[A-Za-z0-9._:/-]+$"
+    },
+    "source_kind": {
+      "type": "string",
+      "enum": [
+        "bench_results_json",
+        "abba_bench_receipt",
+        "strata_live_baseline_rollup",
+        "manual_verified"
+      ]
+    },
+    "source_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\.\\.)[A-Za-z0-9._/-]+$"
+    },
+    "receipt_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "parity_class": {
+      "type": "string",
+      "enum": [
+        "Class 1",
+        "Class 2",
+        "Class 3",
+        "Infrastructure"
+      ]
+    },
+    "parity_sha": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{8,64}$"
+    },
+    "parity_note": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "parity_status": {
+      "type": "string",
+      "enum": [
+        "bit_exact",
+        "within_tolerance",
+        "lossy_opt_in",
+        "negative_rejected",
+        "n_a"
+      ]
+    },
+    "date_utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{6,40}|unknown)$"
+    },
+    "engine": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48
+    },
+    "arm": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "quant": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40
+    },
+    "kv_cache": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 32
+    },
+    "ctx_cap": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "ctx_bin": {
+      "type": "string",
+      "enum": [
+        "~3.2k",
+        "~8k",
+        "~16k",
+        "~64k",
+        "~128k",
+        "~250k+",
+        "multi",
+        "n/a"
+      ]
+    },
+    "prompt_tokens": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "workload": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "hardware": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160
+    },
+    "flags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 80
+      },
+      "maxItems": 24
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pp_tps_median": { "type": ["number", "null"], "minimum": 0 },
+        "pp_tps_iqr": { "type": ["number", "null"], "minimum": 0 },
+        "pp_tps_min": { "type": ["number", "null"], "minimum": 0 },
+        "pp_tps_max": { "type": ["number", "null"], "minimum": 0 },
+        "pp_tps_rounds": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 }
+        },
+        "tg_tps_median": { "type": ["number", "null"], "minimum": 0 },
+        "tg_tps_iqr": { "type": ["number", "null"], "minimum": 0 },
+        "tg_tps_min": { "type": ["number", "null"], "minimum": 0 },
+        "tg_tps_max": { "type": ["number", "null"], "minimum": 0 },
+        "tg_tps_rounds": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 }
+        },
+        "tg_ci95_low": { "type": ["number", "null"], "minimum": 0 },
+        "tg_ci95_high": { "type": ["number", "null"], "minimum": 0 },
+        "mtp_accept_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "mtp_accepted": { "type": ["integer", "null"], "minimum": 0 },
+        "mtp_drafts": { "type": ["integer", "null"], "minimum": 0 },
+        "peak_gtt_gib": { "type": ["number", "null"], "minimum": 0 },
+        "cold_load_s": { "type": ["number", "null"], "minimum": 0 },
+        "kld_mean": { "type": ["number", "null"], "minimum": 0 },
+        "kld_median": { "type": ["number", "null"], "minimum": 0 },
+        "kld_p99": { "type": ["number", "null"], "minimum": 0 },
+        "ppl": { "type": ["number", "null"], "minimum": 0 },
+        "top1_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "n_rounds": { "type": "integer", "minimum": 0 },
+        "infra_errors": { "type": "integer", "minimum": 0 },
+        "pp_delta_pct": { "type": ["number", "null"] },
+        "tg_delta_pct": { "type": ["number", "null"] }
+      }
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "released",
+        "pass",
+        "opt_in_only",
+        "rejected",
+        "baseline",
+        "informational"
+      ]
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 400
+    }
+  }
+}

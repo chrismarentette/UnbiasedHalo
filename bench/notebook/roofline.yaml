@@ -1,0 +1,37 @@
+schema_version: 1
+hardware:
+  apu: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151)"
+  memory: "128 GiB LPDDR5X-8000, 256-bit unified bus"
+  theoretical_peak_bw_gbs: 256.0
+  notes: >-
+    Analytical decode rooflines derived from repo byte censuses:
+    tg_ceiling = bus_bw_gbs / active_gb_per_tok, where active_gb_per_tok =
+    routed_gb_per_tok + dense_gb_per_window / a (accepted tokens per verify
+    window, bracketed a = 2.2..3.0).
+references:
+  - model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    active_gb_per_tok_low: 3.07
+    active_gb_per_tok_high: 3.65
+    effective_accept_bracket: "a=3.0..2.2"
+    ceiling_256gbs_low_tg: 70.1
+    ceiling_256gbs_high_tg: 83.4
+    sustained_210gbs_low_tg: 57.5
+    sustained_210gbs_high_tg: 68.4
+    source_path: "docs/STQ-TRELLIS-FEASIBILITY.md"
+    source_receipt_sha256: "96d7e4b821e5a48a4c5e732678a1735f46fd1cfa61e64d266367474d29122a76"
+    cross_check_path: "bench/results/e3a7e7-halo-opt-gate-2026-12-18.json"
+    cross_check_sha256: "6dff1feadbd9b6df023cd7730be7aac513e6660353f9ece1946c0dd016db473f"
+  - model: "Qwen4-35B-A3B"
+    quant: "UD-IQ3_XXS"
+    active_gb_per_tok_low: 1.18
+    active_gb_per_tok_high: 1.45
+    effective_accept_bracket: "a=3.0..2.2"
+    ceiling_256gbs_low_tg: 176.6
+    ceiling_256gbs_high_tg: 216.9
+    sustained_210gbs_low_tg: 144.8
+    sustained_210gbs_high_tg: 178.0
+    source_path: "docs/STQ-TRELLIS-FEASIBILITY.md"
+    source_receipt_sha256: "96d7e4b821e5a48a4c5e732678a1735f46fd1cfa61e64d266367474d29122a76"
+    cross_check_path: "bench/results/e3a7e7-halo-opt-gate-2026-12-18.json"
+    cross_check_sha256: "6dff1feadbd9b6df023cd7730be7aac513e6660353f9ece1946c0dd016db473f"

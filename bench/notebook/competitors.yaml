@@ -1,0 +1,420 @@
+schema_version: 1
+updated_utc: "2026-12-25"
+notes: >-
+  Community and competitor Strix Halo (gfx1151) reference ledger, kept strictly
+  separate from UnbiasedHalo's provable entries.jsonl ledger per
+  docs/REPORTING_ETHIC.md Section 1. Every entry requires source_url,
+  source_date, exact quant/ctx/flags, and comparability (apples_to_apples vs
+  directional). Local committed sources also require source_receipt_sha256.
+  Published third-party URLs (upstream ggml-org/llama.cpp, Niko1221/Strata,
+  mw00/project-maya, ikawrakow/ik_llama.cpp, ROCm/hrx-system) should be added
+  here only when backed by an exact dated https:// link with full flags, quant,
+  and ctx; unverified numbers are rejected fail-closed by the validator.
+
+entries:
+  # --- Controlled local shootout: bench/results/v042-strix-halo-shootout.json ---
+  - id: talus-public-qfn-3.2k
+    engine: talus-public
+    version_or_commit: "v0.1.9 (e5edb0e)"
+    repo_url: "https://github.com/nsbradley88/talus-public"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1, performance"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 262144
+    ctx_bin: "~3.2k"
+    prompt_tokens: 3249
+    kv_cache: "int8"
+    flags: "HIP libtalus_kernels.so; pack=qfn-ud-q4kxl; mtp draft_tokens=4; C=1 temp=0.0 max_tokens=256"
+    pp_tps: 622.2
+    tg_tps: 47.7
+    mtp_accept_pct: 67.3
+    cold_load_s: 42.05
+    peak_gtt_gib: 90.64
+    status: ok
+    comparability: apples_to_apples
+    comparability_note: "Same host, pack, int8 KV, 256k cap, prompt manifest, and greedy sampling as UnbiasedHalo v0.4.2."
+
+  - id: talus-public-qfn-8k
+    engine: talus-public
+    version_or_commit: "v0.1.9 (e5edb0e)"
+    repo_url: "https://github.com/nsbradley88/talus-public"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1, performance"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 262144
+    ctx_bin: "~8k"
+    prompt_tokens: 8054
+    kv_cache: "int8"
+    flags: "HIP libtalus_kernels.so; pack=qfn-ud-q4kxl; mtp draft_tokens=4; C=1 temp=0.0 max_tokens=256"
+    pp_tps: 1001.25
+    tg_tps: 52.05
+    mtp_accept_pct: 70.5
+    cold_load_s: 42.05
+    peak_gtt_gib: 90.64
+    status: ok
+    comparability: apples_to_apples
+    comparability_note: "Same host, pack, int8 KV, 256k cap, prompt manifest, and greedy sampling as UnbiasedHalo v0.4.2."
+
+  - id: talus-public-qfn-64k
+    engine: talus-public
+    version_or_commit: "v0.1.9 (e5edb0e)"
+    repo_url: "https://github.com/nsbradley88/talus-public"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1, performance"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 262144
+    ctx_bin: "~64k"
+    prompt_tokens: 64068
+    kv_cache: "int8"
+    flags: "HIP libtalus_kernels.so; pack=qfn-ud-q4kxl; mtp draft_tokens=4; C=1 temp=0.0 max_tokens=256"
+    pp_tps: 1247.3
+    tg_tps: 44.35
+    mtp_accept_pct: 63.3
+    cold_load_s: 42.05
+    peak_gtt_gib: 90.64
+    status: ok
+    comparability: apples_to_apples
+    comparability_note: "Same host, pack, int8 KV, 256k cap, prompt manifest, and greedy sampling as UnbiasedHalo v0.4.2."
+
+  - id: gufo-qfn-3.2k
+    engine: gufo
+    version_or_commit: "5daf52f"
+    repo_url: "https://github.com/gufo-org/gufo"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1, performance"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 262144
+    ctx_bin: "~3.2k"
+    prompt_tokens: 3249
+    kv_cache: "fp16"
+    flags: "HIP -DGUFO_EXTENSIONS=\"\"; direct GGUF; --speculative mtp; --cache-ram-bytes 1073741824 -c 262144 -j 1 -t 0"
+    pp_tps: 1829.18
+    tg_tps: 57.53
+    mtp_accept_pct: 74.0
+    cold_load_s: 22.03
+    peak_gtt_gib: 91.28
+    status: ok
+    comparability: directional
+    comparability_note: "Same host/model/prompt, but uses fp16 KV and direct GGUF loader vs UnbiasedHalo int8 KV + packed layout."
+
+  - id: gufo-qfn-8k
+    engine: gufo
+    version_or_commit: "5daf52f"
+    repo_url: "https://github.com/gufo-org/gufo"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1, performance"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 262144
+    ctx_bin: "~8k"
+    prompt_tokens: 8054
+    kv_cache: "fp16"
+    flags: "HIP -DGUFO_EXTENSIONS=\"\"; direct GGUF; --speculative mtp; --cache-ram-bytes 1073741824 -c 262144 -j 1 -t 0"
+    pp_tps: 1842.93
+    tg_tps: 65.74
+    mtp_accept_pct: 75.6
+    cold_load_s: 22.03
+    peak_gtt_gib: 91.28
+    status: ok
+    comparability: directional
+    comparability_note: "Same host/model/prompt, but uses fp16 KV and direct GGUF loader vs UnbiasedHalo int8 KV + packed layout."
+
+  - id: gufo-qfn-64k-256kcap
+    engine: gufo
+    version_or_commit: "5daf52f"
+    repo_url: "https://github.com/gufo-org/gufo"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1, performance"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 262144
+    ctx_bin: "~64k"
+    prompt_tokens: 64068
+    kv_cache: "fp16"
+    flags: "HIP -DGUFO_EXTENSIONS=\"\"; direct GGUF; --speculative mtp; -c 262144"
+    pp_tps: null
+    tg_tps: null
+    mtp_accept_pct: null
+    cold_load_s: 22.03
+    peak_gtt_gib: 91.28
+    status: oom
+    comparability: directional
+    comparability_note: "OOM at -c 262144 with fp16 KV (state memory exhausted at 88,052 MiB); see gufo-qfn-64k-128kcap."
+
+  - id: gufo-qfn-64k-128kcap
+    engine: gufo
+    version_or_commit: "5daf52f"
+    repo_url: "https://github.com/gufo-org/gufo"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1, performance"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 131072
+    ctx_bin: "~64k"
+    prompt_tokens: 64068
+    kv_cache: "fp16"
+    flags: "HIP -DGUFO_EXTENSIONS=\"\"; direct GGUF; --speculative mtp; --cache-ram-bytes 1073741824 -c 131072 -j 1 -t 0"
+    pp_tps: 1374.97
+    tg_tps: 66.12
+    mtp_accept_pct: 69.9
+    cold_load_s: 23.0
+    peak_gtt_gib: null
+    status: ok
+    comparability: directional
+    comparability_note: "Reduced 128k cap + fp16 KV vs UnbiasedHalo 256k cap + int8 KV; throttled 84-87C during measured runs."
+
+  - id: strix-llama-vk-qfn-3.2k
+    engine: strix-llama.cpp
+    version_or_commit: "1bbb0aa (Vulkan RADV)"
+    repo_url: "https://github.com/halo-box/strix-llama.cpp"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, Mesa RADV 26.0.8 Vulkan 1.4.335"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 131072
+    ctx_bin: "~3.2k"
+    prompt_tokens: 3249
+    kv_cache: "q8_0"
+    flags: "--draft-mtp -c 131072 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 --draft-max 3 --draft-min 0 --draft-p-min 0.0 -np 1"
+    pp_tps: 815.61
+    tg_tps: 45.55
+    mtp_accept_pct: 78.1
+    cold_load_s: 57.07
+    peak_gtt_gib: 82.74
+    status: ok
+    comparability: directional
+    comparability_note: "Vulkan RADV backend, q8_0 KV, 128k cap, draft-max=3 vs UnbiasedHalo HIP, int8 KV, 256k cap."
+
+  - id: strix-llama-vk-qfn-8k
+    engine: strix-llama.cpp
+    version_or_commit: "1bbb0aa (Vulkan RADV)"
+    repo_url: "https://github.com/halo-box/strix-llama.cpp"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, Mesa RADV 26.0.8 Vulkan 1.4.335"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 131072
+    ctx_bin: "~8k"
+    prompt_tokens: 8048
+    kv_cache: "q8_0"
+    flags: "--draft-mtp -c 131072 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 --draft-max 3 --draft-min 0 --draft-p-min 0.0 -np 1"
+    pp_tps: 829.88
+    tg_tps: 43.56
+    mtp_accept_pct: 75.2
+    cold_load_s: 57.07
+    peak_gtt_gib: 82.74
+    status: ok
+    comparability: directional
+    comparability_note: "Vulkan RADV backend, q8_0 KV, 128k cap, draft-max=3 vs UnbiasedHalo HIP, int8 KV, 256k cap."
+
+  - id: strix-llama-vk-qfn-64k
+    engine: strix-llama.cpp
+    version_or_commit: "1bbb0aa (Vulkan RADV)"
+    repo_url: "https://github.com/halo-box/strix-llama.cpp"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v042-strix-halo-shootout.json"
+    source_receipt_sha256: "6c23302b97e6428cbc52a650efa7a5b1891f6e7eaa6c39480c51810f9a6d9a54"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, Mesa RADV 26.0.8 Vulkan 1.4.335"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 131072
+    ctx_bin: "~64k"
+    prompt_tokens: 64049
+    kv_cache: "q8_0"
+    flags: "--draft-mtp -c 131072 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 --draft-max 3 --draft-min 0 --draft-p-min 0.0 -np 1"
+    pp_tps: 794.62
+    tg_tps: 37.52
+    mtp_accept_pct: 67.3
+    cold_load_s: 57.07
+    peak_gtt_gib: 82.74
+    status: ok
+    comparability: directional
+    comparability_note: "Vulkan RADV backend, q8_0 KV, 128k cap, draft-max=3 vs UnbiasedHalo HIP, int8 KV, 256k cap."
+
+  # --- Controlled local baseline: bench/results/v046-q4-mtp.json ---
+  - id: strix-llama-hip-qwen4-3.2k
+    engine: strix-llama.cpp
+    version_or_commit: "HIP (v0.4.6 reference baseline)"
+    repo_url: "https://github.com/halo-box/strix-llama.cpp"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v046-q4-mtp.json"
+    source_receipt_sha256: "78f7707d2863b2426aef17fdedac8424ccfc2c1caaa2c61eea503a550a005a62"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1"
+    model: "Qwen4-35B-A3B"
+    quant: "UD-IQ3_XXS"
+    ctx_cap: 131072
+    ctx_bin: "~3.2k"
+    prompt_tokens: null
+    kv_cache: "q8_0"
+    flags: "HIP backend, -c 131072, q8_0 KV"
+    pp_tps: 1184.8
+    tg_tps: 48.2
+    status: ok
+    comparability: directional
+    comparability_note: "Different KV precision (q8_0 vs int8) and speculative setup vs strata-q4 4-stream MTP."
+
+  - id: strix-llama-hip-qwen4-8k
+    engine: strix-llama.cpp
+    version_or_commit: "HIP (v0.4.6 reference baseline)"
+    repo_url: "https://github.com/halo-box/strix-llama.cpp"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v046-q4-mtp.json"
+    source_receipt_sha256: "78f7707d2863b2426aef17fdedac8424ccfc2c1caaa2c61eea503a550a005a62"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1"
+    model: "Qwen4-35B-A3B"
+    quant: "UD-IQ3_XXS"
+    ctx_cap: 131072
+    ctx_bin: "~8k"
+    prompt_tokens: null
+    kv_cache: "q8_0"
+    flags: "HIP backend, -c 131072, q8_0 KV"
+    pp_tps: 1095.0
+    tg_tps: 48.0
+    status: ok
+    comparability: directional
+    comparability_note: "Different KV precision (q8_0 vs int8) and speculative setup vs strata-q4 4-stream MTP."
+
+  - id: strix-llama-hip-qwen4-64k
+    engine: strix-llama.cpp
+    version_or_commit: "HIP (v0.4.6 reference baseline)"
+    repo_url: "https://github.com/halo-box/strix-llama.cpp"
+    source_kind: local_shootout_receipt
+    source_url: "bench/results/v046-q4-mtp.json"
+    source_receipt_sha256: "78f7707d2863b2426aef17fdedac8424ccfc2c1caaa2c61eea503a550a005a62"
+    source_date: "2026-12-06"
+    hardware: "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1"
+    model: "Qwen4-35B-A3B"
+    quant: "UD-IQ3_XXS"
+    ctx_cap: 131072
+    ctx_bin: "~64k"
+    prompt_tokens: null
+    kv_cache: "q8_0"
+    flags: "HIP backend, -c 131072, q8_0 KV"
+    pp_tps: 1034.3
+    tg_tps: 45.8
+    status: ok
+    comparability: directional
+    comparability_note: "Different KV precision (q8_0 vs int8) and speculative setup vs strata-q4 4-stream MTP."
+
+  # --- Upstream PolyStrata 0.1.40 reference numbers committed in docs/STRIX_HALO.md ---
+  - id: polystrata-0140-qfn-q4kxl-8k
+    engine: PolyStrata
+    version_or_commit: "0.1.40 (docs/STRIX_HALO.md §6)"
+    repo_url: "https://github.com/VecSzn/PolyStrata"
+    source_kind: local_repo_doc
+    source_url: "docs/STRIX_HALO.md"
+    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_date: "2026-12-05"
+    hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 131072
+    ctx_bin: "~8k"
+    prompt_tokens: 8192
+    kv_cache: "int8"
+    flags: "STRATA_PF_FUSED/GEMM/HC_UPMIX/PA_FAST/HIP_WMMA/SELECT_WMMA/HC_Q8=1 --spec 4 --mtp --lookup-chain 3 --mtp-q4 all --prefill 16384"
+    pp_tps: 1169.0
+    tg_tps: 52.6
+    status: reference_only
+    comparability: directional
+    comparability_note: "Maintainer-reported PolyStrata 0.1.40 median of 3 runs on different prompt manifest/harness (not re-run in UnbiasedHalo ABBA)."
+
+  - id: polystrata-0140-qfn-q4kxl-128k
+    engine: PolyStrata
+    version_or_commit: "0.1.40 (docs/STRIX_HALO.md §6)"
+    repo_url: "https://github.com/VecSzn/PolyStrata"
+    source_kind: local_repo_doc
+    source_url: "docs/STRIX_HALO.md"
+    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_date: "2026-12-05"
+    hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-Q4_K_XL"
+    ctx_cap: 131072
+    ctx_bin: "~128k"
+    prompt_tokens: 131072
+    kv_cache: "int8"
+    flags: "STRATA_PF_FUSED/GEMM/HC_UPMIX/PA_FAST/HIP_WMMA/SELECT_WMMA/HC_Q8=1 --spec 4 --mtp --lookup-chain 3 --mtp-q4 all --prefill 16384"
+    pp_tps: 1248.0
+    tg_tps: 43.3
+    status: reference_only
+    comparability: directional
+    comparability_note: "Maintainer-reported PolyStrata 0.1.40 median of 3 runs on different prompt manifest/harness (not re-run in UnbiasedHalo ABBA)."
+
+  - id: polystrata-0140-qfn-iq4xs-8k
+    engine: PolyStrata
+    version_or_commit: "0.1.40 (docs/STRIX_HALO.md §6)"
+    repo_url: "https://github.com/VecSzn/PolyStrata"
+    source_kind: local_repo_doc
+    source_url: "docs/STRIX_HALO.md"
+    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_date: "2026-12-05"
+    hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-IQ4_XS"
+    ctx_cap: 131072
+    ctx_bin: "~8k"
+    prompt_tokens: 8192
+    kv_cache: "int8"
+    flags: "STRATA_PF_FUSED/GEMM/HC_UPMIX/PA_FAST/HIP_WMMA/SELECT_WMMA/HC_Q8=1 --spec 4 --mtp --lookup-chain 3 --mtp-q4 all --prefill 16384"
+    pp_tps: 1293.0
+    tg_tps: 53.8
+    status: reference_only
+    comparability: directional
+    comparability_note: "Maintainer-reported PolyStrata 0.1.40 median of 3 runs on different prompt manifest/harness (not re-run in UnbiasedHalo ABBA)."
+
+  - id: polystrata-0140-qfn-iq4xs-128k
+    engine: PolyStrata
+    version_or_commit: "0.1.40 (docs/STRIX_HALO.md §6)"
+    repo_url: "https://github.com/VecSzn/PolyStrata"
+    source_kind: local_repo_doc
+    source_url: "docs/STRIX_HALO.md"
+    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_date: "2026-12-05"
+    hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
+    model: "Qwen3.8-Flash-Next"
+    quant: "UD-IQ4_XS"
+    ctx_cap: 131072
+    ctx_bin: "~128k"
+    prompt_tokens: 131072
+    kv_cache: "int8"
+    flags: "STRATA_PF_FUSED/GEMM/HC_UPMIX/PA_FAST/HIP_WMMA/SELECT_WMMA/HC_Q8=1 --spec 4 --mtp --lookup-chain 3 --mtp-q4 all --prefill 16384"
+    pp_tps: 1320.0
+    tg_tps: 51.4
+    status: reference_only
+    comparability: directional
+    comparability_note: "Maintainer-reported PolyStrata 0.1.40 median of 3 runs on different prompt manifest/harness (not re-run in UnbiasedHalo ABBA)."

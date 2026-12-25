@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chrismarentette/UnbiasedHalo/bench/notebook/competitors.schema.json",
+  "title": "UnbiasedHalo Community & Competitor Reference Ledger",
+  "description": "Schema for bench/notebook/competitors.yaml. Enforces mandatory source URL or committed receipt + SHA, exact quant/ctx/flags, and comparability tag.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "entries"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "updated_utc": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "notes": { "type": "string" },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "engine",
+          "version_or_commit",
+          "repo_url",
+          "source_kind",
+          "source_url",
+          "source_date",
+          "hardware",
+          "model",
+          "quant",
+          "ctx_cap",
+          "ctx_bin",
+          "kv_cache",
+          "flags",
+          "comparability",
+          "comparability_note",
+          "status"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 3, "pattern": "^[A-Za-z0-9._-]+$" },
+          "engine": { "type": "string", "minLength": 1 },
+          "version_or_commit": { "type": "string", "minLength": 1 },
+          "repo_url": { "type": "string", "pattern": "^https://[^\\s]+$" },
+          "source_kind": {
+            "type": "string",
+            "enum": ["local_shootout_receipt", "local_repo_doc", "published_url"]
+          },
+          "source_url": { "type": "string", "minLength": 1 },
+          "source_receipt_sha256": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "source_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+          "hardware": { "type": "string", "minLength": 1 },
+          "model": { "type": "string", "minLength": 1 },
+          "quant": { "type": "string", "minLength": 1 },
+          "ctx_cap": { "type": ["integer", "null"], "minimum": 0 },
+          "ctx_bin": {
+            "type": "string",
+            "enum": ["~3.2k", "~8k", "~16k", "~64k", "~128k", "~250k+"]
+          },
+          "prompt_tokens": { "type": ["integer", "null"], "minimum": 0 },
+          "kv_cache": { "type": "string", "minLength": 1 },
+          "flags": { "type": "string", "minLength": 1 },
+          "pp_tps": { "type": ["number", "null"], "minimum": 0 },
+          "tg_tps": { "type": ["number", "null"], "minimum": 0 },
+          "mtp_accept_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+          "cold_load_s": { "type": ["number", "null"], "minimum": 0 },
+          "peak_gtt_gib": { "type": ["number", "null"], "minimum": 0 },
+          "status": {
+            "type": "string",
+            "enum": ["ok", "oom", "reference_only"]
+          },
+          "comparability": {
+            "type": "string",
+            "enum": ["apples_to_apples", "directional"]
+          },
+          "comparability_note": { "type": "string", "minLength": 5 }
+        }
+      }
+    }
+  }
+}
