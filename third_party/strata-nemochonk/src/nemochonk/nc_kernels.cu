@@ -1490,6 +1490,35 @@ static int nc_hip_mxfp4_wmma_mode_default() {
     }
     return cached;
 }
+// id:8075d1 kill switch: STRATA_NC_HIP_MXFP4_GROUPED = off|fp16|int8|legacy (or 0..3).
+//   off    -> bypass all HIP grouped WMMA kernels, use the pre-existing SIMT grouped pair
+//   fp16   -> k_mxfp4_w*_hip_fp16_wmma_grouped   (be6427 default, == FP16_WMMA=1)
+//   int8   -> k_mxfp4_w*_hip_wmma_grouped        (be6427 rewritten INT8, == FP16_WMMA=0)
+//   legacy -> k_mxfp4_w*_hip_wmma_grouped_legacy (8faa4b4d pre-be6427 INT8 v2)
+static int g_nc_mxfp4_fwd_tokens = 0;  // tokens of the current engine forward (hybrid dispatch)
+void nc_mxfp4_set_forward_tokens(int T) { g_nc_mxfp4_fwd_tokens = T; }
+static int nc_hip_mxfp4_grouped_mode() {
+    static int forced = -2;  // -2 not yet read; -1 = auto hybrid; 0..3 = explicit env kill switch
+    if (forced == -2) {
+        const char* g = std::getenv("STRATA_NC_HIP_MXFP4_GROUPED");
+        if (g && g[0]) {
+            if (g[0] == '0' || std::strcmp(g, "off") == 0)        forced = 0;
+            else if (std::strcmp(g, "fp16") == 0 || g[0] == '1')  forced = 1;
+            else if (std::strcmp(g, "int8") == 0 || g[0] == '2')  forced = 2;
+            else if (std::strcmp(g, "legacy") == 0 || g[0] == '3') forced = 3;
+            else forced = 1;
+            if (forced < 0 || forced > 3) forced = 1;
+        } else {
+            forced = -1;
+        }
+    }
+    if (forced >= 0) return forced;
+    // id:8075d1 rocprof attribution (prof4): fp16 grouped costs ~2x legacy INT8 at 64-tok prefill
+    // groups (3196 vs 1678 ms; -331 pp4096) but gives the best small-M drafted tg (63.1 vs 59.6).
+    // Hybrid default: prefill-sized forwards -> legacy INT8 (== pre-be6427 baseline), small-M
+    // (decode/MTP/draft) forwards -> fp16 arm (FP16_WMMA=0 still A/B-selects int8 there).
+    return (g_nc_mxfp4_fwd_tokens >= 64) ? 3 : nc_hip_mxfp4_wmma_mode_default();
+}
 
 template <typename OutT, int WMODE>
 static bool launch_dense_hip_wmma(const __nv_bfloat16* A, const void* W_raw, const uint8_t* W_e8m0,
@@ -6985,6 +7014,259 @@ __global__ void __launch_bounds__(256) k_mxfp4_w2_hip_wmma_grouped(
 #endif
 }
 
+// ---- id:8075d1: pre-be6427 (8faa4b4d) v2 INT8 WMMA grouped MXFP4 kernels, restored verbatim as
+// dispatch mode 3 (STRATA_NC_HIP_MXFP4_GROUPED=legacy) for pp-regression A/B. Do not "upgrade".
+#if defined(STRATA_USE_HIP)
+__global__ void __launch_bounds__(256) k_mxfp4_w1_hip_wmma_grouped_legacy(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    __nv_bfloat16* __restrict__ inter_out,
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+#if defined(NC_HIP_HAVE_I8_WMMA)
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = grp.count;
+    const int row0 = blockIdx.x * 128;
+    if (row0 >= inter_dim || cnt <= 0) return;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int n    = lane & 15;
+    const int hh   = lane >> 4;
+    const int row  = row0 + wid * 16 + n;
+    const int n_mt = (cnt + 15) >> 4;
+    const int pad_end = n_mt << 4;
+    const int n_blocks = latent_dim >> 5;
+
+    __shared__ int32_t s_toks[64];
+    __shared__ __align__(16) int8_t s_A[64 * 256];
+    __shared__ float s_Asc[64][8];
+
+    if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+    __syncthreads();
+
+    float facc[4][8];
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) facc[mt][i] = 0.0f;
+
+    const bool row_ok = (row < inter_dim);
+    const uint4* wp = row_ok ? reinterpret_cast<const uint4*>(grp.w1_packed + (int64_t)row * (latent_dim >> 1)) : nullptr;
+    const uint8_t* sp = row_ok ? (grp.w1_scale + (int64_t)row * n_blocks) : nullptr;
+
+    #pragma unroll 1
+    for (int blk0 = 0; blk0 < n_blocks; blk0 += 8) {
+        const int n_sub = min(8, n_blocks - blk0);
+        if (wid < n_sub) {
+            const int gcol = ((blk0 + wid) << 5) + lane;
+            const int lcol = (wid << 5) + lane;
+            #pragma unroll 1
+            for (int m = 0; m < cnt; ++m) {
+                const float v = nc_bf16_to_f32_dev(latent_in[(int64_t)s_toks[m] * latent_dim + gcol]);
+                float amax = fabsf(v);
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 16));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                const float sc = amax * (1.0f / 127.0f);
+                const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(v * inv);
+                q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+                s_A[m * 256 + nc_hip_swz_byte(m, lcol)] = (int8_t)q;
+                if (lane == 0) s_Asc[m][wid] = sc;
+            }
+            for (int m = cnt; m < pad_end; ++m) {
+                s_A[m * 256 + nc_hip_swz_byte(m, lcol)] = 0;
+                if (lane == 0) s_Asc[m][wid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            #pragma unroll 1
+            for (int sb = 0; sb < n_sub; ++sb) {
+                const int blk = blk0 + sb;
+                const uint4 wv = __ldg(wp + blk);
+                const float wsc = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+#if defined(__GFX12__)
+                const uint32_t w0 = (hh == 0) ? wv.x : wv.y;
+                const uint32_t w1 = (hh == 0) ? wv.z : wv.w;
+                const nc_hip_ifrag b_lo = {nc_mx4_nib4_i8(w0 & 0xFFFFu), nc_mx4_nib4_i8(w0 >> 16)};
+                const nc_hip_ifrag b_hi = {nc_mx4_nib4_i8(w1 & 0xFFFFu), nc_mx4_nib4_i8(w1 >> 16)};
+#else
+                const nc_hip_ifrag b_lo = {nc_mx4_nib4_i8(wv.x & 0xFFFFu), nc_mx4_nib4_i8(wv.x >> 16),
+                                           nc_mx4_nib4_i8(wv.y & 0xFFFFu), nc_mx4_nib4_i8(wv.y >> 16)};
+                const nc_hip_ifrag b_hi = {nc_mx4_nib4_i8(wv.z & 0xFFFFu), nc_mx4_nib4_i8(wv.z >> 16),
+                                           nc_mx4_nib4_i8(wv.w & 0xFFFFu), nc_mx4_nib4_i8(wv.w >> 16)};
+#endif
+                const int k_lo = sb << 5;
+                #pragma unroll 1
+                for (int mt = 0; mt < n_mt; ++mt) {
+                    const nc_hip_ifrag a_lo = nc_hip_load_a_swz(s_A, mt * 16 + n, k_lo, hh);
+                    const nc_hip_ifrag a_hi = nc_hip_load_a_swz(s_A, mt * 16 + n, k_lo + 16, hh);
+                    nc_hip_i8 ci = {0, 0, 0, 0, 0, 0, 0, 0};
+                    ci = nc_hip_wmma_i8(a_lo, b_lo, ci);
+                    ci = nc_hip_wmma_i8(a_hi, b_hi, ci);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m = mt * 16 + nc_hip_tok(i, hh);
+                        facc[mt][i] = fmaf((float)ci[i], wsc * s_Asc[m][sb], facc[mt][i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+        #pragma unroll
+        for (int mt = 0; mt < n_mt; ++mt) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m = mt * 16 + nc_hip_tok(i, hh);
+                if (m < cnt) {
+                    inter_out[(int64_t)(grp.tok_offset + m) * inter_dim + row] =
+                        nc_f32_to_bf16_dev(d_clamped_relu2(facc[mt][i], clamp_scale, inv_clamp));
+                }
+            }
+        }
+    }
+#else
+    (void)latent_in; (void)groups; (void)group_tok_ids; (void)inter_out;
+    (void)inter_dim; (void)latent_dim; (void)clamp_scale; (void)inv_clamp;
+#endif
+}
+
+__global__ void __launch_bounds__(256) k_mxfp4_w2_hip_wmma_grouped_legacy(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    const float* __restrict__ group_weights,
+    float* __restrict__ latent_accum,
+    int latent_dim, int inter_dim) {
+#if defined(NC_HIP_HAVE_I8_WMMA)
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = grp.count;
+    const int row0 = blockIdx.x * 128;
+    if (row0 >= latent_dim || cnt <= 0) return;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int n    = lane & 15;
+    const int hh   = lane >> 4;
+    const int row  = row0 + wid * 16 + n;
+    const int n_mt = (cnt + 15) >> 4;
+    const int pad_end = n_mt << 4;
+    const int n_blocks = inter_dim >> 5;
+
+    __shared__ int32_t s_toks[64];
+    __shared__ float s_wts[64];
+    __shared__ __align__(16) int8_t s_A[64 * 256];
+    __shared__ float s_Asc[64][8];
+
+    if (tid < cnt) {
+        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_wts[tid]  = group_weights[grp.tok_offset + tid];
+    }
+    __syncthreads();
+
+    float facc[4][8];
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) facc[mt][i] = 0.0f;
+
+    const bool row_ok = (row < latent_dim);
+    const uint4* wp = row_ok ? reinterpret_cast<const uint4*>(grp.w2_packed + (int64_t)row * (inter_dim >> 1)) : nullptr;
+    const uint8_t* sp = row_ok ? (grp.w2_scale + (int64_t)row * n_blocks) : nullptr;
+
+    #pragma unroll 1
+    for (int blk0 = 0; blk0 < n_blocks; blk0 += 8) {
+        const int n_sub = min(8, n_blocks - blk0);
+        if (wid < n_sub) {
+            const int gcol = ((blk0 + wid) << 5) + lane;
+            const int lcol = (wid << 5) + lane;
+            #pragma unroll 1
+            for (int m = 0; m < cnt; ++m) {
+                const float v = nc_bf16_to_f32_dev(inter_in[(int64_t)(grp.tok_offset + m) * inter_dim + gcol]);
+                float amax = fabsf(v);
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 16));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                const float sc = amax * (1.0f / 127.0f);
+                const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(v * inv);
+                q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+                s_A[m * 256 + nc_hip_swz_byte(m, lcol)] = (int8_t)q;
+                if (lane == 0) s_Asc[m][wid] = sc;
+            }
+            for (int m = cnt; m < pad_end; ++m) {
+                s_A[m * 256 + nc_hip_swz_byte(m, lcol)] = 0;
+                if (lane == 0) s_Asc[m][wid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            #pragma unroll 1
+            for (int sb = 0; sb < n_sub; ++sb) {
+                const int blk = blk0 + sb;
+                const uint4 wv = __ldg(wp + blk);
+                const float wsc = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+#if defined(__GFX12__)
+                const uint32_t w0 = (hh == 0) ? wv.x : wv.y;
+                const uint32_t w1 = (hh == 0) ? wv.z : wv.w;
+                const nc_hip_ifrag b_lo = {nc_mx4_nib4_i8(w0 & 0xFFFFu), nc_mx4_nib4_i8(w0 >> 16)};
+                const nc_hip_ifrag b_hi = {nc_mx4_nib4_i8(w1 & 0xFFFFu), nc_mx4_nib4_i8(w1 >> 16)};
+#else
+                const nc_hip_ifrag b_lo = {nc_mx4_nib4_i8(wv.x & 0xFFFFu), nc_mx4_nib4_i8(wv.x >> 16),
+                                           nc_mx4_nib4_i8(wv.y & 0xFFFFu), nc_mx4_nib4_i8(wv.y >> 16)};
+                const nc_hip_ifrag b_hi = {nc_mx4_nib4_i8(wv.z & 0xFFFFu), nc_mx4_nib4_i8(wv.z >> 16),
+                                           nc_mx4_nib4_i8(wv.w & 0xFFFFu), nc_mx4_nib4_i8(wv.w >> 16)};
+#endif
+                const int k_lo = sb << 5;
+                #pragma unroll 1
+                for (int mt = 0; mt < n_mt; ++mt) {
+                    const nc_hip_ifrag a_lo = nc_hip_load_a_swz(s_A, mt * 16 + n, k_lo, hh);
+                    const nc_hip_ifrag a_hi = nc_hip_load_a_swz(s_A, mt * 16 + n, k_lo + 16, hh);
+                    nc_hip_i8 ci = {0, 0, 0, 0, 0, 0, 0, 0};
+                    ci = nc_hip_wmma_i8(a_lo, b_lo, ci);
+                    ci = nc_hip_wmma_i8(a_hi, b_hi, ci);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int m = mt * 16 + nc_hip_tok(i, hh);
+                        facc[mt][i] = fmaf((float)ci[i], wsc * s_Asc[m][sb], facc[mt][i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+        #pragma unroll
+        for (int mt = 0; mt < n_mt; ++mt) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int m = mt * 16 + nc_hip_tok(i, hh);
+                if (m < cnt) {
+                    atomicAdd(&latent_accum[(int64_t)s_toks[m] * latent_dim + row], facc[mt][i] * s_wts[m]);
+                }
+            }
+        }
+    }
+#else
+    (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
+    (void)latent_accum; (void)latent_dim; (void)inter_dim;
+#endif
+}
+#endif  // STRATA_USE_HIP (id:8075d1 legacy grouped A/B)
 void nc_mxfp4_experts_gpu_grouped_hip_mode(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
@@ -6993,6 +7275,17 @@ void nc_mxfp4_experts_gpu_grouped_hip_mode(
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     int hip_wmma_mode) {
     if (n_groups <= 0) return;
+    if (hip_wmma_mode == 3 && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+        dim3 g1((inter_dim + 127) / 128, n_groups);
+        k_mxfp4_w1_hip_wmma_grouped_legacy<<<g1, 256, 0, stream>>>(
+            latent_in, d_groups, d_group_tok_ids, inter_scratch,
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+        dim3 g2((latent_dim + 127) / 128, n_groups);
+        k_mxfp4_w2_hip_wmma_grouped_legacy<<<g2, 256, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+            latent_dim, inter_dim);
+        return;
+    }
     if ((latent_dim & 63) == 0 && (inter_dim & 63) == 0 && hip_wmma_mode == 1) {
         dim3 g1((inter_dim + 127) / 128, n_groups);
         k_mxfp4_w1_hip_fp16_wmma_grouped<<<g1, 256, 0, stream>>>(
@@ -7029,11 +7322,13 @@ void nc_mxfp4_experts_gpu_grouped(
     bool use_tc) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
-    if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
+    // id:8075d1 kill switch: STRATA_NC_HIP_MXFP4_GROUPED=off (mode 0) skips the whole HIP
+    // grouped-WMMA family; the unconditional use_tc=false below then routes to the SIMT pair.
+    if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0 && nc_hip_mxfp4_grouped_mode() != 0) {
         nc_mxfp4_experts_gpu_grouped_hip_mode(
             latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
             inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
-            nc_hip_mxfp4_wmma_mode_default());
+            nc_hip_mxfp4_grouped_mode());
         return;
     }
     use_tc = false;
