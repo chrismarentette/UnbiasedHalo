@@ -83,7 +83,7 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     47.7; base bimodal - cold rounds 41.8/43.6 vs 47.9/47.9), short_mixed +1.0% (46.5 vs
     46.95; both arms bimodal 43-49); pp neutral (<=0.2%). *Verdict:* **PASS - no regression on
     any workload, small median wins on medium/short; merge halo-opt2/relaxed-hc recommended.**
-    T>0 relaxed-drafting behavior remains the branch's own harness evidence (id:342022
+    T>0 relaxed-drafting behavior remains the branch's own harness evidence (the branch
     receipt); this gate proves the default path neutral-to-positive and bit-exact.
 12. **halo-opt-3 DFlash2 Qwen4 ABBA gate (`halo-opt3/dflash-q4` @ d0694e7, same exclusive
     window, same receipt file):** 4-round counterbalanced ABBA, T=0, production Qwen4 arm
@@ -175,7 +175,7 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     `gfx<arch>-hipblaslt-<version>.txt` beside the binary; with `STRATA_PF_GEMM=1` both joined
     the gfx1151 default table - the deliberate first bit-changing entries there, carrying the
     KLD/ABBA-gated Aurora profile (their tok/s claim of 989 -> 1,600-1,830 rides window
-    id:79896f, not this card). Re-tuned 48 cases (the audit's QFN + Qwen4 shapes x T 128..16,384,
+    the v0.5.0 release-window card, not this card). Re-tuned 48 cases (the audit's QFN + Qwen4 shapes x T 128..16,384,
     `tune_hipblaslt` on the gfx1151 host, zero accuracy-gate rejects) -> 36 new rows, table 130 -> 164;
     measured best-vs-hipBLAS speedups across the 48 cases ran 2.28-7.48x, and the small buckets
     sometimes win with different solutions (f16 2388/2389, bf16 1174/1175/1176) than the big

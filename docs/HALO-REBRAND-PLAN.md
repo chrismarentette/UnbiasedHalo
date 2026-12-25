@@ -1,9 +1,9 @@
 # UnbiasedHalo Naming Unification Plan (`unbiased-strata` -> `unbiased-halo`)
 
-> **Task:** `id:93a586` (`[halo-rebrand-audit]`, read-only architecture & fleet inventory)  
+> **Task:** `[halo-rebrand-audit]` (read-only architecture & fleet inventory)  
 > **Date:** 2026-12-18 (EST)  
 > **Baseline:** `UnbiasedHalo` `main` (`49c523d`, v0.4.10+ dev tree; next consolidated milestone target **`v0.5.0`**; naming unification is decoupled from `v1.0.0`)  
-> **Hard Gate:** **Zero code/service changes execute until `id:79896f` (`[halo-release-next]`, v0.5.0 RC) lands on `main`** and active optimization worktrees (`halo-opt-5a/5b`, `halo-opt-6a/6b/6c`, `halo-radar-2a/3a`) are merged or closed.
+> **Hard Gate:** **Zero code/service changes execute until `[halo-release-next]` (v0.5.0 RC) lands on `main`** and active optimization worktrees (`halo-opt-5a/5b`, `halo-opt-6a/6b/6c`, `halo-radar-2a/3a`) are merged or closed.
 
 ---
 
@@ -15,7 +15,7 @@ This plan provides:
 1. A **complete multi-host fleet inventory** (`engine host (UnbiasedHalo)`, `ops repo (private)` + runtime host files, the bench hosts and the control-plane host's memories/skills/config).
 2. A **canonical `unbiased-halo` naming table** covering binaries, CMake targets, headers, namespaces, `HALO_*` environment variables (with transitional `STRATA_*` fallback shims), HTTP/API contracts, systemd/llama-swap units, and on-disk formats.
 3. A **compat-shim specification** (`halo::platform::getenv_compat` + CMake/Python/frontend shims) so existing scripts, `llama-swap` configs, and user environments never break mid-cutover.
-4. A **blast-radius checklist** and **atomic cutover sequence** strictly gated after `id:79896f`.
+4. A **blast-radius checklist** and **atomic cutover sequence** strictly gated after `[halo-release-next]`.
 
 ### Fleet Scope Summary (Measured Counts)
 
@@ -242,11 +242,11 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
 
 ---
 
-## 5. Atomic Cutover Sequence (Strictly Gated After `id:79896f`)
+## 5. Atomic Cutover Sequence (Strictly Gated After `[halo-release-next]`)
 
 ```
-[id:93a586 (this audit)] ──┐
-                           ├──> [id:79896f halo-release-next] ──> [Phase B1: id:8820ea Repo Unification]
+[this audit] ──┐
+                           ├──> [halo-release-next] ──> [Phase B1: Repo Unification]
 [halo-opt-5/6/radar WTs] ──┘                                              │
                                                                           ▼
 [Phase B5: Verify & Retire Shims] <── [Phase B4: control-plane Hermes] <── [Phase B3: engine-host Service Cutover] <── [Phase B2: Downstream Dual-Support]
@@ -254,10 +254,10 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
 
 ### Phase 0 — Pre-Cutover Gate (Hard Blocker)
 1. Complete and merge all active optimization worktrees (`halo-opt-5a` `a1e523`, `halo-opt-5b` `04856a`, `halo-radar-2a` `0f8666`, `halo-radar-3a` `a20bf0`, `halo-opt-6a` `4023d4`, `halo-opt-6b` `89af9c`, `halo-opt-6c` `7a67a0`).
-2. Land `id:79896f` (`[halo-release-next]`, v0.5.0 RC) on `main`.
+2. Land `[halo-release-next]` (v0.5.0 RC) on `main`.
 3. Reconcile/prune ALL **17** non-main worktrees in `git worktree list` (7 `UnbiasedHalo-wt-*` worktrees + 10 scratch worktrees under `halo-hygiene/`, `halo-mining/`, `halo-opt5/`, `halo-opt6/`) and audit the **8** non-worktree `feat/*` branches (`feat/amd-gfx1151-ik2`, `feat/ik2-gsq-rco-quants`, `feat/llama-metrics-parity`, `feat/phase1-ik2-logpos-ctest`, `feat/qfn-prefill-wmma-gdn`, `feat/qfn-qsa-decode-wmma`, `feat/qfn-suffix-and-budget`, `feat/runtime-head-vocab`) so `git worktree list` shows only `main`.
 
-### Phase B1 — `UnbiasedHalo` Repo Internal Unification (`id:8820ea`, `[halo-rebrand-1]`)
+### Phase B1 — `UnbiasedHalo` Repo Internal Unification (`[halo-rebrand-1]`)
 1. Run in an isolated worktree off post-`79896f` `main`:
    - Implement `include/halo/platform/env.hpp` (`HALO_GETENV` + `STRATA_*` fallback) and fix `src/core/arch_defaults.cpp` (`HALO_*` + `STRATA_*` precedence + prefix-length fix).
    - `git mv include/strata include/halo` and update all `#include`s and `namespace strata*` -> `namespace halo*`.
@@ -267,7 +267,7 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
 2. **Verification Gate (must pass before merge to `main`):**
    - `make test` (all frontend + e2e checks pass).
    - Dedicated `build-hip-tests` full `ctest --output-on-failure` (with `-DHALO_ENABLE_HIP=ON -DHALO_GEOMETRY=flash_next -DHALO_BUILD_TESTS=ON`, plus verify legacy `-DSTRATA_ENABLE_HIP=ON` compat configure).
-   - `scripts/spill_diff.py` ELF `.hip_fatbin` 0-new-spills audit against `id:79896f` staged baseline.
+   - `scripts/spill_diff.py` ELF `.hip_fatbin` 0-new-spills audit against the release-window staged baseline.
    - `tools/check_doc_citations.py`, `tools/check_isa_guard.py`, `tools/check_win_shim_guard.py`, `tools/amd_audit/check_wave32_tripwire.py`, `tools/amd_audit/check_row33_basis.py`.
 3. Fast-forward merge to `main`, build `build-hip`, `build-hip-q4`, `build-hip-ik2`, `build-frontend`, and stage new `unbiased-halo`, `halo`, `halo-q4`, `halo-ik2`, `halo-poly` binaries into the engine install `bin/` **alongside** `strata*` symlinks (zero service disruption yet).
 

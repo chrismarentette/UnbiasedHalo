@@ -332,7 +332,7 @@ move on a Threadripper PRO 3975WX + R9700 (14.5 ms, +0.4%, 5 pairs); no case rea
   reach, and the expert cache holds the rest, giving slots back as the context grows. A growth asks the card for new
   VRAM first and takes a cache slot only when there is nothing else to take: an evicted expert is computed by the CPU,
   which rounds differently from the GPU, so answers stay exactly what they are with the switch off wherever the card
-  covers the growth (id:1f7784; `kv_grow_test` guards that a chunk counts as cells only once it is mapped *and*
+  covers the growth (`kv_grow_test` guards that a chunk counts as cells only once it is mapped *and*
   zeroed, so an expert's bytes never read as an empty K/V, even after a grow that failed part-way). It needs one GPU,
   an expert
   profile, the whole K/V in VRAM (no KV streaming) and every expert in RAM (not the resident low-RAM mode); otherwise,
