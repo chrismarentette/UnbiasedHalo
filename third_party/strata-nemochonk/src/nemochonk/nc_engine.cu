@@ -5734,18 +5734,33 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
             spill_m = impl_->conv_spill->best(prompt_vec, {}, false);
         }
     }
+    const bool convdbg = std::getenv("STRATA_NC_CONV_DEBUG") != nullptr;
+    if (convdbg) {
+        std::fprintf(stderr, "[nc-convdbg] reuse len=%d conv_en=%d spill_en=%d best_active=%d ram=%d live=%d spill=%d\n",
+                     prompt_len, (int)impl_->conv_cache.enabled(),
+                     (int)(impl_->conv_spill && impl_->conv_spill->enabled()),
+                     best_active_pos, (int)ram_m.tokens, (int)ram_m.live, (int)spill_m.tokens);
+    }
 
     // Helper: capture current active text-only conversation (all 8 DSA + 32 GDP + MTP KV + checkpoints).
     auto capture_outgoing = [&](NcSavedConversation& out) -> bool {
-        if (active_has_images_ || cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
-        if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
+        auto cap_fail = [&](const char* why) -> bool {
+            if (std::getenv("STRATA_NC_CONV_DEBUG")) {
+                std::fprintf(stderr, "[nc-convdbg] capture FAIL (%s) pos=%d act_sz=%zu kv_sz=%zu img=%d mtp_pos=%d mtp_sz=%zu\n",
+                             why, cur_pos_, active_tokens_.size(), impl_->prefix_kv.kv_tokens.size(),
+                             (int)active_has_images_, impl_->mtp.pos, impl_->prefix_kv.mtp_kv_tokens.size());
+            }
+            return false;
+        };
+        if (active_has_images_ || cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return cap_fail("size/active");
+        if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return cap_fail("kv_short");
         for (int i = 0; i < cur_pos_; ++i) {
             if (active_tokens_[(size_t)i] < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != active_tokens_[(size_t)i]) {
-                return false;
+                return cap_fail((active_tokens_[(size_t)i] < 0) ? "neg_token" : "kv_token_mismatch");
             }
         }
         if (impl_->mtp.loaded && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
-            return false;
+            return cap_fail("mtp_guard");
         }
         out = NcSavedConversation{};
         out.geometry = impl_->conv_geometry;
@@ -5878,6 +5893,11 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 const uint64_t credit = (uint64_t)impl_->conv_cache.evictable_bytes();
                 const std::optional<uint64_t> eff = avail ? std::optional<uint64_t>(*avail + credit) : std::nullopt;
                 if (!nc_memory_admit(eff, (uint64_t)incoming_bytes, min_free)) {
+                    if (std::getenv("STRATA_NC_CONV_DEBUG")) {
+                        std::fprintf(stderr, "[nc-convdbg] RAM admit REFUSE incoming=%zu min_free=%llu eff_avail=%s\n",
+                                     incoming_bytes, (unsigned long long)min_free,
+                                     eff ? std::to_string(*eff).c_str() : "none");
+                    }
                     ram_ok = false;
                     if (protect_ram_serial != 0 && !impl_->conv_cache.can_make_room(incoming_bytes, held_bytes)) {
                         blocked = true;
@@ -5897,6 +5917,10 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 };
                 if (impl_->conv_cache.put(std::move(outgoing), held_bytes, on_evict)) {
                     ++impl_->conv_ram_parks;
+                    if (std::getenv("STRATA_NC_CONV_DEBUG")) {
+                        std::fprintf(stderr, "[nc-convdbg] RAM parked bytes=%zu slots_used=%zu\n",
+                                     incoming_bytes, impl_->conv_cache.size());
+                    }
                     if (protect_ram_serial != 0) impl_->conv_cache.unguard();
                     return true;
                 }
@@ -5927,9 +5951,14 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                              bool* out_guard_blocked = nullptr,
                              NcSavedConversation* out_unsaved = nullptr) -> bool {
         if (out_guard_blocked) *out_guard_blocked = false;
-        if (!use_conv_cache || active_has_images_ || cur_pos_ <= 0) return false;
+        if (!use_conv_cache || active_has_images_ || cur_pos_ <= 0) {
+            if (convdbg) std::fprintf(stderr, "[nc-convdbg] park SKIP (gate) conv=%d img=%d pos=%d\n",
+                                      (int)use_conv_cache, (int)active_has_images_, cur_pos_);
+            return false;
+        }
         if (impl_->conv_cache.enabled() && !impl_->conv_cache.wants(cur_pos_)) {
             ++impl_->conv_ram_skipped_min_tokens;
+            if (convdbg) std::fprintf(stderr, "[nc-convdbg] park SKIP (min_tokens) pos=%d\n", cur_pos_);
             return false;
         }
         NcSavedConversation outgoing;
@@ -6161,6 +6190,8 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 std::string rerr;
                 if (restore_parked(target, (int)ram_m.tokens, ram_m.live, rerr)) {
                     ++impl_->conv_ram_hits;
+                    if (convdbg) std::fprintf(stderr, "[nc-convdbg] RAM RESTORE hit pos=%d live=%d\n",
+                                              (int)ram_m.tokens, (int)ram_m.live);
                     return (int)ram_m.tokens;
                 }
                 std::fprintf(stderr, "[nc] conversation cache restore error: %s (falling back to cold prefill)\n",
@@ -6191,6 +6222,8 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                     std::string res_err;
                     if (restore_parked(restored, (int)spill_m.tokens, spill_m.live, res_err)) {
                         ++impl_->conv_spill_hits;
+                        if (convdbg) std::fprintf(stderr, "[nc-convdbg] SPILL RESTORE hit pos=%d live=%d\n",
+                                                  (int)spill_m.tokens, (int)spill_m.live);
                         return (int)spill_m.tokens;
                     }
                     std::fprintf(stderr, "[nc] spill restore error: %s (falling back to cold prefill)\n", res_err.c_str());

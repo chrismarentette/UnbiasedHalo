@@ -210,6 +210,24 @@ inline std::optional<uint64_t> nc_available_host_bytes() {
                     if (fcur && (fcur >> cur)) have_cur = true;
                 }
                 if (have_cur) {
+                    // Reclaimable file cache inflates memory.current, but parked conversation
+                    // heap is anon (reclaimed last). Charge only the non-file portion against
+                    // the cgroup limit; fall back to raw current when memory.stat is unparsable.
+                    {
+                        std::ifstream fst(dir + "/memory.stat");
+                        uint64_t file_bytes = 0;
+                        bool have_file = false;
+                        std::string skey;
+                        while (fst >> skey) {
+                            if (skey == "file") {
+                                if (fst >> file_bytes) have_file = true;
+                                break;
+                            }
+                            fst.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+                        }
+                        if (have_file && cur > file_bytes) cur -= file_bytes;
+                        else if (have_file) cur = 0;
+                    }
                     for (const char* lim_name : {"/memory.max", "/memory.high"}) {
                         std::ifstream flim(dir + lim_name);
                         if (!flim) continue;
