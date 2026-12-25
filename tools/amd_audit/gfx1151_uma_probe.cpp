@@ -115,36 +115,84 @@ bool is_memory_fs(unsigned long f_type) {
 
 bool port_listening(int port) {
     if (port <= 0) return false;
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return false;
-    struct sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t) port);
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    const int rc = ::connect(fd, (struct sockaddr*) &sa, sizeof sa);
-    ::close(fd);
-    return rc == 0;
+    {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            struct sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons((uint16_t) port);
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            const int rc = ::connect(fd, (struct sockaddr*) &sa, sizeof sa);
+            ::close(fd);
+            if (rc == 0) return true;
+        }
+    }
+    {
+        const int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            struct sockaddr_in6 sa6{};
+            sa6.sin6_family = AF_INET6;
+            sa6.sin6_port = htons((uint16_t) port);
+            sa6.sin6_addr = in6addr_loopback;
+            const int rc = ::connect(fd, (struct sockaddr*) &sa6, sizeof sa6);
+            ::close(fd);
+            if (rc == 0) return true;
+        }
+    }
+    return false;
 }
 
-bool any_non_loopback_port_listening(int port) {
-    // Also check /proc/net/tcp for wildcard or LAN binds listening on `port`.
-    if (port <= 0) return false;
-    char needle[16];
-    std::snprintf(needle, sizeof needle, ":%04X ", (unsigned) port);
-    std::FILE* f = std::fopen("/proc/net/tcp", "r");
-    if (f == nullptr) return port_listening(port);
+bool proc_net_has_listen(const char* proc_path, unsigned port, bool& opened) {
+    std::FILE* f = std::fopen(proc_path, "r");
+    if (f == nullptr) {
+        opened = false;
+        return false;
+    }
+    opened = true;
     char line[512];
     bool found = false;
     (void) std::fgets(line, sizeof line, f);  // header
     while (std::fgets(line, sizeof line, f) != nullptr) {
-        // state 0A == TCP_LISTEN
-        if (std::strstr(line, needle) != nullptr && std::strstr(line, " 0A ") != nullptr) {
+        char local[128]{};
+        char rem[128]{};
+        unsigned state = 0;
+        if (std::sscanf(line, "%*d: %127s %127s %x", local, rem, &state) != 3) continue;
+        if (state != 0x0Au) continue;  // 0A == TCP_LISTEN
+        const char* colon = std::strrchr(local, ':');
+        if (colon == nullptr) continue;
+        unsigned local_port = 0;
+        if (std::sscanf(colon + 1, "%x", &local_port) == 1 && local_port == port) {
             found = true;
             break;
         }
     }
     std::fclose(f);
-    return found || port_listening(port);
+    return found;
+}
+
+bool any_non_loopback_port_listening(int port) {
+    // Check both /proc/net/tcp (IPv4) and /proc/net/tcp6 (IPv6) for wildcard/LAN/loopback listeners.
+    if (port <= 0) return false;
+    bool opened4 = false, opened6 = false;
+    const bool found4 = proc_net_has_listen("/proc/net/tcp", (unsigned) port, opened4);
+    const bool found6 = proc_net_has_listen("/proc/net/tcp6", (unsigned) port, opened6);
+    if (found4 || found6) return true;
+    return port_listening(port);
+}
+
+std::string existing_ancestor_for_statfs(const std::string& path) {
+    std::string cur = path;
+    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    if (cur.empty()) return ".";
+    struct stat st{};
+    while (!cur.empty()) {
+        if (::stat(cur.c_str(), &st) == 0) return cur;
+        if (cur == "/") break;
+        const size_t slash = cur.find_last_of('/');
+        if (slash == std::string::npos) return ".";
+        cur = (slash == 0) ? "/" : cur.substr(0, slash);
+    }
+    return "/";
 }
 
 uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed = 1469598103934665603ull) {
@@ -601,6 +649,7 @@ int main(int argc, char** argv) {
     std::string target_dir = opt.dir;
     bool using_existing = !opt.ro_file.empty();
     std::string target_path = opt.ro_file;
+    std::string statfs_target;
     if (using_existing) {
         struct stat st{};
         if (::stat(target_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -613,18 +662,19 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (opt.size_mib > max_mib) opt.size_mib = max_mib;
+        statfs_target = target_path;
     } else {
-        if (!ensure_dir(target_dir)) {
-            std::fprintf(stderr, "ERROR: cannot create scratch dir %s\n", target_dir.c_str());
+        if (target_dir.empty()) {
+            std::fprintf(stderr, "ERROR: empty scratch dir (pass --dir PATH)\n");
             return 2;
         }
         target_path = target_dir + "/uma_probe.bin";
+        statfs_target = existing_ancestor_for_statfs(target_dir);
     }
 
     struct statfs sfs{};
-    const char* statfs_target = using_existing ? target_path.c_str() : target_dir.c_str();
-    if (::statfs(statfs_target, &sfs) != 0) {
-        std::fprintf(stderr, "ERROR: statfs(%s) failed: %s\n", statfs_target, std::strerror(errno));
+    if (::statfs(statfs_target.c_str(), &sfs) != 0) {
+        std::fprintf(stderr, "ERROR: statfs(%s) failed: %s\n", statfs_target.c_str(), std::strerror(errno));
         return 2;
     }
     const bool on_mem_fs = is_memory_fs((unsigned long) sfs.f_type);
@@ -648,7 +698,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "REFUSED: %s resides on %s (memory filesystem); point --dir at an ext4 NVMe path "
                      "(e.g. $HOME/.cache/gfx1151_uma_probe) or pass --file to an existing GGUF shard.\n",
-                     statfs_target, fs_type_name((unsigned long) sfs.f_type));
+                     using_existing ? target_path.c_str() : target_dir.c_str(),
+                     fs_type_name((unsigned long) sfs.f_type));
         return 3;
     }
 
@@ -685,6 +736,10 @@ int main(int argc, char** argv) {
 
     const uint64_t bytes = opt.size_mib * kMiB;
     if (!using_existing) {
+        if (!ensure_dir(target_dir)) {
+            std::fprintf(stderr, "ERROR: cannot create scratch dir %s\n", target_dir.c_str());
+            return 2;
+        }
         if (!create_probe_file(target_path, bytes)) {
             std::fprintf(stderr, "ERROR: failed to create %s\n", target_path.c_str());
             return 7;
