@@ -1,6 +1,6 @@
 # engine/src/nemochonk/hip/CMakeLists.txt - standalone AMD HIP build of the native NemoChonk engine (nc_*.cu / nc_*.cpp).
 #
-#   cmake -G Ninja -S engine/src/nemochonk/hip -B build-hip -DNC_HIP_ARCH="gfx1151;gfx1201" ...
+#   cmake -G Ninja -S third_party/strata-nemochonk/src/nemochonk/hip -B build-hip -DNC_HIP_ARCH="gfx1151" ...
 #
 # The same .cu sources as the CUDA build, compiled as HIP through include/strata/hip_compat (cuda_runtime.h, cublas_v2.h, cuda_fp16.h,
 # cuda_bf16.h shims). Windows (clang from the ROCm SDK + MSVC headers) and Linux (hipcc/clang) use the same file.
@@ -9,8 +9,23 @@ project(strata_nemochonk_hip LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(NC_HIP_ARCH "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201" CACHE STRING "HIP architectures (semicolon list)")
-set(CMAKE_HIP_ARCHITECTURES ${NC_HIP_ARCH})
+set(NC_HIP_ARCH "" CACHE STRING "HIP architectures (semicolon list; defaults to gfx1151, or CMAKE_HIP_ARCHITECTURES/AMDGPU_TARGETS when unset)")
+if(NC_HIP_ARCH STREQUAL "")
+  if(DEFINED CMAKE_HIP_ARCHITECTURES AND NOT CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    set(_nc_hip_arch_effective "${CMAKE_HIP_ARCHITECTURES}")
+  elseif(DEFINED AMDGPU_TARGETS AND NOT AMDGPU_TARGETS STREQUAL "")
+    set(_nc_hip_arch_effective "${AMDGPU_TARGETS}")
+  else()
+    set(_nc_hip_arch_effective "gfx1151")
+  endif()
+else()
+  set(_nc_hip_arch_effective "${NC_HIP_ARCH}")
+endif()
+set(CMAKE_HIP_ARCHITECTURES "${_nc_hip_arch_effective}")
+if(DEFINED AMDGPU_TARGETS AND NOT DEFINED GPU_TARGETS)
+  # Pair GPU_TARGETS with AMDGPU_TARGETS so hip-config-amd.cmake stays silent about deprecation.
+  set(GPU_TARGETS "${CMAKE_HIP_ARCHITECTURES}")
+endif()
 set(CMAKE_HIP_STANDARD 20)
 enable_language(HIP)
 find_package(hip CONFIG REQUIRED)
@@ -54,7 +69,7 @@ if(WIN32)
   # counterpart of the Linux sysfs VRAM cap: free VRAM is counted inside what Windows budgets for this process.
   set(_nc_cu ${_nc_cu} ${_engine_root}/src/core/device.cu)
   set_source_files_properties(${_engine_root}/src/core/device.cu PROPERTIES LANGUAGE HIP)
-  string(REPLACE ";" "," NC_HIP_ARCHS_STR "${NC_HIP_ARCH}")
+  string(REPLACE ";" "," NC_HIP_ARCHS_STR "${_nc_hip_arch_effective}")
   set_source_files_properties(${_engine_root}/src/core/device.cu PROPERTIES COMPILE_DEFINITIONS "STRATA_HIP_ARCHS=\"${NC_HIP_ARCHS_STR}\"")
 endif()
 add_library(nemochonk_core STATIC ${_nc_cu} ${_nc_cpp})

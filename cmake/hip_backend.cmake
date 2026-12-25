@@ -2,14 +2,17 @@
 # workgroup, a signed dot4 instruction). Primary target: Strix Halo (gfx1151).
 # -DAMDGPU_TARGETS=<arch[;arch]> is the Makefile's name for the same switch (the one llama.cpp's ggml-hip forwards
 # too); it is accepted here as a best-effort alias, with -DCMAKE_HIP_ARCHITECTURES winning when both are given.
-if(DEFINED AMDGPU_TARGETS AND NOT "${AMDGPU_TARGETS}" STREQUAL "" AND NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+if(DEFINED AMDGPU_TARGETS AND NOT "${AMDGPU_TARGETS}" STREQUAL "" AND (NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL ""))
   set(CMAKE_HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
-  # also name it GPU_TARGETS, the spelling ROCm's hip-config migrated to: the pair keeps hip-config-amd.cmake's
-  # "AMDGPU_TARGETS is deprecated" author warning (and its separate GPU_TARGETS fallback) out of the configure log
-  set(GPU_TARGETS "${AMDGPU_TARGETS}")
 endif()
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
   set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "Strata HIP target architecture(s), e.g. gfx1151 or gfx1100;gfx1151;gfx1201")
+endif()
+if(DEFINED AMDGPU_TARGETS AND NOT DEFINED GPU_TARGETS)
+  # also name it GPU_TARGETS, the spelling ROCm's hip-config migrated to: the pair keeps hip-config-amd.cmake's
+  # "AMDGPU_TARGETS is deprecated" author warning (and its separate GPU_TARGETS fallback) out of the configure log,
+  # including when both -DAMDGPU_TARGETS and -DCMAKE_HIP_ARCHITECTURES are passed
+  set(GPU_TARGETS "${CMAKE_HIP_ARCHITECTURES}")
 endif()
 # The default and only hardware-validated target here is gfx1151 (Ryzen AI Max / Strix Halo, Radeon 8060S,
 # RDNA3.5): the same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; validated daily on
