@@ -32,7 +32,7 @@ All model families are preserved and served through one pure-C++ front end (`unb
 | `strata-q4` | Qwen4-35B-A3B (`-DSTRATA_GEOMETRY=q4_lite` + native `blk.40` 4-stream MTP) | Pack + GGUF |
 | `strata-poly` | Qwen3.6-35B-A3B, GLM 5.3 Flash, Gemma 4 26B-A4B, DeepSeek V4 Flash, LFM2.5-24B-A2B, Ornith 1.5, Tiel Coder, MiniCPM-V 4.7 | GGUF in-place |
 | `strata-ik2` | Inkling-2-Mini (+ DSpark drafter + `--drafting` + RDNA WMMA + vision) | GGUF in-place |
-| `strata-dsv41` *(optional)* | DeepSeek-V4.1-Flash-1017 (`-DSTRATA_BUILD_DSV41=ON`) | Pack + GGUF |
+| `strata-dsv41` | DeepSeek-V4.1-Flash-1017 (built by default: `STRATA_BUILD_DSV41=ON`) | Pack + GGUF |
 
 ## Measured Benchmarks
 
@@ -64,6 +64,8 @@ Hardware stamp: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`)**, **128 GB U
 4. **Hysteresis-gated suffix drafting on 4-stream native MTP (`STRATA_SUFFIX_HYST`):** `STRATA_SUFFIX_HYST` (`=8` default, `src/program/generate.cpp:15446`) skips redundant draft steps in `MtpDrafter::draft()` (`src/core/mtp.cpp:1782`) while keeping neural KV aligned; `strata-q4` pairs this with native `Q4_K` `blk.40` draft experts (`src/core/mtp.cpp:1277`).
 5. **Zero-branch compile-time geometry specialization (`STRATA_GEOMETRY`):** `ModelGeometry` (`include/strata/core/geometry.hpp:23`) specializes `q4_lite` (`strata-q4`) at build time with zero runtime branches on the `flash_next` (`strata`) path.
 6. **Binary-level `gfx11` CI tripwires and unconstrained agent guardrails:** `tools/check_isa_guard.py`, `.hip_fatbin` `0`-new-spill audits (`llvm-objcopy` + `llvm-readelf --notes`), `tools/amd_audit/check_row33_basis.py`, `tools/amd_audit/check_wave32_tripwire.py`, `0.0` KLD async parity, and `third_party/llama.cpp` `tools/server/server-task.cpp` `string_diff` prefix-divergence guarding.
+
+7. **`strata-dsv41` Wave32 indexer + prefill skip-streamer (default ON on `gfx11`):** `DS4_INDEX_TC` int8 Wave32 WMMA indexer (`src/dsv41/ds4_model.cu`, kill switch `DS4_INDEX_TC=0`) and `DS4_SKIP_UNPICKED` unpicked-expert prefill skip when `file_experts` is active (kill switch `DS4_SKIP_UNPICKED=0`, alt-path mode `=alt`). Both are behavior flips versus `v0.5.0` and are documented in `CHANGELOG.md`.
 
 See [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) for architecture details and empirical negative results measured on `gfx1151`.
 

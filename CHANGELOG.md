@@ -2,6 +2,27 @@
 
 Notable changes to this project. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.5.1-rc.1 — 2026-12-25
+
+`gfx1151` (Strix Halo 128 GB UMA) release candidate on the reconciled `rc-v051-final` tree (`main` @ `43ee5ada` + the 16-commit `rc-v051` staging branch + the NemoChonk native-HIP lane). Adds persistent conversation KV spill, the expert-cache residency floor, the `strata-dsv41` Wave32 indexer / prefill skip-streamer, and the `halo-opt-6a` fast-prefill path; fixes the `v0.5.0` stream-close defect.
+
+### Added
+- **Persistent conversation KV spill (`--conversation-spill-persist`, `strata` only):** persisted `STRSESS\x01` session files under a per-model `fp-<16 hex>` subdirectory of `--conversation-spill-dir`, a metadata-only startup re-index, and async-signal-safe `SIGTERM`/`SIGINT` flush so parked conversations survive an engine restart or model swap. Silently disabled (with a stderr warning) when `--conversation-spill-dir` is unset, the spill budget or slot count is `0`, `--layer-split` / `--peer-device` / `--batch` is active, `--prompt-cache 0`, or session identity cannot be derived. NemoChonk keeps the same spill contract **spec-only** ([`docs/kv-spill-persist-nemochonk-port.md`](docs/kv-spill-persist-nemochonk-port.md)).
+- **Expert-cache residency floor (`unbiased-strata`):** `--fail-on-degraded-cache`, `--min-expert-slots N`, `--cache-floor-cooldown-s N` (`60`, `0..3600`). A floor miss exits `75` (`EX_TEMPFAIL`) after the cooldown and fails open when the engine omits the fields; `/props` now reports typed `expert_slots`, `expert_slots_requested`, `cache_degraded`. Deploy the new front end **before** enabling the flags — older `unbiased-strata` exits on unknown flags.
+- **`strata-dsv41` head-vocab lane:** `--head-vocab FILE` + `--head-vocab-fallback`, per-request `head_vocab=auto|subset|full` on the `GEN` line, and `INFO head_vocab_full_head_requests=` telemetry. `--head-vocab-fallback` keeps both the compact and full output heads resident (documented memory increase). `--mtp-draft-vocab` is **not** accepted here (DSpark uses its own Markov shortlist).
+- **`strata-dsv41` Wave32 indexer + prefill skip-streamer (behavior flips, both default ON):** `DS4_INDEX_TC` int8 Wave32 WMMA indexer defaults ON on `gfx11` (`DS4_INDEX_TC=0` to disable; `MAYA_DS4_INDEX_TC_MIN_N` / `DS4_INDEX_TC_MIN_N` set the minimum `N`, `MAYA_*` wins; `gfx12` opt-in via `DS4_INDEX_TC_GFX12=1`) and `DS4_SKIP_UNPICKED` defaults ON whenever `file_experts` is active (`0` off, `1` on, `alt` alternate path, threshold via `DS4_SKIP_UNPICKED_ROWS`). Opt-in, still default-OFF: `DS4_ATTN_WMMA_DEC` (`1|2`, FP4 KV decode WMMA) and `DS4_READAHEAD_PICKED` (`1`). `DS4_ATTN_WMMA` (ON on `gfx11`/`gfx12`) and `DS4_ATTN_SHARE` (`0|1|4`) control WMMA availability and shared-memory tiling.
+- **Native NemoChonk backend on AMD HIP (`strata-nemochonk` / `strata-nemochonk-pr`):** GGUF + HTTP server engine for Mistral-5-Nano with the QFN conversation-cache port (RAM cache slots, NVMe spill-on-eviction, message-boundary checkpoints, parked-conversation rewind guards) and optional head/draft vocab shortlists. Grouped-MXFP4 dispatch runs behind `STRATA_NC_HIP_MXFP4_GROUPED` (`off|fp16|int8|legacy`) with `STRATA_NC_PLANAR_MXFP4` as the planar override; hybrid routing selects the legacy INT8 grouped pair for `T>=64` prefill and the fp16 path for small `M`.
+- **`halo-opt-6a` fast prefill (`strata`):** split `STRATA_PF_GEMM_MIN_T` (default `64`) out of `STRATA_PF_SWITCH_MIN_T` (`4096`) with an inline Q8_0 WMMA GEMM for dense projections in the `T = 64..4095` band, bounded by `STRATA_PF_Q8_INLINE_MAX_T` (default `4096`).
+
+### Fixed
+- **Stream close contract:** a torn-down stream now always emits a `finish_reason` or an explicit error event instead of a silent clean EOF, which previously killed serving seats.
+- **`--kv-grow` accounting:** restored the KV-off banner, prefer fresh VRAM before evicting, and track zeroed chunks.
+
+### Caveats for the candidate
+- `vmm_test` remains a known flake (pre-existing `ROCm 7.14.1` async VMM handle-teardown race; see the `v0.5.0` caveats — no engine delta).
+- `PROJECT_VERSION` is intentionally **not** bumped at rc: bumping it invalidates persisted `STRSESS\x01` spill fingerprints (a safe, fail-closed cold sweep on the next start). The bump and its one-time cold-cache effect land with the final `v0.5.1`.
+- `--kv-grow` stays default-off / experimental.
+
 ## v0.5.0 — 2026-12-22
 
 Consolidated `gfx1151` (Strix Halo 128 GB UMA) release cut in one exclusive benchmark window (`rc-v050-final` == `main` @ `0f40a2a`): relaxed speculative drafting, dual-CCD / coherent-UMA host tuning, Wave32 register-DPP kernel reductions, `O_DIRECT` expert loading, and elastic HIP-VMM VRAM control.

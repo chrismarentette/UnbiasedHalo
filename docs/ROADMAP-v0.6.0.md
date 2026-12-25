@@ -1,7 +1,7 @@
 # ROADMAP v0.6.0 — Stackable Pillars & Architectural Rewrites (ADR)
 
 > **Author:** grunt · **Date:** 2026-12-24 (EST) · **Reviewer:** overlord
-> **Base:** `main` @ `850e5a0` (v0.5.1-rc.1 frontmatter) · **Branch:** `docs/v060-roadmap`
+> **Base:** `main` @ `43ee5ada` + reconciled `rc-v051-final` (v0.5.1-rc.1 frontmatter)
 > **Status:** PROPOSED — operator-approved split (2026-12-24); pillar cards are filed separately as P3 work.
 
 ## 0. Decision summary
@@ -25,7 +25,7 @@ The rc.1 chain is three taskq gates on the current `main` lineage, plus the `rc-
 | 2 | P0 `nemo-qfn-3` gate-wire | queued — depends `359f6f` + `25c97e` (both in review; `25c97e` escalated to the operator for tie-break) | QFN RAM+NVMe conversation KV cache (`359f6f`) and Tekken v15 262k head/draft-vocab shortlist (`25c97e`) merged onto the NemoChonk lane and wired into llama-swap. Gates: 0 new spills, alternating 32k chat bit-exact (100% prefix hit, zero re-prefill), swap latency < 20 ms RAM / < 150 ms NVMe, shortlist plain==drafted parity with measured tok/s gain. |
 | 3 | `v051-dev-soak` | queued — depends house `jigs/strata-live-baseline.py` ( done: house `4f8a8d8`, selftest 8/8 incl 3 negative controls, ledger seeded v0.5.0-dec20-24) | Stage & deploy the v0.5.1-rc live dev build with `strata.v0.5.0.bak` rollback + in-flight baseline soak (release-ethics Section 5). |
 
-Staging branch `rc-v051` (+16 commits over `main`) already carries: the `9d391f` stream-closure fix (`7a62ae0`, merged `498e5b1`), the `b849be`/`1f7784` kvgrow fixes (`605c918`, merged `60c4d62` — bitwise `deep_context_T0_256` parity cold-replayable), the `e64709` default-OFF host dispatch gap profiler (`3e5d850` — measured host dispatch gap 10-14% of the decode step; hipGraph-capture follow-up filed), and the `22731f` opt6a re-admit (`0c0eb54` `STRATA_PF_Q8_INLINE_MAX_T=4096` cap + `21521db`/`44b8be9` k=63 drift root-cause + logit-margin proof). Merge-readiness follow-up (drained-lane ABBA at 1k/8k/16k + 1k/n_q=1 regression characterization) is queued before the tag.
+Staging branch `rc-v051` (16 commits diverged from `main` across 9 overlapping files; reconciled into `rc-v051-final` for the rc.1 cutover) carries: the `9d391f` stream-closure fix (`7a62ae0`, merged `498e5b1`), the `b849be`/`1f7784` kvgrow fixes (`605c918`, merged `60c4d62` — bitwise `deep_context_T0_256` parity cold-replayable), the `e64709` default-OFF host dispatch gap profiler (`3e5d850` — measured host dispatch gap 10-14% of the decode step; hipGraph-capture follow-up filed), and the `22731f` opt6a re-admit (`0c0eb54` `STRATA_PF_Q8_INLINE_MAX_T=4096` cap + `21521db`/`44b8be9` k=63 drift root-cause + logit-margin proof). Merge-readiness follow-up (drained-lane ABBA at 1k/8k/16k + 1k/n_q=1 regression characterization) is queued before the tag.
 
 Release mechanics are fixed by `docs/RELEASE_SOP.md` (four steps: sanitized gate artifacts → README/CHANGELOG sync → citation/sanitization/0-spill/`PORTABLE=1`/`make test`/`ctest`/AMD-audit gates → annotated tag + GitHub Release). Tags are immutable; a public tag push requires a matching GitHub Release — never a bare tag.
 
