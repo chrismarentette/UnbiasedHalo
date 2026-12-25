@@ -17,13 +17,13 @@ This ADR is the contract for that split. It records what exists today (with rece
 
 ## 1. v0.5.1-rc.1 ship boundary (what is NOT v0.6.0)
 
-The rc.1 chain is three taskq gates on the current `main` lineage, plus the `rc-v051` staging branch:
+The rc.1 chain is three release gates on the current `main` lineage, plus the `rc-v051` staging branch:
 
 | Gate | Card | State at authoring | What must land |
 | --- | --- | --- | --- |
 | 1 | P0 `nemo-opt-2 deep-halo` | in review — r2 BOUNCE, defects being closed | Integrated NemoChonk lanes (`27c131`=`948da3db`, `0a4bb7`=`90a2f7d1`, `be6427`=`a357621b`, `5543be`=`ae45fffc`) on `feat/nemochonk-native-hip` @ `c7c36a9`. Already-passing receipts: 0 spills (22/22 instantiations, 0/142 kernels), `nc_unit_test` ALL PASS, KLD ~0. Honest fails to close: pp4096 810 vs 1800 target (arms 806-933; pre-integration baseline receipt 1145; reviewer-cited -300 tok/s vs pre-merge baseline) — env kill-switches for the always-on grouped-WMMA MXFP4 dispatch, then re-gate. |
 | 2 | P0 `nemo-qfn-3` gate-wire | queued — depends `359f6f` + `25c97e` (both in review; `25c97e` escalated to the operator for tie-break) | QFN RAM+NVMe conversation KV cache (`359f6f`) and Tekken v15 262k head/draft-vocab shortlist (`25c97e`) merged onto the NemoChonk lane and wired into llama-swap. Gates: 0 new spills, alternating 32k chat bit-exact (100% prefix hit, zero re-prefill), swap latency < 20 ms RAM / < 150 ms NVMe, shortlist plain==drafted parity with measured tok/s gain. |
-| 3 | `v051-dev-soak` | queued — depends house `jigs/strata-live-baseline.py` ( done: house `4f8a8d8`, selftest 8/8 incl 3 negative controls, ledger seeded v0.5.0-dec20-24) | Stage & deploy the v0.5.1-rc live dev build with `strata.v0.5.0.bak` rollback + in-flight baseline soak (release-ethics Section 5). |
+| 3 | `v051-dev-soak` | live dev-build soak against the seeded v0.5.0 production baseline ledger | Stage & deploy the v0.5.1-rc live dev build with `strata.v0.5.0.bak` rollback + in-flight baseline soak (release-ethics Section 5). |
 
 Staging branch `rc-v051` (16 commits diverged from `main` across 9 overlapping files; reconciled into `rc-v051-final` for the rc.1 cutover) carries: the `9d391f` stream-closure fix (`7a62ae0`, merged `498e5b1`), the `b849be`/`1f7784` kvgrow fixes (`605c918`, merged `60c4d62` — bitwise `deep_context_T0_256` parity cold-replayable), the `e64709` default-OFF host dispatch gap profiler (`3e5d850` — measured host dispatch gap 10-14% of the decode step; hipGraph-capture follow-up filed), and the `22731f` opt6a re-admit (`0c0eb54` `STRATA_PF_Q8_INLINE_MAX_T=4096` cap + `21521db`/`44b8be9` k=63 drift root-cause + logit-margin proof). Merge-readiness follow-up (drained-lane ABBA at 1k/8k/16k + 1k/n_q=1 regression characterization) is queued before the tag.
 
@@ -38,7 +38,7 @@ Release mechanics are fixed by `docs/RELEASE_SOP.md` (four steps: sanitized gate
 - **Seven pillars**, each independently stackable and independently gateable (§3).
 - **Stackable >= 0.5% target per pillar**: every pillar's gate is measured on the same ABBA harness (`bench/ab/*`, ctx-matched, drained lane), receipts sanitized into `bench/results/` per RELEASE_SOP step 1. Stack credit is the sum of *independently verified* deltas; if two pillars interact, the pair is re-measured before the stack claim (§5).
 - **Falsifiable or it did not happen**: every gate is an `EXIT_IF` predicate with a planted negative control that must fail. Receipt-verify headline numbers before they enter any report (lesson banked by : a hot-flag stack measured -61.6% pp / -27.4% tg was caught only by receipt re-derivation, not by the bench table).
-- **No zombie gates**: no `LOCKED:`/`GATES:` prose carried forward; live holds exist only on taskq cards.
+- **No zombie gates**: no `LOCKED:`/`GATES:` prose carried forward; live holds exist only in active release tracking.
 - **P3 never preempts P1/P2**: all v0.6.0 work schedules behind the rc.1 chain and active P1/P2 reviews.
 - **Window doctrine**: compile/unit/ELF 0-spill gates precede any GPU window; exclusive windows <= 15 min with process-group cleanup; the brain lane is paused+drained before and restored after; never a competing >40 GB server beside the resident QFN lane.
 
@@ -186,7 +186,7 @@ Standing rules: zero weight downloads (offsite mule only); no phone-home/telemet
 - **Phase C — stackable wins:** Pillar 4 + Pillar 7 (merge `5543be`/`d8a03c` arms first), then Pillar 5 multi-slot (`ce963b`), then Pillar 6 adaptive drafting + the async NPU lane.
 - **Phase D — stack re-measurement:** pair-interaction re-runs, v0.6.0 release gate.
 
-Each phase transition carries its own falsifiable gate; no phase carries `LOCKED:`/`GATES:` prose forward (holds live only on taskq).
+Each phase transition carries its own falsifiable gate; no phase carries `LOCKED:`/`GATES:` prose forward (holds live only in active release tracking).
 
 ---
 
@@ -210,4 +210,4 @@ Taskq cards cited: `8075d1`, `181a2a`, `b53fc1`, `ad9e21`, `ce963b`, `435400`, `
 
 Git commits cited — all 22 verified present in this repository's history at authoring time: `850e5a0`, `c7c36a9`, `948da3db`, `90a2f7d1`, `a357621b`, `ae45fffc`, `dbfb1d3`, `9bffb97`, `dd4267c`, `886925f`, `d57e7dc`, `51b7a7c`, `cc10b8e6`, `245b3c6`, `5a96a8e`, `44b8be9`, `21521db`, `0c0eb54`, `498e5b1`, `7a62ae0`, `605c918`, `3e5d850`.
 
-External/upstream SHAs cited in the body (`445d5f041`, `522d6fdd4`, `9b2d8001a`, `b19543`, `921c5acd4`, `1dc84dc52`, `196fed0bb`) belong to their upstream projects (Niko1221/Strata, mw00/project-maya, gufo-org/gufo) and are design references only — not commits of this repository. `ff791e6` is a house-repo commit; is referenced by the `vmm-teardown-hardening` branch's commit messages, not verified as a live taskq card.
+External/upstream SHAs cited in the body (`445d5f041`, `522d6fdd4`, `9b2d8001a`, `b19543`, `921c5acd4`, `1dc84dc52`, `196fed0bb`) belong to their upstream projects (Niko1221/Strata, mw00/project-maya, gufo-org/gufo) and are design references only — not commits of this repository. Referenced branch notes (`vmm-teardown-hardening`) are historical design context only.

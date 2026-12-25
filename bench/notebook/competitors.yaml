@@ -337,7 +337,7 @@ entries:
     repo_url: "https://github.com/VecSzn/PolyStrata"
     source_kind: local_repo_doc
     source_url: "docs/STRIX_HALO.md"
-    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_receipt_sha256: "0163eff9b837789302ccb7ce3219f0e85d4f2199ad067a89f4d2ee34818e4316"
     source_date: "2026-12-05"
     hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
     model: "Qwen3.8-Flash-Next"
@@ -359,7 +359,7 @@ entries:
     repo_url: "https://github.com/VecSzn/PolyStrata"
     source_kind: local_repo_doc
     source_url: "docs/STRIX_HALO.md"
-    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_receipt_sha256: "0163eff9b837789302ccb7ce3219f0e85d4f2199ad067a89f4d2ee34818e4316"
     source_date: "2026-12-05"
     hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
     model: "Qwen3.8-Flash-Next"
@@ -381,7 +381,7 @@ entries:
     repo_url: "https://github.com/VecSzn/PolyStrata"
     source_kind: local_repo_doc
     source_url: "docs/STRIX_HALO.md"
-    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_receipt_sha256: "0163eff9b837789302ccb7ce3219f0e85d4f2199ad067a89f4d2ee34818e4316"
     source_date: "2026-12-05"
     hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
     model: "Qwen3.8-Flash-Next"
@@ -403,7 +403,7 @@ entries:
     repo_url: "https://github.com/VecSzn/PolyStrata"
     source_kind: local_repo_doc
     source_url: "docs/STRIX_HALO.md"
-    source_receipt_sha256: "52bbce9e1e577d958210dc618bfb84dc7b888dff354ce75026e9b2c40e4c5ec9"
+    source_receipt_sha256: "0163eff9b837789302ccb7ce3219f0e85d4f2199ad067a89f4d2ee34818e4316"
     source_date: "2026-12-05"
     hardware: "AMD Ryzen AI Max+ 395 (gfx1151), 128 GB UMA, Ubuntu 26.04, ROCm 7.14.1"
     model: "Qwen3.8-Flash-Next"
