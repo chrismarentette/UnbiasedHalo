@@ -8176,6 +8176,304 @@ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, si
     k_rollback_copy<<<dim3(gx, (unsigned)n_desc), 256, 0, stream>>>(d_desc, accepted);
 }
 
+// ============================================================================
+// 8. Vocab Shortlist Row-Gather, Norms, Remapped Argmax & Exact Fallback Trigger
+//    (QFN --head-vocab / --head-vocab-fallback / --mtp-draft-vocab port)
+// ============================================================================
+__global__ void k_gather_rows_bytes(const uint8_t* __restrict__ src,
+                                    const int32_t* __restrict__ row_ids,
+                                    int row_offset,
+                                    uint8_t* __restrict__ dst,
+                                    int n_rows, size_t row_bytes) {
+    const int r = (int)blockIdx.x;
+    if (r >= n_rows) return;
+    const int src_row = row_ids[r] - row_offset;
+    const uint8_t* s = src + (size_t)src_row * row_bytes;
+    uint8_t* d = dst + (size_t)r * row_bytes;
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+    if ((((uintptr_t)s | (uintptr_t)d | row_bytes) & 15u) == 0) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(s);
+        uint4* d4 = reinterpret_cast<uint4*>(d);
+        const size_t n16 = row_bytes >> 4;
+        for (size_t i = (size_t)tid; i < n16; i += (size_t)stride) d4[i] = s4[i];
+    } else if ((((uintptr_t)s | (uintptr_t)d | row_bytes) & 3u) == 0) {
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(s);
+        uint32_t* d32 = reinterpret_cast<uint32_t*>(d);
+        const size_t n4 = row_bytes >> 2;
+        for (size_t i = (size_t)tid; i < n4; i += (size_t)stride) d32[i] = s32[i];
+    } else {
+        for (size_t i = (size_t)tid; i < row_bytes; i += (size_t)stride) d[i] = s[i];
+    }
+}
+
+void nc_gather_rows_bytes(const uint8_t* src, const int32_t* d_row_ids, int row_offset,
+                          uint8_t* dst, int n_rows, size_t row_bytes, cudaStream_t stream) {
+    if (!src || !d_row_ids || !dst || n_rows <= 0 || row_bytes == 0) return;
+    int threads = 256;
+    if (row_bytes < 1024) threads = 64;
+    else if (row_bytes < 4096) threads = 128;
+    k_gather_rows_bytes<<<n_rows, threads, 0, stream>>>(src, d_row_ids, row_offset, dst, n_rows, row_bytes);
+}
+
+__global__ void k_bf16_row_norm_f32(const __nv_bfloat16* __restrict__ h, int K, float* __restrict__ out_norm) {
+    __shared__ float s_sum[8];
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    for (int i = tid; i < K; i += blockDim.x) {
+        const float v = nc_bf16_to_f32_dev(h[i]);
+        acc = fmaf(v, v, acc);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) s_sum[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float w = (lane < 8) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) w += __shfl_xor_sync(0xFFFFFFFFu, w, off);
+        if (lane == 0) *out_norm = sqrtf(w);
+    }
+}
+
+void nc_bf16_row_norm_f32(const __nv_bfloat16* h, int K, float* d_out_norm, cudaStream_t stream) {
+    if (!h || !d_out_norm || K <= 0) return;
+    k_bf16_row_norm_f32<<<1, 256, 0, stream>>>(h, K, d_out_norm);
+}
+
+__global__ void k_fp8_tail_max_l2_norm(const uint8_t* __restrict__ W_fp8,
+                                       const uint8_t* __restrict__ W_e8m0,
+                                       int N, int K, int row_offset,
+                                       const uint8_t* __restrict__ d_in_shortlist,
+                                       int full_vocab,
+                                       uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+    const int gid = row + row_offset;
+    if (gid >= 0 && gid < full_vocab && d_in_shortlist && d_in_shortlist[gid]) return;
+    const uint8_t* w_row = W_fp8 + (int64_t)row * K;
+    const uint8_t* s_row = W_e8m0 + (int64_t)row * (K >> 5);
+    float acc = 0.0f;
+    for (int i = lane; i < K; i += 32) {
+        const float sc = d_e8m0_to_f32(__ldg(s_row + (i >> 5)));
+        const float v = d_fp8_e4m3_to_f32(__ldg(w_row + i)) * sc;
+        acc = fmaf(v, v, acc);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) {
+        if (!isfinite(acc)) {
+            atomicMax(d_max_norm_bits, 0x7F800000u);
+        } else if (acc > 0.0f) {
+            atomicMax(d_max_norm_bits, __float_as_uint(sqrtf(acc)));
+        }
+    }
+}
+
+void nc_fp8_tail_max_l2_norm_impl(const uint8_t* W_fp8, const uint8_t* W_e8m0,
+                                  int N, int K, int row_offset,
+                                  const uint8_t* d_in_shortlist, int full_vocab,
+                                  uint32_t* d_max_norm_bits, cudaStream_t stream) {
+    if (!W_fp8 || !W_e8m0 || N <= 0 || K <= 0 || !d_max_norm_bits) return;
+    k_fp8_tail_max_l2_norm<<<(N + 3) / 4, 128, 0, stream>>>(
+        W_fp8, W_e8m0, N, K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+}
+
+__global__ void k_argmax_remap_f32_p1(const float* __restrict__ logits, int n_short,
+                                      const int32_t* __restrict__ sub_to_id,
+                                      float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    const int tid = threadIdx.x;
+    const int gid = blockIdx.x * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
+    float bv = -FLT_MAX;
+    int32_t bi = INT32_MAX;
+    for (int i = gid; i < n_short; i += stride) {
+        const float v = logits[i];
+        const int32_t cid = sub_to_id[i];
+        if (v > bv || (v == bv && cid < bi)) { bv = v; bi = cid; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) { s_val[wid] = bv; s_idx[wid] = bi; }
+    __syncthreads();
+    if (wid == 0) {
+        float wv = (lane < 8) ? s_val[lane] : -FLT_MAX;
+        int32_t wi = (lane < 8) ? s_idx[lane] : INT32_MAX;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { blk_val[blockIdx.x] = wv; blk_idx[blockIdx.x] = wi; }
+    }
+}
+
+void nc_argmax_remap_f32(const float* logits, int n_short, const int32_t* d_sub_to_id,
+                         int32_t* d_out_id, float* d_out_val, cudaStream_t stream) {
+    if (!logits || n_short <= 0 || !d_sub_to_id || !d_out_id || !d_out_val) return;
+    constexpr int blocks = 32;
+    k_argmax_remap_f32_p1<<<blocks, 256, 0, stream>>>(logits, n_short, d_sub_to_id, d_out_val + 1, d_out_id + 1);
+    k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
+}
+
+__device__ __forceinline__ void nc_top2_update(float& v1, int32_t& i1, float& v2,
+                                               float cv, int32_t ci) {
+    if (cv > v1 || (cv == v1 && ci < i1)) {
+        v2 = v1;
+        v1 = cv;
+        i1 = ci;
+    } else if (cv > v2) {
+        v2 = cv;
+    }
+}
+
+__device__ __forceinline__ void nc_top2_merge(float& v1, int32_t& i1, float& v2,
+                                              float ov1, int32_t oi1, float ov2) {
+    nc_top2_update(v1, i1, v2, ov1, oi1);
+    if (ov2 > v2) v2 = ov2;
+}
+
+__global__ void k_head_shortlist_top2_p1(const float* __restrict__ logits, int n_short,
+                                         const int32_t* __restrict__ sub_to_id,
+                                         float* __restrict__ blk_v1, float* __restrict__ blk_v2,
+                                         int32_t* __restrict__ blk_i1) {
+    __shared__ float s_v1[8];
+    __shared__ float s_v2[8];
+    __shared__ int32_t s_i1[8];
+    const int tid = threadIdx.x;
+    const int gid = blockIdx.x * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
+    float v1 = -FLT_MAX, v2 = -FLT_MAX;
+    int32_t i1 = INT32_MAX;
+    for (int i = gid; i < n_short; i += stride) {
+        nc_top2_update(v1, i1, v2, logits[i], sub_to_id[i]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov1 = __shfl_xor_sync(0xFFFFFFFFu, v1, off);
+        const int32_t oi1 = __shfl_xor_sync(0xFFFFFFFFu, i1, off);
+        const float ov2 = __shfl_xor_sync(0xFFFFFFFFu, v2, off);
+        nc_top2_merge(v1, i1, v2, ov1, oi1, ov2);
+    }
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) { s_v1[wid] = v1; s_v2[wid] = v2; s_i1[wid] = i1; }
+    __syncthreads();
+    if (wid == 0) {
+        float wv1 = (lane < 8) ? s_v1[lane] : -FLT_MAX;
+        float wv2 = (lane < 8) ? s_v2[lane] : -FLT_MAX;
+        int32_t wi1 = (lane < 8) ? s_i1[lane] : INT32_MAX;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov1 = __shfl_xor_sync(0xFFFFFFFFu, wv1, off);
+            const int32_t oi1 = __shfl_xor_sync(0xFFFFFFFFu, wi1, off);
+            const float ov2 = __shfl_xor_sync(0xFFFFFFFFu, wv2, off);
+            nc_top2_merge(wv1, wi1, wv2, ov1, oi1, ov2);
+        }
+        if (lane == 0) {
+            blk_v1[blockIdx.x] = wv1;
+            blk_v2[blockIdx.x] = wv2;
+            blk_i1[blockIdx.x] = wi1;
+        }
+    }
+}
+
+__global__ void k_head_shortlist_top2_p2(const float* __restrict__ blk_v1,
+                                         const float* __restrict__ blk_v2,
+                                         const int32_t* __restrict__ blk_i1,
+                                         int n_blocks, int n_short,
+                                         const float* __restrict__ d_h_norm,
+                                         float tail_max_norm,
+                                         float margin_thresh,
+                                         int check_exact_bound,
+                                         int32_t* __restrict__ d_out_id,
+                                         float* __restrict__ d_out_val,
+                                         int32_t* __restrict__ d_fallback_flag) {
+    const int tid = threadIdx.x;
+    float v1 = (tid < n_blocks) ? blk_v1[tid] : -FLT_MAX;
+    float v2 = (tid < n_blocks) ? blk_v2[tid] : -FLT_MAX;
+    int32_t i1 = (tid < n_blocks) ? blk_i1[tid] : INT32_MAX;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov1 = __shfl_xor_sync(0xFFFFFFFFu, v1, off);
+        const int32_t oi1 = __shfl_xor_sync(0xFFFFFFFFu, i1, off);
+        const float ov2 = __shfl_xor_sync(0xFFFFFFFFu, v2, off);
+        nc_top2_merge(v1, i1, v2, ov1, oi1, ov2);
+    }
+    if (tid == 0) {
+        *d_out_id = (i1 == INT32_MAX) ? 0 : i1;
+        *d_out_val = v1;
+        int32_t fb = 0;
+        if (!isfinite(v1) || i1 == INT32_MAX) {
+            fb = 1;
+        } else {
+            if (check_exact_bound) {
+                const float h_norm = d_h_norm ? *d_h_norm : 0.0f;
+                const float bound = tail_max_norm * h_norm;
+                // Strict inequality: ties with lower-id tail tokens also fall back to exact full head.
+                if (!isfinite(h_norm) || !isfinite(bound) || !(v1 > bound)) {
+                    fb = 1;
+                }
+            }
+            if (margin_thresh > 0.0f) {
+                if (n_short < 2 || !isfinite(v2) || !((v1 - v2) >= margin_thresh)) {
+                    fb = 1;
+                }
+            }
+        }
+        *d_fallback_flag = fb;
+    }
+}
+
+void nc_head_shortlist_trigger_f32(const float* logits, int n_short, const int32_t* d_sub_to_id,
+                                   const float* d_h_norm, float tail_max_norm,
+                                   float margin_thresh, bool check_exact_bound,
+                                   int32_t* d_out_id, float* d_out_val, int32_t* d_fallback_flag,
+                                   float* d_scratch_val, int32_t* d_scratch_id,
+                                   cudaStream_t stream) {
+    if (!logits || n_short <= 0 || !d_sub_to_id || !d_out_id || !d_out_val || !d_fallback_flag ||
+        !d_scratch_val || !d_scratch_id) return;
+    constexpr int blocks = 32;
+    float* blk_v1 = d_scratch_val;
+    float* blk_v2 = d_scratch_val + blocks;
+    int32_t* blk_i1 = d_scratch_id;
+    k_head_shortlist_top2_p1<<<blocks, 256, 0, stream>>>(logits, n_short, d_sub_to_id, blk_v1, blk_v2, blk_i1);
+    k_head_shortlist_top2_p2<<<1, 32, 0, stream>>>(
+        blk_v1, blk_v2, blk_i1, blocks, n_short, d_h_norm, tail_max_norm,
+        margin_thresh, check_exact_bound ? 1 : 0, d_out_id, d_out_val, d_fallback_flag);
+}
+
+__global__ void k_fill_f32(float* __restrict__ dst, int n, float val) {
+    const int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = val;
+}
+
+__global__ void k_scatter_logits_f32(const float* __restrict__ src, int n_short,
+                                     const int32_t* __restrict__ sub_to_id,
+                                     float* __restrict__ dst, int full_vocab) {
+    const int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_short) {
+        const int32_t cid = sub_to_id[i];
+        if (cid >= 0 && cid < full_vocab) dst[cid] = src[i];
+    }
+}
+
+void nc_scatter_logits_f32(const float* src, int n_short, const int32_t* d_sub_to_id,
+                           float* dst, int full_vocab, cudaStream_t stream) {
+    if (!src || !d_sub_to_id || !dst || full_vocab <= 0 || n_short <= 0) return;
+    k_fill_f32<<<(full_vocab + 255) / 256, 256, 0, stream>>>(dst, full_vocab, -FLT_MAX);
+    k_scatter_logits_f32<<<(n_short + 255) / 256, 256, 0, stream>>>(src, n_short, d_sub_to_id, dst, full_vocab);
+}
+
 #include "nc_trunk_fused.inc"
 
 }  // namespace strata::nemochonk

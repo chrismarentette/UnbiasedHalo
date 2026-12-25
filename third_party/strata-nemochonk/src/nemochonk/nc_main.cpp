@@ -138,6 +138,11 @@ void print_usage() {
         "  --mtp-dir PATH         External Safetensors dir or GGUF file supplying MTP head\n"
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
+        "  --mtp-draft-vocab PATH Headerless int32 token ID shortlist for MTP draft head\n"
+        "  --head-vocab PATH      Headerless int32 token ID shortlist for lm_head (QFN port)\n"
+        "  --head-vocab-fallback  Keep full lm_head resident with exact/margin fallback trigger\n"
+        "  --head-vocab-margin F  Shortlist top1-top2 margin threshold (0 = exact norm bound)\n"
+        "  --head-vocab-exact 0|1 Exact Cauchy-Schwarz tail norm certificate (default: 1 if margin==0)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
@@ -158,6 +163,15 @@ void print_usage() {
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
+        "  --conversation-cache-mib N       RAM budget for parked conversations in MiB (default: 0 = off)\n"
+        "  --conversation-cache-slots N     Max parked conversations in RAM (default: 4)\n"
+        "  --conversation-cache-min-free-mib N  Physical RAM floor in MiB before parking (default: 2048)\n"
+        "  --conversation-cache-min-tokens N    Min conversation tokens eligible to park (default: 0)\n"
+        "  --conversation-spill-dir PATH    NVMe spill-on-eviction directory (empty = off)\n"
+        "  --conversation-spill-mib N       Total NVMe spill budget in MiB (default: 32768; 0 = off)\n"
+        "  --conversation-spill-slots N     Max spilled conversations on disk (default: 16)\n"
+        "  --conversation-spill-min-free-mib N  Free disk floor in MiB for spill writes (default: 16384)\n"
+        "  --conversation-spill-durable 0|1 Flush spill file+dir before rename publish (default: 0)\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
 }
@@ -215,12 +229,18 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
+    const auto ct = eng.cache_telemetry();
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d "
+                "conv_cache_slots=%zu conv_cache_mib=%llu conv_spill_slots=%zu conv_spill_mib=%llu "
+                "head_vocab=%d head_vocab_fallback=%d mtp_draft_vocab=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(),
+                ct.slots_max, (unsigned long long)(ct.ram_budget_bytes >> 20),
+                ct.spill_slots_max, (unsigned long long)(ct.spill_budget_bytes >> 20),
+                pl.head_vocab_tokens, (int)pl.head_vocab_fallback, pl.mtp_draft_vocab_tokens);
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -560,9 +580,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 const int delta = (int)ids.size() - reused;
-                const int split_pos = nc_prefix_split_pos(
+                const NcPinnedBoundaries bounds = nc_find_pinned_boundaries(
                     ids.data(), (int)ids.size(), reused,
-                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST, TekkenTokenizer::ID_INST_END,
+                    !image_paths.empty());
+                const int sys_split = bounds.system_boundary;
+                const int split_pos = bounds.turn_boundary;
 
                 eng.reset_stats();
                 auto t0 = std::chrono::steady_clock::now();
@@ -573,6 +596,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     int chunk = std::min(delta - off, step_chunk);
+                    if (sys_split > reused + off && reused + off + chunk > sys_split) {
+                        chunk = sys_split - (reused + off);
+                    }
                     if (split_pos > reused + off && reused + off + chunk > split_pos) {
                         chunk = split_pos - (reused + off);
                     }
@@ -587,8 +613,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
-                        eng.save_prefix_checkpoint();
+                    if (sys_split > 0 && reused + off == sys_split && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint(/*pinned=*/true);
+                    } else if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint(/*pinned=*/true);
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -806,6 +834,17 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--mtp-draft-vocab") opts.mtp_draft_vocab_path = nx();
+        else if (a == "--head-vocab") opts.head_vocab_path = nx();
+        else if (a == "--head-vocab-fallback") {
+            if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) {
+                opts.head_vocab_fallback = (std::atoi(argv[++i]) != 0);
+            } else {
+                opts.head_vocab_fallback = true;
+            }
+        }
+        else if (a == "--head-vocab-margin") opts.head_vocab_margin = std::strtof(nx().c_str(), nullptr);
+        else if (a == "--head-vocab-exact") opts.head_vocab_exact = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
@@ -828,6 +867,15 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--conversation-cache-slots") opts.conversation_cache_slots = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-mib") opts.conversation_cache_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-cache-min-free-mib") opts.conversation_cache_min_free_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-cache-min-tokens") opts.conversation_cache_min_tokens = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-spill-dir") opts.conversation_spill_dir = nx();
+        else if (a == "--conversation-spill-mib") opts.conversation_spill_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-spill-slots") opts.conversation_spill_slots = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-spill-min-free-mib") opts.conversation_spill_min_free_mib = std::max<int64_t>(0, std::strtoll(nx().c_str(), nullptr, 10));
+        else if (a == "--conversation-spill-durable") opts.conversation_spill_durable = (std::atoi(nx().c_str()) != 0);
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -1175,6 +1223,13 @@ int main(int argc, char** argv) {
                      (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafted,
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
+    }
+    if (st.head_vocab_hits > 0 || st.head_vocab_fallbacks > 0) {
+        const uint64_t tot = st.head_vocab_hits + st.head_vocab_fallbacks;
+        std::fprintf(stderr, "[nc] HeadVocab: hits=%llu/%llu (%.1f%%), fallbacks=%llu\n",
+                     (unsigned long long)st.head_vocab_hits, (unsigned long long)tot,
+                     100.0 * (double)st.head_vocab_hits / (double)tot,
+                     (unsigned long long)st.head_vocab_fallbacks);
     }
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",

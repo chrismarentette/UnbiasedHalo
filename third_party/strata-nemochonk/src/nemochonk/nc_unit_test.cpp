@@ -27,6 +27,8 @@ static inline uint16_t f32_to_bf16(float x) {
     u += 0x7FFFu + lsb;
     return (uint16_t)(u >> 16);
 }
+static inline uint16_t nc_ut_f2h_bits(float f) { _Float16 h = (_Float16)f; uint16_t b; std::memcpy(&b, &h, 2); return b; }
+static inline float nc_ut_h2f_bits(uint16_t b) { _Float16 h; std::memcpy(&h, &b, 2); return (float)h; }
 static inline float bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t)h << 16;
     float x; std::memcpy(&x, &u, 4);
@@ -4657,6 +4659,881 @@ static bool test_hip_wmma_mxfp4_grouped_parity_and_bench() {
 #endif
 }
 
+static NcSavedConversation make_synthetic_nc_conv(const std::vector<int32_t>& tokens,
+                                                    int32_t sys_boundary,
+                                                    int32_t turn_boundary,
+                                                    uint32_t seed,
+                                                    bool with_images = false) {
+    // Mirrors Mistral-5-Nano topology: 8 DSA layers + 32 GDP layers + 1 MTP layer.
+    auto fill_bytes = [](std::vector<uint8_t>& v, size_t n, uint32_t s) {
+        v.resize(n);
+        uint32_t x = s ? s : 1u;
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            v[i] = (uint8_t)(x & 0xFFu);
+        }
+    };
+    NcSavedConversation c;
+    c.geometry = {3072, 40, 32, 8, 256, 128, (int64_t)NcKvType::Q8_0,
+                  3072, 9216, 4608, 24, 64, 128, 1, 8192, 262144};
+    const int32_t pos = (int32_t)tokens.size();
+    const uint64_t kv_row_b = 272;   // q8_0 row size for head_dim=256
+    const uint64_t idx_row_b = 256;  // bf16 row size for dsa_head_dim=128
+
+    c.live.pos = pos;
+    c.live.mtp_pos = std::max(0, pos - 1);
+    c.live.tokens = tokens;
+    if (c.live.mtp_pos > 0) c.live.mtp_tokens.assign(tokens.begin() + 1, tokens.end());
+    c.live.has_images = with_images;
+    if (with_images) c.live.images.push_back({2, 0xCAFEBABE12345678ULL ^ seed});
+    c.live.gdp.resize(32);
+    for (int i = 0; i < 32; ++i) {
+        fill_bytes(c.live.gdp[(size_t)i].q_conv, 24, seed + (uint32_t)i * 4u + 1u);
+        fill_bytes(c.live.gdp[(size_t)i].k_conv, 36, seed + (uint32_t)i * 4u + 2u);
+        fill_bytes(c.live.gdp[(size_t)i].v_conv, 30, seed + (uint32_t)i * 4u + 3u);
+        fill_bytes(c.live.gdp[(size_t)i].ssm,    64, seed + (uint32_t)i * 4u + 4u);
+    }
+    c.live.saved_last_h.resize(16);
+    for (size_t i = 0; i < c.live.saved_last_h.size(); ++i) {
+        c.live.saved_last_h[i] = (uint16_t)((seed * 31u + i * 7u) & 0xFFFFu);
+    }
+
+    c.dsa_kv.resize(8);
+    for (int i = 0; i < 8; ++i) {
+        auto& d = c.dsa_kv[(size_t)i];
+        d.pos = pos;
+        d.kv_row_bytes = kv_row_b;
+        d.idx_row_bytes = idx_row_b;
+        fill_bytes(d.k,     (size_t)pos * 16, seed + 1000u + (uint32_t)i * 3u + 1u);
+        fill_bytes(d.v,     (size_t)pos * 16, seed + 1000u + (uint32_t)i * 3u + 2u);
+        fill_bytes(d.idx_k, (size_t)pos * 8,  seed + 1000u + (uint32_t)i * 3u + 3u);
+    }
+    c.mtp_kv.pos = c.live.mtp_pos;
+    c.mtp_kv.kv_row_bytes = kv_row_b;
+    c.mtp_kv.idx_row_bytes = idx_row_b;
+    if (c.live.mtp_pos > 0) {
+        fill_bytes(c.mtp_kv.k,     (size_t)c.live.mtp_pos * 16, seed + 2001u);
+        fill_bytes(c.mtp_kv.v,     (size_t)c.live.mtp_pos * 16, seed + 2002u);
+        fill_bytes(c.mtp_kv.idx_k, (size_t)c.live.mtp_pos * 8,  seed + 2003u);
+    }
+
+    auto push_ckpt = [&](int32_t p, bool pinned, uint32_t cseed) {
+        if (p <= 0 || p > pos) return;
+        NcConversationCheckpoint cp;
+        cp.pos = p;
+        cp.mtp_pos = std::max(0, p - 1);
+        cp.tokens.assign(tokens.begin(), tokens.begin() + p);
+        if (cp.mtp_pos > 0) cp.mtp_tokens.assign(tokens.begin() + 1, tokens.begin() + p);
+        cp.has_images = with_images;
+        cp.pinned = pinned;
+        cp.used = cseed;
+        cp.gdp.resize(32);
+        for (int i = 0; i < 32; ++i) {
+            fill_bytes(cp.gdp[(size_t)i].q_conv, 24, cseed + (uint32_t)i * 4u + 1u);
+            fill_bytes(cp.gdp[(size_t)i].k_conv, 36, cseed + (uint32_t)i * 4u + 2u);
+            fill_bytes(cp.gdp[(size_t)i].v_conv, 30, cseed + (uint32_t)i * 4u + 3u);
+            fill_bytes(cp.gdp[(size_t)i].ssm,    64, cseed + (uint32_t)i * 4u + 4u);
+        }
+        cp.saved_last_h.resize(16);
+        for (size_t i = 0; i < cp.saved_last_h.size(); ++i) {
+            cp.saved_last_h[i] = (uint16_t)((cseed * 17u + i * 13u) & 0xFFFFu);
+        }
+        c.checkpoints.push_back(std::move(cp));
+    };
+    if (sys_boundary > 0) push_ckpt(sys_boundary, true, seed + 3000u);
+    if (turn_boundary > 0) push_ckpt(turn_boundary, true, seed + 4000u);
+    return c;
+}
+
+static bool nc_conv_bit_exact_eq(const NcSavedConversation& a, const NcSavedConversation& b) {
+    if (a.geometry != b.geometry) return false;
+    if (a.dsa_kv != b.dsa_kv) return false;
+    if (a.mtp_kv != b.mtp_kv) return false;
+    if (a.live.pos != b.live.pos || a.live.mtp_pos != b.live.mtp_pos ||
+        a.live.tokens != b.live.tokens || a.live.mtp_tokens != b.live.mtp_tokens ||
+        a.live.images != b.live.images || a.live.has_images != b.live.has_images ||
+        a.live.gdp != b.live.gdp || a.live.saved_last_h != b.live.saved_last_h) {
+        return false;
+    }
+    if (a.checkpoints.size() != b.checkpoints.size()) return false;
+    for (size_t i = 0; i < a.checkpoints.size(); ++i) {
+        const auto& x = a.checkpoints[i];
+        const auto& y = b.checkpoints[i];
+        if (x.pos != y.pos || x.mtp_pos != y.mtp_pos || x.tokens != y.tokens ||
+            x.mtp_tokens != y.mtp_tokens || x.images != y.images ||
+            x.has_images != y.has_images || x.pinned != y.pinned ||
+            x.gdp != y.gdp || x.saved_last_h != y.saved_last_h) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_conv_cache_ram_parity() {
+    bool ok = true;
+    const std::vector<int32_t> tokA = {1, 3, 10, 11, 4, 3, 20, 21, 22, 4, 23, 24};
+    const std::vector<int32_t> tokB = {1, 3, 10, 11, 4, 3, 90, 91, 92, 4, 93};
+    const std::vector<int32_t> qA   = {1, 3, 10, 11, 4, 3, 20, 21, 22, 4, 23, 24, 99};
+    const std::vector<int32_t> qSib = {1, 3, 10, 11, 4, 3, 55, 56}; // shares system boundary (5)
+
+    // Use unpinned checkpoints for LRU/eviction test, then verify pinned survival separately.
+    NcSavedConversation origA = make_synthetic_nc_conv(tokA, 5, 10, 101);
+    NcSavedConversation copyA = make_synthetic_nc_conv(tokA, 5, 10, 101);
+    NcSavedConversation origB = make_synthetic_nc_conv(tokB, 5, 10, 202);
+    NcSavedConversation copyB = make_synthetic_nc_conv(tokB, 5, 10, 202);
+
+    NcConversationCache cache(/*budget=*/64u << 20, /*slots=*/2, /*min_tokens=*/4);
+    ok &= cache.enabled();
+    ok &= !cache.wants(3) && cache.wants(4);
+    ok &= cache.put(std::move(copyA));
+    ok &= cache.put(std::move(copyB));
+    ok &= (cache.size() == 2);
+
+    // 1) Sibling C borrows shared system boundary (5) from B WITHOUT evicting/consuming B!
+    auto m_sib = cache.best(qSib);
+    ok &= (m_sib.tokens == 5 && !m_sib.live && cache.borrows(m_sib));
+    cache.guard(m_sib.serial);
+    ok &= cache.has_guard();
+    cache.count_borrow();
+    cache.unguard();
+    ok &= (cache.size() == 2 && cache.borrowed() == 1);
+
+    // 2) Restore A after B was parked (park -> clobber -> restore bit-exact parity)
+    auto mA = cache.best(qA);
+    ok &= (mA.tokens == (int64_t)tokA.size() && mA.live && !cache.borrows(mA));
+    NcSavedConversation gotA = cache.take(mA.index);
+    ok &= nc_conv_bit_exact_eq(origA, gotA);
+    ok &= (cache.size() == 1);
+
+    // 3) Superseding turn drops older copy (A2 supersedes A's deepest checkpoint 10)
+    std::vector<int32_t> tokA2 = tokA;
+    tokA2.push_back(77);
+    NcSavedConversation copyA2 = make_synthetic_nc_conv(tokA2, 5, 10, 303);
+    ok &= cache.put(make_synthetic_nc_conv(tokA, 5, 10, 101));
+    ok &= (cache.size() == 2);
+    ok &= cache.put(std::move(copyA2));
+    ok &= (cache.size() == 2 && cache.superseded() == 1);
+
+    // 4) Vision safety guard: image-bearing entry never matches text-only query or wrong hash
+    NcSavedConversation imgConv = make_synthetic_nc_conv(tokA, 0, 0, 404, /*with_images=*/true);
+    NcConversationCache imgCache(64u << 20, 2, 0);
+    ok &= imgCache.put(std::move(imgConv));
+    ok &= (imgCache.best(qA, {}, false).tokens == 0);
+    ok &= (imgCache.best(qA, {{2, 0xDEADBEEFULL}}, true).tokens == 0);
+    ok &= (imgCache.best(qA, {{2, 0xCAFEBABE12345678ULL ^ 404}}, true).tokens == (int64_t)tokA.size());
+
+    // 5) Guarded donor triggers guard_blocked() when slots=1; taking donor frees slot so outgoing re-parks in RAM.
+    NcConversationCache small(64u << 20, 1, 0);
+    ok &= small.put(make_synthetic_nc_conv(tokB, 5, 10, 202));
+    auto mb = small.best(qSib);
+    small.guard(mb.serial);
+    NcSavedConversation outgoing = make_synthetic_nc_conv(tokA, 5, 10, 101);
+    ok &= !small.put(std::move(outgoing), 0);
+    ok &= small.guard_blocked();
+    small.unguard();
+    // Outgoing was NOT dropped/moved when put() refused; taking donor frees the slot for re-parking outgoing!
+    ok &= (outgoing.live.pos == (int32_t)tokA.size());
+    NcSavedConversation taken_donor = small.take(small.index_of(mb.serial));
+    ok &= (small.size() == 0 && small.put(std::move(outgoing), taken_donor.bytes()));
+    ok &= (small.size() == 1 && small.best(qA).tokens == (int64_t)tokA.size());
+
+    // 6) Message-boundary checkpoint retention (`pinned=true, cache_pinned=false`) MUST remain RAM-evictable,
+    //    whereas explicit runtime RAM pin (`cache_pinned=true`) MUST stay in RAM and resist eviction.
+    {
+        NcConversationCache pin_test(64u << 20, 1, 0);
+        NcSavedConversation msg_bound = make_synthetic_nc_conv(tokA, 5, 10, 701);
+        ok &= !msg_bound.pinned(); // message-boundary pinned != RAM-cache pinned
+        ok &= pin_test.put(std::move(msg_bound));
+        ok &= (pin_test.evictable_bytes() > 0 && pin_test.can_make_room(1024));
+        ok &= pin_test.put(make_synthetic_nc_conv(tokB, 5, 10, 702)); // evicts A cleanly!
+        ok &= (pin_test.size() == 1 && pin_test.evictions() == 1);
+
+        NcSavedConversation ram_pinned = make_synthetic_nc_conv(tokA, 5, 10, 703);
+        ram_pinned.checkpoints[0].cache_pinned = true;
+        ok &= ram_pinned.pinned();
+        NcConversationCache ram_pin_cache(64u << 20, 1, 0);
+        ok &= ram_pin_cache.put(std::move(ram_pinned));
+        ok &= (ram_pin_cache.evictable_bytes() == 0 && !ram_pin_cache.can_make_room(1024));
+        auto m_cp = ram_pin_cache.best(qSib);
+        ok &= (m_cp.tokens == 5 && !ram_pin_cache.borrows(m_cp)); // cache_pinned refuses borrow split
+        ok &= !ram_pin_cache.put(make_synthetic_nc_conv(tokB, 5, 10, 704));
+        ok &= (ram_pin_cache.size() == 1 && ram_pin_cache.evictions() == 0);
+    }
+
+    std::printf("[%s] RAM conversation cache park->clobber->restore (8 DSA + 32 GDP + MTP + borrow + vision): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_conv_spill_nvme_parity_and_negatives() {
+    bool ok = true;
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+        ("nc_spill_ut_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+
+    const NcSessionIdentity id{0x1122334455667788ULL, 0x8877665544332211ULL};
+    const std::vector<int32_t> tokA = {1, 3, 10, 11, 4, 3, 20, 21, 22, 4, 23};
+    const std::vector<int32_t> tokB = {1, 3, 30, 31, 4, 3, 40, 41, 42, 4, 43};
+    const std::vector<int32_t> tokC = {1, 3, 50, 51, 4, 3, 60, 61, 62, 4, 63};
+    const std::vector<int32_t> qA   = {1, 3, 10, 11, 4, 3, 20, 21, 22, 4, 23, 99};
+
+    // Chats with pinned=true message-boundary checkpoints MUST still evict from RAM and spill to NVMe!
+    NcSavedConversation origA = make_synthetic_nc_conv(tokA, 5, 10, 501);
+    NcSavedConversation origB = make_synthetic_nc_conv(tokB, 5, 10, 502);
+    NcSavedConversation origC = make_synthetic_nc_conv(tokC, 5, 10, 503);
+
+    {
+        NcSpillOptions sopt;
+        sopt.dir = tmp_dir.string();
+        sopt.budget_bytes = 64ull << 20;
+        sopt.slots = 2;
+        sopt.min_free_bytes = 0;
+        sopt.durable = false;
+        NcConversationSpillStore spill(sopt);
+        NcConversationCache ram(64ull << 20, 1, 0);
+        ok &= spill.enabled();
+
+        auto on_evict = [&](NcSavedConversation& victim) {
+            std::string serr;
+            ok &= spill.spill_image(victim, id, serr);
+        };
+        ok &= ram.put(make_synthetic_nc_conv(tokA, 5, 10, 501), 0, on_evict);
+        ok &= (spill.size() == 0);
+        // Parking B evicts A from RAM -> spills A to NVMe even though A has pinned message-boundary checkpoints!
+        ok &= ram.put(make_synthetic_nc_conv(tokB, 5, 10, 502), 0, on_evict);
+        ok &= (ram.size() == 1 && ram.evictions() == 1 && spill.size() == 1 && spill.writes() == 1);
+
+        // RAM-only metadata index matches A cleanly
+        auto sm = spill.best(qA);
+        ok &= (sm.tokens == (int64_t)tokA.size() && sm.live);
+        const auto* entryA = spill.find(sm.serial);
+        ok &= (entryA != nullptr);
+        const std::string pathA = entryA ? entryA->path : "";
+
+        // Bit-exact round-trip restore from NVMe
+        NcSpillReadLimits lim;
+        lim.geometry = origA.geometry;
+        NcSavedConversation restoredA;
+        size_t rbytes = 0;
+        std::string rerr;
+        ok &= nc_spill_read_file(pathA, id, restoredA, rbytes, rerr, lim);
+        ok &= (rbytes > 0 && nc_conv_bit_exact_eq(origA, restoredA));
+
+        // ---- Negative controls (fail-closed!) ----
+        auto sentinel = make_synthetic_nc_conv({1, 2, 3}, 0, 0, 999);
+        NcSavedConversation target = sentinel;
+        // 1) Wrong model identity (foreign file)
+        ok &= !nc_spill_read_file(pathA, {id.model ^ 1ULL, id.config}, target, rbytes, rerr, lim);
+        ok &= nc_conv_bit_exact_eq(target, sentinel);
+        // 2) Wrong config identity
+        ok &= !nc_spill_read_file(pathA, {id.model, id.config ^ 1ULL}, target, rbytes, rerr, lim);
+        // 3) Wrong geometry
+        auto bad_lim = lim;
+        bad_lim.geometry->at(0) += 1;
+        ok &= !nc_spill_read_file(pathA, id, target, rbytes, rerr, bad_lim);
+        // 4) Corrupt 1 byte in payload -> checksum mismatch, target untouched
+        {
+            const std::string corrupt_path = (tmp_dir / "corrupt_payload.ncsess").string();
+            fs::copy_file(pathA, corrupt_path, fs::copy_options::overwrite_existing, ec);
+            std::fstream cf(corrupt_path, std::ios::in | std::ios::out | std::ios::binary);
+            cf.seekg(80, std::ios::beg);
+            char b = 0;
+            cf.read(&b, 1);
+            b ^= 0x5A;
+            cf.seekp(80, std::ios::beg);
+            cf.write(&b, 1);
+            cf.close();
+            ok &= !nc_spill_read_file(corrupt_path, id, target, rbytes, rerr, lim);
+            ok &= nc_conv_bit_exact_eq(target, sentinel);
+        }
+        // 5) Corrupt 1 byte in header -> header hash mismatch
+        {
+            const std::string hdr_path = (tmp_dir / "corrupt_hdr.ncsess").string();
+            fs::copy_file(pathA, hdr_path, fs::copy_options::overwrite_existing, ec);
+            std::fstream cf(hdr_path, std::ios::in | std::ios::out | std::ios::binary);
+            cf.seekp(12, std::ios::beg);
+            const char b = 0x7F;
+            cf.write(&b, 1);
+            cf.close();
+            ok &= !nc_spill_read_file(hdr_path, id, target, rbytes, rerr, lim);
+        }
+        // 6) Truncated file -> refused
+        {
+            const std::string trunc_path = (tmp_dir / "truncated.ncsess").string();
+            fs::copy_file(pathA, trunc_path, fs::copy_options::overwrite_existing, ec);
+            fs::resize_file(trunc_path, 100, ec);
+            ok &= !nc_spill_read_file(trunc_path, id, target, rbytes, rerr, lim);
+        }
+#ifndef _WIN32
+        // 7) Symlink attack -> refused via O_NOFOLLOW
+        {
+            const std::string sym_path = (tmp_dir / "sym.ncsess").string();
+            fs::create_symlink(pathA, sym_path, ec);
+            ok &= !nc_spill_read_file(sym_path, id, target, rbytes, rerr, lim);
+        }
+#endif
+        // 8) Missing file -> refused
+        ok &= !nc_spill_read_file((tmp_dir / "missing.ncsess").string(), id, target, rbytes, rerr, lim);
+
+        // 9) LRU eviction by disk slot cap (slots=2): spilling B & C evicts A!
+        ok &= ram.put(make_synthetic_nc_conv(tokC, 0, 0, 503), 0, on_evict); // evicts B -> spill=[A,B]
+        ok &= (spill.size() == 2 && spill.evictions() == 0);
+        std::string serr;
+        ok &= spill.spill_image(make_synthetic_nc_conv(tokA, 0, 0, 601), id, serr); // evicts oldest A -> spill=[B,A2]
+        ok &= (spill.size() == 2 && spill.evictions() == 1);
+
+        // 10) consume() deletes spill file from disk
+        const std::vector<int32_t> qB = {1, 3, 30, 31, 4, 3, 40, 41, 42, 4, 43, 99};
+        const auto m_rem = spill.best(qB);
+        ok &= (m_rem.tokens == (int64_t)tokB.size());
+        const std::string pathB = spill.find(m_rem.serial)->path;
+        ok &= fs::exists(pathB);
+        spill.consume(m_rem.serial);
+        ok &= !fs::exists(pathB);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    std::printf("[%s] NVMe spill-on-eviction parity + fail-closed negative controls (8 DSA + 32 GDP + MTP): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_msg_boundary_pinning_and_metrics() {
+    constexpr int BOS = 1, EOS = 2, INST = 3, INST_END = 4, SYS = 17, SYS_END = 18;
+    constexpr int TOOLS = 5, TOOLS_END = 6, SETTINGS = 36, SETTINGS_END = 37, THINK = 34, THINK_END = 35;
+    bool ok = true;
+
+    // 1) Tekken v15 multi-turn with system/tools/settings preamble + [THINK][/THINK]
+    //    system_boundary MUST point right BEFORE the first [INST] (index 11), NOT after first [/INST]!
+    const std::vector<int> chat_v15 = {
+        BOS, SYS, 10, 11, SYS_END, TOOLS, 12, TOOLS_END, SETTINGS, 13, SETTINGS_END, // 0..10
+        INST, 20, 21, INST_END,                                                      // 11..14
+        22, 23, EOS,                                                                 // 15..17
+        INST, 30, 31, INST_END, THINK, THINK_END                                     // 18..23 (turn_boundary=22)
+    };
+    const NcPinnedBoundaries b_text = nc_find_pinned_boundaries(
+        chat_v15.data(), (int)chat_v15.size(), 0, EOS, INST, INST_END, /*has_images=*/false);
+    ok &= (b_text.system_boundary == 11 && b_text.turn_boundary == 22);
+    const NcHttpSplitPlan plan_both = nc_http_plan_prefix_splits(
+        false, b_text.system_boundary, b_text.turn_boundary, 0, (int)chat_v15.size());
+    ok &= (plan_both.active() && plan_both.first == 11 && plan_both.second == 22);
+
+    // 2) Turn 1 with system prompt and reasoning_effort=low (turn_boundary == 0!):
+    //    nc_http_plan_prefix_splits MUST still split at sys_split (index 5)!
+    const std::vector<int> t1_sys_low = {
+        BOS, SYS, 10, 11, SYS_END, // 0..4
+        INST, 20, 21, INST_END     // 5..8
+    };
+    const NcPinnedBoundaries b_t1_sys = nc_find_pinned_boundaries(
+        t1_sys_low.data(), (int)t1_sys_low.size(), 0, EOS, INST, INST_END, /*has_images=*/false);
+    ok &= (b_t1_sys.system_boundary == 5 && b_t1_sys.turn_boundary == 0);
+    const NcHttpSplitPlan plan_sys_only = nc_http_plan_prefix_splits(
+        false, b_t1_sys.system_boundary, b_t1_sys.turn_boundary, 0, (int)t1_sys_low.size());
+    ok &= (plan_sys_only.active() && plan_sys_only.first == 5 && plan_sys_only.second == 0);
+
+    // 3) Multi-turn with NO system/tools/settings preamble (first [INST] at index 1):
+    //    system_boundary MUST be 0, turn_boundary MUST be deepest [/INST]/EOS + 1.
+    const std::vector<int> chat_no_sys = {
+        BOS, INST, 10, 11, 12, INST_END,
+        20, 21, EOS,
+        INST, 30, 31, INST_END, THINK, THINK_END
+    };
+    const NcPinnedBoundaries b_no_sys = nc_find_pinned_boundaries(
+        chat_no_sys.data(), (int)chat_no_sys.size(), 0, EOS, INST, INST_END, /*has_images=*/false);
+    ok &= (b_no_sys.system_boundary == 0 && b_no_sys.turn_boundary == 13);
+
+    // 4) Vision safety guard: image requests disable text-only boundary pinning & HTTP split planning
+    const NcPinnedBoundaries b_img = nc_find_pinned_boundaries(
+        chat_v15.data(), (int)chat_v15.size(), 0, EOS, INST, INST_END, /*has_images=*/true);
+    ok &= (b_img.system_boundary == 0 && b_img.turn_boundary == 0);
+    const NcHttpSplitPlan plan_img = nc_http_plan_prefix_splits(
+        true, 11, 22, 0, (int)chat_v15.size());
+    ok &= (!plan_img.active() && plan_img.first == 0 && plan_img.second == 0);
+
+    // Checkpoint ring retention: pinned system/turn checkpoints survive transient unpinned churn
+    struct MockPinCp {
+        int pos = 0;
+        bool pinned = false;
+        uint64_t used = 0;
+    };
+    std::vector<MockPinCp> ring = {
+        {6,  true,  1}, // pinned system boundary (oldest!)
+        {13, true,  2}, // pinned turn boundary
+        {20, false, 3}, // transient
+        {25, false, 4}, // transient
+    };
+    nc_evict_checkpoint_ring_one(ring);
+    ok &= (ring.size() == 3 && ring[0].pos == 6 && ring[1].pos == 13 && ring[2].pos == 25);
+
+    // /slots JSON and /metrics Prometheus format contain all required lsmtop keys
+    NcConversationCacheTelemetry t;
+    t.enabled = true; t.slots_used = 2; t.slots_max = 6;
+    t.ram_bytes = 123456; t.ram_hits = 7; t.ram_misses = 2; t.ram_parks = 3;
+    t.spill_enabled = true; t.spill_slots_used = 1; t.spill_hits = 4; t.spill_corrupt_drops = 1;
+    const std::string j = nc_format_cache_slots_json(t);
+    const std::string m = nc_format_cache_metrics_prom(t);
+    ok &= (j.find("\"enabled\":true") != std::string::npos &&
+           j.find("\"slots_used\":2") != std::string::npos &&
+           j.find("\"spill_hits\":4") != std::string::npos &&
+           j.find("\"spill_corrupt_drops\":1") != std::string::npos);
+    ok &= (m.find("strata:conversation_cache_hits_total 7") != std::string::npos &&
+           m.find("strata:conversation_cache_slots_used 2") != std::string::npos &&
+           m.find("strata:conversation_spill_hits_total 4") != std::string::npos &&
+           m.find("strata:conversation_spill_corrupt_drops_total 1") != std::string::npos);
+
+    // /proc/meminfo parser fail-closed check
+    std::istringstream good_mi("MemTotal:       16384000 kB\nMemAvailable:   8192000 kB\n");
+    std::istringstream bad_mi("MemTotal:       16384000 kB\nMemAvailable:   garbage MB\n");
+    auto av_good = nc_parse_mem_available(good_mi);
+    auto av_bad = nc_parse_mem_available(bad_mi);
+    ok &= (av_good.has_value() && *av_good == 8192000ULL * 1024ULL);
+    ok &= !av_bad.has_value();
+
+    std::printf("[%s] Message-boundary pinning, vision guard, and /slots+/metrics formatting: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_head_vocab_shortlist_parity() {
+    std::mt19937 rng(2597);
+    const int V = 262144;
+    const int HEAD_N = 65536;
+    const int TAIL_N = V - HEAD_N;
+    const int K = 256; // multiple of 256 for Q8_0 -> Q6_K repack
+
+    // 1. Validate NcVocabSubset load/validation/intersection contract
+    {
+        std::string err;
+        NcVocabSubset s1, s2, inter;
+        bool ok_val = true;
+        ok_val &= !s1.load_ids({}, V, true, err);
+        ok_val &= !s1.load_ids({0, -1, 5}, V, true, err);
+        ok_val &= !s1.load_ids({0, V}, V, true, err);
+        ok_val &= !s1.load_ids({1, 5, 5}, V, true, err);
+        ok_val &= !s1.load_ids({1, 9, 5}, V, true, err);
+        ok_val &= s1.load_ids({1, 5, 9, 70000}, V, true, err);
+        ok_val &= s2.load_ids({70000, 5, 42, 5}, V, false, err); // unsorted+dup allowed when require_sorted=false
+        ok_val &= (s2.size() == 3 && s2.ids[0] == 5 && s2.ids[1] == 42 && s2.ids[2] == 70000);
+        ok_val &= s1.intersect(s2, inter, err);
+        ok_val &= (inter.size() == 2 && inter.ids[0] == 5 && inter.ids[1] == 70000);
+
+        const char* tmp_path = "/tmp/nc_test_head_vocab_25c97e.bin";
+        std::vector<int32_t> blob = {0, 1, 2, 1000, 65535, 65536, 123455};
+        {
+            std::FILE* fp = std::fopen(tmp_path, "wb");
+            if (!fp) { std::printf("[FAIL] head_vocab: cannot create temp file\n"); return false; }
+            std::fwrite(blob.data(), sizeof(int32_t), blob.size(), fp);
+            std::fclose(fp);
+        }
+        NcVocabSubset sf;
+        ok_val &= sf.load_file(tmp_path, V, true, err);
+        ok_val &= (sf.ids == blob);
+        std::remove(tmp_path);
+        if (!ok_val) {
+            std::printf("[FAIL] head_vocab subset validation/intersection\n");
+            return false;
+        }
+    }
+
+    // 2. Build synthetic 2-tier 262,144 x 256 output.weight:
+    //    rows [0, 65536) in Q8_0, rows [65536, 262144) repacked to Q6_K.
+    const int nb_row = K / 32;
+    const size_t q8_rb = (size_t)nb_row * 34u;
+    const size_t q6_rb = nc_qtype_row_bytes(NcQuantType::Q6_K, K);
+
+    std::vector<uint8_t> h_full_q8((size_t)V * q8_rb, 0);
+    auto write_q8_row = [&](int row, const std::vector<float>& vals) {
+        uint8_t* rp = h_full_q8.data() + (size_t)row * q8_rb;
+        for (int b = 0; b < nb_row; ++b) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(vals[(size_t)(b * 32 + j)]));
+            float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            uint16_t dh = nc_ut_f2h_bits((float)(d));
+            uint8_t* bp = rp + (size_t)b * 34u;
+            bp[0] = (uint8_t)(dh & 0xFFu);
+            bp[1] = (uint8_t)(dh >> 8);
+            float d_eff = nc_ut_h2f_bits(dh);
+            for (int j = 0; j < 32; ++j) {
+                int q = (d_eff > 0.0f) ? (int)std::lrintf(vals[(size_t)(b * 32 + j)] / d_eff) : 0;
+                q = std::clamp(q, -127, 127);
+                bp[2 + j] = (uint8_t)(int8_t)q;
+            }
+        }
+    };
+
+    std::uniform_real_distribution<float> ud(-0.08f, 0.08f);
+    std::vector<float> row_vals((size_t)K);
+    for (int r = 0; r < V; ++r) {
+        for (int k = 0; k < K; ++k) row_vals[(size_t)k] = ud(rng);
+        write_q8_row(r, row_vals);
+    }
+
+    // Plant a strong shortlist winner at row 1234 (in Q8_0 tier) for Case A.
+    const int hot_tok = 1234;
+    std::vector<float> h_hot_vec((size_t)K, 0.0f);
+    for (int k = 0; k < K; ++k) h_hot_vec[(size_t)k] = (k % 2 == 0) ? 0.5f : -0.5f;
+    write_q8_row(hot_tok, h_hot_vec);
+
+    // Plant a forced-fallback tail spike at token 123456 (> 65536, in Q6_K tier, NOT in shortlist).
+    const int tail_tok = 123456;
+    std::vector<float> h_tail_vec((size_t)K, 0.0f);
+    for (int k = 0; k < K; ++k) h_tail_vec[(size_t)k] = (k < 64) ? 1.5f : 0.0f;
+    write_q8_row(tail_tok, h_tail_vec);
+
+    // Also plant a secondary shortlist token aligned weakly with tail_vec so shortlist margin (top1-top2) is LARGE
+    // (~8x), proving pure margin alone would miss tail_tok while exact CS fallback catches it!
+    const int decoy_tok = 2000;
+    std::vector<float> h_decoy_vec((size_t)K, 0.0f);
+    for (int k = 0; k < K; ++k) h_decoy_vec[(size_t)k] = (k < 16) ? 0.4f : 0.0f;
+    write_q8_row(decoy_tok, h_decoy_vec);
+
+    // Build 16,384-token shortlist spanning both Q8_0 tier (<65536) and Q6_K tier (>=65536), excluding tail_tok=123456.
+    std::vector<int32_t> short_ids;
+    short_ids.reserve(16384);
+    for (int i = 0; i < 16000; ++i) short_ids.push_back(i);
+    for (int i = 65536; i < 65536 + 384; ++i) short_ids.push_back(i);
+    NcVocabSubset head_sub;
+    std::string err;
+    if (!head_sub.load_ids(short_ids, V, true, err)) {
+        std::printf("[FAIL] head_vocab load_ids: %s\n", err.c_str());
+        return false;
+    }
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    cublasHandle_t cublas = nullptr;
+    cublasCreate(&cublas);
+
+    uint8_t *d_head_q8 = nullptr, *d_tail_q8_tmp = nullptr, *d_tail_q6 = nullptr;
+    cudaMalloc(&d_head_q8, (size_t)HEAD_N * q8_rb);
+    cudaMalloc(&d_tail_q8_tmp, (size_t)TAIL_N * q8_rb);
+    cudaMalloc(&d_tail_q6, (size_t)TAIL_N * q6_rb);
+    cudaMemcpyAsync(d_head_q8, h_full_q8.data(), (size_t)HEAD_N * q8_rb, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_tail_q8_tmp, h_full_q8.data() + (size_t)HEAD_N * q8_rb, (size_t)TAIL_N * q8_rb, cudaMemcpyHostToDevice, stream);
+    nc_repack_q8_0_to_kquant(d_tail_q8_tmp, d_tail_q6, (int64_t)TAIL_N * K, NcQuantType::Q6_K, stream);
+    cudaStreamSynchronize(stream);
+    cudaFree(d_tail_q8_tmp);
+
+    NcLinearWeight w_full{}, w_tail{};
+    w_full.qtype = NcQuantType::Q8_0; w_full.raw = d_head_q8; w_full.N = HEAD_N; w_full.K = K;
+    w_tail.qtype = NcQuantType::Q6_K; w_tail.raw = d_tail_q6; w_tail.N = TAIL_N; w_tail.K = K;
+
+    NcShortlistHead sh;
+    if (!nc_build_shortlist_head(w_full, w_tail, HEAD_N, V, head_sub, true, sh, stream, err)) {
+        std::printf("[FAIL] nc_build_shortlist_head: %s\n", err.c_str());
+        cublasDestroy(cublas); cudaStreamDestroy(stream); cudaFree(d_head_q8); cudaFree(d_tail_q6);
+        return false;
+    }
+
+    const int Mmax = 4;
+    __nv_bfloat16* d_h = nullptr;
+    uint8_t* d_act_q8 = nullptr;
+    float* d_full_logits = nullptr;
+    float* d_short_logits = nullptr;
+    float* d_h_norm = nullptr;
+    int32_t* d_fb_flag = nullptr;
+    int32_t* d_arg_id = nullptr;
+    float* d_arg_val = nullptr;
+    float* d_trig_val = nullptr;
+    int32_t* d_trig_id = nullptr;
+    cudaMalloc(&d_h, (size_t)Mmax * K * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_act_q8, (size_t)Mmax * nc_act_img_col_bytes(K));
+    cudaMalloc(&d_full_logits, (size_t)Mmax * V * sizeof(float));
+    cudaMalloc(&d_short_logits, (size_t)Mmax * sh.total_n * sizeof(float));
+    cudaMalloc(&d_h_norm, (size_t)Mmax * sizeof(float));
+    cudaMalloc(&d_fb_flag, (size_t)Mmax * sizeof(int32_t));
+    cudaMalloc(&d_arg_id, 64 * sizeof(int32_t));
+    cudaMalloc(&d_arg_val, 64 * sizeof(float));
+    cudaMalloc(&d_trig_val, 64 * sizeof(float));
+    cudaMalloc(&d_trig_id, 32 * sizeof(int32_t));
+
+    auto run_full_argmax = [&](const std::vector<uint16_t>& h_bf16, int& out_id) {
+        cudaMemcpyAsync(d_h, h_bf16.data(), (size_t)K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, 1, K, stream);
+        nc_linear_f32(cublas, d_h, w_full, d_full_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_linear_f32(cublas, d_h, w_tail, d_full_logits + HEAD_N, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_argmax_f32(d_full_logits, V, d_arg_id, d_arg_val, stream);
+        int32_t id = 0;
+        cudaMemcpyAsync(&id, d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        out_id = id;
+    };
+
+    auto run_short_plus_fallback = [&](const std::vector<uint16_t>& h_bf16, float margin, bool exact,
+                                       int& out_id, int32_t& out_fb) {
+        cudaMemcpyAsync(d_h, h_bf16.data(), (size_t)K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, 1, K, stream);
+        if (exact) nc_bf16_row_norm_f32(d_h, K, d_h_norm, stream);
+        nc_project_shortlist_head_f32(cublas, d_h, sh, d_short_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0);
+        nc_head_shortlist_trigger_f32(d_short_logits, sh.total_n, sh.d_sub_to_id,
+                                      exact ? d_h_norm : nullptr, sh.tail_max_norm,
+                                      margin, exact, d_arg_id, d_arg_val, d_fb_flag,
+                                      d_trig_val, d_trig_id, stream);
+        int32_t sid = 0, fb = 0;
+        cudaMemcpyAsync(&sid, d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(&fb, d_fb_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        out_fb = fb;
+        if (fb == 0) {
+            out_id = sid;
+        } else {
+            nc_linear_f32(cublas, d_h, w_full, d_full_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+            nc_linear_f32(cublas, d_h, w_tail, d_full_logits + HEAD_N, 1, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+            nc_argmax_f32(d_full_logits, V, d_arg_id, d_arg_val, stream);
+            int32_t fid = 0;
+            cudaMemcpyAsync(&fid, d_arg_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            out_id = fid;
+        }
+    };
+
+    bool ok = true;
+
+    // Case A: Forced fallback on tail token 123456 (> 65536, in Q6_K tier, absent from shortlist)
+    std::vector<uint16_t> h_tail_bf16((size_t)K);
+    for (int k = 0; k < K; ++k) h_tail_bf16[(size_t)k] = f32_to_bf16(h_tail_vec[(size_t)k]);
+    int full_id_b = -1, short_id_b = -1;
+    int32_t fb_b = 0;
+    run_full_argmax(h_tail_bf16, full_id_b);
+    run_short_plus_fallback(h_tail_bf16, 0.0f, true, short_id_b, fb_b);
+    if (full_id_b != tail_tok || fb_b != 1 || short_id_b != tail_tok) {
+        std::printf("[FAIL] head_vocab forced tail fallback: full=%d short=%d fb=%d (expected %d, fb=1)\n",
+                    full_id_b, short_id_b, fb_b, tail_tok);
+        ok = false;
+    }
+
+    // Case B: Margin-only trigger check (heuristic mode): decoy has large margin over rest of shortlist
+    {
+        int mid = -1;
+        int32_t fb_hi = 0, fb_lo = 0;
+        run_short_plus_fallback(h_tail_bf16, 1.0f, false, mid, fb_lo);
+        run_short_plus_fallback(h_tail_bf16, 100.0f, false, mid, fb_hi);
+        if (fb_lo != 0 || fb_hi != 1) {
+            std::printf("[FAIL] head_vocab margin trigger: fb_lo=%d (expect 0), fb_hi=%d (expect 1)\n", fb_lo, fb_hi);
+            ok = false;
+        }
+    }
+
+    // Case C: Exact shortlist hit path (hot_tok = 1234). Make tail_max_norm artificially smaller on a check
+    // of the trigger kernel AND verify real hot_tok parity.
+    std::vector<uint16_t> h_hot_bf16((size_t)K);
+    for (int k = 0; k < K; ++k) h_hot_bf16[(size_t)k] = f32_to_bf16(h_hot_vec[(size_t)k]);
+    {
+        int full_id_a = -1, short_id_a = -1;
+        int32_t fb_a = 0;
+        run_full_argmax(h_hot_bf16, full_id_a);
+        run_short_plus_fallback(h_hot_bf16, 0.0f, true, short_id_a, fb_a);
+        if (full_id_a != hot_tok || short_id_a != hot_tok) {
+            std::printf("[FAIL] head_vocab hot_tok parity: full=%d short=%d fb=%d (expected %d)\n",
+                        full_id_a, short_id_a, fb_a, hot_tok);
+            ok = false;
+        }
+        // Directly verify trigger accepts when top1 > tail_max_norm * h_norm
+        float saved_norm = sh.tail_max_norm;
+        sh.tail_max_norm = 0.01f;
+        int hit_id = -1;
+        int32_t fb_hit = 1;
+        run_short_plus_fallback(h_hot_bf16, 0.0f, true, hit_id, fb_hit);
+        sh.tail_max_norm = saved_norm;
+        if (fb_hit != 0 || hit_id != hot_tok) {
+            std::printf("[FAIL] head_vocab exact accept: id=%d fb=%d (expected %d, fb=0)\n", hit_id, fb_hit, hot_tok);
+            ok = false;
+        }
+    }
+
+    // Case D: 64 random vectors -> 100% exact greedy argmax parity vs full 262k 2-tier lm_head
+    int matches = 0, fallbacks = 0;
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<uint16_t> h_rand((size_t)K);
+    for (int t = 0; t < 64; ++t) {
+        for (int k = 0; k < K; ++k) h_rand[(size_t)k] = f32_to_bf16(nd(rng));
+        int fid = -1, sid = -1;
+        int32_t fb = 0;
+        run_full_argmax(h_rand, fid);
+        run_short_plus_fallback(h_rand, 0.0f, true, sid, fb);
+        if (fid == sid) matches++;
+        if (fb) fallbacks++;
+    }
+    if (matches != 64) {
+        std::printf("[FAIL] head_vocab 64-vec parity: %d/64\n", matches);
+        ok = false;
+    }
+
+    // Case E: Batched M=4 verify projection (out_stride = total_n) + 2-tier gather parity
+    {
+        const int M = 4;
+        std::vector<uint16_t> h_batch((size_t)M * K);
+        for (int k = 0; k < K; ++k) {
+            h_batch[(size_t)0 * K + k] = h_hot_bf16[(size_t)k];
+            h_batch[(size_t)1 * K + k] = h_tail_bf16[(size_t)k];
+            h_batch[(size_t)2 * K + k] = f32_to_bf16(nd(rng));
+            h_batch[(size_t)3 * K + k] = f32_to_bf16(nd(rng));
+        }
+        cudaMemcpyAsync(d_h, h_batch.data(), (size_t)M * K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, M, K, stream);
+        nc_linear_f32(cublas, d_h, w_full, d_full_logits, M, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_linear_f32(cublas, d_h, w_tail, d_full_logits + HEAD_N, M, nullptr, stream, d_act_q8, d_act_q8, 0, V);
+        nc_project_shortlist_head_f32(cublas, d_h, sh, d_short_logits, M, nullptr, stream, d_act_q8, d_act_q8, 0);
+        std::vector<float> h_fl((size_t)M * V), h_sl((size_t)M * sh.total_n);
+        cudaMemcpyAsync(h_fl.data(), d_full_logits, (size_t)M * V * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(h_sl.data(), d_short_logits, (size_t)M * sh.total_n * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        float max_diff = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            for (int j = 0; j < sh.total_n; ++j) {
+                int cid = sh.h_sub_to_id[(size_t)j];
+                float diff = std::fabs(h_sl[(size_t)m * sh.total_n + j] - h_fl[(size_t)m * V + cid]);
+                max_diff = std::max(max_diff, diff);
+            }
+        }
+        if (max_diff > 1e-4f) {
+            std::printf("[FAIL] head_vocab M=4 2-tier shortlist logit diff=%.6f\n", max_diff);
+            ok = false;
+        }
+        // Check scatter puts -FLT_MAX on excluded tail_tok
+        nc_scatter_logits_f32(d_short_logits, sh.total_n, sh.d_sub_to_id, d_full_logits, V, stream);
+        float scat_tail = 0.0f, scat_hot = 0.0f;
+        cudaMemcpyAsync(&scat_tail, d_full_logits + tail_tok, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(&scat_hot, d_full_logits + hot_tok, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        if (scat_tail > -1e30f || std::fabs(scat_hot - h_sl[(size_t)hot_tok]) > 1e-5f) {
+            std::printf("[FAIL] head_vocab scatter: tail=%g hot=%g expect=%g\n", scat_tail, scat_hot, h_sl[(size_t)hot_tok]);
+            ok = false;
+        }
+    }
+
+    // Case F: hipGraph / cudaGraph capture + replay safety
+    bool graph_ok = false;
+    {
+        cudaMemcpyAsync(d_h, h_tail_bf16.data(), (size_t)K * 2, cudaMemcpyHostToDevice, stream);
+        nc_quant_bf16_to_act_img(d_h, d_act_q8, 1, K, stream);
+        cudaStreamSynchronize(stream);
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+            nc_bf16_row_norm_f32(d_h, K, d_h_norm, stream);
+            nc_project_shortlist_head_f32(cublas, d_h, sh, d_short_logits, 1, nullptr, stream, d_act_q8, d_act_q8, 0);
+            nc_head_shortlist_trigger_f32(d_short_logits, sh.total_n, sh.d_sub_to_id,
+                                          d_h_norm, sh.tail_max_norm, 0.0f, true,
+                                          d_arg_id, d_arg_val, d_fb_flag,
+                                          d_trig_val, d_trig_id, stream);
+            ce = cudaStreamEndCapture(stream, &graph);
+        }
+        if (ce == cudaSuccess && graph != nullptr) {
+            ce = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            if (ce == cudaSuccess && exec != nullptr) {
+                cudaMemsetAsync(d_fb_flag, 0, sizeof(int32_t), stream);
+                ce = cudaGraphLaunch(exec, stream);
+                int32_t gfb = 0;
+                cudaMemcpyAsync(&gfb, d_fb_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
+                graph_ok = (ce == cudaSuccess && gfb == 1);
+                cudaGraphExecDestroy(exec);
+            }
+            cudaGraphDestroy(graph);
+        }
+        if (!graph_ok) {
+            std::printf("[FAIL] head_vocab graph capture/replay failed (ce=%d)\n", (int)ce);
+            ok = false;
+        }
+    }
+
+    sh.free_all();
+    cudaFree(d_h); cudaFree(d_act_q8); cudaFree(d_full_logits); cudaFree(d_short_logits);
+    cudaFree(d_h_norm); cudaFree(d_fb_flag); cudaFree(d_arg_id); cudaFree(d_arg_val);
+    cudaFree(d_trig_val); cudaFree(d_trig_id);
+    cudaFree(d_head_q8); cudaFree(d_tail_q6);
+    cublasDestroy(cublas);
+    cudaStreamDestroy(stream);
+
+    // Case G: Verify nc_weight_tail_max_l2_norm parity for Q2_K/Q4_0/Q4_1/Q5_0/Q5_1 and +INF on unsupported qtype
+    {
+        const int TN = 8, TK = 256;
+        const NcQuantType qts[] = {
+            NcQuantType::Q2_K, NcQuantType::Q4_0, NcQuantType::Q4_1, NcQuantType::Q5_0, NcQuantType::Q5_1
+        };
+        uint32_t* d_bits = nullptr;
+        uint8_t* d_mask = nullptr;
+        cudaMalloc(&d_bits, sizeof(uint32_t));
+        cudaMalloc(&d_mask, TN);
+        std::vector<uint8_t> h_mask(TN, 0);
+        h_mask[0] = 1; h_mask[3] = 1; // exclude rows 0 and 3
+        cudaMemcpy(d_mask, h_mask.data(), TN, cudaMemcpyHostToDevice);
+        std::vector<float> deq(TK);
+        for (NcQuantType qt : qts) {
+            const size_t rb = nc_qtype_row_bytes(qt, TK);
+            std::vector<uint8_t> h_w((size_t)TN * rb);
+            for (auto& b : h_w) b = (uint8_t)(rng() & 0xFF);
+            // Set finite small FP16 scales in every block so norms are well-defined and positive.
+            const uint16_t d_fp16 = nc_ut_f2h_bits((float)(0.05f));
+            const uint16_t m_fp16 = nc_ut_f2h_bits((float)(0.01f));
+            const int blk_elems = nc_qtype_block_elems(qt);
+            const int blk_bytes = (int)nc_qtype_block_bytes(qt);
+            for (int r = 0; r < TN; ++r) {
+                for (int b = 0; b < TK / blk_elems; ++b) {
+                    uint8_t* p = h_w.data() + (size_t)r * rb + (size_t)b * blk_bytes;
+                    if (qt == NcQuantType::Q2_K) {
+                        std::memcpy(p + 80, &d_fp16, 2);
+                        std::memcpy(p + 82, &m_fp16, 2);
+                    } else if (qt == NcQuantType::Q4_0 || qt == NcQuantType::Q5_0) {
+                        std::memcpy(p, &d_fp16, 2);
+                    } else {
+                        std::memcpy(p, &d_fp16, 2);
+                        std::memcpy(p + 2, &m_fp16, 2);
+                    }
+                }
+            }
+            float ref_max = 0.0f;
+            for (int r = 0; r < TN; ++r) {
+                if (h_mask[(size_t)r]) continue;
+                nc_dq::dequant_row_f32(qt, h_w.data() + (size_t)r * rb, deq.data(), TK);
+                float acc = 0.0f;
+                for (int k = 0; k < TK; ++k) acc += deq[(size_t)k] * deq[(size_t)k];
+                ref_max = std::max(ref_max, std::sqrt(acc));
+            }
+            uint8_t* d_w = nullptr;
+            cudaMalloc(&d_w, h_w.size());
+            cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
+            cudaMemset(d_bits, 0, sizeof(uint32_t));
+            NcLinearWeight wq{};
+            wq.qtype = qt; wq.raw = d_w; wq.N = TN; wq.K = TK;
+            nc_weight_tail_max_l2_norm(wq, 0, d_mask, TN, d_bits, 0);
+            uint32_t bits = 0;
+            cudaMemcpy(&bits, d_bits, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+            cudaFree(d_w);
+            float gpu_max = 0.0f;
+            std::memcpy(&gpu_max, &bits, sizeof(gpu_max));
+            if (!std::isfinite(gpu_max) || std::fabs(gpu_max - ref_max) > 1e-4f) {
+                std::printf("[FAIL] tail_max_norm %s: gpu=%g ref=%g\n", nc_qtype_name(qt), gpu_max, ref_max);
+                ok = false;
+            }
+        }
+        // Unsupported qtype must report +INFINITY rather than silently leaving 0.
+        cudaMemset(d_bits, 0, sizeof(uint32_t));
+        NcLinearWeight wu{};
+        wu.qtype = NcQuantType::S4_K; wu.raw = d_mask; wu.N = TN; wu.K = TK;
+        nc_weight_tail_max_l2_norm(wu, 0, d_mask, TN, d_bits, 0);
+        uint32_t inf_bits = 0;
+        cudaMemcpy(&inf_bits, d_bits, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        float inf_val = 0.0f;
+        std::memcpy(&inf_val, &inf_bits, sizeof(inf_val));
+        if (!std::isinf(inf_val) || inf_val <= 0.0f) {
+            std::printf("[FAIL] tail_max_norm unsupported qtype: got %g (expected +inf)\n", inf_val);
+            ok = false;
+        }
+        cudaFree(d_mask);
+        cudaFree(d_bits);
+    }
+
+    std::printf("[%s] HeadVocab 262k 2-tier shortlist + exact fallback parity: matches=%d/64 tail_fb=%d graph=%d (fallbacks=%d/64)\n",
+                ok ? "PASS" : "FAIL", matches, (int)fb_b, (int)graph_ok, fallbacks);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -4711,6 +5588,10 @@ int main() {
     ok &= test_gdp_halo_plan_11047();
     ok &= test_decode_serve_path();
     ok &= test_peer_direct_signal_mxfp4();
+    ok &= test_conv_cache_ram_parity();
+    ok &= test_conv_spill_nvme_parity_and_negatives();
+    ok &= test_msg_boundary_pinning_and_metrics();
+    ok &= test_head_vocab_shortlist_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

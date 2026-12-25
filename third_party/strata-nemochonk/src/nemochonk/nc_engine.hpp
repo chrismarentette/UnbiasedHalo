@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "nc_config.hpp"
+#include "nc_conversation_cache.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
@@ -49,8 +50,23 @@ struct NcEngineOpts {
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string dense_repack = "off";   // --dense-repack: off | balanced | fast (load-time Q8_0 -> Q4_K/Q5_K/Q6_K)
     bool planar_mxfp4 = false;          // --planar-mxfp4: load-time planar MXFP4 + UE8M0 delta-pack + sparse W2
+    std::string head_vocab_path;        // --head-vocab PATH: headerless int32 token IDs shortlist for lm_head
+    bool head_vocab_fallback = false;   // --head-vocab-fallback: keep full head resident + exact fallback trigger
+    float head_vocab_margin = 0.0f;     // --head-vocab-margin F: fallback if (top1 - top2) < F (0 = off)
+    int head_vocab_exact = -1;          // --head-vocab-exact 0|1 (-1 = env or default: true when margin <= 0)
+    std::string mtp_draft_vocab_path;   // --mtp-draft-vocab PATH: headerless int32 token IDs for MTP draft head
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    // Conversation RAM cache & NVMe spill tier (cleanroom port of QFN)
+    int conversation_cache_slots = 4;               // --conversation-cache-slots N (default 4; 0 = off)
+    int64_t conversation_cache_mib = 0;             // --conversation-cache-mib N (default 0 = off)
+    int64_t conversation_cache_min_free_mib = 2048; // --conversation-cache-min-free-mib N (default 2048)
+    int64_t conversation_cache_min_tokens = 0;      // --conversation-cache-min-tokens N (default 0)
+    std::string conversation_spill_dir;             // --conversation-spill-dir PATH (empty = off)
+    int64_t conversation_spill_mib = 32768;         // --conversation-spill-mib N (default 32768; 0 = off)
+    int conversation_spill_slots = 16;              // --conversation-spill-slots N (default 16)
+    int64_t conversation_spill_min_free_mib = 16384;// --conversation-spill-min-free-mib N (default 16384)
+    bool conversation_spill_durable = false;        // --conversation-spill-durable 0|1 (default 0)
     bool quiet = false;
 };
 
@@ -68,12 +84,15 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t head_vocab_hits = 0;
+    uint64_t head_vocab_fallbacks = 0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        head_vocab_hits = head_vocab_fallbacks = 0;
     }
 };
 
@@ -96,7 +115,63 @@ struct NcPlacementSummary {
     bool peer_direct_signal = false;
     bool mtp_loaded = false;
     bool eprof_loaded = false;
+    int head_vocab_tokens = 0;
+    bool head_vocab_fallback = false;
+    int mtp_draft_vocab_tokens = 0;
 };
+
+// Validated headerless little-endian int32 token ID subset (shared format with UnbiasedHalo HeadSubset / tools/head_vocab.py).
+struct NcVocabSubset {
+    std::vector<int32_t> ids;
+    int32_t n_vocab = 0;
+
+    bool loaded() const { return !ids.empty(); }
+    int32_t size() const { return (int32_t)ids.size(); }
+
+    bool load_ids(std::vector<int32_t> in_ids, int32_t vocab, bool require_sorted, std::string& err);
+    bool load_file(const char* path, int32_t vocab, bool require_sorted, std::string& err);
+    bool intersect(const NcVocabSubset& other, NcVocabSubset& out, std::string& err) const;
+};
+
+// Device-resident gathered shortlist head (compatible with both single-tier and 2-tier Q8_0 + Q6_K/Q4_K output.weight).
+// All device memory is allocated once at build time so projection and trigger kernels are hipGraph-capture-safe.
+struct NcShortlistHead {
+    NcLinearWeight w_lo;              // rows with canonical id < split_n (gathered from full_w)
+    NcLinearWeight w_hi;              // rows with canonical id >= split_n (gathered from full_tail_w, optional)
+    int32_t* d_sub_to_id = nullptr;   // [total_n] canonical ids (sorted ascending: lo then hi)
+    int lo_n = 0;
+    int hi_n = 0;
+    int total_n = 0;
+    int full_vocab = 0;
+    float tail_max_norm = 0.0f;       // max_{u not in subset} ||w_u||_2 * slack (when compute_tail_norm=true)
+    std::vector<int32_t> h_sub_to_id;
+    std::vector<void*> owned_allocs;
+
+    bool valid() const { return total_n > 0 && d_sub_to_id != nullptr; }
+    void free_all();
+};
+
+bool nc_build_shortlist_head(const NcLinearWeight& full_w,
+                             const NcLinearWeight& full_tail_w,
+                             int split_n,
+                             int full_vocab,
+                             const NcVocabSubset& subset,
+                             bool compute_tail_norm,
+                             NcShortlistHead& out,
+                             cudaStream_t stream,
+                             std::string& err);
+
+void nc_project_shortlist_head_f32(cublasHandle_t handle,
+                                   const __nv_bfloat16* A,
+                                   const NcShortlistHead& sh,
+                                   float* dst_logits,
+                                   int M,
+                                   __nv_bfloat16* scratch,
+                                   cudaStream_t stream,
+                                   const uint8_t* A_act_img = nullptr,
+                                   uint8_t* act_scratch = nullptr,
+                                   size_t scratch_elems = 0,
+                                   int out_stride = 0);
 
 
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
@@ -285,8 +360,14 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
-    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
-    bool save_prefix_checkpoint();
+    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring.
+    // `pinned` protects the checkpoint from transient eviction inside the checkpoint ring (message-boundary retention).
+    // `cache_pinned` is a runtime-only RAM-cache pin (QFN pin=N) preventing eviction of the whole parked conversation.
+    bool save_prefix_checkpoint(bool pinned = false, bool cache_pinned = false);
+
+    // Telemetry for the RAM conversation cache & NVMe spill tier (exposed on /slots and /metrics for lsmtop).
+    NcConversationCacheTelemetry cache_telemetry() const;
+    bool active_has_images() const { return active_has_images_; }
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
@@ -365,6 +446,8 @@ private:
     PrefillProgressFn prefill_cb_ = nullptr;
     void* prefill_cb_user_ = nullptr;
     std::vector<int> active_tokens_;
+    std::vector<NcImageKey> active_images_;
+    bool active_has_images_ = false;
 };
 
 
