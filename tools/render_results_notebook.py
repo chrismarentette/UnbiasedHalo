@@ -92,6 +92,9 @@ PLACEHOLDER_RE = re.compile(r"\b(?:TBD|TODO|FIXME|PLACEHOLDER|CHANGEME|example\.
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX_PARITY_RE = re.compile(r"^[0-9a-f]{8,64}$")
 HTTPS_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s]*)?$")
+SEMVER_TAG_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
 
 
 # --- Helpers ---
@@ -205,6 +208,21 @@ def normalize_hardware(hw: Any) -> str:
                 parts.append(f"ROCm {v}" if k == "rocm_version" else str(v))
         if parts:
             return sanitize_text(", ".join(parts), 150)
+    if isinstance(hw, list):
+        parts = []
+        for item in hw:
+            if isinstance(item, dict):
+                s = ", ".join(
+                    f"ROCm {item[k]}" if k == "rocm_version" else str(item[k])
+                    for k in ("apu", "memory", "rocm_version", "power_profile")
+                    if item.get(k)
+                )
+                if s:
+                    parts.append(s)
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+        if parts:
+            return sanitize_text("; ".join(parts), 150)
     if isinstance(hw, str) and hw.strip():
         return sanitize_text(hw, 150)
     return "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1"
@@ -212,8 +230,24 @@ def normalize_hardware(hw: Any) -> str:
 
 def normalize_commit(val: Any) -> str:
     s = str(val or "").strip()
-    m = re.search(r"\b([0-9a-f]{7,40})\b", s)
+    m = re.search(r"\b([0-9a-f]{6,40})\b", s)
     return m.group(1) if m else "unknown"
+
+
+def release_tag_sort_key(tag: str) -> tuple[Any, ...]:
+    s = str(tag or "").strip()
+    m = SEMVER_TAG_RE.match(s)
+    if not m:
+        return (0, 0, 0, 0, 0, (), s)
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre = m.group(4)
+    if pre is None:
+        return (1, major, minor, patch, 1, (), s)
+    pre_parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok)
+        for tok in pre.split(".")
+    )
+    return (1, major, minor, patch, 0, pre_parts, s)
 
 
 def normalize_parity_sha(val: Any) -> str | None:
@@ -312,6 +346,13 @@ def make_metrics(
 
 # --- Ingesters ---
 
+def _is_error_row(row: dict[str, Any]) -> bool:
+    if row.get("ok") is False:
+        return True
+    err = row.get("error")
+    return err is not None and str(err).strip() != ""
+
+
 def parse_u4_abba_receipt(
     data: dict[str, Any],
     source_path: str,
@@ -334,33 +375,48 @@ def parse_u4_abba_receipt(
     if not isinstance(results, list) or not results:
         return entries
 
+    hw = normalize_hardware(data.get("hardware"))
+    engine = sanitize_text(str(data.get("engine") or "strata"), 48) or "strata"
+    raw_flags = data.get("flags")
+    if isinstance(raw_flags, list) and raw_flags:
+        flags = [sanitize_text(str(f), 80) for f in raw_flags[:24]]
+    elif isinstance(raw_flags, str) and raw_flags.strip():
+        flags = [sanitize_text(raw_flags.strip(), 80)]
+    else:
+        flags = ["--kv int8", "temp=0.0", "top_k=1"]
+
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in results:
         grouped[(str(row["workload"]), str(row["arm"]))].append(row)
 
-    # Check cross-arm parity per workload
+    # Check cross-arm parity per workload (excluding errored rows)
     workload_shas: dict[str, set[str]] = defaultdict(set)
     for (wl, _arm), rows in grouped.items():
         for r in rows:
+            if _is_error_row(r):
+                continue
             ps = normalize_parity_sha(r.get("sha256_out") or r.get("output_sha256") or r.get("sha"))
             if ps:
                 workload_shas[wl].add(ps)
 
     for (wl, arm), rows in sorted(grouped.items()):
         rows = sorted(rows, key=lambda r: int(r.get("round", 0)))
-        pp_vals = [float(r["eng_pp_tps"]) for r in rows if r.get("eng_pp_tps") is not None]
-        if not pp_vals:
-            pp_vals = [float(r["client_pp_tps"]) for r in rows if r.get("client_pp_tps") is not None]
-        tg_vals = [float(r["eng_tg_tps"]) for r in rows if r.get("eng_tg_tps") is not None]
-        if not tg_vals:
-            tg_vals = [float(r["client_tg_tps"]) for r in rows if r.get("client_tg_tps") is not None]
+        good_rows = [r for r in rows if not _is_error_row(r)]
+        infra_errors = len(rows) - len(good_rows)
 
-        prompt_n = rows[0].get("prompt_n")
-        draft_tot = sum(int(r.get("engine_timings", {}).get("draft_n", 0) or 0) for r in rows)
-        draft_acc = sum(int(r.get("engine_timings", {}).get("draft_n_accepted", 0) or 0) for r in rows)
+        pp_vals = [float(r["eng_pp_tps"]) for r in good_rows if r.get("eng_pp_tps") is not None]
+        if not pp_vals:
+            pp_vals = [float(r["client_pp_tps"]) for r in good_rows if r.get("client_pp_tps") is not None]
+        tg_vals = [float(r["eng_tg_tps"]) for r in good_rows if r.get("eng_tg_tps") is not None]
+        if not tg_vals:
+            tg_vals = [float(r["client_tg_tps"]) for r in good_rows if r.get("client_tg_tps") is not None]
+
+        prompt_n = (good_rows[0] if good_rows else rows[0]).get("prompt_n")
+        draft_tot = sum(int((r.get("engine_timings") or {}).get("draft_n", 0) or 0) for r in good_rows)
+        draft_acc = sum(int((r.get("engine_timings") or {}).get("draft_n_accepted", 0) or 0) for r in good_rows)
         mtp_pct = (100.0 * draft_acc / draft_tot) if draft_tot > 0 else None
 
-        arm_shas = sorted({normalize_parity_sha(r.get("sha256_out") or r.get("output_sha256")) for r in rows} - {None})
+        arm_shas = sorted({normalize_parity_sha(r.get("sha256_out") or r.get("output_sha256")) for r in good_rows} - {None})
         parity_sha = arm_shas[0][:16] if len(arm_shas) == 1 else None
         all_wl_shas = workload_shas.get(wl, set())
         if len(arm_shas) == 1 and len(all_wl_shas) == 1:
@@ -374,6 +430,10 @@ def parse_u4_abba_receipt(
             parity_note = f"{len(arm_shas)} distinct SHAs recorded across rounds."
 
         verdict = (verdict_by_arm or {}).get(arm, "informational")
+        if infra_errors > 0:
+            note_txt = f"{len(good_rows)}/{len(rows)} ok ABBA ({stem}, infra_errors={infra_errors}); engine-reported pp/tg medians + IQR."
+        else:
+            note_txt = f"{len(rows)}-round ABBA ({stem}); engine-reported pp/tg medians + IQR."
         entries.append(
             {
                 "entry_id": f"{stem}:{arm}:{wl}",
@@ -387,7 +447,7 @@ def parse_u4_abba_receipt(
                 "date_utc": ts,
                 "release_tag": release_tag,
                 "commit": normalize_commit(commit),
-                "engine": "strata",
+                "engine": engine,
                 "arm": arm,
                 "model": model,
                 "quant": quant,
@@ -396,18 +456,19 @@ def parse_u4_abba_receipt(
                 "ctx_bin": classify_ctx_bin(prompt_n, wl),
                 "prompt_tokens": int(prompt_n) if prompt_n is not None else None,
                 "workload": wl,
-                "hardware": "AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GiB UMA, ROCm 7.14.1",
-                "flags": ["--kv int8", "temp=0.0", "top_k=1"],
+                "hardware": hw,
+                "flags": flags,
                 "metrics": make_metrics(
                     pp_rounds=pp_vals,
                     tg_rounds=tg_vals,
                     mtp_accept_pct=mtp_pct,
                     mtp_accepted=draft_acc if draft_tot > 0 else None,
                     mtp_drafts=draft_tot if draft_tot > 0 else None,
-                    n_rounds=len(rows),
+                    n_rounds=len(good_rows),
+                    infra_errors=infra_errors,
                 ),
                 "verdict": verdict,
-                "notes": sanitize_text(f"{len(rows)}-round ABBA ({stem}); engine-reported pp/tg medians + IQR."),
+                "notes": sanitize_text(note_txt),
             }
         )
     return entries
@@ -1002,8 +1063,27 @@ def ingest_bench_results_file(root: pathlib.Path, path: pathlib.Path) -> list[di
         entries = []
         ts = extract_date_from_text(data.get("date_utc", ""), "2026-12-18")
         hw = normalize_hardware(data.get("hardware", "NVIDIA L4 (CUDA reference KLD ladder)"))
+        engines_meta = data.get("engines") or {}
         for r in data.get("rungs", []):
             rung = str(r["rung"])
+            family = str(r.get("family", "ggml-unsloth"))
+            is_stq = family == "stq-trellis" or "stq" in family.lower()
+            if is_stq:
+                engine = "basalt-bench" if "basalt-bench" in str(engines_meta.get("stq_trellis", "")) else "basalt-ada"
+            else:
+                engine = "llama-perplexity"
+            note_parts: list[str] = []
+            if r.get("trunk_gb") is not None:
+                note_parts.append(f"Trunk {r['trunk_gb']} GB")
+            elif r.get("total_gb") is not None:
+                note_parts.append(f"Total {r['total_gb']} GB")
+            elif r.get("size_gb") is not None:
+                note_parts.append(f"Size {r['size_gb']} GB")
+            bpw = r.get("routed_bpw") if r.get("routed_bpw") is not None else r.get("est_routed_bpw")
+            if bpw is not None:
+                prefix = "" if r.get("routed_bpw") is not None else "~"
+                note_parts.append(f"{prefix}{bpw} bpw routed")
+            notes = (", ".join(note_parts) + ".") if note_parts else "Unified Q8_0 KLD ladder rung."
             entries.append(
                 {
                     "entry_id": f"kld-qwen4-q8:{rung}",
@@ -1017,8 +1097,8 @@ def ingest_bench_results_file(root: pathlib.Path, path: pathlib.Path) -> list[di
                     "date_utc": ts,
                     "release_tag": "kld-2026-12-18",
                     "commit": "unknown",
-                    "engine": "llama-perplexity",
-                    "arm": str(r.get("family", "ggml-unsloth")),
+                    "engine": engine,
+                    "arm": family,
                     "model": "Qwen4-35B-A3B",
                     "quant": rung,
                     "kv_cache": "fp16",
@@ -1037,7 +1117,7 @@ def ingest_bench_results_file(root: pathlib.Path, path: pathlib.Path) -> list[di
                         n_rounds=1,
                     ),
                     "verdict": "informational",
-                    "notes": f"Trunk {r.get('trunk_gb')} GB, ~{r.get('est_routed_bpw')} bpw routed.",
+                    "notes": notes,
                 }
             )
         return entries
@@ -1240,9 +1320,15 @@ def validate_notebook(
     if errors:
         return errors
 
+    if jsonschema is None:
+        return [
+            "SETUP FAIL: jsonschema is required for fail-closed schema validation "
+            "(install jsonschema to run validator)"
+        ]
+
     # 1. Validate entries.jsonl
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    validator = jsonschema.Draft202012Validator(schema) if jsonschema else None
+    validator = jsonschema.Draft202012Validator(schema)
     try:
         entries = load_entries(entries_path)
     except ValueError as exc:
@@ -1359,17 +1445,46 @@ def validate_notebook(
     if roof_path.is_file():
         roof_raw = roof_path.read_text(encoding="utf-8")
         errors.extend(scan_leaks(roof_raw, ROOFLINE_REL))
-        roof_data = yaml.safe_load(roof_raw) or {}
-        for ref in roof_data.get("references", []):
-            for pk, sk in (("source_path", "source_receipt_sha256"), ("cross_check_path", "cross_check_sha256")):
-                rp = ref.get(pk)
-                rs = ref.get(sk)
-                if rp and rs:
+        try:
+            roof_data = yaml.safe_load(roof_raw)
+        except yaml.YAMLError as exc:
+            return errors + [f"YAML FAIL [{ROOFLINE_REL}]: {exc}"]
+        if not isinstance(roof_data, dict):
+            errors.append(f"ROOFLINE FAIL [{ROOFLINE_REL}]: top-level YAML must be a mapping")
+        else:
+            refs = roof_data.get("references")
+            if not isinstance(refs, list):
+                errors.append(f"ROOFLINE FAIL [{ROOFLINE_REL}]: 'references' must be a list")
+                refs = []
+            for idx, ref in enumerate(refs, 1):
+                if not isinstance(ref, dict):
+                    errors.append(f"ROOFLINE FAIL [{ROOFLINE_REL}#{idx}]: reference must be a mapping")
+                    continue
+                rlabel = f"{ref.get('model', '?')}/{ref.get('quant', '?')}#{idx}"
+                for pk, sk, required in (
+                    ("source_path", "source_receipt_sha256", True),
+                    ("cross_check_path", "cross_check_sha256", False),
+                ):
+                    rp = ref.get(pk)
+                    rs = ref.get(sk)
+                    if not required and rp is None and rs is None:
+                        continue
+                    if not isinstance(rp, str) or not rp.strip() or rp.startswith("/") or ".." in rp:
+                        errors.append(f"ROOFLINE PATH FAIL [{rlabel}]: missing or unsafe {pk}={rp!r}")
+                        continue
+                    if not isinstance(rs, str) or not HEX64_RE.match(rs):
+                        errors.append(f"ROOFLINE SHA FAIL [{rlabel}]: missing or invalid {sk}={rs!r} for {rp}")
+                        continue
                     fp = root / rp
                     if not fp.is_file():
-                        errors.append(f"ROOFLINE SOURCE MISSING: {rp}")
-                    elif sha256_file(fp) != rs:
-                        errors.append(f"ROOFLINE SHA MISMATCH: {rp}")
+                        errors.append(f"ROOFLINE SOURCE MISSING [{rlabel}]: {rp}")
+                    else:
+                        if rp not in sha_cache:
+                            sha_cache[rp] = sha256_file(fp)
+                        if sha_cache[rp] != rs:
+                            errors.append(
+                                f"ROOFLINE SHA MISMATCH [{rlabel}]: {rp} expected {rs[:12]}... actual {sha_cache[rp][:12]}..."
+                            )
 
     # 4. Validate rendered Markdown doc sanitization if present
     if check_rendered_doc and doc_path.is_file():
@@ -1483,7 +1598,10 @@ def render_notebook(root: pathlib.Path) -> str:
             comp_by_mqc[(c["model"], c["quant"], c["ctx_bin"])].append(c)
 
     for (model, quant, cbin) in sorted(by_mqc.keys(), key=lambda k: (k[0], k[1], bin_key(k[2]))):
-        rows = sorted(by_mqc[(model, quant, cbin)], key=lambda r: (r["date_utc"], r["release_tag"], r["entry_id"]))
+        rows = sorted(
+            by_mqc[(model, quant, cbin)],
+            key=lambda r: (r["date_utc"], release_tag_sort_key(r["release_tag"]), r["entry_id"]),
+        )
         latest = rows[-1]
         # Find prior release (different release_tag if available)
         priors = [r for r in rows[:-1] if r["release_tag"] != latest["release_tag"]]
@@ -1547,7 +1665,7 @@ def render_notebook(root: pathlib.Path) -> str:
         out.append("|---|---|---:|---:|---:|---|---|")
         rows = sorted(
             c1_by_mq[(model, quant)],
-            key=lambda r: (r["date_utc"], r["release_tag"], bin_key(r["ctx_bin"]), r["workload"], r["arm"]),
+            key=lambda r: (r["date_utc"], release_tag_sort_key(r["release_tag"]), bin_key(r["ctx_bin"]), r["workload"], r["arm"]),
         )
         for r in rows:
             m = r["metrics"]
@@ -1611,7 +1729,7 @@ def render_notebook(root: pathlib.Path) -> str:
         out.append("")
         out.append("| Release | Arm / Gate | Parity SHA | Summary | Receipt |")
         out.append("|---|---|---|---|---|")
-        for r in sorted(infra, key=lambda x: (x["date_utc"], x["release_tag"], x["entry_id"])):
+        for r in sorted(infra, key=lambda x: (x["date_utc"], release_tag_sort_key(x["release_tag"]), x["entry_id"])):
             psha = f"`{r['parity_sha'][:12]}`" if r.get("parity_sha") else "`n/a`"
             note = r.get("notes", "")
             if len(note) > 90:

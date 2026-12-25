@@ -26,6 +26,7 @@ import pathlib
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -322,6 +323,196 @@ class ResultsNotebookTest(unittest.TestCase):
         self.assertIn("abba_bench_receipt", kinds)
         self.assertIn("strata_live_baseline_rollup", kinds)
         self.assertEqual(rrn.main(["--root", str(sb), "--render", "--check"]), 0)
+
+    def test_normalize_hardware_and_live_a100_kld_entries(self) -> None:
+        self.assertEqual(
+            rrn.normalize_hardware(["Colab A100-SXM4-40GB (CUDA 12.8)", "Colab A100-SXM4-80GB (CUDA 12.8)"]),
+            "Colab A100-SXM4-40GB (CUDA 12.8); Colab A100-SXM4-80GB (CUDA 12.8)",
+        )
+        self.assertEqual(
+            rrn.normalize_hardware([{"apu": "NVIDIA A100", "memory": "80 GiB"}]),
+            "NVIDIA A100, 80 GiB",
+        )
+        entries = rrn.load_entries(REPO_ROOT / rrn.ENTRIES_REL)
+        kld_qfn = [e for e in entries if e["source_path"] == "bench/results/qfn-true-bf16-kld-ladder-2026-12-18.json"]
+        self.assertEqual(len(kld_qfn), 6)
+        for e in kld_qfn:
+            self.assertIn("A100", e["hardware"])
+            self.assertNotIn("gfx1151", e["hardware"])
+
+    def test_normalize_commit_6char_and_live_confirm_entries(self) -> None:
+        self.assertEqual(rrn.normalize_commit("189c73"), "189c73")
+        self.assertEqual(rrn.normalize_commit("branch @ 189c73"), "189c73")
+        self.assertEqual(rrn.normalize_commit("short 12345"), "unknown")
+        entries = rrn.load_entries(REPO_ROOT / rrn.ENTRIES_REL)
+        confirm = [e for e in entries if e["source_path"] == "bench/results/confirm_q8_inline_cap_u4_rounds4.json"]
+        self.assertEqual(len(confirm), 6)
+        for e in confirm:
+            self.assertEqual(e["commit"], "189c73")
+
+    def test_live_halo_opt4_g2_qwen4_engines_and_notes(self) -> None:
+        entries = rrn.load_entries(REPO_ROOT / rrn.ENTRIES_REL)
+        g2 = [e for e in entries if e["source_path"] == "bench/results/halo-opt4-g2-qwen4-2026-12-18.json"]
+        self.assertEqual(len(g2), 9)
+        stq = [e for e in g2 if e["arm"] == "stq-trellis"]
+        ggml = [e for e in g2 if e["arm"] != "stq-trellis"]
+        self.assertEqual(len(stq), 4)
+        self.assertEqual(len(ggml), 5)
+        for e in stq:
+            self.assertEqual(e["engine"], "basalt-bench")
+            self.assertIn("Total ", e["notes"])
+            self.assertNotIn("None", e["notes"])
+        for e in ggml:
+            self.assertEqual(e["engine"], "llama-perplexity")
+            self.assertNotIn("None", e["notes"])
+
+    def test_negctl_missing_jsonschema_fails_closed(self) -> None:
+        sb = self._make_sandbox()
+        with mock.patch.object(rrn, "jsonschema", None):
+            errs = rrn.validate_notebook(sb)
+        self.assertTrue(any("SETUP FAIL" in x and "jsonschema" in x for x in errs), errs)
+
+    def test_negctl_roofline_omitted_path_or_sha_fails_closed(self) -> None:
+        def _write_roofline(root: pathlib.Path, ref_override: dict) -> None:
+            src_fp = root / "bench" / "results" / "sample.json"
+            sha = _sha256_bytes(src_fp.read_bytes())
+            ref = {
+                "model": "Qwen3.8-Flash-Next",
+                "quant": "UD-Q4_K_XL",
+                "ceiling_256gbs_low_tg": 70.0,
+                "ceiling_256gbs_high_tg": 83.0,
+                "source_path": "bench/results/sample.json",
+                "source_receipt_sha256": sha,
+                "cross_check_path": "bench/results/sample.json",
+                "cross_check_sha256": sha,
+            }
+            ref.update(ref_override)
+            (root / rrn.ROOFLINE_REL).write_text(
+                yaml.safe_dump({"schema_version": 1, "references": [ref]}, sort_keys=False),
+                encoding="utf-8",
+            )
+
+        cases = [
+            ("missing source_receipt_sha256", {"source_receipt_sha256": None}, "ROOFLINE SHA FAIL"),
+            ("missing source_path", {"source_path": None}, "ROOFLINE PATH FAIL"),
+            ("cross_check_path without sha", {"cross_check_sha256": None}, "ROOFLINE SHA FAIL"),
+            ("cross_check_sha without path", {"cross_check_path": None}, "ROOFLINE PATH FAIL"),
+            ("mismatched source sha", {"source_receipt_sha256": "0" * 64}, "ROOFLINE SHA MISMATCH"),
+            ("traversal source path", {"source_path": "../secret.txt"}, "ROOFLINE PATH FAIL"),
+        ]
+        for label, override, expected in cases:
+            with self.subTest(label=label):
+                sb = self._make_sandbox()
+                _write_roofline(sb, override)
+                errs = rrn.validate_notebook(sb)
+                self.assertTrue(any(expected in x for x in errs), f"{label}: got {errs}")
+
+    def test_parse_u4_abba_metadata_and_error_rows(self) -> None:
+        receipt = {
+            "timestamp": "2026-12-26T12:00:00Z",
+            "hardware": "Custom GPU Test Rig",
+            "engine": "strata-q4",
+            "flags": ["--kv fp8", "--spec 2"],
+            "results": [
+                {
+                    "round": 1,
+                    "workload": "short_mixed_T1",
+                    "arm": "cand",
+                    "prompt_n": 3200,
+                    "eng_pp_tps": 1000.0,
+                    "eng_tg_tps": 50.0,
+                    "sha256_out": "bbbbbbbbbbbbbbbb",
+                    "engine_timings": {"draft_n": 100, "draft_n_accepted": 80},
+                },
+                {
+                    "round": 2,
+                    "workload": "short_mixed_T1",
+                    "arm": "cand",
+                    "prompt_n": 3200,
+                    "ok": False,
+                    "eng_pp_tps": 99999.0,
+                    "eng_tg_tps": 99999.0,
+                    "sha256_out": "cccccccccccccccc",
+                    "engine_timings": {"draft_n": 100, "draft_n_accepted": 0},
+                },
+                {
+                    "round": 3,
+                    "workload": "short_mixed_T1",
+                    "arm": "cand",
+                    "prompt_n": 3200,
+                    "error": "OOM timeout",
+                    "eng_pp_tps": 0.0,
+                    "eng_tg_tps": 0.0,
+                },
+                {
+                    "round": 4,
+                    "workload": "short_mixed_T1",
+                    "arm": "cand",
+                    "prompt_n": 3200,
+                    "eng_pp_tps": 1020.0,
+                    "eng_tg_tps": 54.0,
+                    "sha256_out": "bbbbbbbbbbbbbbbb",
+                    "engine_timings": {"draft_n": 100, "draft_n_accepted": 82},
+                },
+            ],
+        }
+        parsed = rrn.parse_u4_abba_receipt(
+            receipt,
+            "bench/results/test.json",
+            "a" * 64,
+            release_tag="v0.6.0",
+            commit="123456",
+        )
+        self.assertEqual(len(parsed), 1)
+        e = parsed[0]
+        self.assertEqual(e["hardware"], "Custom GPU Test Rig")
+        self.assertEqual(e["engine"], "strata-q4")
+        self.assertEqual(e["flags"], ["--kv fp8", "--spec 2"])
+        self.assertEqual(e["commit"], "123456")
+        self.assertEqual(e["parity_status"], "bit_exact")
+        self.assertEqual(e["parity_sha"], "bbbbbbbbbbbbbbbb")
+        m = e["metrics"]
+        self.assertEqual(m["n_rounds"], 2)
+        self.assertEqual(m["infra_errors"], 2)
+        self.assertEqual(m["pp_tps_median"], 1010.0)
+        self.assertEqual(m["tg_tps_median"], 52.0)
+        self.assertEqual(m["mtp_accept_pct"], 81.0)
+        self.assertIn("infra_errors=2", e["notes"])
+
+    def test_release_tag_semver_sort_in_sections_1_and_2_1(self) -> None:
+        tags = ["v0.5.1", "v0.4.10", "v0.5.1-rc.1", "v0.4.9", "v0.5.1-rc.2", "v0.5.0"]
+        self.assertEqual(
+            sorted(tags, key=rrn.release_tag_sort_key),
+            ["v0.4.9", "v0.4.10", "v0.5.0", "v0.5.1-rc.1", "v0.5.1-rc.2", "v0.5.1"],
+        )
+        sb = self._make_sandbox()
+        src_sha = _sha256_bytes((sb / "bench" / "results" / "sample.json").read_bytes())
+        base_entry = rrn.load_entries(sb / rrn.ENTRIES_REL)[0]
+        rows = []
+        for idx, (tag, tg) in enumerate([("v0.5.1", 55.0), ("v0.5.1-rc.1", 51.0), ("v0.4.10", 45.0), ("v0.4.9", 44.0)]):
+            row = json.loads(json.dumps(base_entry))
+            row["entry_id"] = f"sample:arm:{tag}:{idx}"
+            row["receipt_sha256"] = src_sha
+            row["date_utc"] = "2026-12-25"
+            row["release_tag"] = tag
+            row["metrics"]["tg_tps_median"] = tg
+            row["metrics"]["tg_tps_rounds"] = [tg, tg]
+            row["metrics"]["tg_tps_min"] = tg
+            row["metrics"]["tg_tps_max"] = tg
+            row["metrics"]["tg_tps_iqr"] = 0.0
+            rows.append(row)
+        rrn.save_entries(sb / rrn.ENTRIES_REL, rows)
+        md = rrn.render_notebook(sb)
+        # Section 1 should pick v0.5.1 as Latest and v0.5.1-rc.1 as Prior
+        self.assertIn("`1,000.0 / 55.0` (v0.5.1) | `1,000.0 / 51.0` (v0.5.1-rc.1)", md)
+        # Section 2.1 should list v0.4.9 before v0.4.10 and v0.5.1-rc.1 before v0.5.1
+        pos_49 = md.index("`v0.4.9` / `cand`")
+        pos_410 = md.index("`v0.4.10` / `cand`")
+        pos_rc1 = md.index("`v0.5.1-rc.1` / `cand`")
+        pos_51 = md.index("`v0.5.1` / `cand`")
+        self.assertLess(pos_49, pos_410)
+        self.assertLess(pos_410, pos_rc1)
+        self.assertLess(pos_rc1, pos_51)
 
 
 if __name__ == "__main__":
