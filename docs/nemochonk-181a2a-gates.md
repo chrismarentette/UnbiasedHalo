@@ -56,7 +56,7 @@ Receipt file: per-step TTFB + telemetry deltas in `e2e6_full.json` (W6 window lo
   `resume_ttfb − same-conversation hot-control ttfb`, clamped to ≥0 →
   samples `[5.27, 0.0, 0.0, 6.62, 3.61, 3.98]` ms. **The two `0.0`s are clamp artifacts,
   not measured zero latency:** the first resume rounds ran before the hot path was
-  warmed, so their paired hot controls (140.2 / 136.4 ms) were *slower* than the resumes
+  warmed, so their paired hot controls (`B_hot0` 136.4 ms / `A_hot1` 132.0 ms, vs resumes `B_resume0` 62.0 ms / `A_resume1` 60.5 ms) were *slower* than the resumes
   and the raw deltas went negative. The 4 genuinely positive pairs
   `[3.61, 3.98, 5.27, 6.62]` have **median 4.62 ms < 20 ms gate → PASS**; the full n=6
   median 3.79 ms (min/med/max `0.0 / 3.79 / 6.62`) passes identically. (W5's
