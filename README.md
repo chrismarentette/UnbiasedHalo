@@ -13,11 +13,13 @@ Standout features:
 - Thinking-token caps (stops runaway loops)
 - Persistent NVMe KV cache across model swaps
 - Runtime language/vocab pruning
-- Native llama.cpp-compatible /slots and /metrics
+- Llama.cpp style /slots and /metrics
 
 Features we have copped:
 - Zero-reload per request looping
-- Custom zero spill, sparse attention and long ctx indexer kernels
+- Custom zero spill, sparse attention
+- Long context indexer kernels
+- Persistent KV spill across restarts
 - Multiple stage speculative drafting
 - Unified memory page cache hygiene
 - Live elastic VRAM
@@ -25,19 +27,19 @@ Features we have copped:
 - Native dual CCD tuning
 - Multiple chat KV cache protection
 - Load-time smart dense weight repack
-- Optional Q4_0 and Lloyd-Max bias-corrected low-bit KV cache
+- Optional Q4_0 / low-bit KV cache (NemoChonk DSA KV)
 - DeepSeek-V4 pp/gen streaming optz
 - Native NemoChonk backend with MTP-5 and Pixtral vision
 
 Crucible is FAST with EXL3 packs, Llama.cpp supports more models OOB, Gufo can be faster to a point. Also hrx-loom is cool.
 
-Unbiased Halo uses unconstrained tool calls, use llama if you want a safer choice.
+Unbiased Halo uses unconstrained tool calls, turn off if you want a safer choice.
 
 ##  AI Generated: Read Me First
 
 > **Unbiased Halo** (`chrismarentette/UnbiasedHalo`) — diverged AMD Strix Halo (`gfx1151`, 128 GB UMA) and ROCm/HIP (`gfx1100`, `gfx1151`, `gfx1201`) inference engine fork. Originated from [`robertkarl/UnbiasedStrata`](https://github.com/robertkarl/UnbiasedStrata); diverged permanently at `v0.2.0` to focus exclusively on AMD ROCm/HIP hardware without carrying CUDA, Apple Silicon Metal, or Intel Arc SYCL backends.
 
-Internal CMake/binary names (`unbiased-strata`, `strata`, `strata-q4`, `strata-poly`, `strata-ik2`) are retained for tooling compatibility.
+Internal CMake/binary names (`unbiased-strata`, `strata`, `strata-q4`, `strata-poly`, `strata-ik2`, `strata-dsv41`, `strata-nemochonk`) are retained for tooling compatibility.
 
 ## What runs
 
@@ -49,9 +51,12 @@ All model families are preserved and served through one pure-C++ front end (`unb
 | `strata-q4` | Qwen4-35B-A3B (`-DSTRATA_GEOMETRY=q4_lite` + native `blk.40` 4-stream MTP) | Pack + GGUF |
 | `strata-poly` | Qwen3.6-35B-A3B, GLM 5.3 Flash, Gemma 4 26B-A4B, DeepSeek V4 Flash, LFM2.5-24B-A2B, Ornith 1.5, Tiel Coder, MiniCPM-V 4.7 | GGUF in-place |
 | `strata-ik2` | Inkling-2-Mini (+ DSpark drafter + `--drafting` + RDNA WMMA + vision) | GGUF in-place |
-| `strata-dsv41` *(optional)* | DeepSeek-V4.1-Flash-1017 (`-DSTRATA_BUILD_DSV41=ON`) | Pack + GGUF |
+| `strata-dsv41` | DeepSeek-V4.1-Flash-1017 (built by default: `STRATA_BUILD_DSV41=ON`) | Pack + GGUF |
+| `strata-nemochonk` | Mistral-5-Nano (native HIP + MTP-5 + Pixtral vision + conversation cache/NVMe spill) | GGUF |
 
 ## Measured Benchmarks
+
+> Full schema-backed results ledger & community/competitor Strix Halo comparisons: [`docs/RESULTS_NOTEBOOK.md`](docs/RESULTS_NOTEBOOK.md).
 
 Hardware stamp: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`)**, **128 GB UMA**, **ROCm/HIP `7.14.1`**, **`C=1`**, **`temp=0.0`**, **`--kv int8`**, and calibrated **`hipBLASLt` tuning** (`90` rows on `v0.4.2`, `128` rows from `v0.4.5+`). Values are `pp / tg` (`tok/s`); each row links to its sanitized artifact in [`bench/results/`](bench/results/) and release tag:
 
