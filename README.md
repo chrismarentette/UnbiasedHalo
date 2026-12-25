@@ -37,7 +37,7 @@ Unbiased Halo uses unconstrained tool calls, turn off if you want a safer choice
 
 ##  AI Generated: Read Me First
 
-> **Unbiased Halo** (`chrismarentette/UnbiasedHalo`) — diverged AMD Strix Halo (`gfx1151`, 128 GB UMA) and ROCm/HIP (`gfx1100`, `gfx1151`, `gfx1201`) inference engine fork. Originated from [`robertkarl/UnbiasedStrata`](https://github.com/robertkarl/UnbiasedStrata); diverged permanently at `v0.2.0` to focus exclusively on AMD ROCm/HIP hardware without carrying CUDA, Apple Silicon Metal, or Intel Arc SYCL backends.
+> **Unbiased Halo** (`chrismarentette/UnbiasedHalo`) — diverged AMD Strix Halo (`gfx1151`, 128 GB UMA) ROCm/HIP inference engine fork: `gfx1151` is the default and the only target this fork validates on hardware; `gfx1100` / `gfx1201` remain best-effort `AMDGPU_TARGETS` overrides validated upstream. Originated from [`robertkarl/UnbiasedStrata`](https://github.com/robertkarl/UnbiasedStrata); diverged permanently at `v0.2.0` to focus exclusively on AMD ROCm/HIP hardware without carrying CUDA, Apple Silicon Metal, or Intel Arc SYCL backends.
 
 Internal CMake/binary names (`unbiased-strata`, `strata`, `strata-q4`, `strata-poly`, `strata-ik2`, `strata-dsv41`, `strata-nemochonk`) are retained for tooling compatibility.
 
@@ -96,7 +96,7 @@ See [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) for architecture deta
 - **Universal GGUF coverage across arbitrary model families:** Use [`halo-box/strix-llama.cpp`](https://github.com/halo-box/strix-llama.cpp). `UnbiasedHalo` targets specific hybrid/MoE architectures (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`, `Inkling-2-Mini`, and `strata-poly` families) rather than every upstream `llama.cpp` GGUF architecture.
 - **Peak `Inkling-2-Mini` NVFP4 throughput:** Use [`hrx-loom` `0.3.0`](https://github.com/ROCm/hrx-system) if your primary goal is maximum NVFP4 `Inkling-2-Mini` throughput.
 - **Mandatory strict GBNF grammar enforcement:** Use stock `llama-server` lazy GBNF if strict grammar constraints are non-negotiable; `unbiased-strata` prioritizes healing unconstrained XML/JSON tool calls in agent loops without throwing streaming `compute_diffs` HTTP 500s.
-- **Platform scope:** Linux / AMD ROCm (`gfx1151` primary, `gfx1100` / `gfx1201` secondary) only — Windows, macOS, CUDA, and SYCL runtime paths were removed at `v0.2.0`.
+- **Platform scope:** Linux / AMD ROCm only — the build defaults to `gfx1151` (the maintainers' Strix Halo, validated daily); `gfx1100` / `gfx1201` are best-effort `AMDGPU_TARGETS` overrides validated upstream, not re-validated on this fork. Windows, macOS, CUDA, and SYCL runtime paths were removed at `v0.2.0`.
 
 ## Build on Linux AMD ROCm / TheRock
 

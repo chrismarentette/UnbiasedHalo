@@ -1,14 +1,25 @@
 # HIP configuration. Strata's kernels target wave32 RDNA3 / RDNA3.5 / RDNA4 (64 KiB LDS per
 # workgroup, a signed dot4 instruction). Primary target: Strix Halo (gfx1151).
+# -DAMDGPU_TARGETS=<arch[;arch]> is the Makefile's name for the same switch (the one llama.cpp's ggml-hip forwards
+# too); it is accepted here as a best-effort alias, with -DCMAKE_HIP_ARCHITECTURES winning when both are given.
+if(DEFINED AMDGPU_TARGETS AND NOT "${AMDGPU_TARGETS}" STREQUAL "" AND NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+  set(CMAKE_HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+  # also name it GPU_TARGETS, the spelling ROCm's hip-config migrated to: the pair keeps hip-config-amd.cmake's
+  # "AMDGPU_TARGETS is deprecated" author warning (and its separate GPU_TARGETS fallback) out of the configure log
+  set(GPU_TARGETS "${AMDGPU_TARGETS}")
+endif()
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
   set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "Strata HIP target architecture(s), e.g. gfx1151 or gfx1100;gfx1151;gfx1201")
 endif()
-# Validated on real cards: gfx1100 (RX 7900 XT / XTX) and gfx1201 (RX 9070 / 9070 XT, Radeon AI PRO R9700) by the
-# maintainers; gfx1101 (RX 7800 XT, #254) and gfx1200 (RX 9060 XT, #256) by their owners. gfx1102 (RX 7600) has the
-# same LDS limit and dot4 instruction and passed ctest (#192), but no model run has been reported yet. RDNA2 gfx1030 (RX 6800 / 6900) has the
-# same LDS limit and wave32 but an older dot4 instruction (v_dot4_i32_i8, hip_compat/intrinsics.hpp); a community
-# report ran it (#311), the maintainers have not. gfx1151 (Ryzen AI Max / Strix Halo, Radeon 8060S, RDNA3.5) is the
-# same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; experimental.
+# The default and only hardware-validated target here is gfx1151 (Ryzen AI Max / Strix Halo, Radeon 8060S,
+# RDNA3.5): the same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; validated daily on
+# the maintainers' 128 GB Strix Halo. gfx1100 (RX 7900 XT / XTX) and gfx1201 (RX 9070 / 9070 XT, Radeon AI PRO
+# R9700) were validated on real cards upstream and stay available as best-effort overrides — this fork has no
+# gfx1100 / gfx1201 hardware to re-check them. gfx1101 (RX 7800 XT, #254) and gfx1200 (RX 9060 XT, #256) were
+# community-validated upstream. gfx1102 (RX 7600) has the same LDS limit and dot4 instruction and passed ctest
+# upstream (#192), but no model run has been reported here. RDNA2 gfx1030 (RX 6800 / 6900) has the same LDS limit
+# and wave32 but an older dot4 instruction (v_dot4_i32_i8, hip_compat/intrinsics.hpp); a community report ran it
+# (#311), we have not.
 set(_strata_hip_validated gfx1100 gfx1201 gfx1151)
 set(_strata_hip_community gfx1101 gfx1200)
 set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1032 gfx1034 gfx1150 gfx1152)   # gfx1103: Radeon 780M iGPU, opt-in, WMMA kernels like gfx1100; gfx1152: Krackan, Radeon 860M / 840M (#1625), builds with the portable kernels, no card report yet
@@ -28,7 +39,8 @@ foreach(_arch IN LISTS _strata_hip_norm)
     message(WARNING "Strata HIP: ${_base} builds, but it is not validated on a real card yet; please report results")
   else()
     message(FATAL_ERROR
-      "Strata HIP supports wave32 gfx1100, gfx1101, gfx1200 and gfx1201 (unvalidated: ${_strata_hip_unvalidated}); "
+      "Strata HIP defaults to gfx1151 (Strix Halo) and supports wave32 gfx1100, gfx1101, gfx1151, gfx1200 and gfx1201 "
+      "(unvalidated: ${_strata_hip_unvalidated}); "
       "CMAKE_HIP_ARCHITECTURES is '${CMAKE_HIP_ARCHITECTURES}'")
   endif()
   list(APPEND STRATA_HIP_ARCH_LIST "${_base}")
@@ -37,8 +49,9 @@ list(REMOVE_DUPLICATES STRATA_HIP_ARCH_LIST)
 if(NOT STRATA_HIP_ARCH_LIST)
   message(FATAL_ERROR "Strata HIP: CMAKE_HIP_ARCHITECTURES is empty")
 endif()
-# The compiled architectures reach the runtime device check (src/core/device.cu) as "gfx1100,gfx1201": a binary
-# carried to a card it has no code for stops at startup with a clear message instead of "invalid device function".
+# The compiled architectures reach the runtime device check (src/core/device.cu) as "gfx1151" (or "gfx1100,gfx1201"
+# on a multi-arch override): a binary carried to a card it has no code for stops at startup with a clear
+# message instead of "invalid device function".
 string(REPLACE ";" "," STRATA_HIP_ARCHS "${STRATA_HIP_ARCH_LIST}")
 
 enable_language(HIP)
