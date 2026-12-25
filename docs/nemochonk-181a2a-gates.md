@@ -7,6 +7,12 @@ Card: integrate & verify `id:359f6f` (conversation KV cache + NVMe spill) and `i
 (64/64 fallback parity) but measured a **−23 % / −2.2 % tok/s regression** → deliberately
 NOT enabled in the profile (card `EXIT_IF` "with tok/s gain" honestly unmet; flags stay opt-in).
 
+**Rev 2 (post cold-review r1, CHANGES_REQUESTED):** NVMe spill-restore latency receipts
+relabeled per per-step telemetry (mixed-tier array was not spill-only; genuine spill-hit
+median reported instead) and RAM pre-warm clamp artifacts disclosed — all gate verdicts
+unchanged, no new GPU window (numbers re-derived from the recorded `e2e6_full.json` /
+W5 receipts).
+
 ## Provenance
 
 - Tree `coder-181a2a` @ `9858b199` = `feat/nemochonk-native-hip` (`45a5924b`)
@@ -43,21 +49,42 @@ as `8075d1`).
 
 ## E2E conv-cache + spill (W6, `e2e_conv3 --words 6200 --samples 3`, exclusive window)
 
+Receipt file: per-step TTFB + telemetry deltas in `e2e6_full.json` (W6 window logs).
+
 - RAM tier: every resume **bit-exact prefix, zero-reprefill (delta=2 ≤ 32), `ram_hit +1`** —
-  A/B × 3 resume rounds all PASS. **RAM swap latency median 3.79 ms** (min/med/max
-  `0.0 / 3.79 / 6.62`, n=6) vs <20 ms gate → PASS (W5's single-sample 21.5 ms decision was
-  replaced by this median protocol).
-- NVMe tier: 5 conversations over 4 RAM slots. **Median swap 30.0 ms**
-  (`5.11 / 30.02 / 32.42`, n=3) vs <150 ms gate → PASS; spill writes ≥ samples, spill hits
-  ≥ samples, `spill_corrupt_drops == 0`, per-sample non-empty + bit-exact + delta≤32 → PASS.
-- Harness-note (kept for the record, assert untouched): the harness-invented
-  "every steady-state NVMe sample must be a spill-restore" assert FAILed on samples 0+2.
-  Engine-log derivation: the five `nvme_prime*` steps restore conversations back into RAM
-  (all 4 slots used, `spill_slots_used` down to 1 after priming), so resuming a
-  still-RAM-resident conversation is a legitimate `ram_hit_delta=1` (observed delta=2,
-  bit-exact). The engine LRU (`pop_oldest_evictable`) order is correct — the assert
-  mis-modeled *which* conversation sits in spill. Genuine SPILL-restore zero-reprefill
-  IS proven in-run: sample 1 PASS + 4 spill hits, all delta ≤ 2.
+  A/B × 3 resume rounds all PASS. Swap latency is the paired delta
+  `resume_ttfb − same-conversation hot-control ttfb`, clamped to ≥0 →
+  samples `[5.27, 0.0, 0.0, 6.62, 3.61, 3.98]` ms. **The two `0.0`s are clamp artifacts,
+  not measured zero latency:** the first resume rounds ran before the hot path was
+  warmed, so their paired hot controls (140.2 / 136.4 ms) were *slower* than the resumes
+  and the raw deltas went negative. The 4 genuinely positive pairs
+  `[3.61, 3.98, 5.27, 6.62]` have **median 4.62 ms < 20 ms gate → PASS**; the full n=6
+  median 3.79 ms (min/med/max `0.0 / 3.79 / 6.62`) passes identically. (W5's
+  single-sample 21.5 ms decision was replaced by this median protocol.)
+- NVMe tier — **tier attribution corrected after cold review**: the array
+  `[5.11, 30.02, 32.42]` (n=3) is *not* a spill-restore latency array. It is
+  `resume_ttfb − hot_ref` (hot_ref = 97.22 ms warm-hot mean from the RAM phase) for the
+  three `NVMe_resume*_c*` steps, and the per-step telemetry shows samples 0
+  (`NVMe_resume0_c1`) and 2 (`NVMe_resume2_c3`) were **RAM hits** (`ram_hit_delta=1`) —
+  only sample 1 (`NVMe_resume1_c2`) was a spill hit. The genuine spill-restore receipts
+  are the four steps with `spill_hit_delta == 1` — `nvme_prime0/2/4` + `NVMe_resume1_c2` —
+  every one zero-reprefill (delta=2), bit-exact and non-empty. Their **raw TTFB median is
+  109.35 ms** (`[102.3, 104.6, 114.1, 244.7]`), i.e. **+12.13 ms over hot_ref (97.22 ms)**
+  and **+51.12 ms over the steady-state hot mean (58.23 ms)** — both far under the 150 ms
+  gate; W5's paired single sample `B_resume_NVMe` = 249.6 − 119.2 hot-ctrl =
+  **130.4 ms** agrees. **NVMe spill-restore latency gate: PASS under the honest
+  labeling.** Supporting counters unchanged: spill writes ≥ samples, spill hits ≥
+  samples, `spill_corrupt_drops == 0`, per-sample non-empty + bit-exact + delta≤32 → PASS.
+- Why the sampled resumes alternate RAM/spill instead of thrashing every step: 5
+  conversations compete for 4 RAM slots + 1 active GPU slot. The `nvme_prime*` phase
+  resumes spill-resident conversations back into RAM (borrow evicts the LRU victim to
+  spill), driving `spill_slots_used` down to 1; by sample time conversations 1 and 3 sat
+  RAM-resident (RAM-hit resumes c1/c3) while conversation 2 sat in spill (spill-hit
+  resume c2). The engine LRU (`pop_oldest_evictable`) correctly cycles *which*
+  conversation is spill-resident — the harness-invented assert "every steady-state NVMe
+  sample must be a spill-restore" mis-modeled that rotation (its 2 FAILs are harness
+  modeling artifacts; assert left untouched for the record). The genuine spill-hit
+  invariant holds on all 4 spill-hit steps (delta ≤ 2, bit-exact).
 - Live RAM-admission under real pressure during the window: `ram_skipped_min_free == 0`
   on all park steps (was the failure mode pre-fix).
 
@@ -112,7 +139,10 @@ fixed, re-run in W10.) Post-window: production `:8086` healthy, model list inclu
 
 - Shortlist −23 %/−2.2 % tok/s (wired OFF, above).
 - W1–W3 "parity PASS" receipts were vacuous (empty-text sha); dead — W8 supersedes.
-- NVMe LRU-thrash assert samples 0+2 FAIL = harness modeling artifact, derivation above.
+- NVMe LRU-thrash assert samples 0+2 FAIL = harness modeling artifact (RAM/spill rotation,
+  derivation above); the original write-up also mislabeled the mixed-tier
+  `[5.11, 30.02, 32.42]` array as the spill-restore median — corrected in the E2E section
+  (genuine spill-hit median 109.35 ms raw TTFB, still < 150 ms gate).
 - W5 single-sample RAM-latency 21.5 ms FAIL superseded by W6 6-sample median 3.79 ms.
 - Gate-runner lessons (window ops, recorded in jigs): gate on runner-identical drain
   predicate before requesting exclusive windows; seats must go silent (timed park) or they
