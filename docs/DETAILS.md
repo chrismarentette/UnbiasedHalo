@@ -329,9 +329,15 @@ move on a Threadripper PRO 3975WX + R9700 (14.5 ms, +0.4%, 5 pairs); no case rea
 
 **Switches added in 0.1.40 (all off unless noted; none changes the default output):**
 - `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off): the K/V takes VRAM only for the cells the requests
-  reach, and the expert cache holds the rest, giving slots back as the context grows. It needs one GPU, an expert
+  reach, and the expert cache holds the rest, giving slots back as the context grows. A growth asks the card for new
+  VRAM first and takes a cache slot only when there is nothing else to take: an evicted expert is computed by the CPU,
+  which rounds differently from the GPU, so answers stay exactly what they are with the switch off wherever the card
+  covers the growth (`kv_grow_test` guards that a chunk counts as cells only once it is mapped *and*
+  zeroed, so an expert's bytes never read as an empty K/V, even after a grow that failed part-way). It needs one GPU,
+  an expert
   profile, the whole K/V in VRAM (no KV streaming) and every expert in RAM (not the resident low-RAM mode); otherwise,
-  and with `--batch`, `--vram-elastic` or `--peer-device`, the engine says so and stays off. The virtual memory behind
+  and with `--batch`, `--vram-elastic` or `--peer-device`, the engine says so and stays off - and it says so when the
+  command line asked with `--kv-grow` and `STRATA_KV_GROW=0` answered it. The virtual memory behind
   it is probed once at start on both backends (CUDA driver entry points; on HIP a reserve/map/access round-trip), and
   a driver that regresses just keeps it off.  HIP chunks the pools at 16 MiB by default (`STRATA_VMM_CHUNK_MIB`): its
   4 KiB granularity is fine-grained, but the driver caps a process at ~1018 live VMM mappings, so the chunk size is

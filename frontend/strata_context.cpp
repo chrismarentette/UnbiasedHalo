@@ -241,6 +241,9 @@ struct strata_context_impl {
 
     long long                n_ctx = 0;
     std::atomic<bool>        stopping{false};
+    // streams whose generator is armed on a live HTTP response right now. On shutdown every one of them gets the
+    // chance to emit its terminal error event before the sockets go away: main.cpp drains on this counter (id:9d391f).
+    std::atomic<int>         live_streams{0};
     std::atomic<bool>        engine_dead{false};
     // ---- POST /v1/vram (halo-opt-5b): the engine's control line is its stdin, and three places speak it -
     // launch() (the queue thread), update_slots()'s bounded read (the queue thread), and the VRAM command (an
@@ -1762,17 +1765,33 @@ struct strata_context_impl {
         }
         res->status       = 200;
         res->content_type = "text/event-stream";
-        res->set_next([this, res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
-            static auto format_error = [](task_response_type res_type, const json & res_json) {
+        // the stream is counted until its generator dies with the response (main.cpp drains on this at shutdown)
+        ++live_streams;
+        auto counting = std::shared_ptr<void>(nullptr, [this](void *) { --live_streams; });
+        res->set_next([this, counting, res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+            // the obligation (id:9d391f): a stream this server tears down ends with an explicit error event,
+            // never with a silent clean close - and an OAI-format stream also gets its [DONE] terminator, so a
+            // client that only watches for the terminator still sees an end it can distinguish from abandonment.
+            // The counterparty's own teardown (a client that went away) is not a teardown this server causes.
+            const auto format_error = [res_type](const json & res_json) -> std::string {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({{"event", "error"}, {"data", res_json}});
                 }
-                return format_oai_sse(json {{ "error", res_json }});
+                if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                    return format_oai_sse(json {{ "error", res_json }});
+                }
+                return format_oai_sse(json {{ "error", res_json }}) + "data: [DONE]\n\n";
+            };
+            const auto shutting_down_event = [format_error] {
+                return format_error(format_error_response("the server is shutting down", ERROR_TYPE_UNAVAILABLE));
             };
             auto effective_should_stop = [this, res_this]() { return stopping.load() || res_this->should_stop(); };
 
             try {
                 if (effective_should_stop()) {
+                    if (stopping.load()) {
+                        output = shutting_down_event();
+                    }
                     return false;
                 }
                 if (!res_this->data.empty()) {
@@ -1813,10 +1832,13 @@ struct strata_context_impl {
                 }
                 if (result == nullptr) {
                     GGML_ASSERT(effective_should_stop());
+                    if (stopping.load()) {
+                        output = shutting_down_event();
+                    }
                     return false;
                 }
                 if (result->is_error()) {
-                    output = format_error(res_type, result->to_json());
+                    output = format_error(result->to_json());
                     return false;
                 }
                 GGML_ASSERT(
@@ -1833,7 +1855,7 @@ struct strata_context_impl {
                 }
                 return true;
             } catch (const std::exception & e) {
-                output = format_error(res_type, format_error_response(e.what(), ERROR_TYPE_SERVER));
+                output = format_error(format_error_response(e.what(), ERROR_TYPE_SERVER));
                 return false;
             }
         });
@@ -2089,6 +2111,15 @@ void strata_context::start_loop() {
 void strata_context::stop_loop() {
     impl->stopping.store(true);
     impl->queue_tasks.terminate();
+}
+
+void strata_context::wait_live_streams(const int timeout_ms) const {
+    // give every armed stream generator one turn to emit its terminal error event before main() frees the
+    // engine and the process exits (id:9d391f); a stream with no client simply fails its write and drops out
+    const int64_t until_us = ggml_time_us() + (int64_t) timeout_ms * 1000;
+    while (impl->live_streams.load() > 0 && ggml_time_us() < until_us) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 }
 
 void strata_context::terminate() {

@@ -1,0 +1,1 @@
+project(strata VERSION 0.1.93 LANGUAGES CXX)

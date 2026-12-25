@@ -1,6 +1,6 @@
 # Fast-Light Token-Speed Track — Multi-Slot Concurrency & Multi-Headed XDNA2 NPU Drafting
 
-> **Card:** `id:ce963b` (`[ro]`, P3 Tier-2) · **Date:** 2026-12-24 (EST) · **Reviewer:** overlord
+> **Scope:** (`[ro]`, P3 Tier-2) · **Date:** 2026-12-24 (EST) · **Reviewer:** overlord
 > **Base:** `main` @ `ca014e2b` · **Roadmap pillars:** Pillar 5 (continuous multi-slot batching) & Pillar 6 (adaptive + NPU drafting) in [`docs/ROADMAP-v0.6.0.md`](ROADMAP-v0.6.0.md)
 > **Cross-refs:** house `reports/roi-radar/NPU-ZERO-LOSS-ARCHITECTURE.md` (`3b64ae`), `reports/roi-radar/HRX-LOOM-XDNA-AUDIT-2026-12-24.md` (`fc0822`), [`docs/BATCHING.md`](BATCHING.md), [`docs/ENGINEERING_NOTES.md`](ENGINEERING_NOTES.md)
 > **Scope:** Read-only pre-flight audit, memory math, feasibility architecture, and falsifiable gate sequence. Zero engine code changes, zero weight downloads, zero reboots, zero live GPU windows.
@@ -15,8 +15,8 @@ However, **neither `--parallel 2..4` shared-KV concurrency nor multi-headed XDNA
 
 1. **Frontend multiplexing gap (`unbiased-strata`):** `frontend/strata_context.cpp` serializes every request under `engine_io_mtx` and has **zero** `BGEN`/`BSTOP`/`BYIELD`, `batch_slots`, or `rid=` multiplexing support. It only forwards `--slots N` for sequential conversation-cache reuse (`SLOT` lines in `frontend/engine.hpp`).
 2. **Engine-side multi-slot gaps (`strata-q4` vs `strata-ik2`):**
-   - `strata-q4` (`src/program/generate.cpp`) already implements `--batch N` and `--batch-mtp` (`STRATA_BATCH_MTP=1`, max `kVerifyMaxT = 8` rows/window -> up to **4 slots × 2 rows** with 1 MTP proposal/slot), but allocates **independent per-slot `SessionState`** (no prefix-shared KV pool across slots) and currently lacks a `trunk40` split GGUF / pack / MTP runtime for **`Qwen4-35B-A3B-UD-Q4_K_XL`** (only `UD-IQ3_XXS` is packed on disk).
-   - `strata-ik2` (`src/ik2/ik2_main.cu`) implements `--parallel N` (`kParMax = 8`) via a `rid=`-tagged protocol, **partitions** full-attention KV as `ctx_s = ctx / g_par` (not prefix-shared), **hard-disables both DSpark and prompt lookup** when `g_par > 1`, and on `main` lacks `IK2_KV=q4` / `INKLING_HEAD_Q4` / `IK2_PHOTON` (those live on unmerged branch `feat/ik2-phase2-headq4-kvq4-photon`).
+ - `strata-q4` (`src/program/generate.cpp`) already implements `--batch N` and `--batch-mtp` (`STRATA_BATCH_MTP=1`, max `kVerifyMaxT = 8` rows/window -> up to **4 slots × 2 rows** with 1 MTP proposal/slot), but allocates **independent per-slot `SessionState`** (no prefix-shared KV pool across slots) and currently lacks a `trunk40` split GGUF / pack / MTP runtime for **`Qwen4-35B-A3B-UD-Q4_K_XL`** (only `UD-IQ3_XXS` is packed on disk).
+ - `strata-ik2` (`src/ik2/ik2_main.cu`) implements `--parallel N` (`kParMax = 8`) via a `rid=`-tagged protocol, **partitions** full-attention KV as `ctx_s = ctx / g_par` (not prefix-shared), **hard-disables both DSpark and prompt lookup** when `g_par > 1`, and on `main` lacks `IK2_KV=q4` / `INKLING_HEAD_Q4` / `IK2_PHOTON` (those live on unmerged branch `feat/ik2-phase2-headq4-kvq4-photon`).
 3. **NPU hardware blocker (`/dev/accel/accel0`):** Live kernel cmdline carries `amd_iommu=off` -> `0` IOMMU groups -> in-tree `amdxdna` (`refcnt 0`) SVA bind fails -> `open("/dev/accel/accel0")` returns `-ENODEV` (`errno 19`). All NPU userspace stacks are gated on the reversible 1-reboot `iommu=pt` vs `amd_iommu=off` A/B protocol from `NPU-ZERO-LOSS-ARCHITECTURE.md` §3.
 4. **Shared LPDDR5X physics law:** Strix Halo's NPU5 shares the single **256-bit LPDDR5X pipe** (`256 GB/s` theoretical peak) with `gfx1151`. Concurrent weight-streaming NPU drafting collapses GPU MoE decode (`42.9 -> ~14 tok/s` external measurement cited in `NPU-ZERO-LOSS-ARCHITECTURE.md`). **Weight-streaming multi-head NPU drafters are forbidden.**
 5. **Viable NPU path is strictly bounded:** Only **Mode A (on-chip AIE2P tile SRAM, zero LPDDR5X traffic during GPU decode)** multi-head linear/MLP drafting — fed compact hidden states (`fp16/bf16`, `4–4.5 KiB/token/lane`, `<= 18 KiB` total @ `B=4`; `8–9 KiB/lane` if `fp32`) — or **Mode B (phase-staggered bursts with DMA-BUF credit return)** can coexist with GPU decode without regression, and it must beat the **already-built GPU-native `--batch-mtp` baseline** before earning complexity.
@@ -126,12 +126,12 @@ Therefore, an **NPU multi-headed Mode-A drafter** only wins if it strictly impro
 
 ```text
 GPU verify window (B = 2..4 active coding slots, single kVerifyMaxT <= 8 pass)
-  -> exports compact final hidden states h[0..B-1] (fp16/bf16, 4–4.5 KiB/slot; <= 18 KiB total @ B=4)
-  -> DMA-BUF shared reservation object + per-generation credit(g) (hrx interop contract, clean-room)
+ -> exports compact final hidden states h[0..B-1] (fp16/bf16, 4–4.5 KiB/slot; <= 18 KiB total @ B=4)
+ -> DMA-BUF shared reservation object + per-generation credit(g) (hrx interop contract, clean-room)
 NPU5 (AIE2P, 1..8 columns, weights pinned in local tile SRAM — NO DRAM weight streaming)
-  -> executes K proposal heads in parallel across partitioned columns (e.g., 2 columns × 4 slots)
-  -> returns top-1 / top-k candidate token IDs per slot (<= 64 B/slot) before next window commit
-  -> credit-return observed before slot buffer reuse
+ -> executes K proposal heads in parallel across partitioned columns (e.g., 2 columns × 4 slots)
+ -> returns top-1 / top-k candidate token IDs per slot (<= 64 B/slot) before next window commit
+ -> credit-return observed before slot buffer reuse
 ```
 
 - **Runtime path:** Source-first native `amdxdna` access (libamdf / flm-dev-kit class, zero XRT/RyzenAI bloat, zero opaque `.xclbin` blobs).

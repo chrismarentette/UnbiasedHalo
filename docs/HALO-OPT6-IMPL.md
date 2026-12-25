@@ -1,6 +1,6 @@
 # halo-opt-6 implementation: Strix Zen 5 affinity, zero-copy `ple_emb`, 128B doorbell granules, UMA probe skip
 
-Card `id:89af9c` (L527), source audit `docs/HALO-OPT6-STRIX-AUDIT.md` (`id:1f8a74`) ranks 2, 3, 6, 7.
+This card (L527), source audit `docs/HALO-OPT6-STRIX-AUDIT.md` ranks 2, 3, 6, 7.
 Strix Halo (`gfx1151` + dual-CCD Zen 5, coherent 256 GB/s LPDDR5X UMA). All four changes are
 placement/alignment/allocation changes: no arithmetic moves, no output bit changes.
 
@@ -48,10 +48,10 @@ placement/alignment/allocation changes: no arithmetic moves, no output bit chang
 - `tools/amd_audit/check_wave32_tripwire.py .` and `check_row33_basis.py .`: PASS.
 - Spill gate: `u3_spillcount.py` capture of `strata` vs a fresh 49c523d base build, same config:
   `2545` kernels / `35` nonzero spills both sides, `new_or_grown {}`, verdict PASS
-  (`~/scratch/halo-opt6/opt6_spill_{base,new}.json`).
+  (scratch receipts `halo-opt6/opt6_spill_{base,new}.json`).
 - `doc_citation_guard`: PASS after the five line citations this diff shifted were re-pointed
   (`README.md`, `docs/ENGINEERING_NOTES.md`, `docs/POLY-POLY9-SYNC.md`, `tools/check_doc_citations.py`).
 - `bench.ab.test_ab_run` (ctest `ab_run_test`) fails identically at pristine 49c523d on this host
   (the stub-run ROOM-OVERRIDE case), pre-existing, unrelated to this diff.
-- Exclusive ABBA (pp/tg on `T={256..16384}`) is folded into `id:79896f`; GPU bitwise parity of the
+- Exclusive ABBA (pp/tg on `T={256..16384}`) is folded into the v0.5.0 release-window card; GPU bitwise parity of the
   zero-copy prefill rides the same window.

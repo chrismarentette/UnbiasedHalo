@@ -5131,9 +5131,13 @@ int main(int argc, char** argv) {
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
-            if (asked && !on)
-                std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
-                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+            // say it whenever the feature was asked for and is not on: the command line may have asked with
+            // --kv-grow while STRATA_KV_GROW=0 answers it (the parity harness's kv-off arm checks for exactly
+            // this line - asked-by-env with the flag unset is a silent enable, asked by neither is silent)
+            if ((o.kv_grow || asked) && !on)
+                std::fprintf(stderr, "strata generate: --kv-grow is off (%sone GPU, a profile, the whole K/V in "
+                                     "VRAM, every expert in RAM, no --batch, --vram-elastic or --peer-device)\n",
+                             ev != nullptr && ev[0] == '0' ? "STRATA_KV_GROW=0; " : "");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
@@ -7683,8 +7687,10 @@ int main(int argc, char** argv) {
     };
     // ---- THE ELASTIC K/V (--kv-grow; vmm.hpp).  Allocated for the whole --max-context up front, the K/V of a 262K
     // context (3.35 GiB with the drafter's at int8) takes VRAM the expert cache could hold more experts in.  Now the K/V pools hold physical memory only for the cells
-    // the requests reach.  When a request needs more, slots just below the prompt path's loan give up their experts
-    // (the CPU computes those from RAM, like any miss) and their whole chunks are mapped into the K/V; a later short
+    // the requests reach.  When a request needs more, the card is asked for new VRAM first; only when it has none
+    // do slots just below the prompt path's loan give up their experts (the CPU computes those from RAM, like any
+    // miss - which rounds differently from the GPU, so eviction runs only when the alternative is a request that
+    // does not fit, id:1f7784) and their whole chunks are mapped into the K/V; a later short
     // request hands them back and the slots are refilled with the profile's hottest experts.  Neither side's
     // addresses move, so every captured graph stays valid.  The context is never smaller: --max-context cells always
     // fit, the cache simply holds fewer experts while a long one is live.
@@ -7718,9 +7724,36 @@ int main(int argc, char** argv) {
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
         if (!kvg.on || cells <= kvg.cells) return true;
         const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
-        const int64_t need = strata::core::qsa_kv_elastic_need(target);
+        int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
+        // ask the card for new VRAM first, without giving up a single expert-cache slot (id:1f7784): a slot given
+        // up holds an expert the CPU computes from now on, and the CPU rounds differently from the GPU for cached
+        // experts (the cache's own startup line says so), so changing residency mid-conversation changes T=0
+        // answers.  --kv-grow replying exactly what --kv-grow off replies is only possible where residency does
+        // not change; where the card has room, not changing it is free.  Where it has none, the loop below
+        // evicts as always and the replies carry the caveat a smaller cache has always had.
+        {
+            int64_t fresh_now = 0;
+            const bool grew = strata::core::qsa_kv_elastic_grow(target, [&]() -> strata::core::VmmChunk {
+                if (!kvg.spare.empty()) { const strata::core::VmmChunk h = kvg.spare.back(); kvg.spare.pop_back(); return h; }
+                ++fresh_now; return 0;
+            });
+            kvg.fresh += fresh_now;
+            if (grew) {
+                kvg.cells = strata::core::qsa_kv_elastic_cells();
+                ++kvg.grows;
+                std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB) from new VRAM; the expert cache "
+                                     "gave up nothing (%lld of %lld slots hold experts)\n",
+                             (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                             (long long) (kvg.lo + (xcache.slots() - kvg.top)), (long long) xcache.slots());
+                return true;
+            }
+            // the attempt mapped what it could (a failed map_range keeps what it already mapped, vmm.cpp) and the
+            // chunks it left un-zeroed do not count as cells yet (layer.cpp): the loop below goes for the rest.
+            // need == 0 here means only the sync failed - the device is dying, fail the request as before
+            if ((need = strata::core::qsa_kv_elastic_need(target)) <= 0) return false;
+        }
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
         std::vector<int32_t> owner;   // slot -> residency index

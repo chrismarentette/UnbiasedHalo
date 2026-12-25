@@ -574,7 +574,15 @@ struct ElasticPool {
     strata::core::VmmRange range;
     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
     int64_t n_slots = 0, page_size = 0;
+    // per chunk: mapped AND cleared to zero since it was mapped.  A grow that fails part-way leaves chunks mapped
+    // but never zeroed (map_range keeps what it mapped, vmm.cpp), and the chunk a K/V pool takes from the expert
+    // cache holds an expert's bytes: a chunk only counts as cells once it has been zeroed, or a new session would
+    // read whatever the chunk's last owner left in it (id:1f7784)
+    std::vector<uint8_t> zeroed;
 };
+inline bool pool_chunk_covered(const ElasticPool& p, int64_t c) {
+    return p.range.mapped(c) && p.zeroed[(size_t) c] != 0;
+}
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
@@ -584,7 +592,7 @@ int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
 int64_t pool_slots(const ElasticPool& p, int64_t cells) {
     return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
 }
-/// Whole page slots every array of the pool has mapped.
+/// Whole page slots every array of the pool has mapped AND zeroed.
 int64_t pool_slots_mapped(const ElasticPool& p) {
     const uint64_t G = strata::core::vmm_granularity();
     int64_t slots = p.n_slots;
@@ -592,7 +600,7 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
         const int64_t c0 = (int64_t) (p.off[a] / G);
         const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
         int64_t c = 0;
-        while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
+        while (c0 + c < end && pool_chunk_covered(p, c0 + c)) ++c;
         slots = std::min<int64_t>(slots, (int64_t) ((uint64_t) c * G / p.per_slot[a]));
     }
     return slots;
@@ -604,20 +612,24 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
         for (int64_t c = c0; c < c1; ++c)
-            if (!p.range.mapped(c)) fresh.push_back(c);
+            if (!pool_chunk_covered(p, c)) fresh.push_back(c);   // unmapped, or mapped but never zeroed
         if (fresh.empty()) continue;
         if (!p.range.map_range(c0, c1, take)) {
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size());
             return false;
         }
-        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
-        for (const int64_t c : fresh)
+        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is.
+        // `fresh` also carries the chunks a part-way failed grow left mapped but never zeroed - map_range leaves a
+        // mapped chunk alone, so this memset is what covers them on the retry (id:1f7784)
+        for (const int64_t c : fresh) {
             if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
                 std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+            p.zeroed[(size_t) c] = 1;
+        }
     }
     return true;
 }
@@ -640,7 +652,7 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
-            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
+            for (int64_t c = c0; c < c1; ++c) n += !pool_chunk_covered(*p, c);
         }
     }
     return n;
@@ -659,7 +671,11 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
             const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
             for (int64_t c = c1; c < end; ++c)
-                if (const strata::core::VmmChunk h = p->range.unmap(c)) { give(h); ++n; }
+                if (const strata::core::VmmChunk h = p->range.unmap(c)) {
+                    p->zeroed[(size_t) c] = 0;   // a chunk that leaves the K/V comes back as a stranger's bytes
+                    give(h);
+                    ++n;
+                }
         }
     }
     return n;
@@ -776,8 +792,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         pool->per_slot = per;
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
-        if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; })) {
-            std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
+        if (!pool->range.reserve(at)) {
+            std::fprintf(stderr, "strata: the elastic K/V could not reserve its pools\n");
+            return 0;
+        }
+        pool->zeroed.assign(pool->range.chunks(), 0);   // sized before the first grow maps anything
+        if (!pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; })) {
+            std::fprintf(stderr, "strata: the elastic K/V could not map its pools\n");
             return 0;
         }
         uint8_t* b = pool->range.base();
