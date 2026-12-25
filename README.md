@@ -2,36 +2,19 @@
 
 ## Human generated message
 
-Started based on Unbiased Bob's engine, a fork of PolyStrata, which is a fork of Strata, and serves as a base, stripped of nonsense and is a build yourself solution, so I am not gonna hold yer hand.
+Started based on Bobs engine, a fork of PolyStrata as a base that stripped nonsense and is a build yourself solution.
 
-We use llama-swap to serve models with the best backend for the model.
+We use multiple heads with llama-swap to serve models with the best option.
 
-We strive to pull in any and all tricks and ideas from any and all engines we can find. Focused on running the best Qwen, Mistral (NemoChonk), Inkling, and DeepSeek models for the hardware.
+We strive to pull in any and all tricks and ideas from any and all engines we can find. Focused on running the best model options for the hardware.
 
-Standout features:
-- Streaming tool-call healing
-- Thinking-token caps (stops runaway loops)
-- Persistent NVMe KV cache across model swaps
-- Runtime language/vocab pruning
-- Native llama.cpp-compatible /slots and /metrics
-
-Features we have copped:
+Features we have added:
+- Runtime pruning
 - Zero-reload per request looping
-- Custom zero spill, sparse attention and long ctx indexer kernels
-- Multiple stage speculative drafting
-- Unified memory page cache hygiene
-- Live elastic VRAM
-- Zero-thrash expert loading
-- Native dual CCD tuning
-- Multiple chat KV cache protection
-- Load-time smart dense weight repack
-- Optional Q4_0 and Lloyd-Max bias-corrected low-bit KV cache
-- DeepSeek-V4 pp/gen streaming optz
-- Native NemoChonk backend with MTP-5 and Pixtral vision
+- Metrics support
+- Highly optimized over strix-llama.cpp, Strata, etc.
 
-Crucible is FAST with EXL3 packs, Llama.cpp supports more models OOB, Gufo can be faster to a point. Also hrx-loom is cool.
-
-Unbiased Halo uses unconstrained tool calls, use llama if you want a safer choice.
+Llama.cpp supports more models OOB. Gufo is faster to a point at lower context limits. We may add a head for hrx-loom which has faster raw Inkling speeds. Unbiased Halo uses unconstrained tool calls, use llama is you want safer choice.
 
 ##  AI Generated: Read Me First
 
@@ -75,10 +58,10 @@ Hardware stamp: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`)**, **128 GB U
 
 ## Engineering Highlights
 
-1. **Zero-reload per-request cache-safe `loop_passes=1|2|3` (`v0.4.2`):** Pre-folds per-pass `PassPlan` tables and `Verifier::capture_all()` HIP Graph banks (`src/kernels/cuda/loop_adapter.cu:1247`, `src/core/verify.cpp:4211`), parses `"loop_passes"` in `frontend/strata_context.cpp:1689`, and isolates `ConversationCache` / `RESUME` keys so `T=1`, `T=2`, and `T=3` never collide.
+1. **Zero-reload per-request cache-safe `loop_passes=1|2|3` (`v0.4.2`):** Pre-folds per-pass `PassPlan` tables and `Verifier::capture_all()` HIP Graph banks (`src/kernels/cuda/loop_adapter.cu:1247`, `src/core/verify.cpp:4229`), parses `"loop_passes"` in `frontend/strata_context.cpp:1705`, and isolates `ConversationCache` / `RESUME` keys so `T=1`, `T=2`, and `T=3` never collide.
 2. **Inward page-aligned `POSIX_FADV_DONTNEED` post-`munmap()` (`v0.4.7`):** `GgufFile::release_uploaded_pages()` (`include/strata/artifact/gguf_reader.hpp:406`) evicts uploaded dense/head/embed/GPU-mmproj GGUF pages from Linux `buff/cache` without disturbing adjacent `--mmap-experts` or `--ple-io mmap` shards.
-3. **0-spill Wave32 hybrid-attention kernels:** `STRATA_GDN_CHUNKED` 64-token WY chunked WMMA GDN (`src/prefill/gdn_chunk_wmma.cuh:14`) plus `STRATA_QSA_DECODE_WMMA` INT8 decode WMMA (`src/kernels/cuda/qsa_decode_attn.cu:361`, `src/core/arch_defaults.cpp:51`) and `STRATA_SH_STREAM` (`src/core/arch_defaults.cpp:58`).
-4. **Hysteresis-gated suffix drafting on 4-stream native MTP (`STRATA_SUFFIX_HYST`):** `STRATA_SUFFIX_HYST` (`=8` default, `src/program/generate.cpp:15413`) skips redundant draft steps in `MtpDrafter::draft()` (`src/core/mtp.cpp:1781`) while keeping neural KV aligned; `strata-q4` pairs this with native `Q4_K` `blk.40` draft experts (`src/core/mtp.cpp:1276`).
+3. **0-spill Wave32 hybrid-attention kernels:** `STRATA_GDN_CHUNKED` 64-token WY chunked WMMA GDN (`src/prefill/gdn_chunk_wmma.cuh:14`) plus `STRATA_QSA_DECODE_WMMA` INT8 decode WMMA (`src/kernels/cuda/qsa_decode_attn.cu:361`, `src/core/arch_defaults.cpp:62`) and `STRATA_SH_STREAM` (`src/core/arch_defaults.cpp:69`).
+4. **Hysteresis-gated suffix drafting on 4-stream native MTP (`STRATA_SUFFIX_HYST`):** `STRATA_SUFFIX_HYST` (`=8` default, `src/program/generate.cpp:15338`) skips redundant draft steps in `MtpDrafter::draft()` (`src/core/mtp.cpp:1782`) while keeping neural KV aligned; `strata-q4` pairs this with native `Q4_K` `blk.40` draft experts (`src/core/mtp.cpp:1277`).
 5. **Zero-branch compile-time geometry specialization (`STRATA_GEOMETRY`):** `ModelGeometry` (`include/strata/core/geometry.hpp:23`) specializes `q4_lite` (`strata-q4`) at build time with zero runtime branches on the `flash_next` (`strata`) path.
 6. **Binary-level `gfx11` CI tripwires and unconstrained agent guardrails:** `tools/check_isa_guard.py`, `.hip_fatbin` `0`-new-spill audits (`llvm-objcopy` + `llvm-readelf --notes`), `tools/amd_audit/check_row33_basis.py`, `tools/amd_audit/check_wave32_tripwire.py`, `0.0` KLD async parity, and `third_party/llama.cpp` `tools/server/server-task.cpp` `string_diff` prefix-divergence guarding.
 

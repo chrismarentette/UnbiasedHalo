@@ -42,6 +42,17 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_CVEC_FUSE", "1"},       // a steered layer's write, control vector and next norm in one pass (S23)
         {"STRATA_HCD_EXACT", "1"},       // the HC down GEMM in hipBLASLt solution 1176's k order: 64K +1.8% (stream S)
         {"STRATA_PF_PAD", "1"},          // padded GEMM row strides (acts with STRATA_PF_GEMM; inert without it) (S23)
+        // halo-opt-6a (docs/HALO-OPT6-STRIX-AUDIT.md Rank 1): the dense prompt GEMMs on the RDNA3.5 WMMA kernels
+        // from 64 tokens, with the Q8_0 weights dequantized inline (no 50-60 MiB/layer FP16 scratch image), and the
+        // hipBLASLt calibration table resolved automatically beside the binary.  These two are the gfx1151
+        // fast-prefill profile the launch script used to export by hand (docs/STRIX_HALO.md); they are NOT bitwise
+        // against the bare defaults (another k order, tuned hipBLASLt kernels), ride the same KLD/ABBA gate the
+        // hand-tuned launch passed, and both go away with STRATA_GFX1151_DEFAULTS=0 or their own =0.
+        {"STRATA_PF_GEMM", "1"},         // the prompt's FP16 dense GEMMs on the 128 x 256 WMMA kernels (S23) from
+                                         //   STRATA_PF_GEMM_MIN_T (default 64; halo-opt-6a decoupled them from
+                                         //   STRATA_PF_SWITCH_MIN_T, which now gates only the HC/pad switches)
+        {"STRATA_HIPBLASLT_AUTO", "1"},  // find tools/hip/gfx<arch>-hipblaslt-<version>.txt beside the binary when
+                                         //   STRATA_HIPBLASLT_TUNING is not exported; no matching file, no change
         {"STRATA_TOPK_REG_MIN_BLOCKS", "4096"},   // the register top-k from 16K cells, not 28K: same ids; per 2,048 queries the ref takes 1.0 / 2.4 / 3.9 ms at 16K / 20K / 24K cells, the scan 0.87 / 0.93 / 1.00
         // decode
         {"STRATA_Q8_PACKED", "1"},       // the packed Q8_0 decode layout: +2.3% (S26)

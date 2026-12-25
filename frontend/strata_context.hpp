@@ -43,6 +43,9 @@ struct strata_context {
     // Stop the task loop and wake pending HTTP readers before joining the HTTP thread.
     void start_loop();
     void stop_loop();
+    // wait up to timeout_ms for armed stream generators to emit their terminal events (after stop_loop, before
+    // terminate): the shutdown teardown must be explicit on the wire, not a silent close (id:9d391f).
+    void wait_live_streams(int timeout_ms) const;
     void terminate();
 
     // Non-blocking: true once the engine process has exited; `why` names the signal or exit code.

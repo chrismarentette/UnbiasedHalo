@@ -41,6 +41,14 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
                                  int64_t K, void* stream = nullptr);
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+/// halo-opt-6a (STRATA_PF_GEMM=1, STRATA_PF_Q8_INLINE!=0): the same Y = beta * Y + X . W^T with the weight given as
+/// GGML Q8_0 blocks (32 int8 + one FP16 scale per 32 values, row stride K / 32 * 34 bytes), dequantized INLINE into
+/// the WMMA kernel's LDS: no FP16 weight image ever touches global memory.  Bitwise the
+/// strata::kernels::dequant_f16 + strata_pf_gemm_f16_ld pair (hip_prefill_q8_inline_parity: the same halves land in
+/// the same LDS slots, the same k order).  X: T x K FP16, row stride ldx >= K, a multiple of 8.  Requires T >= 64,
+/// N >= 1024, K a multiple of 64, beta 0 or 1.  False (nothing launched) otherwise / off gfx11.
+bool strata_pf_gemm_q8f16(const uint16_t* X, int64_t ldx, const void* W_q8, float* Y, int64_t T, int64_t N,
+                          int64_t K, int64_t ldy, float beta, void* stream = nullptr);
 
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,

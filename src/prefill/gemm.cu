@@ -7,6 +7,7 @@
 
 #ifdef STRATA_USE_HIP
 #include "wmma_gemm.h"
+#include "q8_inline_gate.hpp"   // halo-opt-6a-max-t: STRATA_PF_Q8_INLINE_MAX_T parse + eligibility (pure, host-tested)
 #endif
 
 #include <cublas_v2.h>
@@ -32,7 +33,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#if !defined(_WIN32)
+#include <unistd.h>   // halo-opt-6a: readlink("/proc/self/exe") for the tuning table auto-lookup
+#endif
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
@@ -238,9 +243,39 @@ struct HipLtDescriptors {
     }
 };
 
+// halo-opt-6a (STRATA_HIPBLASLT_AUTO=1, set by the gfx1151 default table): with no STRATA_HIPBLASLT_TUNING
+// exported, look for the shipped calibration beside the executable - <exe>/../../tools/hip (dev builds),
+// <exe>/../tools/hip or <exe>/../share/strata (install layouts) - for the exact-arch, exact-hipBLASLt-version
+// file.  Nothing found: stay on hipBLASEx exactly like today's default.  (Windows keeps the explicit export.)
+std::string hipblaslt_auto_table(const std::string& arch, int version) {
+#if defined(_WIN32)
+    (void) arch; (void) version;
+    return {};
+#else
+    char p[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
+    if (n <= 0) return {};
+    std::string exe(p, (size_t) n);
+    const size_t k = exe.find_last_of('/');
+    if (k == std::string::npos) return {};
+    const std::string dir = exe.substr(0, k);
+    const std::string name = arch + "-hipblaslt-" + std::to_string(version) + ".txt";
+    for (const char* rel : {"/../../tools/hip/", "/../tools/hip/", "/../share/strata/"}) {
+        std::string cand = dir + rel + name;
+        std::ifstream probe(cand);
+        if (probe.good()) return cand;
+    }
+    return {};
+#endif
+}
+
 std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t workspace_bytes) {
-    const char* path = std::getenv("STRATA_HIPBLASLT_TUNING");
-    if (!path || !*path) return nullptr;
+    const char* env_path = std::getenv("STRATA_HIPBLASLT_TUNING");
+    std::string path = (env_path && *env_path) ? std::string(env_path) : std::string();
+    if (path.empty()) {
+        const char* a = std::getenv("STRATA_HIPBLASLT_AUTO");
+        if (!(a && a[0] == '1')) return nullptr;   // no table exported and no auto-lookup: unchanged default
+    }
 
     auto state = std::make_unique<HipLtState>();
     state->workspace = workspace;
@@ -264,6 +299,13 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     std::string arch(properties.gcnArchName);
     const auto suffix = arch.find(':');
     if (suffix != std::string::npos) arch.resize(suffix);
+
+    if (path.empty()) {   // halo-opt-6a: no explicit export - resolve the shipped table beside the executable
+        path = hipblaslt_auto_table(arch, version);
+        if (path.empty()) return nullptr;   // no table for this arch/version: hipBLASEx as before the auto-lookup
+        if (std::getenv("STRATA_HIPBLASLT_VERBOSE"))
+            std::fprintf(stderr, "prefill gemm: hipBLASLt tuning auto-resolved to %s\n", path.c_str());
+    }
 
     std::string error;
     if (!state->table.load(path, arch, version, error)) {
@@ -1054,8 +1096,14 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
-    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
-    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
+    // halo-opt-6a: the dense WMMA floor is STRATA_PF_GEMM_MIN_T (default 64, the kernel floor), decoupled from
+    // STRATA_PF_SWITCH_MIN_T: that switch gates the rounding-sensitive hyper-connection and padding switches in
+    // prefill.cpp, and holding the dense GEMMs behind it (the Aurora launch set it to 4096) left every
+    // T = 256..4095 cached-prefix turn on the hipBLASLt fallback or rocBLAS (docs/HALO-OPT6-STRIX-AUDIT.md
+    // Rank 1).  The kernel still refuses T < 64; STRATA_PF_GEMM_MIN_T=0 runs it from its floor, a bigger value
+    // restores a min-T gate of the user's own.
+    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_GEMM_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 64; }();
+    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // on by default on gfx1151
     if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
@@ -1231,12 +1279,33 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
 #ifdef STRATA_USE_HIP
-    // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
+    // halo-opt-6a (with STRATA_PF_GEMM=1, which the gfx1151 default table sets): a Q8_0 dense projection runs on the
+    // WMMA GEMM with the weight dequantized INLINE - the 32-value Q8_0 blocks go to FP16 in registers and LDS at
+    // the tile's own pace, so the N x K FP16 image (50 MiB at 10240 x 2560, 60 at 12288 x 2560) never round-trips
+    // the scratch.  Bitwise the dequant_f16 + strata_pf_gemm_f16_ld pair below (hip_prefill_q8_inline_parity: the
+    // same halves in the same LDS, the same WMMA k order); STRATA_PF_Q8_INLINE=0 opts out.
+    // halo-opt-6a-max-t: because the inline kernel re-dequantizes each Q8_0 block once per M tile, it loses on long
+    // prompts (ABBA #a: +4.69% pp at T 2903 but -3.42% medium_16k / -2.85% deep_context).  STRATA_PF_Q8_INLINE_MAX_T
+    // caps T for the inline route (default 4096, "0" = uncapped); above the cap we fall through to the amortized
+    // scratch dequant (dequant_f16 + strata_pf_gemm_f16).  Parsed once on init; a malformed value warns once.
+    static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
+    static const bool q8_on = [] { const char* v = std::getenv("STRATA_PF_Q8_INLINE"); return !v || v[0] != '0'; }();
+    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_GEMM_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 64; }();
+    static const int64_t q8_inline_max_t = [] {
+        bool invalid = false;
+        const int64_t v = strata_pf_parse_q8_inline_max_t(std::getenv("STRATA_PF_Q8_INLINE_MAX_T"), &invalid);
+        if (invalid)
+            std::fprintf(stderr, "strata prefill: STRATA_PF_Q8_INLINE_MAX_T is not a valid non-negative integer, using 4096\n");
+        return v;
+    }();
+    if (pf_on && strata_pf_q8_inline_eligible(T, pf_min_t, q8_inline_max_t, q8_on) && ggml_type == 8 /* GGML_TYPE_Q8_0 */ &&
+        strata_pf_gemm_q8f16(X, ldx > 0 ? ldx : K, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
+        return;
+    }
+    // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_GEMM_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
     // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
     static const bool pad_on = [] { const char* v = std::getenv("STRATA_PF_PAD"); return v && v[0] == '1'; }();
-    static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
-    static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
     if (pad_on && pf_on && T >= pf_min_t && T >= 64 && N >= 512 && K % 32 == 0 && N * (K + 64) <= scratch_elems_) {
         const int64_t ldw = K + 64;
         if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
