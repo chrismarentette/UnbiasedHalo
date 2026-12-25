@@ -1,7 +1,7 @@
 # PATCH-MINE-2026-12 — DeepSeek-V4.1 + NemoChonk mining for the v0.5.1 model-support release
 
-Card `id:9492ff`. Mined 2026-12-23 (overnight session, lane `node2`). Every verdict cites the commit or
-document it came from; the raw lane lists and receipts live in `node2:~/scratch/9492ff/`.
+Mined 2026-12-23 (overnight session). Every verdict cites the commit or
+document it came from; the raw lane lists and receipts live in the private scratch receipt dir.
 
 ## Method and sources (with the honest coverage note)
 
@@ -234,25 +234,25 @@ ampere-ada, metal, cpu, auto}` — **no HIP target**; `check-nemochonk` hard-fai
 HIP port candidate list (what has to move, in build order):
 
 1. **Build lane** — `cmake/nemochonk.mk` + `cmake/nemochonk.cmake`: add `CHONK_GPU=strix` mapping to
-   `-DGGML_HIP=ON -DGGML_ROCM_TARGETS=gfx1151` with the house compiler env
-   (`$HOME/rocm/install/bin/amdclang{,++}`, `LD_LIBRARY_PATH=$HOME/rocm/install/lib` — the exact
-   configure the engine already uses); relax `check-nemochonk`'s nvcc gate to accept hipcc.
+ `-DGGML_HIP=ON -DGGML_ROCM_TARGETS=gfx1151` with the house compiler env
+ (`$HOME/rocm/install/bin/amdclang{,++}`, `LD_LIBRARY_PATH=$HOME/rocm/install/lib` — the exact
+ configure the engine already uses); relax `check-nemochonk`'s nvcc gate to accept hipcc.
 2. **The fork's CUDA-only delta** — the NemoChonk model itself is backend-neutral ggml graph code;
-   the CUDA surfaces are (a) `gated_delta_net.cu` + the lightning-indexer/sparse-selection ops the
-   model registers, (b) MXFP4 expert matmul paths, (c) our `gdp.cu` wrapper. Items (a)/(b) already
-   have ggml HIP fallbacks or generic paths in-tree upstream — the gate is *correctness on HIP*, not
-   missing kernels; run `tests/test-backend-ops` scoped to the used ops on gfx1151 first.
+ the CUDA surfaces are (a) `gated_delta_net.cu` + the lightning-indexer/sparse-selection ops the
+ model registers, (b) MXFP4 expert matmul paths, (c) our `gdp.cu` wrapper. Items (a)/(b) already
+ have ggml HIP fallbacks or generic paths in-tree upstream — the gate is *correctness on HIP*, not
+ missing kernels; run `tests/test-backend-ops` scoped to the used ops on gfx1151 first.
 3. **`gdp3<>` fused kernels → HIP**: straight `hipcc` translation is mechanical (same warp ops), but
-   `<<<grid,block>>>` launches assume 32-wide warps both ways (RDNA3.5 wave32 — fine) and the
-   `CHONK_COMPARE_GGML` parity jig (`make test-nemochonk-gdp`) must be re-pointed at
-   `libggml-base.a` + `libggml-hip.a` from the HIP build dir. Follow the engine's `hip_or_cuda.h`
-   shim pattern (`include/strata/dsv41/hip_or_cuda.h`) instead of inventing a new one.
+ `<<<grid,block>>>` launches assume 32-wide warps both ways (RDNA3.5 wave32 — fine) and the
+ `CHONK_COMPARE_GGML` parity jig (`make test-nemochonk-gdp`) must be re-pointed at
+ `libggml-base.a` + `libggml-hip.a` from the HIP build dir. Follow the engine's `hip_or_cuda.h`
+ shim pattern (`include/strata/dsv41/hip_or_cuda.h`) instead of inventing a new one.
 4. **Memory placement**: `CHONK_PLACEMENT=cache` (`-ngl all -ncmoe 13 --moe-cache-mib 2048`) was
-   tuned for a dedicated 24 GiB RTX card. Strix UMA has no host/device wall — the preset should
-   become `fit` with a Strix preset (`CHONK_ARCH_strix`), and the expert-cache-preset doc gets a
-   121 GiB-UMA row. Cross-check against the §2e `--moe-cache-fit` rules.
+ tuned for a dedicated 24 GiB RTX card. Strix UMA has no host/device wall — the preset should
+ become `fit` with a Strix preset (`CHONK_ARCH_strix`), and the expert-cache-preset doc gets a
+ 121 GiB-UMA row. Cross-check against the §2e `--moe-cache-fit` rules.
 5. **Vision/MTP**: after the §1 pin bump, test `mmproj-BF16.gguf` (3.38 GB) on HIP and the
-   `mtp-...-Q8_0` drafter (3.53 GB); both are "unverified" per `docs/NEMOCHONK.md` even on CUDA.
+ `mtp-...-Q8_0` drafter (3.53 GB); both are "unverified" per `docs/NEMOCHONK.md` even on CUDA.
 
 ## 5. Gap table: card claim vs verified state
 
@@ -323,7 +323,7 @@ a partial view of the then-git-unreachable `WINDOW-1217+`; that window is now cl
 ## 7. v0.5.1 ADOPT set (defines release scope)
 
 **Must-land (model support):**
-1. `third_party/nemochonk` pin bump `ea376968 → c6d7b7c1b` (§1) + gdp patch re-check + mmproj/MTP/prefix-reuse verification matrix on the pinned server (CUDA box or CPU placement on node2's small lane — never beside the resident brain). **Watch (§2f):** built-in MTP `3ea58b123` + recurrent-rollback `67c5ad3dd` land on master *after* the sync cutoff — supersede-check the rollback pair and take MTP with the next `mistral5` sync; carry unsloth `38eddb318` until then.
+1. `third_party/nemochonk` pin bump `ea376968 → c6d7b7c1b` (§1) + gdp patch re-check + mmproj/MTP/prefix-reuse verification matrix on the pinned server (CUDA box or CPU placement on the small local lane — never beside the resident brain). **Watch (§2f):** built-in MTP `3ea58b123` + recurrent-rollback `67c5ad3dd` land on master *after* the sync cutoff — supersede-check the rollback pair and take MTP with the next `mistral5` sync; carry unsloth `38eddb318` until then.
 2. Front-end submodule forward-merge carrying native `deepseek41` (`74bca3950` + `a07421535` + graph deps `e412c6f46`/`4783b1145`) with the DSML-heal + minja-heal branches re-based on top; gate = existing dsv41 smoke (`tools/dsv41/smoke.py` names Paris) + parser test-suite unchanged (§2a). Conflict surfaces to catalog at bump time now include `b8cf501a3` (create_memory refactor) and `af0cdb0a1` (pre-tokenizer regex engine) — §2f.
 3. `58e38bdf6` iGPU lazy-mode fix + `6a56d78b9` autoparser string-args fix (both tiny front-end adopts) + `25dc00738` cpp-httplib 0.72.0 vendor bump through the security-vendor audit flow (§2f).
 4. Template/minja batch: the jinja-parity fixes listed in `scratch/9492ff/nemo-mine/lanes3.txt` that touch features our shipped templates use, re-based under our `dict()` heal, **plus** the unslothai 301/301 NemoChonk template set (§6), **plus** the review-r1 window trio `1e64a02f0`/`87a9305f0`/`f9e6c2572` with the pre-tokenizer suite re-run (§6 addendum).
@@ -336,9 +336,9 @@ a partial view of the then-git-unreachable `WINDOW-1217+`; that window is now cl
 
 **Operator scope call required before the release branch cuts (this mine cannot make it):**
 9. **v0.2.40 re-import of `strata-dsv41`** (§3): upstream froze-at-v0.2.4 is now 8,887 commits away and
-   ships 1214 + dsv41-vision + HIP unification. Re-import = biggest model-support win available for
-   0.5.1 but carries a large diff audit (fork HIP deltas vs upstream's own HIP work); staying on 1017
-   is legitimate only with the honesty line in the README (§5). Decision + card, not silent drift.
+ ships 1214 + dsv41-vision + HIP unification. Re-import = biggest model-support win available for
+ 0.5.1 but carries a large diff audit (fork HIP deltas vs upstream's own HIP work); staying on 1017
+ is legitimate only with the honesty line in the README (§5). Decision + card, not silent drift.
 
 **Explicitly out of 0.5.1:** Spark2.5, EXAONE 4, pixtral mtmd, moe-cache code-level adoption (design
 notes only), upstream CUDA/Metal/HIP-kernel perf ports beyond §2d, DSV4.1-Flash-**1214** support
@@ -351,11 +351,11 @@ branch-cut time, re-validating the §2f rows against whatever the sync folded in
 
 ## Appendix — receipts
 
-- Lane enumerations: `node2:~/scratch/9492ff/nemo-mine/lanes*.txt` (git-log sweeps over `3bb63cbcb..origin/mistral5`).
+- Lane enumerations: `<scratch>/nemo-mine/lanes*.txt` (git-log sweeps over `3bb63cbcb..origin/mistral5`).
 - Post-pin nemochonk list: `git rev-list --count ea376968..origin/mistral5` = 7; per-commit stats printed in session.
 - Fork pin lineage: `git log --oneline -12 7b97450c3` (submodule), fork-master stale snapshot `3bb63cbcb` dated 2026-10-20, `merge-base(origin/mistral5, fork/master) = 3bb63cbcb`.
-- Unsloth pins inventory: `node2:~/scratch/9492ff/uchecks.json` + extract `/tmp/uch.out` (feature-checks entries for `#489/#729/#735/#736/#776/#777/#780/#793/#820`, NemoChonk template `#738`+`#755`, MTP indexer-cache fix `38eddb318`).
+- Unsloth pins inventory: `<scratch>/uchecks.json` + extract `/tmp/uch.out` (feature-checks entries for `#489/#729/#735/#736/#776/#777/#780/#793/#820`, NemoChonk template `#738`+`#755`, MTP indexer-cache fix `38eddb318`).
 - Strata gap: GitHub API `compare/96ca4383...715c2c3b` → `total_commits: 8887`; tags API (`v0.2.5`→`v0.2.40`); Dec-22/23 dsv41+nemochonk commit list `~/.hermes/.../scratch/strata-commits.txt` (page 1 of `commits?since=2026-10-24`).
-- Network receipts: `node2:~/scratch/9492ff/{ggml.log,ggml2.log,niko.log,fork.log,unsloth.log,strata.log}` — ggml-org **git transport** unreachable during the first-pass session (RC=124 twice, one earlier RC=124 `ls-remote`); all other GitHub remotes reachable at least once. **Review-r1 correction:** REST (`api.github.com`) worked throughout, and git transport recovered 2026-12-23 01:27 EST — fetch receipt `node2:~/scratch/9492ff/ggml3.log` (RC=0, `ggml/master` = `b580dc116`).
-- §2f sweep receipts: `node2:~/scratch/9492ff/rest/` — `p1.json`+`p2.json` (raw REST pages, `since=2026-12-17T23:10Z`, 100+98 commits, head `b580dc116` 2026-12-23T01:44:57Z), `window.json` (compact 198), `mistral5-ancestry.txt` (`git rev-list origin/mistral5`, 5,253 shas), `unmined.json` (198/198 absent), `c<sha>.json` (per-commit file stats for every verdict row). Ancestry spot-checks: `3ea58b123`/`67c5ad3dd` `merge-base --is-ancestor` → NOT in `origin/mistral5`; `c6d7b7c1b` NOT an ancestor of `ggml/master`.
+- Network receipts: `<scratch>/{ggml.log,ggml2.log,niko.log,fork.log,unsloth.log,strata.log}` — ggml-org **git transport** unreachable during the first-pass session (RC=124 twice, one earlier RC=124 `ls-remote`); all other GitHub remotes reachable at least once. **Review-r1 correction:** REST (`api.github.com`) worked throughout, and git transport recovered 2026-12-23 01:27 EST — fetch receipt `<scratch>/ggml3.log` (RC=0, `ggml/master` = `b580dc116`).
+- §2f sweep receipts: `<scratch>/rest/` — `p1.json`+`p2.json` (raw REST pages, `since=2026-12-17T23:10Z`, 100+98 commits, head `b580dc116` 2026-12-23T01:44:57Z), `window.json` (compact 198), `mistral5-ancestry.txt` (`git rev-list origin/mistral5`, 5,253 shas), `unmined.json` (198/198 absent), `c<sha>.json` (per-commit file stats for every verdict row). Ancestry spot-checks: `3ea58b123`/`67c5ad3dd` `merge-base --is-ancestor` → NOT in `origin/mistral5`; `c6d7b7c1b` NOT an ancestor of `ggml/master`.
 - Model-card captures: HF unsloth/DeepSeek-V4.1-Flash-1017-GGUF; HF mistralai/NemoChonk-Nano-95B-A7B-Preview; unsloth.ai `/docs/models/deepseek-v4.1-flash` (updated 2026-12-14), `/docs/models/mistral-5-nemochonk.md`.

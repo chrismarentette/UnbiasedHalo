@@ -27,8 +27,8 @@ Engines that predate the fields simply do not send them; nothing in the protocol
 { "expert_slots": 24576, "expert_slots_requested": 24576, "cache_degraded": false }
 ```
 
-* JSON `int` / `int` / `bool` — the exact shapes `strata-ctl.py`, `node2-uma-probe.py`, `stack-status.py` and
-  `node2-exclusive-window.py` read natively and prefer over their journal fallbacks.
+* JSON `int` / `int` / `bool` — the exact shapes `strata-ctl.py`, `uma-probe.py`, `stack-status.py` and
+  `exclusive-window.py` read natively and prefer over their journal fallbacks.
 * All three are `null` when the engine never reported them, which keeps the probes' journal fallback working
   against an older engine instead of reporting a confident zero.
 * `expert_slots` and `cache_degraded` track **live residency after a VRAM sizing**: once a `POST /v1/vram`

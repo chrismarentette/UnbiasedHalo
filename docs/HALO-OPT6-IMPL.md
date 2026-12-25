@@ -48,7 +48,7 @@ placement/alignment/allocation changes: no arithmetic moves, no output bit chang
 - `tools/amd_audit/check_wave32_tripwire.py .` and `check_row33_basis.py .`: PASS.
 - Spill gate: `u3_spillcount.py` capture of `strata` vs a fresh 49c523d base build, same config:
   `2545` kernels / `35` nonzero spills both sides, `new_or_grown {}`, verdict PASS
-  (`~/scratch/halo-opt6/opt6_spill_{base,new}.json`).
+  (scratch receipts `halo-opt6/opt6_spill_{base,new}.json`).
 - `doc_citation_guard`: PASS after the five line citations this diff shifted were re-pointed
   (`README.md`, `docs/ENGINEERING_NOTES.md`, `docs/POLY-POLY9-SYNC.md`, `tools/check_doc_citations.py`).
 - `bench.ab.test_ab_run` (ctest `ab_run_test`) fails identically at pristine 49c523d on this host

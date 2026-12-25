@@ -12,7 +12,7 @@
 `UnbiasedHalo` (`chrismarentette/UnbiasedHalo`) permanently diverged from `robertkarl/UnbiasedStrata` at `v0.2.0` to focus exclusively on AMD ROCm/HIP (`gfx1151` Strix Halo primary; `gfx1100`/`gfx1201`), while retaining `strata` / `unbiased-strata` / `STRATA_*` across internal C++, CMake, frontend, house infrastructure, monitoring, benchmarks, and agent skills.
 
 This plan provides:
-1. A **complete 4-node fleet inventory** (`engine-host `UnbiasedHalo``, `ops repo (`~/house`)` + runtime host files, `bench-host `lsmtop`` & `salted-bench`, control-plane host Hermes memories/skills/config).
+1. A **complete multi-host fleet inventory** (`engine host (UnbiasedHalo)`, `ops repo (private)` + runtime host files, the bench hosts and the control-plane host's memories/skills/config).
 2. A **canonical `unbiased-halo` naming table** covering binaries, CMake targets, headers, namespaces, `HALO_*` environment variables (with transitional `STRATA_*` fallback shims), HTTP/API contracts, systemd/llama-swap units, and on-disk formats.
 3. A **compat-shim specification** (`halo::platform::getenv_compat` + CMake/Python/frontend shims) so existing scripts, `llama-swap` configs, and user environments never break mid-cutover.
 4. A **blast-radius checklist** and **atomic cutover sequence** strictly gated after `id:79896f`.
@@ -22,7 +22,7 @@ This plan provides:
 | Scope | Location | Measured Footprint (git-tracked, verified 2026-12-18) |
 | --- | --- | --- |
 | **1. Engine Repo** | `UnbiasedHalo` (`49c523d`) | **883** tracked files (of **1,093** `git ls-files`) reference `strata`; **270** tracked paths contain `strata`; **177** headers under `include/strata/` across **14** direct subdirs (**17** nested dirs) + **12** under `third_party/strata-inkling/include/strata/`; **403** files with **1,084** `#include` directives; **60** unique `namespace strata*` names; **21** unique CMake `strata*` libraries (**22** `add_library` calls) + **17** unique `strata*` executables (**13** in root `CMakeLists.txt` + **4** in sub-`CMakeLists.txt`); **774** unique `STRATA_*` env/CMake/macro symbols across tracked files (**534** direct C++ `getenv`/`env_*` call sites). |
-| **2. Ops & Host Runtime** | Ops repo (`~/house`), `/etc/systemd/system`, `~/.local/bin`, `~/.config` | **14** active files in ops repo (`stack-status.py`, `harness-soak.py`, `house-dashboard.py`, `halo-ops.py`, `strata-ctl.py`, `house-round.sh`, `jigs/state/services.json`, `jigs/state/watch-state.json`, `jigs/state/unit-inventory.json`, `jigs/INDEX.md`, `jigs/drawer/hip-vmm-elastic-probe/README.md`, `deploy/plugins/wallclock-guard/__init__.py`, `deploy/agents-md/AGENTS.md`, `docs/INFRA_TRUTH.md`; **`house-dashboard.html` has 0 matches**); **0** direct `strata` strings in `taskq.py` (already `unbiased-halo`) or `duty-report.py` (reads `services.json`); plus **8** runtime host paths (`unbiased-strata.service` + `99-oom-protect.conf`, `50-unbiased-strata.rules`, `~/.local/bin/unbiased-strata-launch`, `~/.local/bin/strata-switch`, `~/.config/llama-swap/config.yaml`, `~/.config/unbiased-strata/mode`, `~/.cache/unbiased-strata/kv-spill`, `~/engines/unbiased-halo/bin/*`). |
+| **2. Ops & Host Runtime** | Ops repo (private), `/etc/systemd/system`, `~/.local/bin`, `~/.config` | **14** active files in ops repo (`stack-status.py`, `harness-soak.py`, `house-dashboard.py`, `halo-ops.py`, `strata-ctl.py`, `house-round.sh`, `jigs/state/services.json`, `jigs/state/watch-state.json`, `jigs/state/unit-inventory.json`, `jigs/INDEX.md`, `jigs/drawer/hip-vmm-elastic-probe/README.md`, `deploy/plugins/wallclock-guard/__init__.py`, `deploy/agents-md/AGENTS.md`, `docs/INFRA_TRUTH.md`; **`house-dashboard.html` has 0 matches**); **0** direct `strata` strings in `taskq.py` (already `unbiased-halo`) or `duty-report.py` (reads `services.json`); plus **8** runtime host paths (`unbiased-strata.service` + `99-oom-protect.conf`, `50-unbiased-strata.rules`, `~/.local/bin/unbiased-strata-launch`, `~/.local/bin/strata-switch`, `~/.config/llama-swap/config.yaml`, `~/.config/unbiased-strata/mode`, `~/.cache/unbiased-strata/kv-spill`, `<runtime-dir>/bin/*`). |
 | **3. Bench & Monitor** | `lsmtop` & `salted-bench` | **`lsmtop`**: **14** tracked files total — **9** source/test/tool files (`src/main.rs`, `src/net/collector.rs`, `src/net/discover.rs`, `src/sampling.rs`, `tests/sampling_loop.rs`, `tools/capture_session.py`, `tools/engine_verify.py`, `tools/record_demo.py`, `tools/test_engine_verify.py`) + **5** doc/trace files (`README.md`, `help.md`, `docs/RELEASE_SOP.md`, `CHANGELOG.md`, `tools/traces/*`), plus deployed `~/.lsmtop/config.json` on engine & control-plane hosts (both primary and secondary entries). **`salted-bench`**: `pareto-dashboard.py` (15 hits incl. unit test), `index.html`, and historical markdown reports. |
 | **4. Control Plane** | Control-plane `~/.hermes/` | `config.yaml` (engine-host provider IDs & key env var), `memories/MEMORY.md`, `skills-curated/house/` (`SKILL.md`, `references/strata-engine-surface.md`, `references/fleet-details.md`, `references/policies.md`, `references/worker-routing.md`, `references/hotrod-tricks.md`, `references/engine-lineage-2026-11-28.md`), and `skills/` (`llama-service-ops/SKILL.md` + `references/moe-expert-cache.md` + `references/unified-memory.md`, `unsloth-rocm-finetuning`, `comfyui-generate`, `radio-drama-production`, `unbiased-halo-gates`, `moe-offload-engine`). |
 
@@ -42,7 +42,7 @@ This plan provides:
 | **Switch Script** | `~/.local/bin/strata-switch` | `~/.local/bin/halo-switch` | Symlink `strata-switch -> halo-switch` until B5 |
 | **Mode State File** | `~/.config/unbiased-strata/mode` (`STRATA_MODE_FILE`) | `~/.config/unbiased-halo/mode` (`HALO_MODE_FILE`) | Launcher reads `HALO_MODE_FILE`, falls back to `STRATA_MODE_FILE`, then `~/.config/unbiased-halo/mode`, then `~/.config/unbiased-strata/mode` |
 | **KV Spill Dir** | `~/.cache/unbiased-strata/kv-spill` | `~/.cache/unbiased-halo/kv-spill` | Move/symlink existing cache dir during B3 maintenance window |
-| **Frontend Binary** | `unbiased-strata` | `unbiased-halo` | Symlink `unbiased-strata -> unbiased-halo` in `~/engines/unbiased-halo/bin/` until B5 |
+| **Frontend Binary** | `unbiased-strata` | `unbiased-halo` | Symlink `unbiased-strata -> unbiased-halo` in the engine install `bin/` until B5 |
 | **Primary Engine** | `strata` | `halo` | Symlink `strata -> halo` in `bin/` + `--engine` lookup fallback |
 | **Qwen4 Engine** | `strata-q4` (copied from `strata` built with `q4_lite`) | `halo-q4` | Symlink `strata-q4 -> halo-q4` in `bin/` |
 | **Inkling-2 Engine** | `strata-ik2` | `halo-ik2` | Symlink `strata-ik2 -> halo-ik2` in `bin/` |
@@ -68,7 +68,7 @@ This plan provides:
 
 | Surface | Current Wire Value | Canonical `unbiased-halo` Value | Compat / Consumer Impact |
 | --- | --- | --- | --- |
-| **`.strata` Container Format** | Extension `.strata`, magic `STRATA\x00\x01`, `tools/strata_pack.py` `"format": "strata-pack"` | **KEEP `.strata` magic & `"strata-pack"` format identifier** (existing model packs in `~/models/strata-packs/*` & Hy4 `.strata` shards are immutable on-disk artifacts). Rename tool script to `tools/halo_pack.py` (with `strata_pack.py` wrapper). | Zero re-packing of 100+ GB packs required. |
+| **`.strata` Container Format** | Extension `.strata`, magic `STRATA\x00\x01`, `tools/strata_pack.py` `"format": "strata-pack"` | **KEEP `.strata` magic & `"strata-pack"` format identifier** (existing model packs in `<model-dir>/strata-packs/*` & Hy4 `.strata` shards are immutable on-disk artifacts). Rename tool script to `tools/halo_pack.py` (with `strata_pack.py` wrapper). | Zero re-packing of 100+ GB packs required. |
 | **HTTP `GET /health`** | `{"status":"ok", "service":"strata", "loaded":true, ...}` (`frontend/strata_context.cpp:1964`) | `{"status":"ok", "service":"halo", "loaded":true, ...}` | Update `frontend/tests/e2e.sh` & `tools/` (`is_strata`/`wait_ready` checks) to accept `"halo"` or `"strata"`. |
 | **HTTP `GET /v1/models`** | `"owned_by": "unbiasedstrata"`, `"meta": {"engine": "strata\|strata-poly\|strata-ik2\|strata-hy4"}` (`frontend/strata_context.cpp:320-322, 1345`) | `"owned_by": "unbiasedhalo"`, `"meta": {"engine": "halo\|halo-poly\|halo-ik2\|halo-hy4"}` | `house/jigs/stack-status.py:605` defaults to `"unbiased-halo"` when missing; `salted-bench/pareto-dashboard.py` must match both `"halo"` and `"strata"`. |
 | **HTTP `POST /slots` / `engine_slot`** | `"engine_slot": ...` (`lsmtop/src/sampling.rs:484` detects `"engine_slot"` or `"prefill_done"`) | **KEEP `"engine_slot"`** (already vendor-neutral!). | Zero breakage for `lsmtop`. |
@@ -154,7 +154,7 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
 
 ## 4. Full Fleet Inventory & Blast-Radius Checklist
 
-### 4.1 Scope 1: `engine-host `UnbiasedHalo``
+### 4.1 Scope 1: `engine host (UnbiasedHalo)`
 
 - [ ] **CMake & Build System:**
   - `CMakeLists.txt` (1,228 matches: `project(strata)` -> `project(halo)`, 21 unique libs (22 declarations), 17 unique exes (13 root + 4 sub-CMake), `ENVIRONMENT "STRATA_..."` ctest props)
@@ -188,9 +188,9 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
   - Live docs to update: `README.md`, `SPEC.md`, `docs/DETAILS.md`, `docs/AMD_HIP.md`, `docs/AMD_HIP_PERFORMANCE.md`, `docs/BACKENDS.md`, `docs/BATCHING.md`, `docs/CORRECTNESS-PLAN.md`, `docs/STRIX_HALO.md`, `docs/RADEON_780M.md`, `docs/TROUBLESHOOTING.md`, `docs/QUANTS.md`, `docs/MULTI_GPU.md`, `docs/REPORTING_ETHIC.md`, `docs/monitoring/{prometheus.yml,servicemonitor.yaml,grafana-strata.json}`
   - Historical/Immutable: `PLAN.md`, `UPSTREAM.md`, `CHANGELOG.md`, `docs/paper/Strata-Paper.pdf`, `docs/strata-visualized.png`, `docs/strata-mem-layout.excalidraw`, `docs/benchmarks/*`
 
-### 4.2 Scope 2: `ops repo (`~/house`)` & Host Runtime
+### 4.2 Scope 2: `ops repo (private)` & Host Runtime
 
-- [ ] **`~/house` Jigs & State:**
+- [ ] **`<ops-repo>` Jigs & State:**
   - `jigs/stack-status.py`: `STRATA2` (L86), `_chip("engine.strata", ... "UnbiasedStrata" ...)` (L361), `systemctl is-active` loop `unbiased-strata` (L550), fallback engine `"unbiased-strata"` (L605), print labels `"engine-host strata"` / `"ENGINE STRATA"` (L723, L776) -> rename to `engine.halo` / `UnbiasedHalo` / `unbiased-halo` (accept both `unbiased-strata` and `unbiased-halo` during B2–B3).
   - `jigs/harness-soak.py`: `systemctl is-active unbiased-strata.service` & `journalctl -u unbiased-strata.service` (L256-259), key `engine_unbiased_strata` (L260, L448, L456, L464, L493) -> update to `unbiased-halo.service` & `engine_unbiased_halo` (note: check frozen schema contract with `_soak_ui` in `house-dashboard.py`; `_soak_ui` iterates `engines.values()` dynamically, so only `house-dashboard.py` selftests L5424/L5439 need lockstep update).
   - `jigs/house-dashboard.py`: `CHIP_HELP["engine.strata"]` (L161), `UNIT_DESC["unbiased-strata"]` (L187), selftests `engine_unbiased_strata` (L5424, L5439-5440). (`house-dashboard.html` already uses `unbiased-halo`.)
@@ -202,7 +202,7 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
   - `jigs/INDEX.md`: update `halo-ops.py` & `halo-ctl.py` descriptions.
   - `jigs/taskq.py`: **Already `unbiased-halo`** (L68, L98, L114, L388, L1852); **0** changes needed.
   - `deploy/plugins/wallclock-guard/__init__.py`: server regex `unbiased-strata` (L170) -> add `unbiased-halo` (`unbiased-(?:halo|strata)`).
-  - `deploy/agents-md/AGENTS.md`: `unbiased-strata :8086` & `strata-switch` (L15) -> `unbiased-halo :8086` & `halo-switch`, then run `python3 ~/house/jigs/agents-sync.py --apply` on the engine host.
+  - `deploy/agents-md/AGENTS.md`: `unbiased-strata :8086` & `strata-switch` (L15) -> `unbiased-halo :8086` & `halo-switch`, then run `python3 <ops-repo>/jigs/agents-sync.py --apply` on the engine host.
   - `docs/INFRA_TRUTH.md`: regenerated automatically by `jigs/infra-truth.py --apply` after service cutover.
 - [ ] **Host Systemd, Polkit, Launchers, & `llama-swap` (engine host):**
   - `/etc/systemd/system/unbiased-strata.service` + `unbiased-strata.service.d/99-oom-protect.conf` -> `/etc/systemd/system/unbiased-halo.service` + `99-oom-protect.conf` (**root hand-off to operator**).
@@ -269,12 +269,12 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
    - Dedicated `build-hip-tests` full `ctest --output-on-failure` (with `-DHALO_ENABLE_HIP=ON -DHALO_GEOMETRY=flash_next -DHALO_BUILD_TESTS=ON`, plus verify legacy `-DSTRATA_ENABLE_HIP=ON` compat configure).
    - `scripts/spill_diff.py` ELF `.hip_fatbin` 0-new-spills audit against `id:79896f` staged baseline.
    - `tools/check_doc_citations.py`, `tools/check_isa_guard.py`, `tools/check_win_shim_guard.py`, `tools/amd_audit/check_wave32_tripwire.py`, `tools/amd_audit/check_row33_basis.py`.
-3. Fast-forward merge to `main`, build `build-hip`, `build-hip-q4`, `build-hip-ik2`, `build-frontend`, and stage new `unbiased-halo`, `halo`, `halo-q4`, `halo-ik2`, `halo-poly` binaries into `~/engines/unbiased-halo/bin/` **alongside** `strata*` symlinks (zero service disruption yet).
+3. Fast-forward merge to `main`, build `build-hip`, `build-hip-q4`, `build-hip-ik2`, `build-frontend`, and stage new `unbiased-halo`, `halo`, `halo-q4`, `halo-ik2`, `halo-poly` binaries into the engine install `bin/` **alongside** `strata*` symlinks (zero service disruption yet).
 
 ### Phase B2 — Downstream Dual-Support Readiness (Zero-Downtime Prep)
 1. **`bench-host `lsmtop``:** Add `"unbiased-halo"`, `"halo"`, `"halo-q4"`, `"halo-ik2"`, `"halo-poly"` to `src/net/discover.rs`, dual-pattern support to `tools/capture_session.py` & `tools/engine_verify.py`, run `cargo test --offline` + `cargo clippy --all-targets -- -D warnings`, and deploy binary to `control-plane `~/lsmtop`` and `engine-host `~/lsmtop``.
 2. **`bench-host `salted-bench``:** Update `pareto-dashboard.py` to recognize both `halo` and `strata` engine strings; run self-tests.
-3. **`ops repo (`~/house`)`:** Update `stack-status.py`, `harness-soak.py`, `house-dashboard.py`, `halo-ops.py`, `halo-ctl.py` (keep `strata-ctl.py` shim), `wallclock-guard/__init__.py` to support `unbiased-halo` (and `unbiased-strata` during cutover); run `jig.py check` & `--selftest`s.
+3. **`ops repo (private)`:** Update `stack-status.py`, `harness-soak.py`, `house-dashboard.py`, `halo-ops.py`, `halo-ctl.py` (keep `strata-ctl.py` shim), `wallclock-guard/__init__.py` to support `unbiased-halo` (and `unbiased-strata` during cutover); run `jig.py check` & `--selftest`s.
 
 ### Phase B3 — engine host Atomic Service Cutover (Operator-Gated Maintenance Window)
 1. Pause `taskq` engine host lane if active; back up `~/.config/llama-swap/config.yaml`, `~/.local/bin/unbiased-strata-launch`, `~/.local/bin/strata-switch`, and `/etc/systemd/system/unbiased-strata.service`.
@@ -286,7 +286,7 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
      `sudo systemctl disable --now unbiased-strata.service && sudo rm -rf /etc/systemd/system/unbiased-strata.service /etc/systemd/system/unbiased-strata.service.d`
    - Install `/etc/systemd/system/unbiased-halo.service` (with `Alias=unbiased-strata.service` in `[Install]`), `/etc/systemd/system/unbiased-halo.service.d/99-oom-protect.conf`, and `/etc/polkit-1/rules.d/50-unbiased-halo.rules`.
    - Reload and enable cleanly: `sudo systemctl daemon-reload && sudo systemctl enable --now unbiased-halo.service`.
-6. Update `~/house/jigs/state/services.json` (`unbiased-strata` -> `unbiased-halo`), `~/house/deploy/agents-md/AGENTS.md` + `python3 ~/house/jigs/agents-sync.py --apply`, and `python3 ~/house/jigs/infra-truth.py --apply`.
+6. Update `<ops-repo>/jigs/state/services.json` (`unbiased-strata` -> `unbiased-halo`), `<ops-repo>/deploy/agents-md/AGENTS.md` + `python3 <ops-repo>/jigs/agents-sync.py --apply`, and `python3 <ops-repo>/jigs/infra-truth.py --apply`.
 
 ### Phase B4 — control-plane host Hermes Control-Plane Cutover
 1. Update `control-plane `~/.lsmtop/config.json`` target labels (`engine-host strata` -> `engine-host halo`).
@@ -295,9 +295,9 @@ inline const char* getenv_compat(const char* halo_name, const char* strata_name)
 
 ### Phase B5 — Post-Cutover Verification & Shim Retirement (`v1.0.0`)
 1. Run on the engine host:
-   - `python3 ~/house/jigs/stack-status.py` (verify `engine.halo` GREEN on `:8086`)
-   - `python3 ~/house/jigs/harness-soak.py` (verify `engine_unbiased_halo` active, 0 faults)
-   - `python3 ~/house/jigs/duty-report.py --no-post` (must return **GREEN**)
+   - `python3 <ops-repo>/jigs/stack-status.py` (verify `engine.halo` GREEN on `:8086`)
+   - `python3 <ops-repo>/jigs/harness-soak.py` (verify `engine_unbiased_halo` active, 0 faults)
+   - `python3 <ops-repo>/jigs/duty-report.py --no-post` (must return **GREEN**)
    - Verify `lsmtop` on the engine host & control-plane host attaches journald + `/slots` + `/metrics` cleanly.
 2. **Transitional Shim Retirement (post-`v1.0.0` soak):**
    - After 1 full release cycle with zero `STRATA_*` hits in `llama-swap`, `jigs/`, and `skills/`, remove `STRATA_*` env fallback shims, `strata*` binary symlinks, `Alias=unbiased-strata.service`, and `strata-switch` / `unbiased-strata-launch` symlinks in a dedicated `v1.1.0` cleanup card.

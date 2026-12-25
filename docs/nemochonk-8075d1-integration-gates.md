@@ -1,13 +1,13 @@
-# `id:8075d1` — NemoChonk Phase-2 Integration: WMMA Dense/Grouped, Planar MXFP4 + UE8M0 Delta-Pack, WY 3-Householder GDP, Q4_0 DSA KV — Gates on `gfx1151`
+# NemoChonk Phase-2 Integration: WMMA Dense/Grouped, Planar MXFP4 + UE8M0 Delta-Pack, WY 3-Householder GDP, Q4_0 DSA KV — Gates on `gfx1151`
 
 ## 1. Integration Line (`feat/nemochonk-native-hip`, from `8faa4b4d`)
 
 | commit | lane card | content |
 | :--- | :--- | :--- |
-| `948da3db` | `id:27c131` | planar MXFP4 + UE8M0 delta-pack + sparse col-major W2 (`--planar-mxfp4`) |
-| `90a2f7d1` | `id:0a4bb7` | gfx1151 Wave32 WMMA fused strided WY 3-Householder GDP prefill |
-| `6764d666` | `id:be6427` | Wave32 zero-spill WMMA dense (BF16/FP8-e8m0/Q8_0) + FP16/BF16 & INT8 grouped MXFP4 prefill; conflicts resolved keeping both planar and WMMA sides in `nc_kernels.cuh` / `nc_unit_test.cpp` |
-| `79980b47` | `id:5543be` | Wave32 WMMA MQA-16 Q4_0 KV prefill + 32k parity test |
+| `948da3db` | | planar MXFP4 + UE8M0 delta-pack + sparse col-major W2 (`--planar-mxfp4`) |
+| `90a2f7d1` | | gfx1151 Wave32 WMMA fused strided WY 3-Householder GDP prefill |
+| `6764d666` | | Wave32 zero-spill WMMA dense (BF16/FP8-e8m0/Q8_0) + FP16/BF16 & INT8 grouped MXFP4 prefill; conflicts resolved keeping both planar and WMMA sides in `nc_kernels.cuh` / `nc_unit_test.cpp` |
+| `79980b47` | | Wave32 WMMA MQA-16 Q4_0 KV prefill + 32k parity test |
 | `ec2014a6` | (this card) | 4 unit-test gate recalibrations forced by the GPU run (see §3) |
 
 ## 2. Cold Gates — PASS
