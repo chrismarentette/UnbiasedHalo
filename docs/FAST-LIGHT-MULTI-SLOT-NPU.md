@@ -19,7 +19,7 @@ However, **neither `--parallel 2..4` shared-KV concurrency nor multi-headed XDNA
    - `strata-ik2` (`src/ik2/ik2_main.cu`) implements `--parallel N` (`kParMax = 8`) via a `rid=`-tagged protocol, **partitions** full-attention KV as `ctx_s = ctx / g_par` (not prefix-shared), **hard-disables both DSpark and prompt lookup** when `g_par > 1`, and on `main` lacks `IK2_KV=q4` / `INKLING_HEAD_Q4` / `IK2_PHOTON` (those live on unmerged branch `feat/ik2-phase2-headq4-kvq4-photon`).
 3. **NPU hardware blocker (`/dev/accel/accel0`):** Live kernel cmdline carries `amd_iommu=off` -> `0` IOMMU groups -> in-tree `amdxdna` (`refcnt 0`) SVA bind fails -> `open("/dev/accel/accel0")` returns `-ENODEV` (`errno 19`). All NPU userspace stacks are gated on the reversible 1-reboot `iommu=pt` vs `amd_iommu=off` A/B protocol from `NPU-ZERO-LOSS-ARCHITECTURE.md` §3.
 4. **Shared LPDDR5X physics law:** Strix Halo's NPU5 shares the single **256-bit LPDDR5X pipe** (`256 GB/s` theoretical peak) with `gfx1151`. Concurrent weight-streaming NPU drafting collapses GPU MoE decode (`42.9 -> ~14 tok/s` external measurement cited in `NPU-ZERO-LOSS-ARCHITECTURE.md`). **Weight-streaming multi-head NPU drafters are forbidden.**
-5. **Viable NPU path is strictly bounded:** Only **Mode A (on-chip AIE2P tile SRAM, zero LPDDR5X traffic during GPU decode)** multi-head linear/MLP drafting — fed compact hidden states (`~8–9 KiB/token/lane`) — or **Mode B (phase-staggered bursts with DMA-BUF credit return)** can coexist with GPU decode without regression, and it must beat the **already-built GPU-native `--batch-mtp` baseline** before earning complexity.
+5. **Viable NPU path is strictly bounded:** Only **Mode A (on-chip AIE2P tile SRAM, zero LPDDR5X traffic during GPU decode)** multi-head linear/MLP drafting — fed compact hidden states (`fp16/bf16`, `4–4.5 KiB/token/lane`, `<= 18 KiB` total @ `B=4`; `8–9 KiB/lane` if `fp32`) — or **Mode B (phase-staggered bursts with DMA-BUF credit return)** can coexist with GPU decode without regression, and it must beat the **already-built GPU-native `--batch-mtp` baseline** before earning complexity.
 
 ---
 
@@ -62,7 +62,7 @@ From `include/strata/core/geometries/q4_lite.hpp` + `include/strata/core/geometr
 | `131,072` | `fp16` | `2.500 GiB` | `0.249 GiB` | `2.749 GiB` | `11.00 GiB` |
 | `262,144` | `fp16` | `5.000 GiB` | `0.436 GiB` | `5.436 GiB` | `21.74 GiB` |
 
-*Notes:* `int8` payload figures exclude per-head/block scales (`~5–40 MiB/slot`) and small fixed scratch arenas (`gdn_buffers`, `moe_buffers`, `block_buffers`, `ple_hist`). Even at **4 × 262k `int8`**, total slot state is only **~12 GiB** — fitting beside `33.75 GiB` `UD-Q4_K_XL` weights with **~65+ GiB to spare** (or all experts fully resident + generous KV growth headroom).
+*Notes:* `int8` payload figures exclude per-head/block scales (`~10–80 MiB/slot`: `32 B/cell/layer` across 10 QSA layers = `10 / 20 / 40 / 80 MiB/slot` at `32k / 64k / 128k / 262k`, per `include/strata/kernels/kv_q8.hpp:22-26`) and small fixed scratch arenas (`gdn_buffers`, `moe_buffers`, `block_buffers`, `ple_hist`). Even at **4 × 262k `int8`**, total slot state is only **~12 GiB** — fitting beside `33.75 GiB` `UD-Q4_K_XL` weights with **~65+ GiB to spare** (or all experts fully resident + generous KV growth headroom).
 
 ### 2.2 `Inkling-2-Mini-Q8_0` (`inkling2_loop` geometry)
 
@@ -76,7 +76,7 @@ From the live `Inkling-2-Mini-Q8_0.gguf` header:
 | `f16` (2 B, `main` default) | `131,072` | `4.00 GiB` | `480 MiB` | `ctx_s = 32,768`/slot; `+1.41 GiB` extra rings |
 | `f16` (2 B, `main` default) | `262,144` | `8.00 GiB` | `480 MiB` | `ctx_s = 65,536`/slot; `+1.41 GiB` extra rings |
 | `fp8` (1 B, `IK2_KV=fp8`) | `262,144` | `4.00 GiB` | `240 MiB` | `ctx_s = 65,536`/slot; `+0.70 GiB` extra rings |
-| `q4` (~0.5 B payload, branch) | `262,144` | `2.00 GiB` | `120 MiB` | Requires merging `feat/ik2-phase2-headq4-kvq4-photon` (`01ec2899`) |
+| `q4` (~0.5 B payload, branch) | `262,144` | `2.00 GiB` | `240 MiB` | `ctx_s = 65,536`/slot; `+0.70 GiB` extra rings (`layer_kv_fp8` keeps sliding visits in FP8 under `IK2_KV=q4`); requires merging `feat/ik2-phase2-headq4-kvq4-photon` (`01ec2899`, `src/ik2/ik2_main.cu:499-500`) |
 
 *Important semantics check:* On `strata-ik2`, `--parallel N` **slices** one full-attention buffer into `ctx / N` per slot (`src/ik2/ik2_main.cu:4195`, `:7904`). To give 4 slots **full 128k each**, total `--max-context` must be `524,288` (`8 GiB` FP8 / `16 GiB` F16 full-attn KV) — still easily inside `~85 GiB` headroom beside `25.83 GiB` weights!
 
@@ -89,7 +89,7 @@ From the live `Inkling-2-Mini-Q8_0.gguf` header:
 | **`frontend/` (`unbiased-strata`)** | **NO** | **NO** | **NO** | `engine_io_mtx` (`frontend/strata_context.cpp:251`, `:534`, `:555`) serializes one request at a time; zero `BGEN`/`BSTOP`/`BYIELD`/`rid=` handlers |
 | **`strata-q4` (`src/program/generate.cpp`)** | **YES** (`--batch 2..8`, `--slots` alias) | **NO** (per-slot `SessionState`) | **YES** (`--batch-mtp` / `STRATA_BATCH_MTP=1`, 1 proposal/slot, max `kVerifyMaxT = 8` rows -> **up to 4 slots × 2 rows**) | Needs `BGEN`/`BSTOP` frontend + `UD-Q4_K_XL` `trunk40` split/pack/MTP runtime |
 | **`strata-ik2` (`src/ik2/ik2_main.cu`)** | **YES** (`--parallel 2..8`, resident 1-GPU only) | **NO** (`ctx_s = ctx / g_par`, per-slot `hist` reuse) | **NO** (explicitly disabled when `g_par > 1` at `src/ik2/ik2_main.cu:6037-6040`) | Needs `rid=` frontend + draft-state-per-slot refactor + `IK2_KV=q4` merge from phase2 branch |
-| **`strata-q4` batch fusion envs** | `STRATA_BATCH_ATTN_ROWS=1`, `STRATA_BATCH_GDN_GROUPS=1`, `STRATA_QSA_SLOTS=1`, `STRATA_BATCH_SELF_COMMIT=1` (`src/core/verify.cpp`) | — | — | Already in-tree (default OFF); untested on `gfx1151` `q4_lite` |
+| **`strata-q4` batch fusion envs** | `STRATA_BATCH_ATTN_ROWS=1`, `STRATA_BATCH_GDN_GROUPS=1`, `STRATA_QSA_SLOTS=1`, `STRATA_BATCH_SELF_COMMIT=1` (`src/core/verify.cpp`) | — | — | Already in-tree (default OFF); untested on `gfx1151` `q4_lite`. Note: `STRATA_BATCH_SELF_COMMIT=1` (`src/core/verify.cpp:199-211`) and `STRATA_BATCH_GDN_GROUPS=1` commit fusion (`src/core/verify.cpp:3572`) apply only to one-row-per-slot windows (plain `--batch`), not 2-row `--batch-mtp` windows |
 
 *Key takeaway:* **Before writing any continuous scheduler or NPU code**, wiring `BGEN`/`BSTOP` into `unbiased-strata` unlocks `strata-q4`'s existing `--batch 2..4 --batch-mtp` path (plus its 4 fusion switches) immediately on `Qwen4-35B` with **zero engine kernel risk**.
 
@@ -111,7 +111,7 @@ Inherits the zero-loss law and IOMMU findings of house `reports/roi-radar/NPU-ZE
 
 | Candidate | Zero-loss mode | LPDDR5X traffic during GPU decode | Verdict |
 | --- | --- | --- | --- |
-| **Multi-head small MLP / linear drafter** (compact projection heads over GPU last-layer hidden state, `d = 2048` or `2304`, weights + activations resident **100% in AIE2P tile SRAM**) | **Mode A** | **Zero** (only `8–9 KiB/lane` hidden state + `~16 B` draft token IDs via shim DMA) | **Candidate — explore only post-IOMMU gate** |
+| **Multi-head small MLP / linear drafter** (compact projection heads over GPU last-layer hidden state, `d = 2048` or `2304`, weights + activations resident **100% in AIE2P tile SRAM**) | **Mode A** | **Zero** (only `4–4.5 KiB/lane` in `fp16/bf16`, `<= 18 KiB` @ `B=4` — or `8–9 KiB/lane` if `fp32` — plus `~16 B` draft token IDs via shim DMA) | **Candidate — explore only post-IOMMU gate** |
 | **Shared-body transformer drafter (`0.5–1B` weights)** running on NPU concurrently with GPU multi-slot decode | None (streams weights) | **High — steals 256-bit pipe** | **FORBIDDEN** |
 | **Pre-decode / idle-gap NPU burst** (e.g., draft priming during prompt->decode handoff or tool-call pause) | **Mode B** | Temporally separated; credit-returned before GPU decode resumes | **Viable secondary arm** |
 | **GPU-native `--batch-mtp`** (`strata-q4`, 4 slots × 2 rows = 8 rows) | GPU-only (already built) | Single UMA read of MoE experts amortized across all 8 rows | **Primary baseline to beat** |
@@ -147,14 +147,14 @@ Respects house priority order (P3 never preempts P1/P2; exclusive GPU windows `<
 | --- | --- | --- | --- |
 | **Phase 0 (Prep, no GPU window)** | Split + pack `Qwen4-35B-A3B-UD-Q4_K_XL` (`tools/qwen4_split_gguf.py` -> `trunk40` + pack + MTP rt); check `feat/ik2-phase2-headq4-kvq4-photon` merge state for `IK2_KV=q4` | None | `strata-q4` loads `UD-Q4_K_XL` cleanly; T=0 parity matches `UD-Q4_K_XL` baseline |
 | **Phase 1 (Multi-slot baseline, GPU-only)** | Wire `BGEN`/`BSTOP` (and `rid=` if targeting `ik2`) into `unbiased-strata` (Pillar 5) — or measure directly via `tools/batch_test.py` first to validate ROI before frontend refactor | Phase 0 | `>= 2` and `4` concurrent slots achieve **aggregate tok/s >= `1.5×` single-slot** on light carrier; per-slot TTFT regression `<= 10%` at 4 slots; greedy single-slot vs batch-slot parity passes (`tools/batch_test.py`); **negctl:** divergent row layout fails parity |
-| **Phase 2 (`--batch-mtp` + fusion switches)** | Enable `--batch-mtp` (`STRATA_BATCH_MTP=1`) + sweep `STRATA_BATCH_ATTN_ROWS=1`, `STRATA_BATCH_GDN_GROUPS=1`, `STRATA_QSA_SLOTS=1`, `STRATA_BATCH_SELF_COMMIT=1` on `gfx1151` `q4_lite` | Phase 1 | Stackable **>= +0.5% aggregate tok/s** ABBA over plain `--batch 4` with bit-exact greedy parity and `0` new fatbin spills; **negctl:** disabled/broken fusion control arm |
+| **Phase 2 (`--batch-mtp` + fusion switches)** | Enable `--batch-mtp` (`STRATA_BATCH_MTP=1`) + sweep `STRATA_BATCH_ATTN_ROWS=1`, `STRATA_BATCH_GDN_GROUPS=1`, `STRATA_QSA_SLOTS=1`, `STRATA_BATCH_SELF_COMMIT=1` on `gfx1151` `q4_lite` (`STRATA_BATCH_SELF_COMMIT=1` and `STRATA_BATCH_GDN_GROUPS=1` commit fusion apply only to one-row-per-slot plain `--batch` windows, not 2-row `--batch-mtp` windows — `src/core/verify.cpp:199-211`, `:3572`) | Phase 1 | Stackable **>= +0.5% aggregate tok/s** ABBA over plain `--batch 4` with bit-exact greedy parity and `0` new fatbin spills; **negctl:** disabled/broken fusion control arm |
 | **Phase 3 (Prefix-shared KV pool)** | Implement paged block-table shared-KV pool across concurrent slots (Pillar 5, clean-room ORCA-style) so 4 coding agents share identical system/repo prefix once | Phase 1 | Shared-prefix memory drops proportionally to shared length; alternating/concurrent prefix hit `100%` with zero re-prefill; **negctl:** poisoned config fingerprint rejected |
 | **Phase 4 (NPU gate + Mode-A prototype)** | Operator-gated 1-reboot `iommu=pt` vs `amd_iommu=off` A/B (`NPU-ZERO-LOSS-ARCHITECTURE.md` §3); then **only if kept**, synthetic Mode-A tile-SRAM multi-head latency + zero-LPDDR5X-traffic proof; then real multi-head head prototype vs Phase 2 `--batch-mtp` | Operator reboot approval (`Card A`) + Phase 2 baseline | `/dev/accel/accel0` opens cleanly; `strata-live-baseline.py` 95% CI shows zero GPU regression; Mode-A head generates **0 DRAM weight reads** and beats Phase 2 `--batch-mtp` by **>= +0.5% aggregate tok/s**; **negctl:** contention arm shows regression and is rejected |
 
 ### Recommended immediate next card
 
 Do **NOT** start with the NPU drafter. The highest-ROI, zero-reboot next step is:
-1. Run `tools/batch_test.py` against `strata-q4` (`UD-IQ3_XXS` today, then `UD-Q4_K_XL` after local `qwen4_split_gguf.py`) with `--batch 2` / `--batch 4` and `--batch-mtp` in one bounded `<= 15 min` exclusive window — directly measuring the `gfx1151` multi-slot scaling curve before investing in the `unbiased-strata` `BGEN`/`BSTOP` frontend refactor.
+1. Run `tools/batch_test.py` against `strata-q4` (`UD-IQ3_XXS` today, then `UD-Q4_K_XL` after local `qwen4_split_gguf.py`) with `--batch 2` / `--batch 4` and `--extra "--batch-mtp"` (or `STRATA_BATCH_MTP=1`; `tools/batch_test.py:75-89` has no top-level `--batch-mtp` flag) in one bounded `<= 15 min` exclusive window — directly measuring the `gfx1151` multi-slot scaling curve before investing in the `unbiased-strata` `BGEN`/`BSTOP` frontend refactor.
 2. Separately, track the operator-gated `iommu=pt` A/B window (`NPU-ZERO-LOSS-ARCHITECTURE.md` Card A) as the sole gate on all XDNA2 work.
 
 ---
