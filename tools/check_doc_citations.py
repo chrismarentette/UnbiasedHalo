@@ -74,7 +74,7 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/poly/engine.cpp", 1168, 1168, r"ram_tight_"),
     ("src/ik2/ik2_main.cu", 6375, 6375, r"8 << 30"),
     # the isa_guard registration: the library, not the binary
-    ("CMakeLists.txt", 2141, 2142, r"strata_kernels_cpu"),
+    ("CMakeLists.txt", 2147, 2148, r"strata_kernels_cpu"),
     # README.md and docs/ENGINEERING_NOTES.md technical citations
     ("src/kernels/cuda/loop_adapter.cu", 1247, 1247, r"bool loop_adapter_set_passes\("),
     ("src/core/verify.cpp", 4229, 4229, r"loop_adapter_set_passes\("),

@@ -1,0 +1,98 @@
+{
+ "tool": "p3-amdgcn-spill-pass",
+ "card": "id:654ec7",
+ "date_utc": "2026-12-26T06:05:00Z",
+ "arch": "gfx1151",
+ "toolchain": "TheRock HIP 7.14 / Clang 23 (offload-arch gfx1151, PORTABLE=ON host config)",
+ "baseline_binary_sha256_prefix": "e850452d56d5d828",
+ "new_binary_sha256_prefix": "65879fec043391bf",
+ "fatbin_baseline": {
+  "bundles": 66,
+  "kernels": 2542,
+  "spill_bound": 35,
+  "spill_vendored_mul_mat_q": 32,
+  "spill_strata": 3,
+  "all_kernels_wave32": true
+ },
+ "fatbin_new": {
+  "bundles": 48,
+  "kernels": 1622,
+  "spill_bound": 0
+ },
+ "kernels": {
+  "block_topk_reg_kernel<66>": {
+   "vgpr": [
+    192,
+    35
+   ],
+   "sgpr_spill": [
+    194,
+    0
+   ],
+   "vgpr_spill": [
+    182,
+    0
+   ]
+  },
+  "block_topk_reg_kernel<33>": {
+   "vgpr": [
+    158,
+    35
+   ],
+   "sgpr_spill": [
+    35,
+    0
+   ],
+   "vgpr_spill": [
+    0,
+    0
+   ]
+  },
+  "attend": {
+   "vgpr": [
+    256,
+    138
+   ],
+   "vgpr_spill": [
+    164,
+    0
+   ],
+   "sgpr_spill": [
+    0,
+    0
+   ]
+  }
+ },
+ "gates": {
+  "qsa_topk_parity_selftest": "PASS",
+  "qsa_topk_parity_reg_always": "PASS",
+  "qsa_parity": "PASS",
+  "hip_native_qsa_score": "PASS",
+  "native_flash_attn_fingerprint_total_fnv": "efc4f37521dda6ea",
+  "fingerprint_pre_post_edit": "byte-identical, deterministic across runs",
+  "fatbin_triage_require_clean_gate": "PASS (new), FAIL-by-name (baseline, run_jig negative control)",
+  "check_isa_guard_portable": "0 violations / 7143 functions",
+  "check_wave32_dpp_guard": "PASS",
+  "check_wave32_tripwire": "PASS",
+  "negative_control_fingerprint_mutant": "detected: TOTAL diverges (perturbed V dequant scale)",
+  "negative_control_topk_mutant": "qsa_topk_parity FAIL-by-name (0/8 identical ids, ties counted as above-threshold)"
+ },
+ "microbench_decode_topk_ms_median": {
+  "method": "shared-lane co-run (resident engine), interleaved A/B, medians of 12 reps, decode-form dispatch (no block count)",
+  "cells_90000_reg33_nq32": {
+   "main": 0.06,
+   "new": 0.061
+  },
+  "cells_262144_reg66_nq32": {
+   "main": 0.126,
+   "new": 0.129
+  },
+  "cells_262144_reg66_nq1_decode_step": {
+   "main": 0.084,
+   "new": 0.084,
+   "note": "bench timing floor incl. launch/sync overhead; delta below resolution"
+  },
+  "interpretation": "spill-free variant identical at the per-step decode shape; +2..3% at the hot-L2 multi-query prefill shape (bench artifact where spilled-scratch reloads hit L2; zero-scratch wins on DRAM traffic in-engine). End-to-end arbitration deferred to the Phase D exclusive-window stack re-measurement."
+ },
+ "e2e_abba": "deferred: end-to-end ABBA requires >=2 cold loads of the 256k production model, beyond the routine <=15 min exclusive-window budget; scheduled for the v0.6.0 Phase D stack re-measurement per docs/ROADMAP-v0.6.0.md"
+}

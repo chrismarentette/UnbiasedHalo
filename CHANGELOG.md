@@ -6,6 +6,23 @@ Notable changes to this project. The format is based on [Keep a Changelog](https
 
 ### Changed
 - **`gfx1151`-only default build/docs sweep (`id:493b26`):** `-DAMDGPU_TARGETS` is now also accepted by `cmake/hip_backend.cmake` as a best-effort alias for `-DCMAKE_HIP_ARCHITECTURES` (default stays `gfx1151`, Strix Halo); the unsupported-arch error, the `STRATA_ENABLE_HIP` help text, `tools/hip/build_windows.bat` (packages a `gfx1151` zip unless `STRATA_HIP_ARCHS` names others) and the README/AMD_HIP/STRIX_HALO support claims lead with `gfx1151` and state honestly that `gfx1100` / `gfx1201` are upstream-validated, best-effort overrides this fork has no hardware to re-check. No engine code changed: the `__gfx12*` device guards stay behind the overrides (they already compile to 0 bytes on `gfx1151`).
+- **gfx1151 spill-bound kernel pass (`id:654ec7`, Pillar 3):** the shipped `strata`
+  fatbin carried three strata-owned spill kernels — the QSA decode top-k
+  `block_topk_reg_kernel<66>` (192 VGPRs + 182 VGPR/194 SGPR spill slots per lane on the
+  deep 135K..270K-cell band), `<33>` (158 VGPRs + 35 SGPR spill), and the short-step
+  `native_flash_attn` `attend` (256 VGPRs + 164 spill). Top-k keys are now recomputed per
+  use instead of living across the radix passes, and the attend dot/V loops are
+  `unroll 2`: all three now compile to **0 spill slots** (35/35/138 VGPRs), removing
+  ~1.5 MB of LPDDR5X scratch traffic per deep-band top-k dispatch. Bit-exactness proven
+  by `qsa_topk_parity` (both dispatch variants, incl. `STRATA_TOPK_REG_MIN_BLOCKS=0`) and
+  a new byte-exact `native_flash_attn_fingerprint` sweep (TOTAL fnv unchanged across the
+  edit, deterministic, mutation-detected negative controls). New
+  `tools/amd_audit/fatbin_triage.py` audits any container's `.hip_fatbin` for spills /
+  Wave32 occupancy cliffs and ships a `--require-clean REGEX` release gate (negative
+  control: it fails the shipped pre-edit engine by name). Full triage in
+  `docs/AMDGCN-TRIAGE-2026-12-26.md`; machine-readable receipts in
+  `bench/results/p3-amdgcn-spill-pass-2026-12-26.json`. End-to-end ABBA is deferred to
+  the Phase D exclusive-window stack re-measurement (needs >= 2 cold 256k-model loads).
 
 ## v0.5.1 — 2026-12-26
 
