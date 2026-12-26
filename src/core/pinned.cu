@@ -876,6 +876,11 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
             if (ready != nullptr)   // the slice must be registered before its pages are touched
                 while (ready->load(std::memory_order_acquire) <= pc.layer + 1) std::this_thread::yield();
             bool done = false;
+            if (pc.off > file_bytes || pc.n > file_bytes - pc.off) {
+                fail("cannot read the piece at offset " + std::to_string(pc.off) + " of " + path +
+                     " past EOF (" + std::to_string(file_bytes) + " B): " + std::strerror(EIO));
+                break;
+            }
             if (fs_supports_direct && dst_page_aligned && (pc.off % kAlign) == 0 && (pc.n % kSector) == 0)
                 done = read_into(fd, dst + pc.off, pc.off, pc.n, read_ns);   // the fast path: DMA straight into the arena
             if (!done && fs_supports_direct && bounce != nullptr) {
@@ -884,7 +889,8 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
                 const uint64_t end = std::min<uint64_t>(file_bytes, (pc.off + pc.n + kAlign - 1) & ~(kAlign - 1));
                 const uint64_t length = end - begin;
                 const uint64_t direct_len = length & ~(kSector - 1);
-                done = (direct_len == 0 || read_into(fd, bounce, begin, direct_len, read_ns)) &&
+                done = (end >= pc.off + pc.n) &&
+                       (direct_len == 0 || read_into(fd, bounce, begin, direct_len, read_ns)) &&
                        (length == direct_len ||   // the file tail a sector-aligned read misses
                         read_into(bfd, bounce + direct_len, begin + direct_len, length - direct_len, read_ns));
                 if (done) {
