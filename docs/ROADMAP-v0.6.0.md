@@ -1,4 +1,24 @@
-# ROADMAP v0.6.0 — Stackable Pillars & Architectural Rewrites (ADR)
+# ROADMAP v0.6.0 — Focused 3-Pillar GGUF Overhaul & v0.5.2 Floor
+
+> **ACTIVE OVERRIDE (2026-12-26):** Supersedes the 2026-12-24 7-pillar draft below after a cross-model semi-antagonistic review. The original ADR body is preserved underneath for history; **the contract below governs execution.**
+>
+> - **Release ethic (soak-first):** No continuous public GitHub sync of the local dev tree. Batch fixes/features into a version, build and soak locally for 1–2 days, and publish a formal version/patch/rc release **only** on explicit operator confirmation.
+> - **Format focus:** GGUF-compatible primary path (`gfx1151` Strix Halo 128 GB UMA). EXL3 speed ceilings on Qwen4 are accepted; pursue maximum GGUF parity toward Gufo/Crucible baselines.
+> - **Statistical gate (replaces `>= 0.5%`):** Every perf claim uses one frozen canonical harness with **paired-ABBA 95% CI excluding 0**; cells with `IQR / median > 1%` are reported **UNRESOLVED** (no summed stack credit). Every gate plants a failing negative control.
+> - **Execution sequence:**
+>   1. **`v0.5.2` floor batch (first, zero features, 1–2d local soak):** Fix Linux `O_DIRECT` probe (`src/core/pinned.cu:985`, `30000.0` -> `30.0` µs) + `pread` `errno` + `RLIMIT_MEMLOCK` diagnostic; fix `src/core/vmm.cpp` (`release()` leak, startup sync, chunk clamp) before merging `vmm-teardown-hardening`; ABBA-gate & merge the 3-kernel spill-cleanup branch; split `ik2-phase2` so production runs tagged `main` (quarantine rejected `PHOTON mean4`).
+>   2. **Foundations:** Frozen canonical GGUF bench + bisect `Qwen4` (`v0.4.6 -> v0.4.10`) / `QFN` (`v0.4.8 -> v0.5.0`) drops + local `UD-Q4_K_XL` split; closed-world `switches.h` registry + monotonically decreasing CI ratchet (replacing unchecked env sprawl) and symbol-anchored doc citations.
+>   3. **Pillar A — `hipGraph` decode capture:** Attack the measured `10–14%` host-dispatch gap on `QFN` and `Qwen4` GGUF (guarded against the `ROCm 7.14.1` `8192`-node hang; `>= +3%` CI lower bound).
+>   4. **Pillar B — GPU multi-slot concurrency (GGUF):** Measure `strata-q4 --batch 2/4 --batch-mtp` first (`>= 1.5x` aggregate target, kill frontend work if `< 1.3x`), then wire `BGEN`/`BSTOP` into the frontend (later: paged prefix-shared KV pool).
+>   5. **Pillar C — GGUF kernels & bytes:** `rocprofv3`-guided `k_kquant_gemv<Q8_0>` (`43.5%` QFN share), pageable staging / `Q6_K` 2-op SWAR, and NemoChonk `pp4k` gap closure (`0` spills across all TUs).
+>   6. **Isolated toolchain canary:** Non-prod Linux `ROCm 10.2` vs `7.14.1` ABBA (adopt only at `>= +3%` with exact parity & VMM cap re-measured).
+> - **Killed:** Pillar 6a adaptive draft-depth pruning (falsified twice), `TriAttention` in v0.6.0, `>= 0.5%` / summed-stack gates, standalone `883`-file rename pillar, brittle `file:line` citation pinning.
+> - **Deferred (`v0.7.0`):** `strata -> halo` internal rename (only *after* `switches.h` shrinks the surface), XDNA2 NPU + `iommu=pt` kernel gate, `io_uring` (until post-fix `O_DIRECT` probe proves queue-depth bound), clean-room `KVarN`, `PHOTON Phase B`.
+
+---
+
+## Historical 2026-12-24 ADR (superseded by override above)
+
 
 > **Author:** grunt · **Date:** 2026-12-24 (EST) · **Reviewer:** overlord
 > **Base:** `main` @ `43ee5ada` + reconciled `rc-v051-final` (v0.5.1-rc.1 frontmatter)
