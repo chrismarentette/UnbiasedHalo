@@ -52,10 +52,10 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     # the Windows legacy-macro fix: the identifiers <minwindef.h> would blank out
     ("src/poly/main.cpp", 1245, 1245, r"const bool far"),
     ("src/poly/conversations_test.cpp", 66, 66, r"int64_t far"),
-    ("src/ik2/ik2_kernels.cu", 1422, 1422, r"const bool near"),
-    ("src/ik2/ik2_kernels.cu", 1974, 1974, r"const bool near"),
-    ("src/ik2/ik2_kernels.cu", 5510, 5510, r"const bool near"),
-    ("src/ik2/ik2_rdna.inc", 572, 572, r"const bool near"),
+    ("src/ik2/ik2_kernels.cu", 1475, 1475, r"const bool near"),
+    ("src/ik2/ik2_kernels.cu", 2067, 2067, r"const bool near"),
+    ("src/ik2/ik2_kernels.cu", 5616, 5616, r"const bool near"),
+    ("src/ik2/ik2_rdna.inc", 608, 608, r"const bool near"),
     ("src/kernels/sampler_parity.cpp", 870, 870, r"const bool near"),
     ("src/prefill/moe_fused_iq.cu", 1460, 1460, r"#define STRATA_F16_LAUNCH"),
     ("src/kernels/cuda/verify_kernels.cu", 395, 395, r"template<bool OUT>"),
@@ -72,9 +72,9 @@ EXPECT: tuple[tuple[str, int, int, str], ...] = (
     ("src/poly/engine.cpp", 304, 304, r"kBeside"),
     ("src/poly/engine.cpp", 322, 325, r"default_reserve_mib"),
     ("src/poly/engine.cpp", 1168, 1168, r"ram_tight_"),
-    ("src/ik2/ik2_main.cu", 6375, 6375, r"8 << 30"),
+    ("src/ik2/ik2_main.cu", 6477, 6477, r"8 << 30"),
     # the isa_guard registration: the library, not the binary
-    ("CMakeLists.txt", 2147, 2148, r"strata_kernels_cpu"),
+    ("CMakeLists.txt", 2149, 2150, r"strata_kernels_cpu"),
     # README.md and docs/ENGINEERING_NOTES.md technical citations
     ("src/kernels/cuda/loop_adapter.cu", 1247, 1247, r"bool loop_adapter_set_passes\("),
     ("src/core/verify.cpp", 4229, 4229, r"loop_adapter_set_passes\("),
