@@ -30,6 +30,7 @@
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <linux/mman.h>
@@ -81,6 +82,31 @@ uint64_t free_huge_bytes() {
         std::fclose(f);
     }
     return total;
+}
+#endif
+
+#ifndef _WIN32
+std::string memlock_note() {
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) != 0)
+        return "RLIMIT_MEMLOCK=?";
+    if (rl.rlim_cur == RLIM_INFINITY)
+        return "RLIMIT_MEMLOCK=unlimited";
+    return "RLIMIT_MEMLOCK=" + std::to_string((unsigned long long) (rl.rlim_cur >> 10)) + " KiB";
+}
+
+std::string device_ptr_note(void* p) {
+    if (p == nullptr) return "cudaHostGetDevicePointer=skipped(null)";
+    void* dp = nullptr;
+    const cudaError_t e = cudaHostGetDevicePointer(&dp, p, 0);
+    if (e == cudaSuccess && dp != nullptr) {
+        char b[64];
+        std::snprintf(b, sizeof b, "cudaHostGetDevicePointer=ok(%p)", dp);
+        return b;
+    }
+    const char* msg = cudaGetErrorString(e);
+    (void) cudaGetLastError();
+    return std::string("cudaHostGetDevicePointer=FAILED(") + (msg ? msg : "?") + ")";
 }
 #endif
 
@@ -423,6 +449,9 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             cudaHostRegister(base, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
         if (!capped && e == cudaSuccess) {
             note = "cudaHostRegister PORTABLE ok; " + note;
+#ifndef _WIN32
+            note = device_ptr_note(base) + "; " + memlock_note() + "; " + note;
+#endif
             registered_bytes = bytes;
         } else if (bounds.size() >= 2 && (capped || clear_error())) {
             // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
@@ -456,6 +485,10 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                                         "; STRATA_ARENA_PIN_GIB=auto; N sets a cap; #243); " : std::string())) +
                    std::to_string(registered_slices) + " slices pinned (" + std::to_string(registered_bytes >> 30) +
                    " GiB); " + note;
+#ifndef _WIN32
+            note = (!slice_starts.empty() ? device_ptr_note((uint8_t*) base + slice_starts.front()) + "; " : std::string()) +
+                   memlock_note() + "; " + note;
+#endif
             if (registered_bytes < bytes) {
                 const char* env = std::getenv("STRATA_ARENA_LOCK");
                 if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
@@ -470,6 +503,9 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         } else {
             note = std::string("cudaHostRegister FAILED (") + cudaGetErrorString(e) +
                    ") - the arena is NOT pinned, so copies will be slow; " + note;
+#ifndef _WIN32
+            note = memlock_note() + "; " + note;
+#endif
             // **CONSUME THE ERROR, OR IT LIES ABOUT SOMETHING ELSE LATER.**
             //
             // `cudaGetLastError()` returns the last error and CLEARS it; until something reads it, the error
@@ -614,6 +650,10 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
     }
     note = "cudaHostRegister per layer, pipelined with the load: " + std::to_string(registered_slices) + " of " +
            std::to_string(n) + " slices pinned; " + note;
+#ifndef _WIN32
+    note = (!slice_starts.empty() ? device_ptr_note((uint8_t*) base + slice_starts.front()) + "; " : std::string()) +
+           memlock_note() + "; " + note;
+#endif
     if (i < n && base != nullptr) {   // the rest stays resident through the working-set lock, as the sliced fallback does
         const char* env = std::getenv("STRATA_ARENA_LOCK");
         if (backing == PageBacking::LargePages) {           // #779: large pages cannot be paged out: nothing to lock
@@ -796,15 +836,24 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
             ~Guard() { ::close(fd); if (owns_bfd) ::close(bfd); free(raw); }
         } guard{fd, bfd, fs_supports_direct, bounce_raw};
         uint64_t read_ns = 0, copy_ns = 0;
+        int last_err = 0;
         // `pread` until [pos, pos + n) has landed at `at`; silent - a refused `O_DIRECT` attempt is an
         // expected next-step, not a load-killer, so only the caller decides what a failed read means.
         auto read_into = [&](int f, uint8_t* at, uint64_t pos, uint64_t n, uint64_t& ns) -> bool {
             const auto tr = std::chrono::steady_clock::now();
             uint64_t got_total = 0;
+            last_err = 0;
             while (got_total < n) {
                 const ssize_t got = ::pread(f, at + got_total, (size_t) (n - got_total), (off_t) (pos + got_total));
                 if (got > 0) { got_total += (uint64_t) got; continue; }
-                if (got < 0 && errno == EINTR) continue;
+                if (got < 0) {
+                    const int e = errno;
+                    if (e == EINTR) continue;
+                    last_err = e;
+                    break;
+                }
+                // got == 0: unexpected EOF before `n` bytes; do not reuse stale errno from an earlier syscall
+                last_err = EIO;
                 break;
             }
             ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -847,8 +896,9 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
             }
             if (!done) done = piece_buffered(pc);   // bounce refused or no bounce buffer: still cache-free
             if (!done) {
+                const int e = last_err > 0 ? last_err : EIO;
                 fail("cannot read the piece at offset " + std::to_string(pc.off) + " of " + path +
-                     " on any transport (" + std::strerror(errno > 0 ? errno : EIO) + ")");
+                     " on any transport (" + std::strerror(e) + ")");
                 break;
             }
         }
@@ -978,11 +1028,11 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
             const uint64_t off = ((seed >> 17) % ((uint64_t) sb.st_size - kRead)) / kRead * kRead;
             const auto t_a = std::chrono::steady_clock::now();
             const ssize_t got = ::pread(fd, buf.data(), (size_t) kRead, (off_t) off);
-            const double us = (double) std::chrono::duration_cast<std::chrono::microseconds>(
-                                  std::chrono::steady_clock::now() - t_a).count();
+            const double us = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t_a).count() * 1e-3;
             if (got <= 0) continue;
             ++n;
-            fast += us < 30000.0;   // the same 30 ms bar the Windows probe uses
+            fast += us < 30.0;   // the same 30 us bar the Windows probe uses
         }
         ::close(fd);
     }

@@ -146,15 +146,16 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                               const std::vector<uint64_t>& layer_bytes, int threads, uint64_t chunk,
                               const std::atomic<int>* ready, const PadMap* pad);
 
-/// The same ranges read UNBUFFERED straight into `dst` (Windows): no staging buffer and no file-cache copy - the
-/// drive's DMA lands where the experts live. Every range, `dst` and `chunk` must be 4 KiB aligned; returns ok =
-/// false with an empty `error` when they are not (or off Windows), and the caller falls back to load_experts_ranges.
+/// The same ranges read UNBUFFERED straight into `dst` (Windows `FILE_FLAG_NO_BUFFERING`, Linux `O_DIRECT` with
+/// `POSIX_FADV_DONTNEED` fallback for filesystems that refuse `O_DIRECT` such as tmpfs): no file-cache copy - the
+/// drive's DMA lands where the experts live. On Windows every range, `dst` and `chunk` must be 4 KiB aligned; returns
+/// ok = false with an empty `error` when unsupported or unaligned, and the caller falls back to load_experts_ranges.
 LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::vector<uint64_t>& layer_off,
                               const std::vector<uint64_t>& layer_bytes, int threads, uint64_t chunk,
                               const std::atomic<int>* ready = nullptr);
 
-/// Whether the expert files are better read unbuffered (Windows; false elsewhere): a timed probe of random 64 KiB
-/// reads says they are not in the OS file cache (a cached read takes ~10 us, the drive ~80), and the RAM left
+/// Whether the expert files are better read unbuffered (Windows and Linux): a timed probe of random 64 KiB
+/// reads says they are not in the OS file cache (a cached read takes < 30 us, the drive ~80+), and the RAM left
 /// beside the arena (`arena_bytes`) could not keep them cached for the next start either - so a warm restart after
 /// an idle unload never gets slower, and only a start that reads the drive anyway skips the cache's copy.
 /// STRATA_UNBUFFERED_LOAD=1 / 0 forces it. `why` says what decided.
