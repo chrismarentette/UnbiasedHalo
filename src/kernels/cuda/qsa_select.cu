@@ -755,9 +755,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const int64_t nb = n_bid + 1;
     const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
-    uint32_t key[PER];
-#pragma unroll
-    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? order_key(sc[b0 + j]) : 0u;
+    // id:654ec7 fatbin triage (gfx1151, Clang 23): holding `key[PER]` live across the four radix passes and the
+    // three unrolled consumers makes GreedyRA spill on both instantiations - 192 VGPRs with 182 VGPR + 194 SGPR
+    // spill slots at PER=66 (158 + 35 at PER=33): megabytes of scratch traffic per dispatch on the deep-decode
+    // path.  order_key() is one load plus an integer flip over a contiguous per-thread run (L1/L2-hot after the
+    // first pass), so the deep bands RECOMPUTE the key per use: same key values, same histogram (integer
+    // atomicAdd is order-free), same per-lane gt/eq sums and emit order - identical ids (qsa_topk_parity).
+    auto key_of = [&](int j) -> uint32_t { return (b0 + j < b1) ? order_key(sc[b0 + j]) : 0u; };
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -765,13 +769,16 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         __syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-#pragma unroll
+        // unroll 8, not PER: the full 33/66-way unroll is the other half of the spill pressure (address +
+        // weight temporaries live across the unrolled body); 8 keeps the histogram atomic stream dense.
+#pragma unroll 8
         for (int j = 0; j < PER; ++j) {
             const int64_t b = b0 + j;
             if (b >= b1) break;
             const int w = weight(b);
             if (w == 0) continue;
-            if ((key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
+            const uint32_t kj = key_of(j);
+            if ((kj & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(kj >> shift) & 255], w);
         }
         __syncthreads();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
@@ -812,14 +819,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;
     int gt = 0, eq = 0;
-#pragma unroll
+#pragma unroll 8
     for (int j = 0; j < PER; ++j) {
         const int64_t b = b0 + j;
         if (b >= b1) break;
         const int w = weight(b);
         if (w == 0) continue;
-        if (key[j] > thr) gt += w;
-        else if (key[j] == thr) eq += w;
+        const uint32_t kj = key_of(j);
+        if (kj > thr) gt += w;
+        else if (kj == thr) eq += w;
     }
     int tot;
     const int eq_before = block_excl_scan(eq, s_warp, tot);
@@ -829,15 +837,16 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const int sel = gt + (int) my_eq;
     int64_t wpos = block_excl_scan(sel, s_warp, tot);
     int64_t eq_left = my_eq;
-#pragma unroll
+#pragma unroll 8
     for (int j = 0; j < PER; ++j) {
         const int64_t b = b0 + j;
         if (b >= b1) break;
         const int w = weight(b);
         if (w == 0) continue;
-        if (key[j] > thr) {
+        const uint32_t kj = key_of(j);
+        if (kj > thr) {
             for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
-        } else if (key[j] == thr) {
+        } else if (kj == thr) {
             for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
         }
     }

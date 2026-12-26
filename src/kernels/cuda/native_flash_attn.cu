@@ -80,7 +80,12 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
     }
     for (int base = 0; base < padded_length; base += 128) {
         float score = 0.0f, next_max = maximum;
-#pragma unroll
+        // id:654ec7 fatbin triage (gfx1151, Clang 23): with every inner loop fully unrolled GreedyRA software-
+        // pipelines all 8 row dots at once - 256 VGPRs plus 164 spill slots.  The score/max chains are sequential
+        // per lane (row order fixed, max associative, the `lane % 8 == row` write selects exactly one row), so
+        // unroll 2 here changes the register schedule only, not the arithmetic; the pinned __fmaf_rn contraction
+        // order inside the V loop below is untouched.  Gate: native_flash_attn_fingerprint byte-exact digest.
+#pragma unroll 2
         for (int row = 0; row < 8; ++row) {
             const int cell = base + warp * 32 + (lane & ~7) + row;
             float dot = 0.0f;
@@ -110,7 +115,9 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
         sum = sum * rescale + score;
         tile[tid] = score;
         __syncwarp();
-#pragma unroll
+        // the k0 accumulation order per vkq element is sequential over the 8 k0 tiles and the k0 == 0 first-add
+        // contraction is index-based - rolled at the same register-schedule-only argument as the row loop above.
+#pragma unroll 2
         for (int k0 = 0; k0 < 32; k0 += 4) {
             const int local = warp * 32 + k0 + lane / 8, cell = base + local;
             const float weight = tile[local];
