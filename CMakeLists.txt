@@ -1352,6 +1352,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # the register kernel from the smallest prompt batch (the line gfx1151 moves to 4096 blocks): same ids at every case
   add_test(NAME qsa_topk_parity_reg_always COMMAND qsa_topk_parity --selftest)
   set_tests_properties(qsa_topk_parity_reg_always PROPERTIES ENVIRONMENT "STRATA_TOPK_REG_MIN_BLOCKS=0")
+  # Pillar 3 (id:654ec7): byte-exact fingerprint of the native short-step FlashAttention adapter, the gate for
+  # bare-metal register-pressure edits to `attend` (no reference kernel exists; the contract is the pinned order).
+  add_executable(native_flash_attn_fingerprint src/kernels/native_flash_attn_fingerprint.cpp)
+  target_include_directories(native_flash_attn_fingerprint PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(native_flash_attn_fingerprint PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME native_flash_attn_fingerprint COMMAND native_flash_attn_fingerprint --selftest)
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and
