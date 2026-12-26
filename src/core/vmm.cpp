@@ -14,7 +14,10 @@
 #endif
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <climits>
 #include <mutex>
 
 namespace strata::core {
@@ -102,8 +105,21 @@ const Api& api() {
         // STRATA_VMM_CHUNK_MIB; the FULL expert cache on 121 GiB of UMA (71.7 GiB + a 262k K/V) needs >= 76 MiB
         // chunks and belongs to --vram-elastic's segmented cache anyway (halo-opt-5 plan, phase 5b).
         uint64_t chunk = 16ull << 20;
-        if (const char* v = std::getenv("STRATA_VMM_CHUNK_MIB"); v != nullptr && std::atoll(v) > 0)
-            chunk = (uint64_t) std::atoll(v) << 20;
+        if (const char* v = std::getenv("STRATA_VMM_CHUNK_MIB"); v != nullptr && v[0] != '\0') {
+            errno = 0;
+            char* end = nullptr;
+            const long long parsed = std::strtoll(v, &end, 10);
+            if (errno == 0 && end != v && *end == '\0' && parsed > 0) {
+                // Clamp to [1 MiB, 4096 MiB] to avoid << 20 overflow and pathological mapping sizes.
+                constexpr long long kMinChunkMiB = 1;
+                constexpr long long kMaxChunkMiB = 4096;
+                const long long clamped = parsed < kMinChunkMiB ? kMinChunkMiB
+                                        : (parsed > kMaxChunkMiB ? kMaxChunkMiB : parsed);
+                chunk = (uint64_t) clamped << 20;
+            } else {
+                std::fprintf(stderr, "strata: vmm: ignoring invalid STRATA_VMM_CHUNK_MIB='%s' (using 16 MiB)\n", v);
+            }
+        }
         g = (chunk + g - 1) / g * g;   // hipMemCreate takes any multiple of the minimum; keep it one
 #else
         if (g < (2u << 20)) g = 2u << 20;   // CUDA keeps its usual 2 MiB: no mapping-count cap there
@@ -128,10 +144,20 @@ const Api& api() {
         d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         bool probe_ok = a.map(va, (size_t) a.gran, 0, h, 0) == CUDA_SUCCESS &&
                         a.access(va, (size_t) a.gran, &d, 1) == CUDA_SUCCESS &&
-                        hipMemsetD8((void*) (uintptr_t) va, 0xa5, (size_t) a.gran) == hipSuccess;
-        (void) a.unmap(va, (size_t) a.gran);
-        (void) a.release(h);
-        (void) a.free_va(va, (size_t) a.gran);
+                        hipMemsetD8((void*) (uintptr_t) va, 0xa5, (size_t) a.gran) == hipSuccess &&
+                        hipDeviceSynchronize() == hipSuccess;
+        if (a.unmap(va, (size_t) a.gran) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "strata: vmm: startup probe unmap failed\n");
+            probe_ok = false;
+        }
+        if (a.release(h) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "strata: vmm: startup probe release failed\n");
+            probe_ok = false;
+        }
+        if (a.free_va(va, (size_t) a.gran) != CUDA_SUCCESS) {
+            std::fprintf(stderr, "strata: vmm: startup probe free_va failed\n");
+            probe_ok = false;
+        }
         if (!probe_ok) return;
 #endif
         a.ok = true;
@@ -181,8 +207,25 @@ bool VmmRange::reserve(uint64_t bytes) {
 void VmmRange::release() {
     if (base_ == 0) return;
     const Api& a = api();
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    bool any_unmap_fail = false;
+    for (int64_t i = 0; i < chunks(); ++i) {
+        if (!mapped(i)) continue;
+        const VmmChunk saved = h_[(size_t) i];
+        const VmmChunk h = unmap(i);
+        if (h != 0) {
+            vmm_chunk_free(h);
+        } else if (saved != 0) {
+            // unmap failed: log and still release the handle so physical memory is not leaked by h_.clear()
+            any_unmap_fail = true;
+            std::fprintf(stderr, "strata: vmm: VmmRange::release unmap(%lld) failed; forcing handle release\n",
+                         (long long) i);
+            vmm_chunk_free(saved);
+            h_[(size_t) i] = 0;
+        }
+    }
+    if (a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran)) != CUDA_SUCCESS || any_unmap_fail) {
+        std::fprintf(stderr, "strata: vmm: VmmRange::release completed with driver error(s)\n");
+    }
     base_ = 0;
     h_.clear();
 }
@@ -223,7 +266,10 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
     const VmmChunk h = h_[(size_t) i];
-    if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) return 0;
+    if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "strata: vmm: VmmRange::unmap(%lld) failed\n", (long long) i);
+        return 0;
+    }
     h_[(size_t) i] = 0;
     return h;
 }
