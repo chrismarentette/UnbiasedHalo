@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17).
+// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17;
+// HIP Wave32 launch-fusion kernels ported from v1.2.39, cc01646f2, MIT).
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
@@ -136,10 +137,11 @@ __global__ void embed_kernel(const uint16_t* __restrict__ rows, float* __restric
 // ---------------------------------------------------------------- finish
 constexpr int kFinMax = 32;   // values a thread holds: len <= 32 * 256
 
-// kPack: the rounded rows packed to f.pdst (f.quant's cache format) instead of written to x or f.dst
+// one vector of a finish: v its values, pos its rope position, d its BF16 row (or null), vi its index (its packed
+// row's, its int8 row's).  kPack: the rounded rows packed to f.pdst (f.quant's cache format) instead of written to x
+// or f.dst
 template <bool kPack>
-__global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, long long stride, Finish f) {
-    float* v = x + (long long) blockIdx.x * stride;
+__device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, int pos, uint16_t* d, long long vi) {
     float r[kFinMax];
     const int nj = (len + kThreads - 1) / kThreads;
     float ss = 0.0f;
@@ -162,7 +164,6 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     }
     if (f.rd > 0) {
         const int r0 = len - f.rd;
-        const int pos = f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
 #pragma unroll
         for (int j = 0; j < kFinMax; ++j) {
             if (j >= nj) break;
@@ -201,7 +202,7 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     }
     if (kPack) {   // the same roundings, written as their codes and each group's scale (the readers' q * s: r exactly)
         const int g = f.quant == 2 ? 16 : 32;
-        uint8_t* pr = f.pdst + (long long) blockIdx.x * f.pdst_stride;
+        uint8_t* pr = f.pdst + vi * f.pdst_stride;
 #pragma unroll
         for (int j = 0; j < kFinMax; ++j) {
             if (j >= nj) break;
@@ -234,7 +235,6 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
                     (uint8_t) (f.quant == 2 ? e4m3_code(s) : __float_as_uint(s) >> 23);
         }
     }
-    uint16_t* d = f.dst != nullptr ? f.dst + (long long) blockIdx.x * f.dst_stride : nullptr;
 #pragma unroll
     for (int j = 0; j < kFinMax; ++j) {
         if (j >= nj) break;
@@ -243,6 +243,29 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
         if (d != nullptr) d[e] = f2bf16(r[j]);
         else if (!kPack) v[e] = r[j];
     }
+    if (!kPack && f.q8 != nullptr) {   // (DS4_DECODE_TRIM 2) the stored values' int8 rounding: q8_quant_kernel's ops
+        int8_t* q = f.q8 + vi * len;   // (a warp's lanes are a 32-block: e = lane + 32 w + 256 j)
+        float* qd = f.q8d + vi * (len / 32);
+#pragma unroll
+        for (int j = 0; j < kFinMax; ++j) {
+            if (j >= nj) break;
+            const int e = threadIdx.x + j * kThreads;
+            float am = e < len ? fabsf(r[j]) : 0.0f;   // (len % 32 == 0: a warp all in or all past len)
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            if (e >= len) continue;
+            const float sc = am / 127.0f;
+            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(r[j] / sc) : 0);
+            if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+        }
+    }
+}
+
+template <bool kPack>
+__global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, long long stride, Finish f) {
+    const long long v = blockIdx.x;
+    finish_vec<kPack>(x + v * stride, len, f, f.rd > 0 ? f.pos + (int) (v / f.vpp) * f.pos_step : 0,
+                      f.dst != nullptr ? f.dst + v * f.dst_stride : nullptr, v);
 }
 
 // ---------------------------------------------------------------- hyper-connections
@@ -368,6 +391,255 @@ __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restr
     float a = post[(size_t) t * 8 + k] * y[(size_t) t * dim + e];
     for (int j = 0; j < hc; ++j) a += comb[(size_t) t * 64 + j * hc + k] * r[(size_t) j * dim + e];
     out[(size_t) t * hc * dim + i] = a;
+}
+
+// (DS4_HC_FUSE) hc_split_pre_norm: block 0 is hc_pre_norm_kernel's block 0 (+ optional q8_quant_kernel rounding of x),
+// block 1 is hc_split_kernel's warp for hc 4 (+ optional pre_copy).  T rows at the old kernels' strides.
+__global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a) {
+    const size_t t = blockIdx.y;
+    if (blockIdx.x == 0) {
+        const int dim = a.dim, hc = a.hc;
+        const float* mix = a.mix + 8 * t;
+        const float* h = a.h + t * (size_t) hc * dim;
+        float* x = a.x + t * (size_t) dim;
+        int8_t* q = a.q != nullptr ? a.q + t * (size_t) dim : nullptr;
+        float* qd = a.qd != nullptr ? a.qd + t * (size_t) (dim / 32) : nullptr;
+        float r[8];
+        float ss = 0.0f;
+        int n = 0;
+        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+            float v = 0.0f;
+            for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+            r[n] = v;
+            ss += v * v;
+        }
+        const float inv = rsqrtf(block_sum(ss) / (float) dim + a.eps);
+        n = 0;
+        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+            const float v = a.w != nullptr ? r[n] * inv * a.w[e] : r[n];
+            x[e] = v;
+            if (q == nullptr) continue;
+            float am = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const float sc = am / 127.0f;
+            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+        }
+        return;
+    }
+    if (threadIdx.x >= 32) return;
+    const int lane = threadIdx.x, hc = a.hc;
+    const float* mx = a.mixes + 32 * t;
+    float* pre = a.pre + 8 * t;
+    float* post = a.post + 8 * t;
+    float* comb = a.comb + 64 * t;
+    float* pre_copy = a.pre_copy != nullptr ? a.pre_copy + 8 * t : nullptr;
+    const float eps = a.hc_eps;
+    float pv = 0.0f;
+    if (lane < hc) {
+        pv = 1.0f / (1.0f + expf(-(mx[lane] * a.scale[0] + a.base[lane]))) + eps;
+        pre[lane] = pv;
+        post[lane] = 2.0f / (1.0f + expf(-(mx[hc + lane] * a.scale[1] + a.base[hc + lane])));
+    }
+    if (pre_copy != nullptr && lane < 8) {
+        if (lane < hc) pre_copy[lane] = pv;
+        else ((uint32_t*) pre_copy)[lane] = ((const uint32_t*) pre)[lane];
+    }
+    const bool on = lane < 16;
+    float c = on ? mx[8 + lane] * a.scale[2] + a.base[8 + lane] : -FLT_MAX;
+    auto row_sum = [&](float v) {
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        return v + __shfl_xor_sync(0xffffffffu, v, 2);
+    };
+    auto col_sum = [&](float v) {
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        return v + __shfl_xor_sync(0xffffffffu, v, 8);
+    };
+    float m = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    c = on ? expf(c - m) : 0.0f;
+    c = c / row_sum(c) + eps;
+    c = on ? c : 0.0f;
+    c = c / (col_sum(c) + eps);
+    for (int it = 1; it < a.iters; ++it) {
+        c = c / (row_sum(c) + eps);
+        c = c / (col_sum(c) + eps);
+    }
+    if (on) comb[lane] = c;
+}
+
+// (DS4_HC_MSN) hc_mix + hc_split_pre_norm in one launch; grid (ceil(n_mix / 4) + 1, T) of 1024 threads.
+__global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
+    const size_t t = blockIdx.y;
+    const HcFuse& f = a.f;
+    const int dim = f.dim, hc = f.hc, hcdim = hc * dim;
+    const int nmb = (a.n_mix + 3) / 4;
+    if ((int) blockIdx.x == nmb) {
+        const float* mix = f.mix + 8 * t;
+        const float* h = f.h + t * (size_t) hcdim;
+        float* x = f.x + t * (size_t) dim;
+        int8_t* q = f.q != nullptr ? f.q + t * (size_t) dim : nullptr;
+        float* qd = f.qd != nullptr ? f.qd + t * (size_t) (dim / 32) : nullptr;
+        float r[8];
+        float ss = 0.0f;
+        int n = 0;
+        const bool four = hc == 4 && dim <= 8 * (int) blockDim.x;
+        float wn[8];
+        if (four) {
+            float hv[8][4];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int e = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e < dim) {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) hv[u][s] = h[(size_t) s * dim + e];
+                    wn[u] = f.w != nullptr ? f.w[e] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < 8; ++u)
+                if ((int) threadIdx.x + u * (int) blockDim.x < dim) {
+                    float v = 0.0f;
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) v += mix[s] * hv[u][s];
+                    r[u] = v;
+                    ss += v * v;
+                }
+        } else {
+            for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+                float v = 0.0f;
+                for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+                r[n] = v;
+                ss += v * v;
+            }
+        }
+        const float inv = rsqrtf(block_sum(ss) / (float) dim + f.eps);
+        if (four && q == nullptr) {
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int e = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e < dim) x[e] = f.w != nullptr ? r[u] * inv * wn[u] : r[u];
+            }
+            return;
+        }
+        n = 0;
+        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+            const float v = f.w != nullptr ? r[n] * inv * f.w[e] : r[n];
+            x[e] = v;
+            if (q == nullptr) continue;
+            float am = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const float sc = am / 127.0f;
+            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+        }
+        return;
+    }
+    __shared__ float red[4][2][8];
+    __shared__ float tot[4][2];
+    __shared__ unsigned last[4];
+    __shared__ float mx[32];
+    const int gq = threadIdx.x >> 8, st = threadIdx.x & 255, lane = threadIdx.x & 31, wg = st >> 5;
+    const int m = 4 * (int) blockIdx.x + gq;
+    float acc = 0.0f, sq = 0.0f;
+    if (m < a.n_mix) {
+        const float* w = a.fn + (size_t) m * hcdim;
+        const float* xh = f.h + t * (size_t) hcdim;
+        constexpr int kB = 2, kStep = kThreads * 4;
+        int k = st * 4;
+        for (; k + (kB - 1) * kStep < hcdim; k += kB * kStep) {
+            float4 hv[kB], wv[kB];
+#pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                hv[b] = *(const float4*) (xh + k + b * kStep);
+                wv[b] = *(const float4*) (w + k + b * kStep);
+            }
+#pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                acc += hv[b].x * wv[b].x + hv[b].y * wv[b].y + hv[b].z * wv[b].z + hv[b].w * wv[b].w;
+                sq += hv[b].x * hv[b].x + hv[b].y * hv[b].y + hv[b].z * hv[b].z + hv[b].w * hv[b].w;
+            }
+        }
+        for (; k < hcdim; k += kStep) {
+            const float4 hv = *(const float4*) (xh + k);
+            const float4 wv = *(const float4*) (w + k);
+            acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+            sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+        }
+    }
+    acc = warp_sum(acc);
+    sq = warp_sum(sq);
+    if (lane == 0) {
+        red[gq][0][wg] = acc;
+        red[gq][1][wg] = sq;
+    }
+    __syncthreads();
+    if (wg == 0) {
+        const float ua = warp_sum(lane < 8 ? red[gq][0][lane] : 0.0f);
+        const float us = warp_sum(lane < 8 ? red[gq][1][lane] : 0.0f);
+        if (lane == 0) {
+            tot[gq][0] = ua;
+            tot[gq][1] = us;
+        }
+    }
+    __syncthreads();
+    float* mixes = (float*) f.mixes;
+    if (st == 0) {
+        last[gq] = 0u;
+        if (m < a.n_mix) {
+            mixes[t * 32 + m] = tot[gq][0] * rsqrtf(tot[gq][1] / (float) hcdim + a.mix_eps);
+            __threadfence();
+            last[gq] = atomicAdd(a.cnt + t, 1u) == (unsigned) a.n_mix - 1 ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+    if (last[gq] == 0u || wg != 0) return;
+    __threadfence();
+#if defined(STRATA_USE_HIP)
+    mx[lane] = lane < a.n_mix ? __uint_as_float(__atomic_load_n((const uint32_t*) (mixes + t * 32 + lane), __ATOMIC_ACQUIRE)) : 0.0f;
+#else
+    mx[lane] = lane < a.n_mix ? ld_fresh(mixes + t * 32 + lane) : 0.0f;
+#endif
+    __syncwarp();
+    if (lane == 0) a.cnt[t] = 0u;
+    float* pre = f.pre + 8 * t;
+    float* post = f.post + 8 * t;
+    float* comb = f.comb + 64 * t;
+    float* pre_copy = f.pre_copy != nullptr ? f.pre_copy + 8 * t : nullptr;
+    const float eps = f.hc_eps;
+    float pv = 0.0f;
+    if (lane < hc) {
+        pv = 1.0f / (1.0f + expf(-(mx[lane] * f.scale[0] + f.base[lane]))) + eps;
+        pre[lane] = pv;
+        post[lane] = 2.0f / (1.0f + expf(-(mx[hc + lane] * f.scale[1] + f.base[hc + lane])));
+    }
+    if (pre_copy != nullptr && lane < 8) {
+        if (lane < hc) pre_copy[lane] = pv;
+        else ((uint32_t*) pre_copy)[lane] = ((const uint32_t*) pre)[lane];
+    }
+    const bool on = lane < 16;
+    float c = on ? mx[8 + lane] * f.scale[2] + f.base[8 + lane] : -FLT_MAX;
+    auto row_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 1);
+        return u + __shfl_xor_sync(0xffffffffu, u, 2);
+    };
+    auto col_sum = [&](float u) {
+        u += __shfl_xor_sync(0xffffffffu, u, 4);
+        return u + __shfl_xor_sync(0xffffffffu, u, 8);
+    };
+    float mv_ = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    mv_ = fmaxf(mv_, __shfl_xor_sync(0xffffffffu, mv_, 2));
+    c = on ? expf(c - mv_) : 0.0f;
+    c = c / row_sum(c) + eps;
+    c = on ? c : 0.0f;
+    c = c / (col_sum(c) + eps);
+    for (int it = 1; it < f.iters; ++it) {
+        c = c / (row_sum(c) + eps);
+        c = c / (col_sum(c) + eps);
+    }
+    if (on) comb[lane] = c;
 }
 
 // ---------------------------------------------------------------- gemv over F16 weights, a warp a row
@@ -517,6 +789,36 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
         uv = fminf(fmaxf(uv, -lim), lim);
     }
     h[i] = gv / (1.0f + expf(-gv)) * uv;
+}
+
+// (DS4_DECODE_TRIM 1) swiglu_kernel's value, then q8_quant_kernel's ops on it (n % 32 == 0).
+__global__ void swiglu_q8_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
+                                 float* __restrict__ h, int8_t* __restrict__ q, float* __restrict__ qd) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = g[i], uv = u[i];
+    if (lim > 0.0f) {
+        gv = fminf(gv, lim);
+        uv = fminf(fmaxf(uv, -lim), lim);
+    }
+    const float v = gv / (1.0f + expf(-gv)) * uv;
+    h[i] = v;
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = am / 127.0f;
+    q[i] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+    if ((threadIdx.x & 31) == 0) qd[i / 32] = sc;
+}
+
+// (DS4_DECODE_TRIM 4) region blockIdx.y's 4-byte words, the grid's x blocks striding over them.
+__global__ void copy_regions_kernel(const CopyRegions r) {
+    const int k = blockIdx.y;
+    uint32_t* d = (uint32_t*) r.dst[k];
+    const uint32_t* sr = (const uint32_t*) r.src[k];
+    const size_t n = r.bytes[k] / 4;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        d[i] = sr[i];
 }
 
 // ---------------------------------------------------------------- the compressor (ratio > 1), a window in order
@@ -1093,13 +1395,14 @@ constexpr int kAttTile = 64;
 // kContig: query t's selected rows are ckv's rows t * sel_stride .. (the scratch of rows decoded once a query) - read
 // without sel, a warp's rows of a tile loaded kPre at a time before their dots (0: as the BF16 kernel); the
 // arithmetic the same
-template <bool kContig, int kPre = 0>
+template <bool kContig, int kPre = 0, bool kFin = false>
 __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __restrict__ q,
                                                                const uint16_t* __restrict__ win,
                                                                const uint16_t* __restrict__ ckv,
                                                                const int* __restrict__ sel, int sel_stride,
                                                                AttnRows ar, const float* __restrict__ sink, int heads,
-                                                               int d, float scale, float* __restrict__ out) {
+                                                               int d, float scale, float* __restrict__ out,
+                                                               Finish fin = Finish()) {
     // d == 512: a thread owns 2 output values, a lane 16 of a row's dot
     const int h = blockIdx.x, t = blockIdx.y;
     int n_win, n_sel, w0;
@@ -1224,6 +1527,12 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     float* ov = out + ((size_t) t * heads + h) * d;
     ov[c] = o0 / den;
     ov[c + 1] = o1 / den;
+    if constexpr (kFin) {   // (DS4_FIN_FOLD) the output vector's finish here: finish_kernel<false>'s vector v = t * heads + h
+        __syncthreads();
+        const long long v = (long long) t * heads + h;
+        finish_vec<false>(ov, d, fin, fin.rd > 0 ? fin.pos + (int) (v / fin.vpp) * fin.pos_step : 0,
+                          fin.dst != nullptr ? fin.dst + v * fin.dst_stride : nullptr, v);
+    }
 }
 
 // ---------------------------------------------------------------- sparse attention over the packed compressed rows
@@ -1719,22 +2028,24 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
 }
 
 // the ring's rows are kKvFp8: E4M3 codes, a UE8M0 scale per 32 (decoded: exactly the BF16 values they were made from)
+__device__ __forceinline__ void ring_row_to_ext(const uint8_t* __restrict__ ring, uint16_t* __restrict__ dst,
+                                                long long p, int n, int d) {
+    const uint8_t* row = ring + (size_t) (p >= 0 ? p % n : 0) * kv_row_bytes(kKvFp8, d);
+    for (int e = threadIdx.x; e < d; e += blockDim.x)
+        dst[e] = p >= 0 ? f2bf16(e4m3_value(row[e]) * ue8m0_val(row[d + e / 32])) : (uint16_t) 0;
+}
 __global__ void ring_to_ext_kernel(const uint8_t* __restrict__ ring, uint16_t* __restrict__ ext, long long p0, int n,
                                    int d) {
     const int r = blockIdx.x;
-    const long long p = p0 - n + r;
-    const uint8_t* row = ring + (size_t) (p >= 0 ? p % n : 0) * kv_row_bytes(kKvFp8, d);
-    for (int e = threadIdx.x; e < d; e += blockDim.x)
-        ext[(size_t) r * d + e] = p >= 0 ? f2bf16(e4m3_value(row[e]) * ue8m0_val(row[d + e / 32])) : (uint16_t) 0;
+    ring_row_to_ext(ring, ext + (size_t) r * d, p0 - n + r, n, d);
 }
 
 // a window row's BF16 values (FP8 roundings: each an E4M3 value times its group's power of two) as E4M3 codes at the
 // smallest power-of-two scale 2^k their group fits under (max |v| <= 448 * 2^k = 1.75 * 2^(8 + k)): never above the
 // rounding's own scale, so each v / 2^k is that E4M3 value times a power of two >= 1, at most 448 - an E4M3 value again
-__global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* __restrict__ ext,
-                                                               uint8_t* __restrict__ ring, long long p0, int n, int T,
-                                                               int d, uint8_t* __restrict__ backup) {
-    const int t = blockIdx.x;
+__device__ __forceinline__ void ext_row_to_ring(const uint16_t* __restrict__ src, uint8_t* __restrict__ ring,
+                                                long long p0, int n, int T, int t, int d,
+                                                uint8_t* __restrict__ backup) {
     if (T - t > n) return;   // overwritten by a later row of the window anyway
     const size_t rb = kv_row_bytes(kKvFp8, d);
     uint8_t* row = ring + (size_t) ((p0 + t) % n) * rb;
@@ -1742,7 +2053,6 @@ __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* _
         for (size_t i = threadIdx.x; i < rb; i += blockDim.x) backup[(size_t) t * rb + i] = row[i];
         __syncthreads();
     }
-    const uint16_t* src = ext + (size_t) (n + t) * d;
     for (int e0 = 0; e0 < d; e0 += blockDim.x) {   // (d a multiple of 32: a warp's 32 values one group)
         const int e = e0 + (int) threadIdx.x;
         const float v = e < d ? bf16f(src[e]) : 0.0f;
@@ -1753,6 +2063,33 @@ __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* _
         row[e] = (uint8_t) e4m3_code(v, k);
         if ((e & 31) == 0) row[d + e / 32] = (uint8_t) (k + 127);
     }
+}
+__global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* __restrict__ ext,
+                                                               uint8_t* __restrict__ ring, long long p0, int n, int T,
+                                                               int d, uint8_t* __restrict__ backup) {
+    const int t = blockIdx.x;
+    ext_row_to_ring(ext + (size_t) (n + t) * d, ring, p0, n, T, t, d, backup);
+}
+// (DS4_KV_ONE) ring_to_ext, the window's KV rows' finish and ext_to_ring in one launch of n blocks;
+// (DS4_FIN_FOLD) optional blocks r >= n finish q's vectors.
+__global__ void __launch_bounds__(kThreads) kv_rows_kernel(uint8_t* ring, uint16_t* __restrict__ ext, long long p0, int n,
+                                                           int d, float* x, int len, long long stride, Finish f, int T,
+                                                           uint8_t* __restrict__ backup, float* qx = nullptr,
+                                                           long long qstride = 0, Finish fq = Finish()) {
+    const int r = blockIdx.x;
+    if (r >= n) {
+        const long long v = r - n;
+        finish_vec<false>(qx + v * qstride, len, fq, fq.rd > 0 ? fq.pos + (int) (v / fq.vpp) * fq.pos_step : 0,
+                          fq.dst != nullptr ? fq.dst + v * fq.dst_stride : nullptr, v);
+        return;
+    }
+    ring_row_to_ext(ring, ext + (size_t) r * d, p0 - n + r, n, d);
+    if (r >= T) return;
+    __syncthreads();
+    finish_vec<false>(x + (long long) r * stride, len, f, f.rd > 0 ? f.pos + (r / f.vpp) * f.pos_step : 0,
+                      f.dst != nullptr ? f.dst + (long long) r * f.dst_stride : nullptr, r);
+    __syncthreads();
+    ext_row_to_ring(ext + (size_t) (n + r) * d, ring, p0, n, T, r, d, backup);
 }
 
 __global__ void ring_restore_kernel(uint8_t* __restrict__ ring, const uint8_t* __restrict__ backup, long long p0, int n,
@@ -2542,6 +2879,12 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
                      cudaStream_t s) {
     hc_post_inplace_kernel<<<dim3(cdiv(dim, kThreads), T), kThreads, 0, s>>>(y, h, post, comb, dim, hc);
 }
+void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T) {
+    hc_split_pre_norm_kernel<<<dim3(2, (unsigned) std::max(1, T)), 1024, 0, s>>>(a);
+}
+void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
+    if (T > 0) hc_msn_kernel<<<dim3((a.n_mix + 3) / 4 + 1, (unsigned) T), 1024, 0, s>>>(a);
+}
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     hc_mix_scale_kernel<<<T, kThreads, 0, s>>>(h, hcdim, n_mix, eps, mixes);
 }
@@ -2582,6 +2925,22 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {
     if (n > 0) swiglu_kernel<<<cdiv(n, kThreads), kThreads, 0, s>>>(g, u, n, lim, h);
+}
+void swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s) {
+    if (n > 0) swiglu_q8_kernel<<<cdiv(n, kThreads), kThreads, 0, s>>>(g, u, n, lim, h, q, qd);
+}
+bool copy_regions(const CopyRegions& r, cudaStream_t s) {
+    if (r.n < 1 || r.n > 4) return false;
+    size_t maxw = 0;
+    for (int k = 0; k < r.n; ++k) {
+        if (r.dst[k] == nullptr || r.src[k] == nullptr || r.bytes[k] == 0 || (r.bytes[k] & 3u) != 0u ||
+            (((uintptr_t) r.dst[k]) & 3u) != 0u || (((uintptr_t) r.src[k]) & 3u) != 0u)
+            return false;
+        maxw = std::max(maxw, r.bytes[k] / 4);
+    }
+    const unsigned bx = (unsigned) std::min<size_t>(256, cdiv((int) std::min<size_t>(maxw, 256 * kThreads), kThreads));
+    copy_regions_kernel<<<dim3(std::max(1u, bx), (unsigned) r.n), kThreads, 0, s>>>(r);
+    return true;
 }
 
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
@@ -2757,7 +3116,8 @@ bool sparse_attn_wmma_ready(int heads, int d) {
 
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done) {
+    if (fin_done != nullptr) *fin_done = false;
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
         return;
@@ -2803,14 +3163,29 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (few && scr != nullptr && scr->rows != nullptr && T <= scr->max_t && sel_stride <= scr->cap) {
         unpack_sel_kernel<<<dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s>>>((const uint8_t*) ckv, sel, sel_stride, a,
                                                                                scr->cap, scr->rows);
+        const bool can_fin = fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 &&
+                             d <= kFinMax * kThreads;
 #if !defined(STRATA_USE_HIP)
-        if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
-            sparse_attn_kernel<true, 8><<<dim3(heads, T), kThreads, 0, s>>>(q, win, scr->rows, nullptr, scr->cap, a, sink,
-                                                                             heads, d, scale, out);
-        else
+        if (T == 1) {   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
+            if (can_fin) {
+                sparse_attn_kernel<true, 8, true><<<dim3(heads, T), kThreads, 0, s>>>(q, win, scr->rows, nullptr,
+                                                                                      scr->cap, a, sink, heads, d,
+                                                                                      scale, out, *fin);
+                if (fin_done != nullptr) *fin_done = true;
+            } else {
+                sparse_attn_kernel<true, 8><<<dim3(heads, T), kThreads, 0, s>>>(q, win, scr->rows, nullptr, scr->cap, a,
+                                                                                sink, heads, d, scale, out);
+            }
+        } else
 #endif
-            sparse_attn_kernel<true, 0><<<dim3(heads, T), kThreads, 0, s>>>(q, win, scr->rows, nullptr, scr->cap, a, sink,
-                                                                             heads, d, scale, out);
+        if (can_fin) {
+            sparse_attn_kernel<true, 0, true><<<dim3(heads, T), kThreads, 0, s>>>(q, win, scr->rows, nullptr, scr->cap,
+                                                                                  a, sink, heads, d, scale, out, *fin);
+            if (fin_done != nullptr) *fin_done = true;
+        } else {
+            sparse_attn_kernel<true, 0><<<dim3(heads, T), kThreads, 0, s>>>(q, win, scr->rows, nullptr, scr->cap, a,
+                                                                            sink, heads, d, scale, out);
+        }
         return;
     }
     // packed rows: as many heads a block as still leaves two blocks a multiprocessor (a decoded row serves them all)
@@ -2830,6 +3205,17 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s) {
     ring_to_ext_kernel<<<n, kThreads, 0, s>>>(ring, ext, (long long) p0, n, d);
+}
+bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
+             const Finish& f, uint8_t* backup, cudaStream_t s, float* qx, int nq, long long qstride, const Finish* fq) {
+    if (d % 32 != 0 || T < 1 || T > n || len > kFinMax * kThreads || f.pdst != nullptr || f.q8 != nullptr || f.vpp < 1)
+        return false;
+    if (qx != nullptr && (fq == nullptr || nq < 1 || fq->pdst != nullptr || fq->q8 != nullptr || fq->vpp < 1))
+        return false;
+    kv_rows_kernel<<<n + (qx != nullptr ? nq : 0), kThreads, 0, s>>>(ring, ext, (long long) p0, n, d, x, len, stride, f,
+                                                                     T, backup, qx, qstride,
+                                                                     qx != nullptr ? *fq : Finish());
+    return true;
 }
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s, uint8_t* backup) {
     if (d % 32 != 0) {

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17).
+// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17;
+// HIP Wave32 launch-fusion kernels ported from v1.2.39, cc01646f2, MIT).
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // src/ds4/ds4_kernels.cuh - DeepSeek-V4.1's own device kernels for a window of T tokens (1 <= T <= kWin) at positions
 // p0 .. p0 + T - 1 (the EXL3 matrices go through strata::dsv41k::exl3).  The math is DeepSeek's inference/model.py
@@ -54,6 +55,10 @@ struct Finish {
     long long dst_stride = 0;
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
+    // (DS4_DECODE_TRIM 2) non-null: the values written to x also rounded to int8 as gguf mv rounds a Q8_0 job's input
+    // (q8 [n_vec][len], q8d [n_vec][len / 32]; len % 32 == 0, pdst == nullptr).
+    int8_t* q8 = nullptr;
+    float* q8d = nullptr;
 };
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);
 
@@ -72,6 +77,35 @@ void hc_post(const float* y, const float* res, const float* post, const float* c
 /// hc_post with out = res (h), the same arithmetic: a chunk keeps one copy of its streams.
 void hc_post_inplace(const float* y, float* h, const float* post, const float* comb, int dim, int hc, int T,
                      cudaStream_t s);
+/// (DS4_HC_FUSE) a decoded token's hc_split and hc_pre_norm (hc 4) in one launch - they share nothing, the norm
+/// reading the lagged mix (the split before this one's): pre_copy set copies the 8 pre slots there too (k < hc from
+/// the split, rest pre's own bits); q/qd set rounds x to int8 as gguf mv's Q8_0 input rounding.  dim % 32 == 0,
+/// dim <= 8192; pre_copy must not alias mix.  Strides per row t: mixes + 32 t, pre / post / pre_copy + 8 t,
+/// comb + 64 t, h + hc dim t, mix + 8 t, x / q + dim t, qd + dim / 32 t.
+struct HcFuse {
+    const float *mixes = nullptr, *scale = nullptr, *base = nullptr;
+    int hc = 4, iters = 1;
+    float hc_eps = 0.0f;
+    float *pre = nullptr, *post = nullptr, *comb = nullptr, *pre_copy = nullptr;
+    const float *h = nullptr, *mix = nullptr, *w = nullptr;
+    int dim = 0;
+    float eps = 0.0f;
+    float* x = nullptr;
+    int8_t* q = nullptr;
+    float* qd = nullptr;
+};
+void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
+/// (DS4_HC_MSN) hc_mix on h and hc_split_pre_norm (f) in one launch: grid (ceil(n_mix / 4) + 1, T) of 1024 threads.
+/// Each group of 256 threads mirrors hc_mix_kernel's reduction; the row's last finished mix runs the split warp and
+/// resets cnt[t] to 0.  hc 4, n_mix <= 32, dim % 32 == 0, dim <= 8192.
+struct HcMsn {
+    const float* fn = nullptr;
+    int n_mix = 0;
+    float mix_eps = 0.0f;
+    unsigned* cnt = nullptr;
+    HcFuse f;
+};
+void hc_msn(const HcMsn& a, cudaStream_t s, int T);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
 /// rsqrt(mean(h_row^2) + eps) - hc_mix's value up to the dots' summation order.
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
@@ -99,6 +133,17 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);
+/// (DS4_DECODE_TRIM 1) swiglu, its stored values also rounded to int8 as gguf mv rounds a Q8_0 job's input: q [n],
+/// qd [n / 32] (n % 32 == 0).
+void swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_t* q, float* qd, cudaStream_t s);
+/// (DS4_DECODE_TRIM 4) up to 4 copies of 4-byte multiples between 4-aligned device ranges in one launch.
+struct CopyRegions {
+    void* dst[4] = {nullptr, nullptr, nullptr, nullptr};
+    const void* src[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t bytes[4] = {0, 0, 0, 0};
+    int n = 0;
+};
+bool copy_regions(const CopyRegions& r, cudaStream_t s);
 
 /// The ratio-r compressor over a window: token t (position p0 + t) takes slot (p0 + t) % r of the state; each token that
 /// completes a group writes the group's pooled latent (softmax over the slots, per value, then rmsnorm(w)) to the next
@@ -163,7 +208,13 @@ struct AttnRows {
 bool sparse_attn_wmma_ready(int heads, int d);
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
+                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
+                 const Finish* fin = nullptr, bool* fin_done = nullptr);
+/// (DS4_KV_ONE) ring_to_ext (n rows), finish (T KV rows, f.dst into ext row n ..) and ext_to_ring in one launch;
+/// (DS4_FIN_FOLD) optional qx/nq/qstride/fq finishes nq q vectors in extra blocks past the window's.
+bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
+             const Finish& f, uint8_t* backup, cudaStream_t s, float* qx = nullptr, int nq = 0,
+             long long qstride = 0, const Finish* fq = nullptr);
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:

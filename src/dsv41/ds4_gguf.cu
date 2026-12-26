@@ -1,4 +1,5 @@
-// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17).
+// Copyright (c) 2026 Peasant Smith and the Project Maya contributors (MIT; https://github.com/mw00/project-maya, v1.1.17;
+// launch-fusion PreQ8 support ported from v1.2.39, cc01646f2, MIT).
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_gguf.cuh"
@@ -1070,7 +1071,11 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
     return v;
 }
 
-bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
+void q8_round(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
+    if (rows > 0 && k > 0 && k % 32 == 0) q8_quant(x, (size_t) k, rows, k, q, d, s);
+}
+
+bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
     BfJobs J[3] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones: a launch each
     int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
@@ -1129,7 +1134,12 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         max_n[f] = std::max(max_n[f], m.n);
         max_c[f] = std::max(max_c[f], q.ncol);
         const bool xa = ((uintptr_t) b.x & 15u) == 0 && (q.ncol == 1 || b.xcs % 4 == 0);
-        if (f == 2) {   // the activations rounded to int8 first (each job its own rows of the scratch)
+        if (f == 2 && pre != nullptr && q.xf == pre->x && m.k == pre->k && q.ncol == pre->rows &&
+            (q.ncol == 1 || q.xf_cs == (size_t) m.k)) {
+            b.xq = pre->q;   // (DS4_HC_FUSE / DS4_DECODE_TRIM: x rounded where it was made, q8_quant_kernel's bits)
+            b.xd = pre->d;
+            vec[f] = vec[f] && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / 32) % 2 == 0;
+        } else if (f == 2) {   // the activations rounded to int8 first (each job its own rows of the scratch)
             Scratch* sc = scratch(s);
             if (sc == nullptr || m.k > kMaxQK) {
                 fail("mv: Q8_0 inputs past the scratch");
