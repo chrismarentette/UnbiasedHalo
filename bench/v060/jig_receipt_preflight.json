@@ -1,0 +1,25 @@
+{
+  "status": "PASS",
+  "verifier": "/home/ctmar/scratch/check_preflight.py",
+  "verifier_sha256": "a1c333e373a97c2063c70882c4c655be5632fd14c1f8198a0179f27ac9fbb7d0",
+  "target": "/home/ctmar/scratch/halo-mining/5d0269-v060-prep",
+  "target_sha256": null,
+  "target_exit": 0,
+  "neg_control": "/home/ctmar/scratch/halo-mining/5d0269-neg",
+  "neg_control_sha256": null,
+  "neg_control_exit": 1,
+  "neg_control_reason": "PREFLIGHT_RC 1",
+  "started_utc": "2026-12-26T18:43:58+00:00",
+  "timestamp_utc": "2026-12-26T18:44:57+00:00",
+  "argv": [
+    "--verifier",
+    "/home/ctmar/scratch/check_preflight.py",
+    "--target",
+    "/home/ctmar/scratch/halo-mining/5d0269-v060-prep",
+    "--neg-control",
+    "/home/ctmar/scratch/halo-mining/5d0269-neg",
+    "--receipt",
+    "/home/ctmar/scratch/5d0269-jig/receipt.json"
+  ],
+  "receipt_path": "/home/ctmar/scratch/5d0269-jig/receipt.json"
+}

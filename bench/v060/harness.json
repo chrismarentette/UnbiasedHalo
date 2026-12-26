@@ -1,0 +1,110 @@
+{
+  "_comment": "FROZEN harness config for card c8f071 (prepped by 5d0269). Do not edit between prep and the GPU window; manifest.sha256 pins this file. Fixed during 5d0269 takeover: engine_rel build-hip-q4/bin/strata (make q4-hip builds target 'strata'), head_commit re-frozen to main e9731e169, mmproj removed (bench is text-only; avoids vision-map failures on old arms), production ROCm env added.",
+  "model": {
+    "name": "Qwen4-35B-A3B-UD-Q4_K_XL",
+    "dir": "/home/ctmar/models/Qwen4-35B-GGUF/UD-Q4_K_XL",
+    "trunk40": "Qwen4-35B-A3B-UD-Q4_K_XL-trunk40.gguf",
+    "trunk40_bytes": 24125226112,
+    "trunk40_sha256": "669b6a058dc58f8e8c69c2ac5597c3fc0ce663fda92ce9901a6e1582fd5d7ab3",
+    "ple_shard": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "pack": "pack-trunk40",
+    "mtp_rt": "q4-mtp-rt",
+    "expert_profile": "/home/ctmar/models/Qwen4-35B-GGUF/UD-IQ3_XXS/expert-profile-40x256.bin"
+  },
+  "arms": [
+    "v0.4.6",
+    "v0.4.8",
+    "v0.4.10",
+    "v0.5.1",
+    "HEAD"
+  ],
+  "worktree_pattern": "/home/ctmar/work/wt/UnbiasedHalo/bench-5d0269-{arm}",
+  "engine_rel": "build-hip-q4/bin/strata",
+  "frontend_rel": "build-frontend/bin/unbiased-strata",
+  "head_commit": "e9731e1694e4ba8e560cc904f495872421f00371",
+  "arm_commits": {
+    "v0.4.6": "2909484bf",
+    "v0.4.8": "1c174db8f",
+    "v0.4.10": "d6fba2f46",
+    "v0.5.1": "ab7f8c51d",
+    "HEAD": "e9731e169"
+  },
+  "design": {
+    "order": "ABBA",
+    "_order_note": "round r uses arms in order for even r, reversed for odd r (A B C D E | E D C B A ...). Rounds must be even so every arm has equal first/last slots.",
+    "rounds": 4,
+    "warmup_requests_per_launch": 1,
+    "ci": "95% two-sided Student-t on per-round medians of decode tok/s; arm differs from reference only if CIs of the paired per-round delta exclude 0",
+    "reference_arm": "v0.5.1",
+    "metrics": [
+      "decode_tps",
+      "prompt_tps",
+      "draft_acceptance_if_reported"
+    ]
+  },
+  "workload": {
+    "temperature": 0,
+    "max_new_tokens": 256,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    },
+    "prompts": [
+      "Write a Python function that merges two sorted lists into one sorted list, with a docstring and two tests.",
+      "Explain in two paragraphs how a refrigerator moves heat from inside to outside.",
+      "List ten practical tips for learning a new language as an adult, one sentence each."
+    ],
+    "long_prompt_words": 6000,
+    "long_prompt_seed": 7
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8190,
+    "ready_timeout_s": 1800,
+    "ctx_size": 32768,
+    "frontend_args": [
+      "--ctx-size",
+      "32768",
+      "--temp",
+      "0",
+      "--jinja",
+      "--threads",
+      "16"
+    ],
+    "engine_args": [
+      "--expert-cache",
+      "10240",
+      "--expert-cache-per-layer",
+      "--resident-experts",
+      "--prefill",
+      "auto",
+      "--spec",
+      "4",
+      "--spec-min-p",
+      "0.5",
+      "--suffix-draft",
+      "3",
+      "--max-context",
+      "32768",
+      "--kv",
+      "int8"
+    ],
+    "env": {
+      "SDK": "/home/ctmar/rocm/install",
+      "ROCM_PATH": "/home/ctmar/rocm/install",
+      "HIP_PATH": "/home/ctmar/rocm/install",
+      "HIP_PLATFORM": "amd",
+      "PATH": "/home/ctmar/rocm/install/bin:/home/ctmar/rocm/install/lib/llvm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "LD_LIBRARY_PATH": "/home/ctmar/rocm/install/lib:/home/ctmar/rocm/install/lib/rocm_sysdeps/lib:/home/ctmar/rocm/install/lib/llvm/lib",
+      "STRATA_HIPBLASLT_TUNING": "/home/ctmar/engines/unbiased-halo/tuning/gfx1151-hipblaslt-100401.txt",
+      "STRATA_PF_GEMM": "1",
+      "STRATA_PF_FUSED": "1",
+      "STRATA_HIP_WMMA": "1",
+      "STRATA_SELECT_WMMA": "1",
+      "STRATA_HC_Q8": "1",
+      "STRATA_SUFFIX_HYST": "8"
+    }
+  },
+  "gpu_window": {
+    "note": "runner refuses to start without --go; operator owns the exclusive window and drains the heavyweight lane first. 5 arms x rounds launches: the runner prints a launch-count estimate and supports --start-round resume so the burst can be split across windows (<=15 min each) without breaking ABBA symmetry (resume only on even-round boundaries). Processes are stopped by own process group only. Launch via: ~/house/jigs/node2-exclusive-window.py run --tag v060-abba -- <burst_driver.sh>"
+  }
+}
