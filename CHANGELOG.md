@@ -7,6 +7,10 @@ Notable changes to this project. The format is based on [Keep a Changelog](https
 ### Changed
 - **`gfx1151`-only default build/docs sweep (`id:493b26`):** `-DAMDGPU_TARGETS` is now also accepted by `cmake/hip_backend.cmake` as a best-effort alias for `-DCMAKE_HIP_ARCHITECTURES` (default stays `gfx1151`, Strix Halo); the unsupported-arch error, the `STRATA_ENABLE_HIP` help text, `tools/hip/build_windows.bat` (packages a `gfx1151` zip unless `STRATA_HIP_ARCHS` names others) and the README/AMD_HIP/STRIX_HALO support claims lead with `gfx1151` and state honestly that `gfx1100` / `gfx1201` are upstream-validated, best-effort overrides this fork has no hardware to re-check. No engine code changed: the `__gfx12*` device guards stay behind the overrides (they already compile to 0 bytes on `gfx1151`).
 
+## v0.5.1 — 2026-12-26
+
+Promoted from `v0.5.1-rc.1` (`ab7f8c51`) with identical code and zero changes after a day of clean production soak (`v0.5.1-rc.1` remains tagged as a pre-release pointing to the same commit for provenance). `STRATA_VERSION` (`project(strata VERSION 0.1.45)`) is intentionally unchanged to preserve persisted `STRSESS\x01` spill fingerprints across upgrades from `v0.5.1-rc.1`. See the `v0.5.1-rc.1` section below for the full release contents.
+
 ## v0.5.1-rc.1 — 2026-12-25
 
 `gfx1151` (Strix Halo 128 GB UMA) release candidate on the reconciled `rc-v051-final` tree (`main` @ `43ee5ada` + the 16-commit `rc-v051` staging branch + the NemoChonk native-HIP lane). Adds persistent conversation KV spill, the expert-cache residency floor, the `strata-dsv41` Wave32 indexer / prefill skip-streamer, and the `halo-opt-6a` fast-prefill path; fixes the `v0.5.0` stream-close defect.
