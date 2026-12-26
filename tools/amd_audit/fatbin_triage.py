@@ -106,7 +106,7 @@ def dump_fatbin(target: Path, llvm_bin: Path, tmp: Path) -> Path:
 
 
 KERNEL_RE = re.compile(
-    r"^  - \.args:.*?^  - |^  - \.args:.*?^amdhsa\.target", re.S | re.M)
+    r"^  - \.args:.*?(?=^  - |^amdhsa\.target)", re.S | re.M)
 
 
 def parse_notes(bundle: Path, llvm_bin: Path) -> tuple[str, list[dict]]:
@@ -116,7 +116,7 @@ def parse_notes(bundle: Path, llvm_bin: Path) -> tuple[str, list[dict]]:
     m = re.search(r"amdhsa\.target:\s*(\S+)", txt)
     target = m.group(1) if m else "?"
     kernels: list[dict] = []
-    for blk in KERNEL_RE.findall(txt + "\namdhsa.target: end"):
+    for blk in KERNEL_RE.findall(txt):
         def g(key: str, cast=int, default=None):
             mm = re.search(rf"\.{key}:\s*(\S+)", blk)
             if not mm:
