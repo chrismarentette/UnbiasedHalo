@@ -120,7 +120,7 @@ make ik2-hip AMDGPU_TARGETS=gfx1151
 make test
 ```
 
-> **ROCm / Ubuntu 26.04 note:** The `Makefile` checks `~/rocm/install` before `/opt/rocm` so self-contained ROCm / TheRock prefixes work without conflicting with distro `apt` ROCm packages (override with `ROCM_PATH=/path/to/rocm`). When running binaries outside a system-wide ROCm install, keep `LD_LIBRARY_PATH` pointed at `$ROCM_PATH/lib:$ROCM_PATH/lib/rocm_sysdeps/lib:$ROCM_PATH/lib/llvm/lib` if needed.
+> **ROCm / Ubuntu 26.04 note:** The `Makefile` and CMake resolve `ROCM_PATH` in order `ROCM_PATH` -> `HIP_PATH` -> `~/rocm/install` -> `/opt/rocm/core-10.2` -> `/opt/rocm` so self-contained ROCm / TheRock prefixes and ROCm 10.2.0 (`core-10.2`, HIP 7.17 `amdclang++ --offload-arch=gfx1151`, hipBLASLt 1.5.0 / `100500`) coexist cleanly without conflicting with distro `apt` ROCm packages. Leave `HSA_OVERRIDE_GFX_VERSION` unset on native `gfx1151` builds, verify your prefix and zlib-compressed Tensile `.dat` catalogs with `python3 tools/hip/rocm_preflight.py --arch gfx1151`, and see [docs/STRIX_HALO.md](docs/STRIX_HALO.md) for `amd-ttm` shared-memory boot flags and the Ubuntu 26.04 kernel pin (`7.0.0-56-generic`). When running binaries outside a system-wide ROCm install, keep `LD_LIBRARY_PATH` pointed at `$ROCM_PATH/lib:$ROCM_PATH/lib/rocm_sysdeps/lib:$ROCM_PATH/lib/llvm/lib` if needed.
 
 ## Run on Strix Halo (`gfx1151`, 128 GB UMA)
 

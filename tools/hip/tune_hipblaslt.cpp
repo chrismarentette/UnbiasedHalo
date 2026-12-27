@@ -251,10 +251,10 @@ void emit_candidate(const Shape &s,size_t workspace,int h,int id,size_t req,size
       <<",\"mean_ms\":"<<std::setprecision(9)<<ms<<",\"solution_name\":"<<json(sol)
       <<",\"kernel_name\":"<<json(kernel)<<",\"algo_config_hex\":"<<json(config)<<"}\n";
 }
-void emit_best(const Best &b,size_t workspace,const std::string &arch,int version,int hipver) {
+void emit_best(const Best &b,size_t workspace,const std::string &arch,int version,int hipver,int hipdrv) {
     const auto&s=b.s;
     std::cout<<"best_json={\"device_arch\":"<<json(arch)<<",\"hipblaslt_version\":"<<version
-      <<",\"hip_runtime_version\":"<<hipver<<",\"dtype\":"<<json(dtype(s.bf16))
+      <<",\"hip_runtime_version\":"<<hipver<<",\"hip_driver_version\":"<<hipdrv<<",\"dtype\":"<<json(dtype(s.bf16))
       <<",\"T\":"<<s.t<<",\"N\":"<<s.n<<",\"K\":"<<s.k<<",\"ldy\":"<<s.ldy
       <<",\"workspace_limit_bytes\":"<<workspace<<",\"heuristic_index\":"<<b.heuristic_index
       <<",\"solution_id\":"<<b.solution_id<<",\"required_workspace_bytes\":"<<b.required_workspace
@@ -267,7 +267,7 @@ void emit_best(const Best &b,size_t workspace,const std::string &arch,int versio
 }
 
 void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,int case_id,size_t ws,hipStream_t stream,
-              const std::string&arch,int version,int hipver,std::vector<Best>&bests) {
+              const std::string&arch,int version,int hipver,int hipdrv,std::vector<Best>&bests) {
     const size_t na=(size_t)s.k*s.n, nb=(size_t)s.k*s.t, out_elems=(size_t)s.ldy*s.t;
     const hipDataType it=s.bf16?HIP_R_16BF:HIP_R_16F;
     const hipblasOperation_t ta=HIPBLAS_OP_T,tb=HIPBLAS_OP_N;
@@ -382,7 +382,7 @@ void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,int case_i
             std::printf("lt_best dtype=%s T=%d N=%d K=%d ldy=%d heuristic_index=%d solution_id=%d solution=%s kernel=%s algo_config_hex=%s required_workspace_bytes=%zu algo_max_workspace_bytes=%zu mean_ms=%.4f speedup_vs_blas=%.4fx finite=%s relative_l2=%.9g max_abs=%.9g padding_writes=%zu\n",
               dtype(s.bf16),s.t,s.n,s.k,s.ldy,best_h,best_id,best_sol.c_str(),best_kernel.c_str(),best_config.c_str(),best_req,best_maxws,best_ms,base_mean/best_ms,
               best_error.finite?"true":"false",best_error.rel_l2,best_error.max_abs,best_error.padding_writes);
-            emit_best(b,ws,arch,version,hipver);
+            emit_best(b,ws,arch,version,hipver,hipdrv);
         }
     }
     (void)hipblasLtMatmulPreferenceDestroy(pref);
@@ -403,16 +403,17 @@ int main(int argc,char **argv){
     Options o=options(argc,argv);
     hipblasHandle_t blas=nullptr;hipblasLtHandle_t lt=nullptr;
     BLAS_CHECK(hipblasCreate(&blas));LT_CHECK(hipblasLtCreate(&lt));
-    int device=0,hipver=0,version=0;hipDeviceProp_t prop{};
-    HIP_CHECK(hipGetDevice(&device));HIP_CHECK(hipGetDeviceProperties(&prop,device));HIP_CHECK(hipRuntimeGetVersion(&hipver));
+    int device=0,hipver=0,hipdrv=0,version=0;hipDeviceProp_t prop{};
+    HIP_CHECK(hipGetDevice(&device));HIP_CHECK(hipGetDeviceProperties(&prop,device));
+    HIP_CHECK(hipRuntimeGetVersion(&hipver));HIP_CHECK(hipDriverGetVersion(&hipdrv));
     const hipblasStatus_t vs=hipblasLtGetVersion(lt,&version);
     if(vs!=HIPBLAS_STATUS_SUCCESS){std::fprintf(stderr,"hipblasLtGetVersion failed: %d\n",(int)vs);return 2;}
     const std::string arch=arch_name(prop.gcnArchName);
-    std::printf("meta device_arch=%s hipblaslt_version=%d hipblaslt_header_version=%d.%d.%d hip_runtime_version=%d\n",
-      arch.c_str(),version,HIPBLASLT_VERSION_MAJOR,HIPBLASLT_VERSION_MINOR,HIPBLASLT_VERSION_PATCH,hipver);
+    std::printf("meta device_arch=%s hipblaslt_version=%d hipblaslt_header_version=%d.%d.%d hip_runtime_version=%d hip_driver_version=%d\n",
+      arch.c_str(),version,HIPBLASLT_VERSION_MAJOR,HIPBLASLT_VERSION_MINOR,HIPBLASLT_VERSION_PATCH,hipver,hipdrv);
     hipStream_t stream=nullptr;HIP_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
     std::vector<Best>bests;
-    for(size_t i=0;i<o.shapes.size();++i)run_case(blas,lt,o.shapes[i],(int)i,o.workspace,stream,arch,version,hipver,bests);
+    for(size_t i=0;i<o.shapes.size();++i)run_case(blas,lt,o.shapes[i],(int)i,o.workspace,stream,arch,version,hipver,hipdrv,bests);
     tuning_file(o.tuning_out,arch,version,bests);
     HIP_CHECK(hipStreamSynchronize(stream));HIP_CHECK(hipStreamDestroy(stream));
     LT_CHECK(hipblasLtDestroy(lt));BLAS_CHECK(hipblasDestroy(blas));

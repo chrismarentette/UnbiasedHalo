@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
         std::printf("  HIP arch            %s wave32 (compiled for %s)\n", d.arch.c_str(),
                     strata::core::compiled_gpu_archs());
+        std::printf("  HIP stack           %s\n", strata::core::hip_stack_summary().c_str());
 #else
         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
 #endif

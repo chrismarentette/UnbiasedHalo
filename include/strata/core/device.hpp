@@ -38,6 +38,9 @@ std::string gpu_arch_problem(int ordinal);
 // The GPU architectures this binary was compiled for ("gfx1100,gfx1201"); "" on CUDA builds.
 const char* compiled_gpu_archs();
 
+// HIP builds: compact stack receipt ("target=... hip_runtime=... hip_driver=... ROCM_PATH=..."); "" on CUDA builds.
+std::string hip_stack_summary();
+
 // How many devices the runtime enumerates, numbered as HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES number them; 0 when
 // there is none (or no usable runtime).  `device_info` throws on a card this binary cannot run, so a caller that LISTS
 // every card - the ones it has no code for included (`strata-device --list-devices`) - counts them with this first.

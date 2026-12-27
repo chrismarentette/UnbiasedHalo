@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::core {
@@ -68,6 +69,27 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 const char* compiled_gpu_archs() {
 #if defined(STRATA_USE_HIP)
     return STRATA_HIP_ARCHS;
+#else
+    return "";
+#endif
+}
+
+std::string hip_stack_summary() {
+#if defined(STRATA_USE_HIP)
+    int rt = 0, drv = 0;
+    if (cudaRuntimeGetVersion(&rt) != cudaSuccess) {
+        (void) cudaGetLastError();
+        rt = -1;
+    }
+    if (cudaDriverGetVersion(&drv) != cudaSuccess) {
+        (void) cudaGetLastError();
+        drv = -1;
+    }
+    const char* rocm = std::getenv("ROCM_PATH");
+    char buf[320];
+    std::snprintf(buf, sizeof(buf), "target=%s hip_runtime=%d hip_driver=%d ROCM_PATH=%s",
+                  STRATA_HIP_ARCHS, rt, drv, (rocm && *rocm) ? rocm : "(unset)");
+    return std::string(buf);
 #else
     return "";
 #endif

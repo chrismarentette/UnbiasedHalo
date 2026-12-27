@@ -2615,6 +2615,8 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME amd_wave32_tripwire COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amd_audit/check_wave32_tripwire.py
              ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(amd_wave32_tripwire PROPERTIES SKIP_RETURN_CODE 3)
+    add_test(NAME rocm_preflight_test COMMAND ${Python3_EXECUTABLE} -m unittest discover -s
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/hip -p test_rocm_preflight.py -v)
   endif()
   add_executable(ik2_logpos_ctest tests/core/ik2_logpos_test.cpp)
   target_compile_features(ik2_logpos_ctest PRIVATE cxx_std_17)

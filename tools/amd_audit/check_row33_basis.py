@@ -233,7 +233,10 @@ def main() -> int:
             bad.append("FAIL: row 33 lost the citation token %r that carries its basis" % tok)
 
     # 7. the one citation outside the tree: ROCm's own gate on the wave64-wide mask builtins.
-    rocm = os.environ.get("ROCM_PATH", os.path.expanduser("~/rocm/install"))
+    rocm = os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH") or next(
+        (c for c in (os.path.expanduser("~/rocm/install"), "/opt/rocm/core-10.2", "/opt/rocm") if os.path.isdir(c)),
+        os.path.expanduser("~/rocm/install"),
+    )
     warp_h = os.path.join(rocm, "include/hip/amd_detail/amd_warp_sync_functions.h")
     if os.path.isfile(warp_h):
         w = read(warp_h)

@@ -39,9 +39,27 @@ def setup(msg: str) -> None:
     print("SETUP ERROR: " + msg)
     sys.exit(3)
 
+def resolve_rocm() -> str:
+    env = os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH")
+    if env:
+        return env
+    for cand in (os.path.expanduser("~/rocm/install"), "/opt/rocm/core-10.2", "/opt/rocm"):
+        if os.path.isdir(cand):
+            return cand
+    return os.path.expanduser("~/rocm/install")
+
+
+def resolve_clang(rocm: str) -> str:
+    for rel in ("lib/llvm/bin/clang++", "llvm/bin/clang++", "bin/amdclang++"):
+        cand = os.path.join(rocm, rel)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(rocm, "lib/llvm/bin/clang++")
+
+
 def compile_probe(probe_path: str, include_dir: str, shim_dir: str, out: str) -> str:
-    rocm = os.environ.get("ROCM_PATH", os.path.expanduser("~/rocm/install"))
-    clang = os.path.join(rocm, "lib/llvm/bin/clang++")
+    rocm = resolve_rocm()
+    clang = resolve_clang(rocm)
     r = subprocess.run(
         [clang, "-O2", f"--rocm-path={rocm}", "--offload=amdgcn-amd-amdhsa",
          "--offload-arch=gfx1151", "--cuda-device-only", "-x", "hip", "-S", "-emit-llvm",
@@ -75,11 +93,12 @@ def main() -> int:
     root = os.path.abspath(sys.argv[-1])
     header = os.path.join(root, "include", "strata", "kernels", "wave32_xor.hpp")
     probe = os.path.join(root, "tools", "amd_audit", "wave32_dpp_probe", "probe.cu")
-    rocm = os.environ.get("ROCM_PATH", os.path.expanduser("~/rocm/install"))
+    rocm = resolve_rocm()
+    clang = resolve_clang(rocm)
     shim = os.path.join(root, "include", "strata", "hip_compat")
     for path, why in ((header, "missing include/strata/kernels/wave32_xor.hpp"),
                       (probe, "missing tools/amd_audit/wave32_dpp_probe/probe.cu"),
-                      (os.path.join(rocm, "lib/llvm/bin/clang++"), "no ROCm clang++ at " + rocm + "/lib/llvm/bin")):
+                      (clang, "no ROCm clang++/amdclang++ under " + rocm)):
         if not os.path.isfile(path):
             setup(why)
 

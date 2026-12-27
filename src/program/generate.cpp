@@ -5567,7 +5567,8 @@ int main(int argc, char** argv) {
         if (!named) cudaGetLastError();
         const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
 #if defined(STRATA_USE_HIP)
-        std::fprintf(stderr, "strata generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
+        std::fprintf(stderr, "strata generate: GPU %d: %s (%s) %s\n", dev, name, named ? p.gcnArchName : "?",
+                     strata::core::hip_stack_summary().c_str());
         // A hint only, never an action: on RDNA4 with an int8 KV the opt-in matrix-core prompt attention reads prompts
         // about 30% faster (R9700, PR #1318), but its output differs from the default kernel's in the last bits, so it
         // stays the user's choice.  Silent when the variable is set to anything (STRATA_HIP_WMMA=0 included).

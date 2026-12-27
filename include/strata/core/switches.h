@@ -291,6 +291,7 @@
     X("QA_SAME") \
     X("QSA_BENCH_DECODE") \
     X("QSA_BENCH_HASH") \
+    X("ROCM_PATH") \
     X("STRATA_ADAPT_ASYNC_BATCH") \
     X("STRATA_ADAPT_ASYNC_WAIT") \
     X("STRATA_ADAPT_CALLBACK_WARMUP") \
@@ -858,7 +859,6 @@
     X("STRATA_WMMA_GEMM") \
     X("STRATA_WORKER_SPINS") \
     X("STRATA_XN_F16") \
-    X("USERPROFILE") \
     /* end */
 
 namespace strata::switches {

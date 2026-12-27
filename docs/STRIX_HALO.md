@@ -195,3 +195,32 @@ shared-expert stream fork is off by default on HIP (#816). It overlaps the share
 stream and does help on gfx1151, so 0.1.40 turns it on there by default (section 4). It changes no bits (same ids). 4 interleaved pairs at 8K, merged
 code with the fork off -> on: UD-IQ4_XS output 53.1 -> 54.05 (+1.8%), UD-Q4_K_XL 49.5 -> 52.8 (+6.7%, the default arm ranged 46.0-52.1),
 prompt unchanged. With the fork on, the merged code's output is at or above the j build's (IQ4_XS 54.05 vs 53.94).
+
+## 7. ROCm 10.2.0 (TheRock), `amd-ttm` shared memory, and Ubuntu 26.04 kernel pin
+
+The `Makefile`, `cmake/hip_backend.cmake`, and `tools/amd_audit/` resolve the ROCm prefix dynamically in order:
+`ROCM_PATH` -> `HIP_PATH` -> `~/rocm/install` -> `/opt/rocm/core-10.2` -> `/opt/rocm`.
+Keeping `~/rocm/install` ahead of `/opt/rocm/core-10.2` isolates existing ROCm 7.14.1 production builds while letting a canary
+opt in with `ROCM_PATH=/opt/rocm/core-10.2`:
+
+```sh
+# Zero-GPU preflight: verifies compiler, hipblaslt-version.h, Tensile .dat / .dat.zlib catalogs, and tuning table status
+python3 tools/hip/rocm_preflight.py --rocm-path /opt/rocm/core-10.2 --arch gfx1151
+
+# Isolated ROCm 10.2.0 / HIP 7.17 canary build (keep HSA_OVERRIDE_GFX_VERSION unset)
+env -u HSA_OVERRIDE_GFX_VERSION \
+  ROCM_PATH=/opt/rocm/core-10.2 \
+  cmake -S . -B build-hip-102 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_PREFILL_MMQ=ON \
+    -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2 \
+    -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm/core-10.2 \
+    -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.2/bin/amdclang++ \
+    -DCMAKE_HIP_ARCHITECTURES=gfx1151
+cmake --build build-hip-102 --target strata strata-device tune_hipblaslt -j 8
+```
+
+- **Compiler & target:** Use clean HIP 7.17 `amdclang++` with `--offload-arch=gfx1151` (set via `-DCMAKE_HIP_ARCHITECTURES=gfx1151`) and leave `HSA_OVERRIDE_GFX_VERSION` unset so native `gfx1151` code objects and runtime checks match.
+- **hipBLASLt 1.5.0 (`100500`) & Tensile catalogs:** TheRock ships Tensile libraries as zlib-compressed msgpack catalogs (`.dat.zlib`, or zlib-flagged `.dat`) alongside `.co`/`.hsaco` code objects under `$ROCM_PATH/lib/hipblaslt/library/gfx1151/`. `tools/hip/rocm_preflight.py` accepts uncompressed `.dat`, `.dat.zlib`, and zlib-compressed `.dat` files and verifies decompression integrity. `tools/hip/gfx1151-hipblaslt-100500.txt` currently carries only 32 rows; re-calibrate on the target GPU with `tune_hipblaslt --workspace-mib 32` and merge before promoting ROCm 10.2.0.
+- **Startup diagnostics:** On HIP builds, `strata`, `strata-device`, and `strata-ik2` log `target=`, `hip_runtime=` (`hipRuntimeGetVersion`), `hip_driver=` (`hipDriverGetVersion`), and `ROCM_PATH=` at startup so benchmark receipts record the exact runtime stack. `tune_hipblaslt` logs `hip_driver_version` alongside `hip_runtime_version` and `hipblaslt_version`.
+- **`amd-ttm` / GTT shared memory (128 GB UMA):** On Strix Halo (`node2`), unified GPU memory is backed by the Linux TTM/GTT pool. Check the active cmdline and modprobe limits before large expert-cache runs (the live gfx1151-host reference boot line uses `amd_iommu=off amdgpu.gttsize=112640 ttm.pages_limit=28835840 kho=off` with `/etc/modprobe.d/amdgpu-ai.conf` setting `options amdgpu gttsize=117760` and `lockup_timeout=60000`). Do not mix arbitrary `ttm.pages_limit` changes into an ABBA toolchain comparison.
+- **Ubuntu 26.04 kernel pin guardrail (`7.0.0-56-generic`):** Keep Strix Halo hosts pinned to kernel `7.0.0-56-generic` while running ROCm 10.2.0 canary validation. Confirm `uname -r` reports `7.0.0-56-generic` before taking GPU receipts; do not upgrade or switch kernels mid-ABBA.

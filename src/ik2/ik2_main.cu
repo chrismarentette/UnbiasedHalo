@@ -3618,7 +3618,7 @@ bool lane_init(Model& M, const std::string& want, int threads, std::string& why)
     const char* ce = getenv("IK2_CALIB");
     std::string cal_path = ce && *ce ? ce : "";
     if (cal_path.empty()) {
-        const char* home = getenv("HOME") ? getenv("HOME") : getenv("USERPROFILE");
+        const char* home = getenv("HOME");
         if (home) cal_path = std::string(home) + "/.maya/ik2-offload-calib.txt";
     }
     std::string key;
@@ -6033,6 +6033,14 @@ void check_preview(int n_gpu, bool serve) {
                    " (add " + arch + " to CMAKE_HIP_ARCHITECTURES and rebuild)");
         if (arch.rfind("gfx11", 0) != 0 && arch.rfind("gfx12", 0) != 0 && !force)   // (the matrix-core prompt paths)
             refuse(gpu + ": maya-ik2 on AMD needs an RDNA 3 / 3.5 / 4 GPU (gfx11 / gfx12)" + run_anyway);
+        {
+            int rt = 0, drv = 0;
+            if (hipRuntimeGetVersion(&rt) != hipSuccess) { (void) hipGetLastError(); rt = -1; }
+            if (hipDriverGetVersion(&drv) != hipSuccess) { (void) hipGetLastError(); drv = -1; }
+            const char* rocm = std::getenv("ROCM_PATH");
+            std::fprintf(stderr, "ik2: %s target=%s hip_runtime=%d hip_driver=%d ROCM_PATH=%s\n",
+                         gpu.c_str(), STRATA_HIP_ARCHS, rt, drv, (rocm && *rocm) ? rocm : "(unset)");
+        }
 #else
         const std::string gpu = "GPU " + std::to_string(d) + " (" + p.name + ", sm_" + std::to_string(p.major) +
                                 std::to_string(p.minor) + ")";

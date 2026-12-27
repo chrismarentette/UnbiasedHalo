@@ -37,8 +37,15 @@ def main() -> int:
             probe = vd_probe  # keep the originals for the setup message
             shim = vd_shim
     d_shim = os.path.dirname(shim)
-    rocm = os.environ.get("ROCM_PATH", os.path.expanduser("~/rocm/install"))
-    clang = os.path.join(rocm, "lib/llvm/bin/clang++")
+    rocm = os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH") or next(
+        (c for c in (os.path.expanduser("~/rocm/install"), "/opt/rocm/core-10.2", "/opt/rocm") if os.path.isdir(c)),
+        os.path.expanduser("~/rocm/install"),
+    )
+    clang = next(
+        (os.path.join(rocm, rel) for rel in ("lib/llvm/bin/clang++", "llvm/bin/clang++", "bin/amdclang++")
+         if os.path.isfile(os.path.join(rocm, rel))),
+        os.path.join(rocm, "lib/llvm/bin/clang++"),
+    )
     for path, why in ((probe, "missing probe.cu"),
                       (shim, "missing hip_compat/intrinsics.hpp"),
                       (clang, "no ROCm clang++ at " + clang)):

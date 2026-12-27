@@ -51,9 +51,15 @@ WAVE32_CLIFFS = (64, 96, 128, 256)
 
 def find_llvm_bin(explicit: str | None) -> Path:
     cands = [Path(explicit)] if explicit else []
+    for env in ("ROCM_PATH", "HIP_PATH"):
+        val = os.environ.get(env)
+        if val:
+            cands += [Path(val) / "lib/llvm/bin", Path(val) / "llvm/bin"]
     home = Path.home()
     cands += [
         home / "rocm/install/lib/llvm/bin",
+        Path("/opt/rocm/core-10.2/lib/llvm/bin"),
+        Path("/opt/rocm/core-10.2/llvm/bin"),
         Path("/opt/rocm/lib/llvm/bin"),
         Path("/usr/lib/llvm/bin"),
     ]
