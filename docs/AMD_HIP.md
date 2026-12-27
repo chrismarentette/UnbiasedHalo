@@ -80,6 +80,12 @@ On a PC with no NVIDIA card PolyStrata can use, the AMD card is chosen by itself
   amd_comgr and the Microsoft C++ runtime; ROCm 10.2.0a20260930 from AMD's TheRock builds, licenses in
   `engine\rocm\licenses`). The HIP runtime works through the AMD driver's own components, so the driver is the one
   thing it needs from the PC.
+- **ROCm version drift (stated, not hidden):** `tools\hip\build_windows.bat` pins TheRock ROCm **10.2.0a20260930**
+  (`STRATA_ROCM_VERSION`), while the Linux defaults and every gfx1151 measurement in this document and in
+  `AMD-AUDIT-UNBIASED.md` use ROCm **7.14.x** (7.14.1 on the R9700 / Strix Halo boxes; only the `gfx103X-all` index starts at 7.13; other families start at 7.10, `gfx1151` uses 7.14.0a20260608).
+  The two toolchains are not bit-compared: a Windows build is validated only by the guards that run on it, and a
+  Linux number must not be quoted for the Windows engine. Nothing here changes the Linux default; align the pins
+  deliberately (one `STRATA_ROCM_VERSION` bump plus a gfx1151 re-measure), never by drift.
 - **The HIP runtime next to `strata.exe` (0.1.35, #468 #461):** `amdhip64_7.dll` and `amd_comgr.dll` are also put in
   `engine\` (setup copies them there on every start). Windows looks in the program's folder before System32, where
   some AMD drivers install their own `amdhip64_7.dll`; with that one, the bundled libraries crashed on the first

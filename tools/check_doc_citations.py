@@ -9,20 +9,22 @@ harness blamed `src/poly/main.cpp:1185` for a 32-token cap that does not exist i
 mistakes, they are claims about code that stopped being true and nobody noticed, and a doc review only catches the
 ones somebody happens to look up.
 
-So the citations are a gate. Three things have to hold, and each fails with the citation named:
+So the citations are a gate, and since v0.6.0 they are SYMBOL-ANCHORED: a doc cites `path/file.ext@anchor`, never
+`path/file.ext:NNN`, because a pinned line number rots on every unrelated edit above it (v0.5.1 spent ~15 commits
+re-anchoring them).  The anchor names a row of EXPECT, which holds a regex and an occurrence number.  Four things hold,
+and each fails with the citation named:
 
-  1. every `file.ext:NNN` (or `:NNN-NNN`, or a bare ``:NNN`` continuation, which resolves against the last real path
-     in that file) found in the tracked files below appears in EXPECT;
+  1. every `file.ext@anchor` (or a bare `@anchor` continuation in backticks, which resolves against the last real path
+     in that file) found in the tracked files below is a row of EXPECT;
   2. every row in EXPECT is still cited by one of those files - a row nobody cites is a row that has rotted;
-  3. the cited line (or any line in the cited range) contains what the doc says is there, matched with the row's
-     regex.
+  3. the row's regex still matches (at least `nth` times) in the file: the symbol the doc names still exists;
+  4. no pinned `file.ext:NNN` line citation survives in those files.
 
 A citation to a path that exists only upstream - `engine/...` or `terminal/...`, the layout move of 4058aa782 - is
-skipped and counted, because this repository does not contain those files; a typo in a path this repository SHOULD
-contain is a SETUP ERROR, never a pass.
+skipped and counted; a typo in a path this repository SHOULD contain is a SETUP ERROR, never a pass.
 
 `FAIL: <invariant>` on a violation; `SETUP ERROR:` (exit 3) when the tree is missing something the check needs;
-`PASS:` with the counts.
+`PASS:` with the counts.  Optional second argument: an alternate tree to read the SOURCES from (negative controls).
 """
 from __future__ import annotations
 
@@ -46,65 +48,61 @@ SOURCES = (
     "tools/check_win_shim_guard.py",
 )
 
-# (file, first line, last line, what must appear in that range).  One row per citation the docs make, and the row IS
-# the claim: when code moves, either the doc moves with it or this gate says so on the machine that changed it.
-EXPECT: tuple[tuple[str, int, int, str], ...] = (
-    # the Windows legacy-macro fix: the identifiers <minwindef.h> would blank out
-    ("src/poly/main.cpp", 1245, 1245, r"const bool far"),
-    ("src/poly/conversations_test.cpp", 66, 66, r"int64_t far"),
-    ("src/ik2/ik2_kernels.cu", 1475, 1475, r"const bool near"),
-    ("src/ik2/ik2_kernels.cu", 2067, 2067, r"const bool near"),
-    ("src/ik2/ik2_kernels.cu", 5616, 5616, r"const bool near"),
-    ("src/ik2/ik2_rdna.inc", 608, 608, r"const bool near"),
-    ("src/kernels/sampler_parity.cpp", 870, 870, r"const bool near"),
-    ("src/prefill/moe_fused_iq.cu", 1460, 1460, r"#define STRATA_F16_LAUNCH"),
-    ("src/kernels/cuda/verify_kernels.cu", 395, 395, r"template<bool OUT>"),
-    # what --top-probs actually does (and does not) do
-    ("src/poly/main.cpp", 928, 928, r"void print_top\("),
-    ("src/poly/main.cpp", 928, 941, r"std::min\(n, n_vocab\)"),
-    ("src/poly/main.cpp", 931, 931, r"std::min\(n, n_vocab\)"),
-    ("src/poly/main.cpp", 1185, 1185, r'"--top-probs"'),
-    ("src/poly/main.cpp", 1205, 1208, r"--help"),
-    ("src/poly/main.cpp", 1211, 1213, r"return 2"),
-    # the producers the A/B harness reads, and the memory numbers its guard mirrors
-    ("src/core/verify.cpp", 3344, 3344, r"Verifier::window_logprobs"),
-    ("src/poly/engine.cpp", 297, 297, r"kBeside"),
-    ("src/poly/engine.cpp", 304, 304, r"kBeside"),
-    ("src/poly/engine.cpp", 322, 325, r"default_reserve_mib"),
-    ("src/poly/engine.cpp", 1168, 1168, r"ram_tight_"),
-    ("src/ik2/ik2_main.cu", 6477, 6477, r"8 << 30"),
-    # the isa_guard registration: the library, not the binary
-    ("CMakeLists.txt", 2149, 2150, r"strata_kernels_cpu"),
-    # README.md and docs/ENGINEERING_NOTES.md technical citations
-    ("src/kernels/cuda/loop_adapter.cu", 1247, 1247, r"bool loop_adapter_set_passes\("),
-    ("src/core/verify.cpp", 4229, 4229, r"loop_adapter_set_passes\("),
-    ("frontend/strata_context.cpp", 1692, 1692, r"loop_passes"),
-    ("include/strata/artifact/gguf_reader.hpp", 406, 406, r"void release_uploaded_pages\(\) const"),
-    ("src/kernels/cuda/qsa_decode_attn.cu", 361, 361, r"attn_chunk_wmma_i8_body\("),
-    ("src/kernels/cuda/qsa_decode_attn.cu", 658, 658, r"bool decode_wmma_attn\(\)"),
-    ("src/core/arch_defaults.cpp", 62, 62, r"STRATA_QSA_DECODE_WMMA"),
-    ("src/core/arch_defaults.cpp", 69, 69, r"STRATA_SH_STREAM"),
-    ("src/prefill/gdn_chunk_wmma.cuh", 14, 14, r"#define STRATA_GDN64_WMMA 1"),
-    ("src/program/generate.cpp", 15446, 15446, r"STRATA_SUFFIX_HYST"),
-    ("src/core/mtp.cpp", 1277, 1277, r"native_expert_grouped\("),
-    ("src/core/mtp.cpp", 1782, 1782, r"sfx_tok0 < 0"),
-    ("include/strata/core/geometry.hpp", 23, 23, r"struct ModelGeometry"),
-    ("src/ik2/ik2_rdna.inc", 96, 96, r"Ws\[kRmBN \* kRmLd\]"),
-    ("src/ik2/ik2_rdna.inc", 275, 275, r"experts_rdna_reg32_kernel\("),
-    ("src/kernels/cuda/fused_gr.cu", 623, 623, r"gr_down_v3_kernel\("),
-    ("src/kernels/cuda/fused_gr.cu", 682, 682, r"#pragma unroll 1"),
+# (file, anchor, regex, nth).  One row per symbol the docs cite, and the row IS the claim.  Docs cite `file@anchor`;
+# the anchor resolves to the nth match of the (multi-line) regex in the file, wherever that match now lives, so code
+# moving up or down a file costs nothing and only a symbol that vanishes or changes meaning fails the gate.  Pinned
+# `file:NNN` line numbers are refused outright (that is what produced the ~15-commit re-anchor churn of v0.5.1).
+EXPECT: tuple[tuple[str, str, str, int], ...] = (
+    ('src/poly/main.cpp', 'far_main', 'const bool far', 1),
+    ('src/poly/conversations_test.cpp', 'far_conv', 'int64_t far', 1),
+    ('src/ik2/ik2_kernels.cu', 'near_1', 'const bool near = qpos0 \\+ wi', 1),
+    ('src/ik2/ik2_kernels.cu', 'near_2', 'const bool near = qpos - \\(kt \\+ 31\\)', 1),
+    ('src/ik2/ik2_kernels.cu', 'near_3', 'const bool near = qlast - \\(kt \\+ 15\\)', 1),
+    ('src/ik2/ik2_rdna.inc', 'near_rdna', 'const bool near', 1),
+    ('src/kernels/sampler_parity.cpp', 'near_sampler', 'const bool near', 1),
+    ('src/prefill/moe_fused_iq.cu', 'f16_launch', '#define STRATA_F16_LAUNCH', 1),
+    ('src/kernels/cuda/verify_kernels.cu', 'out_template', 'template<bool OUT>', 1),
+    ('src/poly/main.cpp', 'print_top', 'void print_top\\(', 1),
+    ('src/poly/main.cpp', 'min_n_vocab', 'std::min\\(n, n_vocab\\)', 1),
+    ('src/poly/main.cpp', 'top_probs_flag', '"--top-probs"', 1),
+    ('src/poly/main.cpp', 'help_text', '--help', 1),
+    ('src/poly/main.cpp', 'usage_exit', 'usage\\(\\);\\s*return 2;', 2),
+    ('src/core/verify.cpp', 'window_logprobs', 'Verifier::window_logprobs', 1),
+    ('src/poly/engine.cpp', 'kbeside_def', 'constexpr double kBeside =', 1),
+    ('src/poly/engine.cpp', 'kbeside_use', 'free_b - kBeside', 1),
+    ('src/poly/engine.cpp', 'default_reserve_mib', 'int default_reserve_mib\\(', 1),
+    ('src/poly/engine.cpp', 'ram_tight', 'ram_tight_ = ram', 1),
+    ('src/ik2/ik2_main.cu', 'floor_8gib', '8 << 30', 1),
+    ('CMakeLists.txt', 'isa_guard_reg', 'check_isa_guard\\.py\\s+\\$<TARGET_FILE:strata_kernels_cpu>', 1),
+    ('src/kernels/cuda/loop_adapter.cu', 'loop_adapter_set_passes', 'bool loop_adapter_set_passes\\(', 1),
+    ('src/core/verify.cpp', 'verify_set_passes', 'strata::kernels::loop_adapter_set_passes\\(', 1),
+    ('frontend/strata_context.cpp', 'loop_passes_parse', 'data\\.contains\\("loop_passes"\\)', 1),
+    ('include/strata/artifact/gguf_reader.hpp', 'release_uploaded_pages', 'void release_uploaded_pages\\(\\) const', 1),
+    ('src/kernels/cuda/qsa_decode_attn.cu', 'attn_chunk_wmma_i8_body', 'void attn_chunk_wmma_i8_body\\(', 1),
+    ('src/kernels/cuda/qsa_decode_attn.cu', 'decode_wmma_attn', '^bool decode_wmma_attn\\(\\) \\{$', 1),
+    ('src/core/arch_defaults.cpp', 'arch_qsa_decode_wmma', 'STRATA_QSA_DECODE_WMMA', 1),
+    ('src/core/arch_defaults.cpp', 'arch_sh_stream', 'STRATA_SH_STREAM', 1),
+    ('src/prefill/gdn_chunk_wmma.cuh', 'gdn64_wmma', '#define STRATA_GDN64_WMMA 1', 1),
+    ('src/program/generate.cpp', 'suffix_hyst', 'STRATA_SUFFIX_HYST', 1),
+    ('src/core/mtp.cpp', 'native_expert_grouped', 'native_expert_grouped\\(', 1),
+    ('src/core/mtp.cpp', 'sfx_tok0', 'sfx_tok0 < 0', 1),
+    ('include/strata/core/geometry.hpp', 'model_geometry', 'struct ModelGeometry', 1),
+    ('src/ik2/ik2_rdna.inc', 'ws_stage', 'Ws\\[kRmBN \\* kRmLd\\]', 1),
+    ('src/ik2/ik2_rdna.inc', 'experts_rdna_reg32', 'experts_rdna_reg32_kernel\\(', 1),
+    ('src/kernels/cuda/fused_gr.cu', 'gr_down_v3', 'gr_down_v3_kernel\\(', 1),
+    ('src/kernels/cuda/fused_gr.cu', 'unroll1', '#pragma unroll 1\\s+// v0\\.4\\.8: no q-interleaving', 1),
 )
 
 # Paths that only exist upstream (the post-4058aa782 layout, and the submodule): counted, never resolved.
 UPSTREAM_ONLY = re.compile(r"^(engine|terminal|app)/|^(third_party|tools/hip/build_windows\.bat)")
 
-# One pass, in document order: a `path:line` sets the file that a following `:line` resolves against - which is how
-# the prose cites one file several times ("`src/poly/engine.cpp:297`, applied at `:304`").  The short form has to be
-# in backticks, which is what separates a citation from a Python slice (`s[:400]`), a JSON field
-# ({"top_k":32}) and a `host:port`.
+# One pass, in document order: a `path@anchor` sets the file that a following backticked `@anchor` resolves against.
+# `path:NNN` is matched only to be refused (invariant 4); the short `:NNN` form needs backticks, which separates a
+# citation from a Python slice (`s[:400]`), a JSON field ({"top_k":32}) and a `host:port`.
+FILE_RE = r"[A-Za-z0-9_./-]+\.(?:cpp|hpp|cuh|cu|inc|py|txt)"
 TOKEN = re.compile(
-    r"(?P<file>[A-Za-z0-9_./-]+\.(?:cpp|hpp|cuh|cu|inc|py|txt))(?::(?P<a>\d+)(?:-(?P<b>\d+))?)?"
-    r"|`:(?P<c>\d+)(?:-(?P<d>\d+))?`")
+    rf"(?P<file>{FILE_RE})(?:@(?P<anchor>[a-z][a-z0-9_]*)|:(?P<a>\d+)(?:-(?P<b>\d+))?)?"
+    r"|`@(?P<c>[a-z][a-z0-9_]*)`|`:(?P<d>\d+)(?:-(?P<e>\d+))?`")
 
 
 def fail(msg: str) -> int:
@@ -117,13 +115,13 @@ def setup(msg: str) -> int:
     return 3
 
 
-def citations(root: pathlib.Path) -> tuple[list[tuple[str, str, int, int]], int, list[str]]:
-    """Every (source, file, first, last) citation in the tracked files, how many were upstream-only, and what broke."""
-    found: list[tuple[str, str, int, int]] = []
+def citations(root: pathlib.Path, tree: pathlib.Path) -> tuple[list[tuple[str, str, str]], int, list[str]]:
+    """Every (source, file, anchor) citation in the tracked files, how many were upstream-only, and what broke."""
+    found: list[tuple[str, str, str]] = []
     problems: list[str] = []
     upstream = 0
     for rel in SOURCES:
-        path = root / rel
+        path = tree / rel
         if not path.is_file():
             return [], 0, [f"tracked source missing: {rel}"]
         text = path.read_text(encoding="utf-8")
@@ -131,72 +129,73 @@ def citations(root: pathlib.Path) -> tuple[list[tuple[str, str, int, int]], int,
         for m in TOKEN.finditer(text):
             if m.group("file"):
                 f = m.group("file")
-                if m.group("a") is None:
-                    last_file = f                  # names a file, cites no line: only sets the resolution target
+                if m.group("anchor") is None and m.group("a") is None:
+                    last_file = f                  # names a file, cites nothing: only sets the resolution target
                     continue
                 if UPSTREAM_ONLY.match(f):
                     upstream += 1                  # upstream's layout move, not a path this tree can resolve
                     continue
                 if not (root / f).is_file():
-                    problems.append(f"{rel} cites {f}:{m.group('a')} but this repository has no such file")
+                    problems.append(f"{rel} cites {f} but this repository has no such file")
                     continue
-                a = int(m.group("a"))
                 last_file = f
-                found.append((rel, f, a, int(m.group("b")) if m.group("b") else a))
-            else:
-                if last_file is None:
-                    problems.append(f"{rel}: a bare `:NNN` citation with no file before it to resolve against")
+                if m.group("a") is not None:
+                    problems.append(f"{rel} pins {f}:{m.group('a')} - cite a symbol anchor (`{f}@anchor`, row in "
+                                    f"tools/check_doc_citations.py EXPECT), not a line number")
                     continue
-                a = int(m.group("c"))
-                found.append((rel, last_file, a, int(m.group("d")) if m.group("d") else a))
+                found.append((rel, f, m.group("anchor")))
+            elif m.group("c") or m.group("d"):
+                if last_file is None:
+                    problems.append(f"{rel}: a bare backticked anchor/line citation with no file before it")
+                elif m.group("d"):
+                    problems.append(f"{rel} pins {last_file}:{m.group('d')} - cite a symbol anchor, not a line number")
+                else:
+                    found.append((rel, last_file, m.group("c")))
     return found, upstream, problems
 
 
+def resolve(root: pathlib.Path, f: str, pat: str, nth: int) -> int | None:
+    """1-based line of the nth match of the multi-line regex `pat` in `f`, or None."""
+    text = (root / f).read_text(encoding="utf-8", errors="replace")
+    ms = list(re.finditer(pat, text, re.M))
+    return text.count("\n", 0, ms[nth - 1].start()) + 1 if len(ms) >= nth else None
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        return setup("usage: check_doc_citations.py <repo-root>")
+    if len(argv) not in (2, 3):
+        return setup("usage: check_doc_citations.py <repo-root> [<docs-tree>]")
     root = pathlib.Path(argv[1]).resolve()
     if not (root / "CMakeLists.txt").is_file():
         return setup(f"{root} is not this repository")
 
-    found, upstream_only, problems = citations(root)
-    if not found:
-        return setup("no citations found - the tracked sources moved out from under the check")
+    tree = pathlib.Path(argv[2]).resolve() if len(argv) == 3 else root
+    found, upstream_only, problems = citations(root, tree)
     rc = 0
     for p in problems:
         rc = fail(p) or rc
-    if not found:
-        return rc or setup("no citations left after resolving paths")
-    def covered(f: str, a: int, b: int) -> bool:
-        # a citation is guarded when a row covers its whole span, so `:322` is covered by a 322-325 row.
-        return any(f == rf and ra <= a and b <= rb for rf, ra, rb, _ in EXPECT)
+    if not found and not problems:
+        return setup("no citations found - the tracked sources moved out from under the check")
+    rows = {(f, n): (pat, nth) for f, n, pat, nth in EXPECT}
 
-    # 1. no unguarded citation: a new `path:line` in these files is a new claim about code, so it needs a row.
-    for src, f, a, b in found:
-        if not covered(f, a, b):
-            rc = fail(f"{src} cites {f}:{a}{'' if b == a else '-' + str(b)} with no expectation in "
-                      f"tools/check_doc_citations.py - add the row that says what is on that line, or drop the cite") or rc
+    # 1. no unguarded citation: a new `path@anchor` is a new claim about code, so it needs a row.
+    for src, f, n in found:
+        if (f, n) not in rows:
+            rc = fail(f"{src} cites {f}@{n} with no row in tools/check_doc_citations.py EXPECT - add the row "
+                      f"that says what that symbol is, or drop the cite") or rc
 
     # 2. no stale expectation.
-    for f, a, b, pat in EXPECT:
-        if not any(f == cf and ca >= a and cb <= b for _, cf, ca, cb in found):
-            rc = fail(f"EXPECT row {f}:{a}-{b} ({pat}) is cited by none of {', '.join(SOURCES)} - "
+    cited = {(f, n) for _, f, n in found}
+    for f, n, pat, _ in EXPECT:
+        if (f, n) not in cited:
+            rc = fail(f"EXPECT row {f}@{n} ({pat}) is cited by none of {', '.join(SOURCES)} - "
                       f"either the doc dropped a claim it should still make or the row is dead") or rc
 
-    # 3. the line says what the doc says it says.
-    for f, a, b, pat in EXPECT:
-        target = root / f
-        if not target.is_file():
+    # 3. the symbol is still there.
+    for f, n, pat, nth in EXPECT:
+        if not (root / f).is_file():
             rc = setup(f"{f} named by EXPECT does not exist") or rc
-            continue
-        lines = target.read_text(encoding="utf-8").splitlines()
-        if b > len(lines):
-            rc = fail(f"{f}:{a}-{b} ({pat}) is past the end of the file ({len(lines)} lines)") or rc
-            continue
-        body = lines[a - 1:b]
-        if not any(re.search(pat, ln) for ln in body):
-            rc = fail(f"the docs point at {f}:{a}{'' if b == a else '-' + str(b)} for {pat!r}; that range reads "
-                      f"{body[0].strip()[:88]!r}") or rc
+        elif resolve(root, f, pat, nth) is None:
+            rc = fail(f"the docs cite {f}@{n} for {pat!r} (occurrence {nth}); the file no longer has it") or rc
 
     # 4. Validate documented STRATA_* and IK2_* env vars in README.md and docs/ENGINEERING_NOTES.md.
     env_sources = ("README.md", "docs/ENGINEERING_NOTES.md")
@@ -226,7 +225,7 @@ def main(argv: list[str]) -> int:
             rc = fail(f"{', '.join(sorted(refs))} references `{env_name}` which was not found in codebase") or rc
 
     if rc == 0:
-        print(f"PASS: {len(EXPECT)} citation expectations hold against their lines, from "
+        print(f"PASS: {len(EXPECT)} symbol anchors resolve, from "
               f"{len(found)} citations in {len(SOURCES)} files ({upstream_only} upstream-only paths not resolved); "
               f"{env_checked} documented env vars verified")
     return rc

@@ -28,9 +28,9 @@ one whose quantisation kernels answer the question the GGUF asks.
 **Room before exec.** An AMD APU (`gfx1151` and friends) has no VRAM of its own: a GTT page is host RAM, so
 "there is 21 GiB of it" is not a constraint you can load into. `uma_room.py` computes what the engines themselves
 compute - `MemAvailable` minus the resident engine's own floor of `max(8 GiB, 10 % MemTotal)`
-(`src/ik2/ik2_main.cu:6477`), clamped by the free GTT aperture, against the model file plus `kBeside` (1.5 GiB of
-scratch beside the experts, `src/poly/engine.cpp:297`, applied at `:304`) plus the reserve the engine would pick
-(`default_reserve_mib`, larger when RAM is tight, `src/poly/engine.cpp:322`, chosen from `ram_tight_` at `:1168`). `ab_run.py` calls it before every arm and refuses at exit 1.
+(`src/ik2/ik2_main.cu@floor_8gib`), clamped by the free GTT aperture, against the model file plus `kBeside` (1.5 GiB of
+scratch beside the experts, `src/poly/engine.cpp@kbeside_def`, applied at `@kbeside_use`) plus the reserve the engine would pick
+(`default_reserve_mib`, larger when RAM is tight, `src/poly/engine.cpp@default_reserve_mib`, chosen from `ram_tight_` at `@ram_tight`). `ab_run.py` calls it before every arm and refuses at exit 1.
 An unparseable `rocm-smi` answer is a refusal, never a large number: a guard whose missing input defaults to
 "infinite" is a guard that only fails in production.
 
@@ -78,7 +78,7 @@ machine's paths) collects everything a result needs to be re-read later: `proven
 default - llama.cpp is the reference both quant readers are validated against), producing
 `kld-<model>-<arm>.json` plus a markdown table per pair. **`--top-k` is capped at 32 by this harness, not by the
 engine**: `strata-poly --top-probs N` prints whatever `N` it is given (`print_top()` clamps only by `n_vocab`,
-`src/poly/main.cpp:928-941`), and the cap is about trace size here - 32 ids and 32 log-probabilities per scored
+`src/poly/main.cpp@min_n_vocab`), and the cap is about trace size here - 32 ids and 32 log-probabilities per scored
 position, for both arms, at every position, on three models - and about both arms having to be asked for the same
 `K`, since a KL between top-K lists of different lengths is not a comparison.
 

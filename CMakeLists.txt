@@ -301,6 +301,18 @@ add_executable(strata-dequant src/artifact/dequant.cpp)
 target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
+# closed-world env-switch gate on EVERY build (not only under STRATA_BUILD_TESTS): an unregistered getenv fails
+# `cmake --build`.  ALL target, and wired below as a dependency of every shipped binary so no
+# `--target` build can skip it; skipped with a STATUS note when no python3 is available.
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_custom_target(switches_registry_gate ALL
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_switches.py ${CMAKE_CURRENT_SOURCE_DIR}
+    COMMENT "closed-world env-switch registry + ceiling ratchet" VERBATIM)
+else()
+  message(STATUS "switches_registry_gate: SKIPPED - no python3 interpreter found, the env-switch "
+                 "registry + ceiling ratchet is NOT being checked in this build")
+endif()
 if(STRATA_BUILD_TESTS)
   add_executable(logit_bias_test src/core/logit_bias_test.cpp)
   target_include_directories(logit_bias_test PRIVATE include)
@@ -374,6 +386,14 @@ if(STRATA_BUILD_TESTS)
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_doc_citations.py
                      ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(doc_citation_guard PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+    # closed-world env-switch registry (include/strata/core/switches.h) + monotonically decreasing ceiling ratchet
+    # (tools/switches_ceiling.txt): an env read that is not registered fails, and so does a ceiling that goes up.
+    add_test(NAME switches_registry
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_switches.py ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(switches_registry PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+    add_test(NAME switches_registry_negctl
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_switches_negctl.py ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(switches_registry_negctl PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
     # The room guard (bench/ab/uma_room.py) has to be right in BOTH directions: always-refuses measures nothing,
     # always-fits takes the resident engine down. Two recorded memory snapshots, two expected verdicts; the verifier
     # re-derives the floor, the GTT clamp and the sum of the ask on its own and requires three agreements.
@@ -2613,4 +2633,16 @@ if(STRATA_ENABLE_HIP AND STRATA_BUILD_TESTS)
   add_test(NAME hip_qsa_decode_wmma_parity COMMAND hip_qsa_decode_wmma_parity)
   set_tests_properties(hip_qsa_decode_wmma_parity PROPERTIES SKIP_RETURN_CODE 77)
   set_tests_properties(hip_qsa_decode_wmma_parity PROPERTIES TIMEOUT 120)
+endif()
+
+# The ALL-target gate above is bypassed by every `cmake --build --target <bin>` (Makefile
+# strata-hip/q4-hip/ik2-hip/frontend, build_windows.bat --target strata strata-device).  Wiring it as a
+# dependency of each shipped binary closes every --target path; guarded so a target this tree does not
+# build (e.g. strata-ik2 off, or the subdirectory skipped) never errors.
+if(TARGET switches_registry_gate)
+  foreach(_sw_gate_tgt strata strata-poly strata-device strata-ik2 unbiased-strata)
+    if(TARGET ${_sw_gate_tgt})
+      add_dependencies(${_sw_gate_tgt} switches_registry_gate)
+    endif()
+  endforeach()
 endif()

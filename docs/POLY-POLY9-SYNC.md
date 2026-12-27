@@ -81,10 +81,10 @@ same 300 checks pass from the `gfx1151` build tree.
 
 **2. The Windows HIP legacy-macro fix** — upstream `7f19930d4e349ca2a1c86ea34985940177295327` (2026-12-01, four
 files) undefines `far`, `near`, `OUT` and `IN` after the Windows headers. `<minwindef.h>` defines all four as *empty*
-macros, and our own sources use those identifiers: seven declarations of `far`/`near` — `src/poly/main.cpp:1245`,
-`src/poly/conversations_test.cpp:66`, `src/ik2/ik2_kernels.cu:1475`, `:2067` and `:5616`, `src/ik2/ik2_rdna.inc:608`,
-`src/kernels/sampler_parity.cpp:870` — and two uses of `OUT` as an identifier, a macro parameter at
-`src/prefill/moe_fused_iq.cu:1460` and a template parameter at `src/kernels/cuda/verify_kernels.cu:395`. `[7]` counts
+macros, and our own sources use those identifiers: seven declarations of `far`/`near` — `src/poly/main.cpp@far_main`,
+`src/poly/conversations_test.cpp@far_conv`, `src/ik2/ik2_kernels.cu@near_1`, `@near_2` and `@near_3`, `src/ik2/ik2_rdna.inc@near_rdna`,
+`src/kernels/sampler_parity.cpp@near_sampler` — and two uses of `OUT` as an identifier, a macro parameter at
+`src/prefill/moe_fused_iq.cu@f16_launch` and a template parameter at `src/kernels/cuda/verify_kernels.cu@out_template`. `[7]` counts
 **120** textual `\bIN\b`/`\bOUT\b` hits across `src/` and `include/` and **116** of them on a comment or licence line;
 the four that are not are the two above plus the two lines that *use* them (`OUT` in the macro's kernel launch,
 `!OUT` in the template's body).
@@ -114,8 +114,8 @@ path, `max(0.0, dkl)`), `BucketAcc`'s accounting, and the `50.0` NLL floor for a
 that byte-faithful is what lets a number measured here be compared against a number measured upstream. What is
 different is the *producer*: upstream dumps full logits through `Engine::eval_all_logits()`, which exists only
 upstream — our engine has no `all_logits` option. Our arms are `strata-poly --top-probs N` (parsed at
-`src/poly/main.cpp:1185`, printed by `print_top()` at `src/poly/main.cpp:928`), the same teacher-forced walk through
-`llama-server`'s `/completion` for the Vulkan side, and `Verifier::window_logprobs()` (`src/core/verify.cpp:3344`) /
+`src/poly/main.cpp@top_probs_flag`, printed by `print_top()` at `src/poly/main.cpp@print_top`), the same teacher-forced walk through
+`llama-server`'s `/completion` for the Vulkan side, and `Verifier::window_logprobs()` (`src/core/verify.cpp@window_logprobs`) /
 `--dump-logits` for full-vocabulary work. Both arms write STPK, so they are scored by one implementation.
 
 **4. The GPU family table** — `tools/hip/poly_hip_family.py` carries `POLY_HIP_FAMILIES` out of the prebuilt
@@ -159,7 +159,7 @@ reading `/proc/meminfo` and `rocm-smi`.
 | check | result |
 | --- | --- |
 | `poly_sparse_logits_test` (upstream's own, verbatim) | `sparse_logits_test: 300 checks passed`, from the HIP build tree, and the same 300 from `c++ -std=c++20 -I src src/poly/sparse_logits_test.cpp` on a `git archive` of the branch |
-| `cmake --build` of the whole tree for `gfx1151` (`HIP=ON CUDA=OFF TESTS=ON FRONTEND=OFF`) with the seven edited shim headers | builds clean (0 errors) and links `libamdhip64`/`libhipblas`/`librocblas`/`libhipblaslt`. **`--help` exits 2, not 0**: it prints its 80-line usage to *stderr* and returns 2, because `--help` falls through the option parser's unknown-argument branch (`src/poly/main.cpp:1205-1208`) and the missing-model/no-mode path returns 2 too (`:1211-1213`). There is no zero-exit help path in this file, and `strata-poly` with no arguments exits 2 the same way |
+| `cmake --build` of the whole tree for `gfx1151` (`HIP=ON CUDA=OFF TESTS=ON FRONTEND=OFF`) with the seven edited shim headers | builds clean (0 errors) and links `libamdhip64`/`libhipblas`/`librocblas`/`libhipblaslt`. **`--help` exits 2, not 0**: it prints its 80-line usage to *stderr* and returns 2, because `--help` falls through the option parser's unknown-argument branch (`src/poly/main.cpp@help_text`) and the missing-model/no-mode path returns 2 too (`@usage_exit`). There is no zero-exit help path in this file, and `strata-poly` with no arguments exits 2 the same way |
 | `ctest -R '^(poly_sparse_logits_test\|hip_windows_macro_shim_guard\|hip_windows_legacy_macros_test\|stpk_byte_parity_guard\|kld_bench_test\|ab_run_test\|poly_hip_family_test\|doc_citation_guard\|uma_room_guard_fits\|uma_room_guard_refuses)$'` in a tree configured with `-DSTRATA_BUILD_TESTS=ON` | **10/10 passed** in the `gfx1151` HIP build tree (3.1 s, re-run at the head of this branch). `STRATA_BUILD_TESTS=ON` is not optional for this row: the default configure registers no tests at all, and `ctest` over an empty suite exits 0 — a green run that ran nothing |
 | `tools/check_doc_citations.py` | PASS. Its stdout at the head of this branch reads `PASS: 22 citation expectations hold against their lines, from 52 citations in 8 files (1 upstream-only paths not resolved)` — re-measure it with `python3 tools/check_doc_citations.py "$PWD"`, because the citation count in that sentence is printed by the gate and moves with every citation this document adds: the last time this row was written down at 51, the next doc commit added a citation and made the row stale, which is the defect class this gate exists to catch. What the gate holds: every `path:line` this release's docs and A/B tools make is checked against the line it names, in both directions — an uncited row and an unrowed citation both fail. It caught its own introduction: registering it in `CMakeLists.txt` pushed the `isa_guard_check` registration from 2030 to 2037 and the doc's cite to it failed the first run |
 | `tools/check_stpk_parity.py` | PASS — the C++ writer and `tools/kld_bench.py` emit **the same 232 bytes**; each reads the other's file |
@@ -258,8 +258,8 @@ run room-fits-forced-false bench/ab/check_uma_room.py "$REPO/bench/ab/fixtures/f
   --extra-arg=--expect=FITS --extra-arg=--model-mib=8192 --extra-arg=--kv-mib=4096
 
 d=$(mirror cite-317)
-moved_to=317        # twenty lines under where `kBeside` actually sits: the defect this release fixed
-mutate "$d/bench/ab/uma_room.py" 'src/poly/engine.cpp:297' "src/poly/engine.cpp:${moved_to}"
+moved_to=kbeside_moved   # v0.6.0: the mutant cites a symbol anchor that has no EXPECT row (the old mutant moved a line pin to 317)
+mutate "$d/bench/ab/uma_room.py" 'src/poly/engine.cpp@kbeside_def' "src/poly/engine.cpp@${moved_to}"
 run citations-kbeside-cite-moved-to-317 tools/check_doc_citations.py "$REPO" "$d"
 
 d=$(mirror cite-codeshift); python3 -c '
@@ -374,6 +374,11 @@ output after those fixes:
 #      killed by: FAIL: the docs point at src/poly/conversations_test.cpp line 66 for 'int64_t far'; that range reads '// Above zero: the prompts are read this many tokens at a time, past the checkpoints ins'
 ```
 
+> **v0.6.0 note:** the recorded `citations-*` receipts and `killed by:` lines in this section were captured on 2026-12-02
+> against the line-pinned `path:NNN` verifier. Since v0.6.0 citations are symbol anchors (`path@anchor`); the
+> `kbeside-cite-moved` snippet above is rewritten for that, while `cite-codeshift`, `cite-norow`, `cite-orphan` and
+> `cite-rebase` are kept as the historical line-pin record (a code shift now passes by design; they are NOT re-run).
+
 Two of those reasons are worth reading closely, because both are the *other* direction from the obvious one.
 `win-shim-one-undef-neutered` leaves the shim included and neuters a single `#undef`, and the guard dies on the
 compiler's own `expected primary-expression before 'near'` — a shim that is present and useless, not a missing
@@ -394,7 +399,7 @@ Unconfirmed static analysis, marked as such:
   Windows-targeting `hipcc` here, so the Linux fixture proves the *mechanism* (those macros destroy those
   declarations, the shim restores them) and not the real Windows build.
 * **`--top-probs` has no ceiling of its own.** `print_top()` clamps `n` only by `n_vocab`
-  (`std::min(n, n_vocab)`, `src/poly/main.cpp:931`) and the flag is a bare `std::atoi` (`:1185`), so a larger `N`
+  (`std::min(n, n_vocab)`, `src/poly/main.cpp@min_n_vocab`) and the flag is a bare `std::atoi` (`@top_probs_flag`), so a larger `N`
   prints more ids. Reading only: proving it by running needs a model, and no model was loaded for this change. The
   harness keeps its own `--top-k` cap of 32 as a trace-size policy, and says so
   ([`bench/ab/README.md`](../bench/ab/README.md)).
@@ -408,7 +413,7 @@ Unconfirmed static analysis, marked as such:
 
 One failure was found running the wider host subset and is **not** from this change.
 `isa_guard_check` (`tools/check_isa_guard.py <build>/libstrata_kernels_cpu.a`, the file the test is registered
-against in `CMakeLists.txt:2149-2150`, and the test only registers with `-DSTRATA_BUILD_TESTS=ON`) prints
+against in `CMakeLists.txt@isa_guard_reg`, and the test only registers with `-DSTRATA_BUILD_TESTS=ON`) prints
 `529 functions, 61 hold wide-ISA instructions, 2 not allowed` on this branch and names `iq512x_rows` in
 `iq_avx512.cpp.o` (5376 wide instructions, first `vmovdqa64`) and `tq_detail::tq_rows_avx512` in `tq_avx512.cpp.o`
 (243 wide, first `vmovq`). It is a stale allow-list, not new code: both sources are in the tree this branch starts

@@ -1,0 +1,4 @@
+# Monotonically decreasing ceiling for include/strata/core/switches.h (tools/check_switches.py).
+# Lower it whenever knobs are pruned; never raise it (checked against git history).
+ceiling = 852
+target = 120
