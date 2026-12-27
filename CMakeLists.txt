@@ -447,6 +447,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
   add_test(NAME host_limits_test COMMAND host_limits_test)
+
+  # id:4174de: the draft-context fit budget (llama.cpp #35189 rule port): header-only rule, no GPU, no engine link
+  add_executable(draft_fit_test tests/core/draft_fit_test.cpp src/core/draft_fit.cpp)
+  target_include_directories(draft_fit_test PRIVATE include)
+  add_test(NAME draft_fit_test COMMAND draft_fit_test)
+  set_tests_properties(draft_fit_test PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------

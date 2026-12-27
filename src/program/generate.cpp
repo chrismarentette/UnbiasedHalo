@@ -35,6 +35,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/draft_fit.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -5732,6 +5733,45 @@ int main(int argc, char** argv) {
         else if (pin_wddm_cap)
             std::fprintf(stderr, "strata generate: multi-GPU under WDDM: at most 8 GiB of the expert arena is pinned "
                                  "(STRATA_ARENA_PIN_GIB changes it)\n");
+        // id:4174de (llama.cpp #35189 rule, 841b0c287): the itemised draft-context budget - the drafter's KV
+        // ring, the bind/logit staging, and the per-slot multipliers for --batch-mtp - measured here, before
+        // the cache is sized, by both the pin estimate below and the auto sizing's reserve.  The ring and the
+        // drafter weights are allocated at load(), before the free figure the sizing reads, so they are already
+        // out of it; DraftFitBudget::post_size_bytes (bind + slot staging) is what the reserve must carry.
+        strata::core::DraftFitInputs draft_fit_in;
+        strata::core::DraftFitBudget draft_fit_b;
+        if (!o.mtp.empty()) {
+            const auto& dfs = last_st && !mtp_first ? last_st->ss : ss;
+            draft_fit_in.g = draft_geometry;
+            draft_fit_in.cls = strata::core::DrafterClass::Mtp;   // generate.cpp drafts with MTP; DSpark/DFly2/DFlash2 price via extra_bytes
+            draft_fit_in.kv = strata::core::qsa_kv_q4() ? strata::core::DrafterKvFormat::Q4
+                            : (strata::core::qsa_kv_hybrid() || strata::core::qsa_kv_int8())
+                                  ? strata::core::DrafterKvFormat::Int8
+                                  : strata::core::DrafterKvFormat::Fp16;
+            draft_fit_in.max_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT : o.spec;
+            draft_fit_in.slot_max_t = o.spec;
+            draft_fit_in.window = o.mtp_window;
+            draft_fit_in.max_cells = dfs.qsa_states[dfs.qsa_primary()].max_cells;
+            // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+            draft_fit_in.n_slot_drafters = stages.empty() ? (int64_t) slot_mtp.size() : 0;
+            const strata::core::NativeHead* fit_head = (!o.mtp.empty() && native_head.loaded())
+                                                           ? &native_head
+                                                           : (mtp_first && last_st && last_st->head.loaded())
+                                                                 ? &last_st->head : nullptr;
+            if (fit_head != nullptr) {
+                draft_fit_in.bind_bytes_solo = mtp.bind_bytes(fit_head->row_bytes(), n_vocab, head_sub_p);
+                if (draft_fit_in.n_slot_drafters > 0 && !slot_mtp.empty())
+                    draft_fit_in.bind_bytes_slot_each = slot_mtp.front()->bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p);
+            }
+            if (batch_mtp && stages.empty() && !slot_mtp.empty())
+                draft_fit_in.residual_row_bytes_each =
+                    (uint64_t) o.spec * (uint64_t) g.hc * (uint64_t) g.n_embd * sizeof(float);
+            draft_fit_b = strata::core::draft_fit_budget(draft_fit_in);
+            if (!draft_fit_b.ok) {   // fail closed: an oversubscribed draft context stops the start, naming it
+                std::fprintf(stderr, "strata generate: %s%s\n", draft_fit_b.error.c_str(), vram_free_note().c_str());
+                return 1;
+            }
+        }
         // ---- STRATA_PIN_BY_NEED=1 (default off: the prefix pinning above, byte-identical).  WDDM does not let the
         // pin grow past ~RAM/2, and the prefix spends it on layers 0-31 whatever the GPU holds: layers 32-47 stay 100 %
         // CPU while ~10 GiB of pinned blobs sit in GPU-resident experts no DMA ever reads.  Pinning is registered
@@ -5766,11 +5806,9 @@ int main(int argc, char** argv) {
                         cap_bytes = (uint64_t) o.expert_cache * pl.max_blob;
                     } else {
                         const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-                        int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
-                                            ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p) : 0;
-                        if (stages.empty())
-                            for (const auto& d : slot_mtp)
-                                mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p);
+                        // id:4174de: the same measured draft budget as the auto sizing's reserve (the bind
+                        // bytes alone used to miss the per-slot residual-row buffers)
+                        const int64_t mtp_b = (int64_t) draft_fit_b.post_size_bytes;
                         const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
                             : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
                         const int64_t room = (int64_t) strata::core::device_free_bytes() -
@@ -6009,17 +6047,11 @@ int main(int argc, char** argv) {
 #endif
         }
         const int64_t prefill_mib = owned_prefill_mib();
-        // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
-        // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
-        int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
-                               ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p)
-                               : (mtp_first && last_st->head.loaded())
-                                     ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab, head_sub_p)
-                                     : 0;
-        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
-        if (stages.empty())
-            for (const auto& d : slot_mtp)
-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p);
+        // id:4174de (llama.cpp #35189 rule): the draft post-size term comes from the itemised budget measured
+        // above - bind/logit staging plus the per-slot multipliers.  The draft layer's head and logits are
+        // allocated when it binds, after this: 0.1.27's CJK subset made them ~110-180 MiB larger, and out of
+        // the reserve they left 16 GB cards below the stall line (#199)
+        const int64_t mtp_bind = (int64_t) draft_fit_b.post_size_bytes;
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -6028,6 +6060,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
+        if (!o.mtp.empty())   // id:4174de: the itemised draft-context budget (the #35189 rule's measurement)
+            std::fprintf(stderr, "strata generate: draft fit budget (%s, %lld drafters): KV ring %lld MiB; "
+                                 "bind (head+logits) %lld MiB; slot staging %lld MiB; total %lld MiB "
+                                 "(%lld MiB of it after the cache sizing: the reserve term)\n",
+                         strata::core::drafter_class_name(draft_fit_in.cls), (long long) draft_fit_b.n_drafters,
+                         (long long) (draft_fit_b.kv_ring_bytes >> 20), (long long) (draft_fit_b.bind_bytes >> 20),
+                         (long long) (draft_fit_b.staging_bytes >> 20), (long long) (draft_fit_b.total_bytes >> 20),
+                         (long long) (draft_fit_b.post_size_bytes >> 20));
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
         // An APU's "VRAM" is system RAM: the device-free figure above counts the whole GPU-addressable pool and does not
         // subtract ordinary CPU allocations (the host expert arena), so a cache sized from it alone can ask the OOM killer
