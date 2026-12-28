@@ -535,9 +535,117 @@ void test_sidecar_and_roundtrip(const fs::path& dir) {
         const std::vector<int> want_layers = {15, 19, 23, 27};
         check(ok && la.format == "alesha-v3" && la.core_start == 12 && la.core_end == 28 &&
                   la.hc_dim == 8192 && la.coda_lora_layers == 0 &&
+                  la.delta_rms_match && la.s_hat_mode == "rms_match" &&
                   la.tensors_total == 46 && la.tensors_read == 46 && la.tensors_unread == 0 &&
-                  la.skipped_zero_loras == 0 && la.mixer_layers == want_layers,
+                  la.skipped_zero_loras == 0 && la.mixer_layers == want_layers &&
+                  summary.find("delta_rms=1") != std::string::npos,
               "alesha_v3_46_tensors_pass", ok ? summary : err);
+
+        // delta_rms_match explicit override & legacy v2 backward-compat default
+        {
+            // alesha-v3 without explicit delta_rms_match defaults to true
+            const fs::path a3_def_st = dir / "alesha_drm_default.safetensors";
+            write_synthetic_adapter(a3_def_st, /*hc_dim=*/8, /*rank=*/2, {3, 7, 11, 15}, "", {}, {});
+            summary.clear();
+            err.clear();
+            const bool a3_def_ok = loop_adapter_load(a3_def_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+            check(a3_def_ok && strata::kernels::loop_adapter().delta_rms_match &&
+                      strata::kernels::loop_adapter().s_hat_mode == "rms_match",
+                  "alesha_v3_delta_rms_match_default_true", a3_def_ok ? summary : err);
+
+            // alesha-v3 with explicit "delta_rms_match": false honors explicit false
+            const fs::path a3_off_json = dir / "alesha_drm_default.json";
+            write_text(a3_off_json, "{\"loop_config\":{\"delta_rms_match\":false,\"s_hat_mode\":\"rms_match\"}}");
+            summary.clear();
+            err.clear();
+            const bool a3_off_ok = loop_adapter_load(a3_def_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+            check(a3_off_ok && !strata::kernels::loop_adapter().delta_rms_match &&
+                      summary.find("delta_rms=0") != std::string::npos,
+                  "alesha_v3_delta_rms_match_explicit_false", a3_off_ok ? summary : err);
+
+            // Legacy v2 format defaults delta_rms_match to false
+            const fs::path v2_st = dir / "legacy_v2.safetensors";
+            const fs::path v2_json = dir / "legacy_v2.json";
+            write_synthetic_adapter(v2_st, /*hc_dim=*/8, /*rank=*/2, {0, 1}, "", {}, {}, "", "v2");
+            write_text(v2_json, "{\"core_start\":12,\"core_end\":14,\"coda_lora_layers\":0}");
+            summary.clear();
+            err.clear();
+            const bool v2_ok = loop_adapter_load(v2_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+            check(v2_ok && !strata::kernels::loop_adapter().delta_rms_match &&
+                      summary.find("delta_rms=0") != std::string::npos,
+                  "legacy_v2_delta_rms_match_default_false", v2_ok ? summary : err);
+
+            // Unsupported s_hat_mode fails closed
+            write_text(v2_json,
+                       "{\"core_start\":12,\"core_end\":14,\"coda_lora_layers\":0,\"s_hat_mode\":\"bogus\"}");
+            summary.clear();
+            err.clear();
+            const bool bad_shat = loop_adapter_load(v2_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+            check(!bad_shat && err.find("s_hat_mode") != std::string::npos,
+                  "unsupported_s_hat_mode_fails_closed", err);
+        }
+
+        // Negative control: heterogeneous mixer_rank across core steps -> FAIL CLOSED
+        {
+            const fs::path hetero_st = dir / "alesha_hetero_rank.safetensors";
+            const fs::path hetero_json = dir / "alesha_hetero_rank.json";
+            std::vector<std::pair<std::string, std::vector<float>>> mdata = {
+                {"core_steps.7.mixer.delta_kappa", std::vector<float>(8, 0.0f)},
+                {"core_steps.7.mixer.dkappa_pass", std::vector<float>(7 * 8, 0.0f)},
+                {"core_steps.7.mixer.dkappa_rem", std::vector<float>(7 * 8, 0.0f)},
+                {"core_steps.7.mixer.gamma", std::vector<float>(8, 0.0f)},
+                {"core_steps.7.mixer.gamma_pass", std::vector<float>(7 * 8, 0.0f)},
+                {"core_steps.7.mixer.gamma_rem", std::vector<float>(7 * 8, 0.0f)},
+                {"core_steps.7.mixer.mix_a", std::vector<float>(4 * 8, 0.0f)},
+                {"core_steps.7.mixer.mix_b", std::vector<float>(8 * 4, 0.0f)},
+                {"core_steps.7.mixer.norm.weight", std::vector<float>(8, 0.0f)},
+            };
+            std::vector<std::pair<std::string, std::vector<int64_t>>> mshapes = {
+                {"", {8}}, {"", {7, 8}}, {"", {7, 8}},
+                {"", {8}}, {"", {7, 8}}, {"", {7, 8}},
+                {"", {4, 8}}, {"", {8, 4}}, {"", {8}},
+            };
+            write_synthetic_adapter(hetero_st, /*hc_dim=*/8, /*rank=*/2, {3}, "", mdata, mshapes);
+            write_text(hetero_json, "{\"loop_config\":{\"core_start\":12,\"core_end\":28,\"mixer_layers\":[15,19]}}");
+            summary.clear();
+            err.clear();
+            const bool h_ok = loop_adapter_load(hetero_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+            check(!h_ok && err.find("heterogeneous mixer_rank") != std::string::npos,
+                  "heterogeneous_mixer_rank_fails_closed", err);
+        }
+
+        // Negative control: all-zero lora_a MUST NOT mask NaN/Inf in paired lora_b or pass_delta
+        {
+            const float nan_v = std::numeric_limits<float>::quiet_NaN();
+            const float inf_v = std::numeric_limits<float>::infinity();
+            auto test_nonfinite_pair = [&](const char* fname, const char* label,
+                                           const std::vector<std::pair<std::string, std::vector<float>>>& data,
+                                           const std::vector<std::pair<std::string, std::vector<int64_t>>>& shapes) {
+                const fs::path nf_st = dir / fname;
+                write_synthetic_adapter(nf_st, /*hc_dim=*/8, /*rank=*/2, {3, 7, 11, 15}, "", data, shapes);
+                std::string s, e;
+                const bool ok_nf = loop_adapter_load(nf_st.string(), 1, 1, 0.0f, 40, 2, 4, s, e);
+                check(!ok_nf && e.find("non-finite") != std::string::npos, label, ok_nf ? s : e);
+            };
+            test_nonfinite_pair("nan_in_b.safetensors", "zero_a_nan_b_fails_closed",
+                                {{"core_steps.3.layer.self_attn.q_proj.lora_a", {0.0f, 0.0f, 0.0f, 0.0f}},
+                                 {"core_steps.3.layer.self_attn.q_proj.lora_b", {0.0f, nan_v, 0.0f, 0.0f}}},
+                                {{"", {2, 2}}, {"", {2, 2}}});
+            test_nonfinite_pair("inf_in_b.safetensors", "zero_a_inf_b_fails_closed",
+                                {{"core_steps.3.layer.self_attn.q_proj.lora_a", {0.0f, 0.0f, 0.0f, 0.0f}},
+                                 {"core_steps.3.layer.self_attn.q_proj.lora_b", {0.0f, inf_v, 0.0f, 0.0f}}},
+                                {{"", {2, 2}}, {"", {2, 2}}});
+            test_nonfinite_pair("nan_in_a.safetensors", "nan_a_zero_b_fails_closed",
+                                {{"core_steps.3.layer.self_attn.q_proj.lora_a", {0.0f, 0.0f, nan_v, 0.0f}},
+                                 {"core_steps.3.layer.self_attn.q_proj.lora_b", {0.0f, 0.0f, 0.0f, 0.0f}}},
+                                {{"", {2, 2}}, {"", {2, 2}}});
+            test_nonfinite_pair("nan_in_delta.safetensors", "zero_a_nan_pass_delta_fails_closed",
+                                {{"core_steps.3.layer.self_attn.q_proj.lora_a", {0.0f, 0.0f, 0.0f, 0.0f}},
+                                 {"core_steps.3.layer.self_attn.q_proj.lora_b", {0.0f, 0.0f, 0.0f, 0.0f}},
+                                 {"core_steps.3.layer.self_attn.q_proj.pass_delta", {0.0f, nan_v}},
+                                 {"core_steps.3.layer.self_attn.q_proj.rem_delta", {0.0f, 0.0f}}},
+                                {{"", {2, 2}}, {"", {2, 2}}, {"", {1, 2}}, {"", {1, 2}}});
+        }
 
         // Negative control: extra unknown tensor -> FAIL CLOSED (unread > 0)
         const fs::path unread_st = dir / "alesha_unread.safetensors";

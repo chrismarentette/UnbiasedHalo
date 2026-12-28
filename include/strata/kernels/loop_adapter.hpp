@@ -72,6 +72,7 @@ struct LoopAdapter {
     int64_t hc_dim = 10240;
     int entry_rank = 128;
     int mixer_rank = 128;
+    bool delta_rms_match = false;  ///< per-stream RMS match on workspace/mixer deltas (true for alesha-v3)
     int total_lora_hooks = 0;
     int tensors_total = 0;         ///< non-__metadata__ tensors in safetensors file
     int tensors_read = 0;          ///< tensors matched/consumed by loader
@@ -80,6 +81,7 @@ struct LoopAdapter {
     std::vector<int> mixer_layers; ///< sorted physical model layers carrying cross-pass mixers
     std::string format;            ///< safetensors __metadata__.format if present (e.g. "alesha-v3")
     std::string mode = "gated_workspace";
+    std::string s_hat_mode = "rms_match";
     std::string ckpt_path;
 
     bool capable() const { return is_loaded && max_passes >= 2; }

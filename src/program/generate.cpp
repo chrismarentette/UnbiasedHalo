@@ -4216,14 +4216,19 @@ int main(int argc, char** argv) {
             return 2;
         }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        const int max_passes = o.loop_max_passes > 0
+                                   ? std::max(o.loop_max_passes, passes)
+                                   : (o.serve ? std::max(passes, 3) : passes);
         if (!o.serve && o.spec < 2 && passes >= 2) {
             std::fprintf(stderr, "strata generate: --loop-adapter with --loop-passes %d requires --serve or --spec >= 2 "
                                  "(the single-token session path does not run loop passes)\n", passes);
             return 2;
         }
-        const int max_passes = o.loop_max_passes > 0
-                                   ? std::max(o.loop_max_passes, passes)
-                                   : (o.serve ? std::max(passes, 3) : passes);
+        if (!o.serve && !native_pack && max_passes >= 2) {
+            std::fprintf(stderr, "strata generate: --loop-adapter in CLI mode requires a native pack or --serve "
+                                 "(the non-native CLI last-prompt-token path uses session_run_token, which does not run loop passes)\n");
+            return 2;
+        }
         std::string loop_sum, loop_err;
         if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, max_passes, o.loop_cd_omega, g.n_layers,
                                                 g.n_embd, g.hc, loop_sum, loop_err)) {
@@ -4368,16 +4373,16 @@ int main(int argc, char** argv) {
         if (o.expert_cache == 0) o.expert_cache = -1;
         // --loop-expert-weight F: boost core-layer [core_start, core_end) priority before cache selection
         // (no-op when F == 1.0 or when the entire profile fits in VRAM).
-        if (strata::kernels::loop_adapter().loaded() && o.loop_expert_weight != 1.0f) {
-            const auto& la = strata::kernels::loop_adapter();
+        const auto& la_rw = strata::kernels::loop_adapter();
+        if (la_rw.capable() && la_rw.core_start < la_rw.core_end && o.loop_expert_weight != 1.0f) {
             std::string rw_err;
-            if (!strata::core::reweight_loop_expert_profile(profile, la.core_start, la.core_end,
+            if (!strata::core::reweight_loop_expert_profile(profile, la_rw.core_start, la_rw.core_end,
                                                             o.loop_expert_weight, rw_err)) {
                 std::fprintf(stderr, "strata generate: %s\n", rw_err.c_str());
                 return 2;
             }
             std::fprintf(stderr, "strata generate: --loop-expert-weight %.3f applied to core layers [%d,%d)\n",
-                         o.loop_expert_weight, la.core_start, la.core_end);
+                         o.loop_expert_weight, la_rw.core_start, la_rw.core_end);
         }
         // Multi-GPU: STRATA_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards
         // compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window).  Of the first
