@@ -60,6 +60,10 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_MMVF_ROWS", "1"},       // bf16 multi-row GEMV, 4 rows per block (S25)
         {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread (S25)
         {"STRATA_QSA_DECODE_WMMA", "1"}, // gfx1151 RDNA3.5 WMMA decode attention (KV_MODE=1)
+        // unbiased-halo:418925 (gfx1151 ABBA + no-MTP kernel-only receipt): d4 is flat on pure kernel
+        // (-0.015% to -0.15% tok/s across canary_math..92.6k), breaks v0.4.8 exact numerics on 4/5 prompts,
+        // and regresses MTP acceptance; default to bitwise i8 WMMA while keeping STRATA_QSA_DECODE_D4=1 opt-in.
+        {"STRATA_QSA_DECODE_D4", "0"},
         {"STRATA_EXPERT_V2", "1"},       // the grouped decode experts, IQ3_S gate/up + IQ4_NL down (S26)
         {"STRATA_TSUM", "1"},            // several warp sums as one transposed butterfly (S26)
         {"STRATA_LFUSE", "1"},           // fewer launches around the shared expert and the KV append (S26)
@@ -73,6 +77,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
 
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch) {
     std::vector<std::string> set;
+    std::vector<std::pair<std::string, std::string>> applied;
     for (const auto& kv : arch_default_env(gcn_arch)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
@@ -81,14 +86,21 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch) {
         setenv(kv.first.c_str(), kv.second.c_str(), 0);
 #endif
         set.push_back(kv.first);
+        applied.push_back(kv);
     }
-    if (!set.empty()) {
+    if (!applied.empty()) {
         const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
         std::fprintf(stderr, "strata: %s: %zu exact speed switches on by default (%s=0 turns "
                              "them off; a switch you set is kept): ",
-                     g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", set.size(),
+                     g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", applied.size(),
                      g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
-        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+        for (size_t i = 0; i < applied.size(); ++i) {
+            const auto& kv = applied[i];
+            if (kv.second == "1")
+                std::fprintf(stderr, "%s%s", i ? " " : "", kv.first.c_str() + 7);
+            else
+                std::fprintf(stderr, "%s%s=%s", i ? " " : "", kv.first.c_str() + 7, kv.second.c_str());
+        }
         std::fprintf(stderr, "\n");
     }
     return set;

@@ -677,7 +677,9 @@ bool decode_wmma_attn() { return false; }
 // Q and K stay in registers (packed v_perm + (-1152) + hmul2 f16 dequant, 0-ULP exact);
 // 1 __syncthreads() per 32 keys (6x fewer barriers than attn_chunk_wmma_i8_body);
 // interleaved PV keeps pb0/pb1 disjoint for 0-spill occupancy.
-// Opt-out: STRATA_QSA_DECODE_D4=0 falls back to attn_chunk_wmma_i8_* for 1-knob A/B against STRATA_QSA_DECODE_WMMA=1.
+// gfx1151 defaults STRATA_QSA_DECODE_D4=0 via src/core/arch_defaults.cpp (unbiased-halo:418925: bitwise i8 WMMA
+// parity + neutral pure-kernel latency); STRATA_QSA_DECODE_D4=1 opts into d4 on gfx1151, =0 falls back to
+// attn_chunk_wmma_i8_* elsewhere.
 #if defined(STRATA_QSA_DECODE_WMMA_BUILT) && defined(__HIPCC__)
 constexpr int kD4Waves = 4;
 constexpr int kD4Step = 32;
