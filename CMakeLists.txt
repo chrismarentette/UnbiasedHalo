@@ -459,6 +459,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(loop_sh_stream_test PRIVATE include)
   add_test(NAME loop_sh_stream_test COMMAND loop_sh_stream_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/loop_adapter.cu)
   set_tests_properties(loop_sh_stream_test PROPERTIES TIMEOUT 60)
+
+  # id:ccd4df: BF16 hc_pad guard against STRATA_HIP_PROMPT_F16 (m.f16_io)
+  add_executable(hc_pad_policy_test tests/prefill/hc_pad_policy_test.cpp)
+  target_include_directories(hc_pad_policy_test PRIVATE include)
+  add_test(NAME hc_pad_policy_test COMMAND hc_pad_policy_test ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+  set_tests_properties(hc_pad_policy_test PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
