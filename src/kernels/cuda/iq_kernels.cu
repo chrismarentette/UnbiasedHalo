@@ -9,6 +9,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q6k_swar.hpp"   // Q6_K unpack: 2-op SWAR, bitwise the __vsubss4 form
 #include "strata/kernels/q8_1_finite.hpp"
 #include "s26_tsum.cuh"
 #include "slots.cuh"
@@ -527,7 +528,9 @@ __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq,
 }
 // Q6_K: llama.cpp's integer chain verbatim (vecdotq.cuh vec_dot_q6_K_q8_1_impl_mmvq / vec_dot_q6_K_q8_1) -- signed
 // per-16-element scales, the -32 offset folded into the per-byte value, the q8_1 block's ds.low for the scales,
-// upstream exactly as pulled (no min-term choice exists: Q6_K has no learned min).
+// upstream exactly as pulled (no min-term choice exists: Q6_K has no learned min).  One spelling differs, not the
+// value: upstream's `__vsubss4(vil | vih, 0x20202020)` is q6k_vi's 2-op SWAR form, bitwise equal because the masks
+// keep every byte of vil | vih in [0, 63] (q6k_swar.hpp; tests/core/q6k_swar_parity_test.cpp).
 __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const int vh, const int* __restrict__ u,
                                                              const int8_t* __restrict__ scales, const float d,
                                                              const float* __restrict__ d8) {
@@ -535,9 +538,7 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const
 #pragma unroll
     for (int i = 0; i < QR6_K; ++i) {
         const int sc = scales[4 * i];
-        const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
-        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);   // vi = (vil | vih) - 32
+        const int vi = q6k_vi(vl, vh, i);   // vi = (vil | vih) - 32 per byte, vil = (vl >> 4i) & 0x0F0F0F0F, vih = ((vh >> 4i) << 4) & 0x30303030
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;

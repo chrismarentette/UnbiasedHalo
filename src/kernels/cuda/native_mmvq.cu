@@ -25,6 +25,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q6k_swar.hpp"   // Q6_K / Q3_K unpack: 2-op SWAR, bitwise the __vsubss4 forms
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -435,9 +436,8 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
         const int sc_shift_high = 2 * (isc / 4);
         const int sc_high = ((scales[8 + isc_high] >> sc_shift_high) & 3) << 4;
         const int sc = (sc_low | sc_high) - 32;
-        const int vil = (vl >> (2 * i)) & 0x03030303;
-        const int vih = ((vh >> i) << 2) & 0x04040404;
-        const int vi = __vsubss4(vil, vih);
+        // __vsubss4(vil, vih), vil = 0..3 and vih in {0, 4}: never saturates, == vil | 0xFC where vih = 4 (q6k_swar.hpp)
+        const int vi = q3k_vi(vl, vh, i);
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
     }
     return d3 * sumf;
@@ -771,19 +771,30 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
+// Split in two so a multi-column caller unpacks the weights ONCE and reuses them for every column: q6_unpack is the
+// column-independent part (the two signed-byte words, q6k_vi = the 2-op SWAR form of __vsubss4(vil | vih,
+// 0x20202020), and the two scales), q6_q8_dot_unpacked the per-column float sequence, unchanged in order and form.
+struct Q6Unpacked { int vi[2]; int sc[2]; };
+__device__ __forceinline__ Q6Unpacked q6_unpack(int vl, int vh, const int8_t* __restrict__ scales) {
+    Q6Unpacked r;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        r.vi[i] = q6k_vi(vl, vh, i);
+        r.sc[i] = scales[4 * i];
+    }
+    return r;
+}
+__device__ __forceinline__ float q6_q8_dot_unpacked(const Q6Unpacked& w, const int* __restrict__ u, float d,
+                                                  const float* __restrict__ d8) {
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) sumf += d8[i] * (STRATA_DP4A(w.vi[i], u[i], 0) * w.sc[i]);
+    return d * sumf;
+}
 __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const int8_t* __restrict__ scales,
                                               float d, const float* __restrict__ d8) {
-    float sumf = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int sc = scales[4 * i];
-        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
-        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
-    }
-    return d * sumf;
+    return q6_q8_dot_unpacked(q6_unpack(vl, vh, scales), u, d, d8);
 }
 
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
@@ -1502,7 +1513,7 @@ template<typename F> struct B6X { static constexpr bool ok = false; };
 template<> struct B6X<Q6KTraits> {
     static constexpr bool ok = true;
     struct X { int u[2]; float d8[2]; };
-    struct W { int vl, vh, sc[2]; float d; };
+    struct W { int vi[2], sc[2]; float d; };   // unpacked once per (row, block), reused for every column
     __device__ static X xload(const Q81Block* x, int iqs) {
         X r;
         const int off = 4 * (iqs / 16) + (iqs % 16) / 8;   // Q6KTraits::load's bq8_offset
@@ -1516,22 +1527,17 @@ template<> struct B6X<Q6KTraits> {
     __device__ static W wload(const Q6KBlock* __restrict__ w, int iqs) {
         const Q6KTraits::W t = Q6KTraits::load(w, iqs);
         W r;
-        r.vl = t.vl;
-        r.vh = t.vh;
+        r.vi[0] = q6k_vi(t.vl, t.vh, 0);
+        r.vi[1] = q6k_vi(t.vl, t.vh, 1);
         r.sc[0] = t.scales[0];
         r.sc[1] = t.scales[4];
         r.d = t.d;
         return r;
     }
-    __device__ static float dot(const W& w, const X& x) {   // q6_q8_dot_impl, the scales already in registers
+    __device__ static float dot(const W& w, const X& x) {   // q6_q8_dot_impl, the weights and scales already unpacked
         float sumf = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
-            const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = __vsubss4(vil | vih, 0x20202020);
-            sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
-        }
+        for (int i = 0; i < 2; ++i) sumf += x.d8[i] * (STRATA_DP4A(w.vi[i], x.u[i], 0) * w.sc[i]);
         return w.d * sumf;
     }
 };
@@ -1891,11 +1897,12 @@ struct IlQ6K {
             x.u(kby + r.bq8_offset + 2 * i, iqs % 8, u[i]);
             x.scales(kby + r.bq8_offset + 2 * i, d8[i]);
         }
+        const Q6Unpacked wu = q6_unpack(r.vl, r.vh, r.scales);   // once, not once per column
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const int uc[2] = {u[0][c], u[1][c]};
             const float dc[2] = {d8[0][c], d8[1][c]};
-            out[c] = q6_q8_dot_impl(r.vl, r.vh, uc, r.scales, r.d, dc);
+            out[c] = q6_q8_dot_unpacked(wu, uc, r.d, dc);
         }
     }
 };
@@ -2347,6 +2354,7 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
             const int8_t* scales = sc + block * 16 + scale_offset;
             const float d = dpl[block];
             const int kby = kbx * 8;
+            const Q6Unpacked wu = q6_unpack(vl, vh, scales);   // the block's weights once, not once per column
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xb = x + std::size_t(j) * x_stride + kby;
@@ -2357,7 +2365,7 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
                     u[i] = reinterpret_cast<const int*>(xb[bq8_offset + 2 * i].qs)[iqs % 8];
                     d8[i] = __low2float(xb[bq8_offset + 2 * i].ds);
                 }
-                tmp[j] += q6_q8_dot_impl(vl, vh, u, scales, d, d8);
+                tmp[j] += q6_q8_dot_unpacked(wu, u, d, d8);
             }
         }
         if (threadIdx.y > 0) {
