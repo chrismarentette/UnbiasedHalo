@@ -36,9 +36,11 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -56,13 +58,16 @@ DEFAULT_BACKUP_SUFFIX = ".ckpt-bak"
 DEFAULT_TAG_PREFIX = "ckpt"
 DEFAULT_MAX_JOBS = 4
 DEFAULT_MEMORY_MAX = "16G"
+NODE3_MAX_MEMORY_BYTES = 16 * 1024**3
 DEFAULT_NICE = 19
 DEFAULT_FATBIN_REGEX = ".*"
 BANNED_BUILD_HOSTS = frozenset({"node1", "node2"})
 TAIL_LIMIT = 4000
 CANARY_REQUIRED_KEYS = ("canary_sha256", "a_eff", "ms_per_step", "residency_pct", "tps")
+HEX_SHA_RE = re.compile(r"[0-9a-fA-F]{8,128}")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
-JOBS_FLAG_RE = re.compile(r"(?:^|\s)(?:-j|--jobs)(?:=|\s*)(\d*)(?=\s|$|[;&|])")
+SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n"})
+MEMORY_RE = re.compile(r"^\s*(\d+)\s*([kmgt]?i?b?)?\s*$", re.IGNORECASE)
 UNTRACKED_MANIFEST_RE = re.compile(r"^bench/checkpoints/\d{8}T\d{6}Z-[0-9a-f]{8}(?:-\d{2})?/manifest\.json$")
 
 
@@ -92,8 +97,35 @@ def sha256_file(path: pathlib.Path) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-RFC8259 JSON constant rejected: {token!r}")
+
+
+def loads_strict_json(text: str) -> Any:
+    """Parse JSON strictly, rejecting NaN, Infinity, and -Infinity."""
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def as_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"field {name!r} must be a finite number, got {val!r}")
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"field {name!r} overflows float: {val!r}") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"field {name!r} must be finite, got {val!r}")
+    return f
+
+
 def canonical_json_bytes(obj: dict[str, Any]) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def compute_manifest_digest(manifest: dict[str, Any]) -> str:
@@ -201,6 +233,7 @@ def inspect_git_state(repo: pathlib.Path) -> dict[str, Any]:
         submodules[sm_path] = {"sha": sm_sha.lower(), "status": status}
 
     return {
+        "repo_root": str(repo),
         "super_sha": super_sha,
         "sha8": super_sha[:8],
         "branch": branch,
@@ -227,21 +260,287 @@ def delete_tag(repo: pathlib.Path, tag: str) -> None:
     git_run(repo, ["tag", "-d", tag])
 
 
-def check_build_jobs_cap(build_cmd: str, max_jobs: int) -> None:
-    """Fail closed if a build command asks for unlimited or >max_jobs parallelism."""
-    for match in JOBS_FLAG_RE.finditer(build_cmd):
-        val = match.group(1)
-        if val == "":
-            raise ValueError(f"build command uses unbounded -j/--jobs flag; cap at -j{max_jobs}: {build_cmd}")
-        if int(val) > max_jobs:
-            raise ValueError(
-                f"build command requests -j{val}, exceeding cap -j{max_jobs}: {build_cmd}"
+def parse_memory_bytes(spec: str) -> int:
+    """Parse a systemd-style MemoryMax specification (base-1024 K/M/G/T) to bytes."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"invalid --memory-max value: {spec!r}")
+    raw = spec.strip()
+    if raw.lower() in ("infinity", "max", "none"):
+        raise ValueError(f"unbounded --memory-max value rejected: {spec!r}")
+    m = MEMORY_RE.match(raw)
+    if not m:
+        raise ValueError(f"invalid --memory-max format: {spec!r}")
+    amount = int(m.group(1))
+    unit = (m.group(2) or "").lower()
+    if amount <= 0:
+        raise ValueError(f"--memory-max must be positive, got {spec!r}")
+    mult_map = {
+        "": 1,
+        "b": 1,
+        "k": 1024,
+        "kb": 1024,
+        "kib": 1024,
+        "m": 1024**2,
+        "mb": 1024**2,
+        "mib": 1024**2,
+        "g": 1024**3,
+        "gb": 1024**3,
+        "gib": 1024**3,
+        "t": 1024**4,
+        "tb": 1024**4,
+        "tib": 1024**4,
+    }
+    if unit not in mult_map:
+        raise ValueError(f"unsupported --memory-max unit {unit!r} in {spec!r}")
+    return amount * mult_map[unit]
+
+
+def _validate_job_count(raw_val: str, max_jobs: int, source: str) -> int:
+    if not raw_val or not raw_val.isdigit():
+        raise ValueError(f"{source} uses unbounded or non-numeric job count {raw_val!r}; cap at -j{max_jobs}")
+    jobs = int(raw_val)
+    if jobs <= 0:
+        raise ValueError(f"{source} job count must be >= 1, got {jobs}")
+    if jobs > max_jobs:
+        raise ValueError(f"{source} requests {jobs} jobs, exceeding cap -j{max_jobs}")
+    return jobs
+
+
+def _check_jobs_in_flag_str(flags: str, max_jobs: int, source: str) -> bool:
+    """Validate any -j/--jobs/--parallel flags in a flags string (e.g. MAKEFLAGS).
+
+    Returns True if an explicit valid job cap <= max_jobs was found.
+    """
+    try:
+        tokens = shlex.split(flags, posix=True)
+    except ValueError as exc:
+        raise ValueError(f"cannot parse {source}={flags!r}: {exc}") from exc
+    found_cap = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-j", "--jobs", "--parallel"):
+            if i + 1 >= len(tokens) or not tokens[i + 1].isdigit():
+                raise ValueError(f"{source}={flags!r} uses unbounded {tok}; cap at -j{max_jobs}")
+            _validate_job_count(tokens[i + 1], max_jobs, f"{source} {tok}")
+            found_cap = True
+            i += 2
+            continue
+        if tok.startswith("-j") and len(tok) > 2:
+            _validate_job_count(tok[2:], max_jobs, f"{source} -j")
+            found_cap = True
+        elif tok.startswith("--jobs="):
+            _validate_job_count(tok.split("=", 1)[1], max_jobs, f"{source} --jobs")
+            found_cap = True
+        elif tok.startswith("--parallel="):
+            _validate_job_count(tok.split("=", 1)[1], max_jobs, f"{source} --parallel")
+            found_cap = True
+        i += 1
+    return found_cap
+
+
+def _split_shell_segments(build_cmd: str) -> list[list[str]]:
+    lexer = shlex.shlex(build_cmd, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in SHELL_SEPARATORS or "\n" in tok:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _check_build_segment(
+    seg: list[str],
+    max_jobs: int,
+    *,
+    env_makeflags_cap: bool,
+    env_cmake_cap: bool,
+    require_explicit_jobs: bool,
+) -> tuple[bool, bool]:
+    """Validate one shell segment of a build command.
+
+    Returns (updated_makeflags_cap, updated_cmake_cap).
+    """
+    makeflags_cap = env_makeflags_cap
+    cmake_cap = env_cmake_cap
+    if not seg:
+        return makeflags_cap, cmake_cap
+
+    idx = 0
+    # Handle leading env assignments and `env` / `export`
+    while idx < len(seg):
+        tok = seg[idx]
+        if tok == "env":
+            idx += 1
+            continue
+        if tok == "export":
+            for arg in seg[idx + 1 :]:
+                if "=" in arg:
+                    k, v = arg.split("=", 1)
+                    if k == "CMAKE_BUILD_PARALLEL_LEVEL":
+                        _validate_job_count(v, max_jobs, "CMAKE_BUILD_PARALLEL_LEVEL")
+                        cmake_cap = True
+                    elif k == "MAKEFLAGS":
+                        if _check_jobs_in_flag_str(v, max_jobs, "MAKEFLAGS"):
+                            makeflags_cap = True
+            return makeflags_cap, cmake_cap
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            k, v = tok.split("=", 1)
+            if k == "CMAKE_BUILD_PARALLEL_LEVEL":
+                _validate_job_count(v, max_jobs, "CMAKE_BUILD_PARALLEL_LEVEL")
+                cmake_cap = True
+            elif k == "MAKEFLAGS":
+                if _check_jobs_in_flag_str(v, max_jobs, "MAKEFLAGS"):
+                    makeflags_cap = True
+            idx += 1
+            continue
+        break
+
+    if idx >= len(seg):
+        return makeflags_cap, cmake_cap
+
+    cmd_tok = seg[idx]
+    cmd_base = os.path.basename(cmd_tok)
+    args = seg[idx + 1 :]
+
+    # Recurse into shell wrapper invocations (e.g. bash -c "make -j8")
+    if cmd_base in ("bash", "sh", "zsh") and len(args) >= 2:
+        for ai, atok in enumerate(args):
+            if atok in ("-c", "-lc", "-cl") and ai + 1 < len(args):
+                _check_build_cmd_tokens(
+                    args[ai + 1],
+                    max_jobs,
+                    env_makeflags_cap=makeflags_cap,
+                    env_cmake_cap=cmake_cap,
+                    require_explicit_jobs=require_explicit_jobs,
+                )
+                return makeflags_cap, cmake_cap
+
+    # Also skip harmless wrapper prefixes like nice / ionice / time / command
+    if cmd_base in ("nice", "ionice", "time", "command"):
+        sub_idx = 0
+        while sub_idx < len(args):
+            atok = args[sub_idx]
+            if atok in ("-n", "-c"):
+                sub_idx += 2
+                continue
+            if atok.startswith("-"):
+                sub_idx += 1
+                continue
+            break
+        if sub_idx < len(args):
+            return _check_build_segment(
+                args[sub_idx:],
+                max_jobs,
+                env_makeflags_cap=makeflags_cap,
+                env_cmake_cap=cmake_cap,
+                require_explicit_jobs=require_explicit_jobs,
             )
-    makeflags = os.environ.get("MAKEFLAGS", "")
-    for match in JOBS_FLAG_RE.finditer(makeflags):
-        val = match.group(1)
-        if val == "" or int(val) > max_jobs:
-            raise ValueError(f"MAKEFLAGS={makeflags!r} exceeds cap -j{max_jobs}")
+        return makeflags_cap, cmake_cap
+
+    found_job_cap = False
+    is_cmake_build = cmd_base == "cmake" and "--build" in args
+    is_make_or_ninja = cmd_base in ("make", "gmake", "ninja")
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-j", "--jobs", "--parallel"):
+            if i + 1 >= len(args) or not args[i + 1].isdigit():
+                raise ValueError(
+                    f"build command uses unbounded {tok} flag; cap at -j{max_jobs}: {' '.join(seg)}"
+                )
+            _validate_job_count(args[i + 1], max_jobs, f"build command {tok}")
+            found_job_cap = True
+            i += 2
+            continue
+        if tok.startswith("-j") and len(tok) > 2:
+            _validate_job_count(tok[2:], max_jobs, "build command -j")
+            found_job_cap = True
+        elif tok.startswith("--jobs="):
+            _validate_job_count(tok.split("=", 1)[1], max_jobs, "build command --jobs")
+            found_job_cap = True
+        elif tok.startswith("--parallel="):
+            _validate_job_count(tok.split("=", 1)[1], max_jobs, "build command --parallel")
+            found_job_cap = True
+        i += 1
+
+    if require_explicit_jobs and not found_job_cap:
+        if cmd_base == "ninja":
+            raise ValueError(
+                f"build command runs bare {cmd_base} without explicit -j<={max_jobs}: {' '.join(seg)}"
+            )
+        if cmd_base in ("make", "gmake") and not makeflags_cap:
+            raise ValueError(
+                f"build command runs {cmd_base} without explicit -j<={max_jobs} (or capped MAKEFLAGS): {' '.join(seg)}"
+            )
+        if is_cmake_build and not cmake_cap:
+            raise ValueError(
+                f"build command runs 'cmake --build' without explicit -j/--parallel <={max_jobs} "
+                f"(or capped CMAKE_BUILD_PARALLEL_LEVEL): {' '.join(seg)}"
+            )
+    return makeflags_cap, cmake_cap
+
+
+def _check_build_cmd_tokens(
+    build_cmd: str,
+    max_jobs: int,
+    *,
+    env_makeflags_cap: bool,
+    env_cmake_cap: bool,
+    require_explicit_jobs: bool,
+) -> None:
+    try:
+        segments = _split_shell_segments(build_cmd)
+    except ValueError as exc:
+        raise ValueError(f"cannot parse build command {build_cmd!r}: {exc}") from exc
+    makeflags_cap = env_makeflags_cap
+    cmake_cap = env_cmake_cap
+    for seg in segments:
+        makeflags_cap, cmake_cap = _check_build_segment(
+            seg,
+            max_jobs,
+            env_makeflags_cap=makeflags_cap,
+            env_cmake_cap=cmake_cap,
+            require_explicit_jobs=require_explicit_jobs,
+        )
+
+
+def check_build_jobs_cap(
+    build_cmd: str,
+    max_jobs: int,
+    *,
+    env: dict[str, str] | None = None,
+    require_explicit_jobs: bool = True,
+) -> None:
+    """Fail closed if a build command asks for unlimited, missing, or >max_jobs parallelism."""
+    if max_jobs <= 0:
+        raise ValueError(f"max_jobs must be >= 1, got {max_jobs}")
+    check_env = os.environ if env is None else env
+    env_makeflags_cap = False
+    makeflags = check_env.get("MAKEFLAGS", "")
+    if makeflags:
+        env_makeflags_cap = _check_jobs_in_flag_str(makeflags, max_jobs, "MAKEFLAGS")
+    env_cmake_cap = False
+    cmake_pl = check_env.get("CMAKE_BUILD_PARALLEL_LEVEL", "")
+    if cmake_pl != "":
+        _validate_job_count(cmake_pl.strip(), max_jobs, "CMAKE_BUILD_PARALLEL_LEVEL")
+        env_cmake_cap = True
+    _check_build_cmd_tokens(
+        build_cmd,
+        max_jobs,
+        env_makeflags_cap=env_makeflags_cap,
+        env_cmake_cap=env_cmake_cap,
+        require_explicit_jobs=require_explicit_jobs,
+    )
 
 
 def systemd_user_scope_available() -> bool:
@@ -262,12 +561,33 @@ def prepare_build_command(
     memory_max: str,
     nice_level: int,
     systemd_wrap: str,
+    env: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     if host in BANNED_BUILD_HOSTS:
         raise RuntimeError(
             f"refusing to run --build-cmd on banned host {host!r}; builds run capped on node3 only"
         )
-    check_build_jobs_cap(build_cmd, max_jobs)
+    if max_jobs <= 0:
+        raise ValueError(f"--max-jobs must be >= 1, got {max_jobs}")
+    mem_bytes = parse_memory_bytes(memory_max)
+    if nice_level < -20 or nice_level > 19:
+        raise ValueError(f"--nice must be in [-20, 19], got {nice_level}")
+
+    if host == "node3":
+        if max_jobs > DEFAULT_MAX_JOBS:
+            raise ValueError(
+                f"refusing --max-jobs {max_jobs} on node3; maximum allowed is {DEFAULT_MAX_JOBS}"
+            )
+        if mem_bytes > NODE3_MAX_MEMORY_BYTES:
+            raise ValueError(
+                f"refusing --memory-max {memory_max!r} on node3; maximum allowed is {DEFAULT_MEMORY_MAX}"
+            )
+        if nice_level < DEFAULT_NICE:
+            raise ValueError(
+                f"refusing --nice {nice_level} on node3; minimum allowed is {DEFAULT_NICE}"
+            )
+
+    check_build_jobs_cap(build_cmd, max_jobs, env=env, require_explicit_jobs=True)
 
     use_systemd = False
     if systemd_wrap == "on":
@@ -354,26 +674,36 @@ def write_immutable_manifest(manifest_dir: pathlib.Path, stem: str, manifest: di
 
     final_doc = dict(manifest)
     final_doc["manifest_sha256"] = compute_manifest_digest(final_doc)
-    encoded = (json.dumps(final_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    encoded = (json.dumps(final_doc, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
-    fd = os.open(str(manifest_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    fd, tmp_name = tempfile.mkstemp(prefix=".manifest.", suffix=".tmp", dir=str(target_dir))
+    tmp_path = pathlib.Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(encoded)
             fh.flush()
             os.fsync(fh.fileno())
-    except BaseException:
+        os.chmod(tmp_path, 0o444)
         if manifest_path.exists():
-            manifest_path.unlink()
+            raise FileExistsError(f"refusing to overwrite existing immutable manifest: {manifest_path}")
+        os.replace(tmp_path, manifest_path)
+        dir_fd = os.open(str(target_dir), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
         raise
-    os.chmod(manifest_path, 0o444)
     return manifest_path
 
 
-def atomic_copy_file(src: pathlib.Path, dst: pathlib.Path) -> str:
-    """Atomically replace dst with a verified copy of src, preserving src/dst mode."""
+def atomic_copy_file(src: pathlib.Path, dst: pathlib.Path, *, mode: int | None = None) -> str:
+    """Atomically replace dst with a verified copy of src, preserving mode."""
     expected_sha, _ = sha256_file(src)
-    mode = stat.S_IMODE(dst.stat().st_mode) if dst.exists() else stat.S_IMODE(src.stat().st_mode)
+    if mode is None:
+        mode = stat.S_IMODE(dst.stat().st_mode) if dst.exists() else stat.S_IMODE(src.stat().st_mode)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.ckpt-", dir=str(dst.parent))
     tmp_path = pathlib.Path(tmp_name)
     try:
@@ -391,6 +721,32 @@ def atomic_copy_file(src: pathlib.Path, dst: pathlib.Path) -> str:
             tmp_path.unlink(missing_ok=True)
         raise
     return expected_sha
+
+
+def validate_backup_suffix(backup_suffix: str, binary_path: pathlib.Path, candidate_path: pathlib.Path) -> pathlib.Path:
+    if not isinstance(backup_suffix, str) or not backup_suffix or not backup_suffix.strip():
+        raise ValueError("--backup-suffix must be non-empty and non-whitespace")
+    if backup_suffix != backup_suffix.strip():
+        raise ValueError(f"--backup-suffix must not have leading/trailing whitespace: {backup_suffix!r}")
+    if "/" in backup_suffix or "\\" in backup_suffix or "\x00" in backup_suffix or ".." in backup_suffix:
+        raise ValueError(f"--backup-suffix must not contain path separators or '..': {backup_suffix!r}")
+    backup_path = pathlib.Path(str(binary_path) + backup_suffix)
+    if backup_path.resolve() == binary_path.resolve():
+        raise ValueError(f"--backup-suffix {backup_suffix!r} resolves onto --binary {binary_path}")
+    if backup_path.resolve() == candidate_path.resolve():
+        raise ValueError(f"--backup-suffix {backup_suffix!r} resolves onto --candidate {candidate_path}")
+    if backup_path.parent.resolve() != binary_path.parent.resolve():
+        raise ValueError(f"--backup-suffix {backup_suffix!r} must keep backup in the same directory as --binary")
+    return backup_path
+
+
+def compute_tag_name(args: argparse.Namespace, git_state: dict[str, Any], now: dt.datetime) -> tuple[str, str]:
+    slug = sanitize_slug(args.slug or ("cpu" if args.mode == "cpu" else "gpu"))
+    prefix = (args.tag_prefix or "").strip()
+    if not prefix or ".." in prefix or prefix.startswith("/") or prefix.endswith("/") or re.search(r"[\s~^:?*\[]", prefix):
+        raise ValueError(f"invalid --tag-prefix: {args.tag_prefix!r}")
+    tag_name = f"{prefix}/{now.strftime('%Y%m%d')}-{slug}-{git_state['sha8']}"
+    return slug, tag_name
 
 
 def make_policy_block(args: argparse.Namespace) -> dict[str, Any]:
@@ -437,8 +793,8 @@ def verify_manifest_file(manifest_path: pathlib.Path, *, repo_root: pathlib.Path
     if not manifest_path.is_file():
         return 2, [f"SETUP ERROR: manifest not found: {manifest_path}"]
     try:
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        doc = loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return 2, [f"SETUP ERROR: cannot parse manifest JSON {manifest_path}: {exc}"]
     if not isinstance(doc, dict):
         return 2, ["SETUP ERROR: manifest root must be a JSON object"]
@@ -479,18 +835,47 @@ def verify_manifest_file(manifest_path: pathlib.Path, *, repo_root: pathlib.Path
     if tag:
         git_info = doc.get("git") or {}
         super_sha = git_info.get("super_sha")
-        check_repo = repo_root
-        if check_repo is None:
-            # Default: <repo>/bench/checkpoints/<stamp>/manifest.json -> 3 parents up
+        check_repo: pathlib.Path | None = None
+        if repo_root is not None:
+            check_repo = repo_root
+        else:
+            # 1. Default layout: <repo>/bench/checkpoints/<stamp>/manifest.json -> 3 parents up
             cand = manifest_path.resolve().parents[3] if len(manifest_path.resolve().parents) >= 4 else None
             if cand and (cand / ".git").exists():
                 check_repo = cand
-        if check_repo is not None and (check_repo / ".git").exists():
-            rc, out, _ = git_run(check_repo, ["rev-list", "-n", "1", f"refs/tags/{tag}"])
-            if rc != 0:
+            # 2. Metadata recorded in manifest
+            if check_repo is None and isinstance(git_info, dict):
+                meta_root = git_info.get("repo_root")
+                if isinstance(meta_root, str) and meta_root.strip():
+                    meta_cand = pathlib.Path(meta_root)
+                    if (meta_cand / ".git").exists():
+                        check_repo = meta_cand
+            # 3. Current working directory git toplevel
+            if check_repo is None:
+                rc_top, top_out, _ = git_run(pathlib.Path.cwd(), ["rev-parse", "--show-toplevel"])
+                if rc_top == 0 and top_out.strip():
+                    top_cand = pathlib.Path(top_out.strip())
+                    if (top_cand / ".git").exists():
+                        check_repo = top_cand
+
+        if check_repo is None or not (check_repo / ".git").exists():
+            errors.append(
+                f"FAIL: cannot locate git repository to verify tag {tag!r} (pass --repo-root)"
+            )
+        else:
+            rc_t, type_out, _ = git_run(check_repo, ["cat-file", "-t", f"refs/tags/{tag}"])
+            if rc_t != 0:
                 errors.append(f"FAIL: git tag {tag} missing in {check_repo}")
-            elif super_sha and out.strip().lower() != super_sha.lower():
-                errors.append(f"FAIL: git tag {tag} points to {out.strip()}, expected {super_sha}")
+            elif type_out.strip() != "tag":
+                errors.append(
+                    f"FAIL: git tag {tag} is {type_out.strip()!r}, expected annotated 'tag'"
+                )
+            else:
+                rc, out, _ = git_run(check_repo, ["rev-list", "-n", "1", f"refs/tags/{tag}"])
+                if rc != 0:
+                    errors.append(f"FAIL: cannot resolve git tag {tag} in {check_repo}")
+                elif super_sha and out.strip().lower() != super_sha.lower():
+                    errors.append(f"FAIL: git tag {tag} points to {out.strip()}, expected {super_sha}")
 
     if errors:
         return 1, errors
@@ -506,9 +891,9 @@ def parse_canary_telemetry(stdout: str) -> dict[str, Any]:
         raise ValueError("canary produced empty stdout")
     data: Any
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        raise ValueError(f"canary stdout is not valid JSON: {tail(text, 400)!r}")
+        data = loads_strict_json(text)
+    except ValueError as exc:
+        raise ValueError(f"canary stdout is not valid RFC8259 JSON ({exc}): {tail(text, 400)!r}") from exc
     if not isinstance(data, dict):
         raise ValueError("canary JSON must be an object")
     missing = [k for k in CANARY_REQUIRED_KEYS if k not in data]
@@ -516,15 +901,12 @@ def parse_canary_telemetry(stdout: str) -> dict[str, Any]:
         raise ValueError(f"canary JSON missing required keys: {', '.join(missing)}")
 
     canary_sha = data["canary_sha256"]
-    if not isinstance(canary_sha, str) or not re.match(r"^[0-9a-fA-F]{8,128}$", canary_sha):
-        raise ValueError(f"canary_sha256 must be hex string, got {canary_sha!r}")
+    if not isinstance(canary_sha, str) or not HEX_SHA_RE.fullmatch(canary_sha):
+        raise ValueError(f"canary_sha256 must be non-empty hex string (8-128 chars), got {canary_sha!r}")
 
     parsed: dict[str, Any] = {"canary_sha256": canary_sha.lower()}
     for num_key in ("a_eff", "ms_per_step", "residency_pct", "tps"):
-        val = data[num_key]
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            raise ValueError(f"canary field {num_key!r} must be numeric, got {val!r}")
-        parsed[num_key] = float(val)
+        parsed[num_key] = as_finite_float(data[num_key], num_key)
     return parsed
 
 
@@ -536,6 +918,16 @@ def classify_telemetry(
     max_regression_pct: float,
     residency_floor_pct: float | None,
 ) -> tuple[dict[str, float | None], str, list[str]]:
+    min_gain_pct = as_finite_float(min_gain_pct, "min_gain_pct")
+    max_regression_pct = as_finite_float(max_regression_pct, "max_regression_pct")
+    if residency_floor_pct is not None:
+        residency_floor_pct = as_finite_float(residency_floor_pct, "residency_floor_pct")
+
+    cand_tps = as_finite_float(candidate.get("tps"), "candidate.tps")
+    cand_ms = as_finite_float(candidate.get("ms_per_step"), "candidate.ms_per_step")
+    cand_res = as_finite_float(candidate.get("residency_pct"), "candidate.residency_pct")
+    cand_aeff = as_finite_float(candidate.get("a_eff"), "candidate.a_eff")
+
     red: list[str] = []
     deltas: dict[str, float | None] = {
         "tps_pct": None,
@@ -544,35 +936,73 @@ def classify_telemetry(
         "a_eff_delta": None,
     }
 
-    if residency_floor_pct is not None and candidate["residency_pct"] < residency_floor_pct:
+    if residency_floor_pct is not None and cand_res < residency_floor_pct:
         red.append(
-            f"residency_below_floor:{candidate['residency_pct']:.3f}<{residency_floor_pct:.3f}"
+            f"residency_below_floor:{cand_res:.3f}<{residency_floor_pct:.3f}"
         )
 
     if baseline is None:
         return deltas, ("FAIL" if red else "BASELINE"), red
 
-    base_tps = baseline.get("tps")
-    if isinstance(base_tps, (int, float)) and not isinstance(base_tps, bool) and base_tps > 0:
-        deltas["tps_pct"] = round((candidate["tps"] - base_tps) / base_tps * 100.0, 4)
-        if deltas["tps_pct"] < -max_regression_pct:
-            red.append(f"perf_regression_tps:{deltas['tps_pct']:+.4f}%<-{max_regression_pct:.4f}%")
+    try:
+        base_tps = as_finite_float(baseline.get("tps"), "baseline.tps")
+    except ValueError as exc:
+        red.append(f"invalid_baseline_tps:{exc}")
+        base_tps = None
+    else:
+        if base_tps <= 0:
+            red.append(f"invalid_baseline_tps:{base_tps}<=0")
+            base_tps = None
+        else:
+            tps_pct = round((cand_tps - base_tps) / base_tps * 100.0, 4)
+            if not math.isfinite(tps_pct):
+                red.append("invalid_delta_tps_pct:non-finite")
+            else:
+                deltas["tps_pct"] = tps_pct
+                if tps_pct < -max_regression_pct:
+                    red.append(f"perf_regression_tps:{tps_pct:+.4f}%<-{max_regression_pct:.4f}%")
 
-    base_ms = baseline.get("ms_per_step")
-    if isinstance(base_ms, (int, float)) and not isinstance(base_ms, bool) and base_ms > 0:
-        deltas["ms_per_step_pct"] = round((candidate["ms_per_step"] - base_ms) / base_ms * 100.0, 4)
-        if deltas["ms_per_step_pct"] > max_regression_pct:
-            red.append(
-                f"perf_regression_ms_per_step:{deltas['ms_per_step_pct']:+.4f}%>+{max_regression_pct:.4f}%"
-            )
+    try:
+        base_ms = as_finite_float(baseline.get("ms_per_step"), "baseline.ms_per_step")
+    except ValueError as exc:
+        red.append(f"invalid_baseline_ms_per_step:{exc}")
+        base_ms = None
+    else:
+        if base_ms <= 0:
+            red.append(f"invalid_baseline_ms_per_step:{base_ms}<=0")
+            base_ms = None
+        else:
+            ms_pct = round((cand_ms - base_ms) / base_ms * 100.0, 4)
+            if not math.isfinite(ms_pct):
+                red.append("invalid_delta_ms_per_step_pct:non-finite")
+            else:
+                deltas["ms_per_step_pct"] = ms_pct
+                if ms_pct > max_regression_pct:
+                    red.append(
+                        f"perf_regression_ms_per_step:{ms_pct:+.4f}%>+{max_regression_pct:.4f}%"
+                    )
 
-    base_res = baseline.get("residency_pct")
-    if isinstance(base_res, (int, float)) and not isinstance(base_res, bool):
-        deltas["residency_pct_delta"] = round(candidate["residency_pct"] - base_res, 4)
+    if "residency_pct" in baseline:
+        try:
+            base_res = as_finite_float(baseline.get("residency_pct"), "baseline.residency_pct")
+            res_delta = round(cand_res - base_res, 4)
+            if not math.isfinite(res_delta):
+                red.append("invalid_delta_residency_pct:non-finite")
+            else:
+                deltas["residency_pct_delta"] = res_delta
+        except ValueError as exc:
+            red.append(f"invalid_baseline_residency_pct:{exc}")
 
-    base_aeff = baseline.get("a_eff")
-    if isinstance(base_aeff, (int, float)) and not isinstance(base_aeff, bool):
-        deltas["a_eff_delta"] = round(candidate["a_eff"] - base_aeff, 4)
+    if "a_eff" in baseline:
+        try:
+            base_aeff = as_finite_float(baseline.get("a_eff"), "baseline.a_eff")
+            aeff_delta = round(cand_aeff - base_aeff, 4)
+            if not math.isfinite(aeff_delta):
+                red.append("invalid_delta_a_eff:non-finite")
+            else:
+                deltas["a_eff_delta"] = aeff_delta
+        except ValueError as exc:
+            red.append(f"invalid_baseline_a_eff:{exc}")
 
     if red:
         has_perf = any(r.startswith("perf_regression_") for r in red)
@@ -598,9 +1028,8 @@ def finalize_and_emit(
     tag_summary: str,
 ) -> tuple[int, pathlib.Path]:
     now = dt.datetime.strptime(manifest["utc_timestamp"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
-    slug = sanitize_slug(args.slug or ("cpu" if args.mode == "cpu" else "gpu"))
+    slug, tag_name = compute_tag_name(args, git_state, now)
     manifest["slug"] = slug
-    tag_name = f"{args.tag_prefix}/{now.strftime('%Y%m%d')}-{slug}-{git_state['sha8']}"
 
     tag_refused_reason: str | None = None
     if not all_pass:
@@ -687,14 +1116,7 @@ def run_cpu_mode(args: argparse.Namespace) -> int:
         )
 
     binary_path: pathlib.Path | None = None
-    if args.binary is not None:
-        binary_path = args.binary.resolve()
-        if not binary_path.is_file():
-            print(f"SETUP ERROR: --binary not found: {binary_path}", file=sys.stderr)
-            return 2
-        b_sha, b_bytes = sha256_file(binary_path)
-        binaries["target"] = {"path": str(binary_path), "sha256": b_sha, "bytes": b_bytes}
-
+    build_rc: int | None = None
     if args.build_cmd:
         try:
             wrapped, build_cap = prepare_build_command(
@@ -709,10 +1131,25 @@ def run_cpu_mode(args: argparse.Namespace) -> int:
             print(f"SETUP ERROR: {exc}", file=sys.stderr)
             return 2
         rc, out, err, elapsed = run_cmd(wrapped, cwd=repo, timeout=args.build_timeout)
+        build_rc = rc
         status = "PASS" if rc == 0 else "FAIL"
         gates.append(make_gate_record("build", wrapped, rc, elapsed, status, stdout=out, stderr=err))
         if rc != 0:
             all_pass = False
+
+    if args.binary is not None:
+        cand_bin = args.binary.resolve()
+        if cand_bin.is_file():
+            binary_path = cand_bin
+            b_sha, b_bytes = sha256_file(binary_path)
+            binaries["target"] = {"path": str(binary_path), "sha256": b_sha, "bytes": b_bytes}
+        elif build_rc is not None and build_rc != 0:
+            # Build already failed; keep binary_path=None so the FAIL manifest is still emitted.
+            binary_path = None
+        else:
+            suffix = " after build" if args.build_cmd else ""
+            print(f"SETUP ERROR: --binary not found{suffix}: {cand_bin}", file=sys.stderr)
+            return 2
 
     if not args.skip_auto_gates:
         # 1. check_switches.py
@@ -835,30 +1272,73 @@ def run_cpu_mode(args: argparse.Namespace) -> int:
     return rc
 
 
-def load_prior_manifest(prior_path: pathlib.Path) -> tuple[dict[str, Any], str | None, dict[str, Any] | None]:
-    doc = json.loads(prior_path.read_text(encoding="utf-8"))
+def load_prior_manifest(prior_path: pathlib.Path) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    doc = loads_strict_json(prior_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict):
         raise RuntimeError(f"prior manifest root must be a JSON object: {prior_path}")
     for key in ("schema_version", "mode", "utc_timestamp", "git", "policy", "verdict", "manifest_sha256"):
         if key not in doc:
             raise RuntimeError(f"prior manifest missing required field {key!r}: {prior_path}")
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        raise RuntimeError(f"prior manifest has unsupported schema_version {doc.get('schema_version')!r}: {prior_path}")
     expected = compute_manifest_digest(doc)
     if doc.get("manifest_sha256") != expected:
         raise RuntimeError(f"prior manifest self-digest mismatch: {prior_path}")
+    if doc.get("mode") != "gpu-boundary":
+        raise RuntimeError(
+            f"prior manifest mode must be 'gpu-boundary', got {doc.get('mode')!r}: {prior_path}"
+        )
+    if doc.get("verdict") != "PASS":
+        raise RuntimeError(
+            f"prior manifest verdict must be 'PASS', got {doc.get('verdict')!r}: {prior_path}"
+        )
+
     gb = doc.get("gpu_boundary")
-    prior_sha: str | None = None
-    baseline_tel: dict[str, Any] | None = None
-    if isinstance(gb, dict):
-        ct = gb.get("candidate_telemetry")
-        if isinstance(ct, dict):
-            baseline_tel = ct
-            if isinstance(ct.get("canary_sha256"), str):
-                prior_sha = ct["canary_sha256"].lower()
-    if prior_sha is None and isinstance(doc.get("canary"), dict):
-        val = doc["canary"].get("canary_sha256")
-        if isinstance(val, str):
-            prior_sha = val.lower()
+    if not isinstance(gb, dict):
+        raise RuntimeError(f"prior manifest missing gpu_boundary block: {prior_path}")
+    ct = gb.get("candidate_telemetry")
+    if not isinstance(ct, dict):
+        raise RuntimeError(f"prior manifest missing gpu_boundary.candidate_telemetry: {prior_path}")
+
+    raw_sha = ct.get("canary_sha256")
+    if not isinstance(raw_sha, str) or not HEX_SHA_RE.fullmatch(raw_sha):
+        raise RuntimeError(f"prior manifest has invalid/empty canary_sha256 {raw_sha!r}: {prior_path}")
+    prior_sha = raw_sha.lower()
+
+    baseline_tel: dict[str, Any] = {"canary_sha256": prior_sha}
+    for num_key in ("a_eff", "ms_per_step", "residency_pct", "tps"):
+        if num_key not in ct:
+            raise RuntimeError(f"prior manifest candidate_telemetry missing {num_key!r}: {prior_path}")
+        baseline_tel[num_key] = as_finite_float(ct[num_key], f"prior.{num_key}")
+    if baseline_tel["tps"] <= 0:
+        raise RuntimeError(f"prior manifest tps must be > 0, got {baseline_tel['tps']}: {prior_path}")
+    if baseline_tel["ms_per_step"] <= 0:
+        raise RuntimeError(
+            f"prior manifest ms_per_step must be > 0, got {baseline_tel['ms_per_step']}: {prior_path}"
+        )
     return doc, prior_sha, baseline_tel
+
+
+def _perform_rollback(
+    backup_path: pathlib.Path,
+    binary_path: pathlib.Path,
+    orig_sha: str,
+    orig_mode: int,
+    red_reasons: list[str],
+) -> tuple[bool, bool, str | None, bool]:
+    """Restore backup_path -> binary_path preserving orig_mode and verify sha256."""
+    try:
+        atomic_copy_file(backup_path, binary_path, mode=orig_mode)
+        restored_sha, _ = sha256_file(binary_path)
+        rollback_verified = restored_sha == orig_sha
+        rolled_back = rollback_verified
+        if not rollback_verified:
+            red_reasons.append(f"rollback_sha256_mismatch:{restored_sha}!={orig_sha}")
+            return True, rolled_back, restored_sha, False
+        return False, rolled_back, restored_sha, True
+    except Exception as exc:
+        red_reasons.append(f"rollback_exception:{exc}")
+        return True, False, None, False
 
 
 def run_gpu_boundary_mode(args: argparse.Namespace) -> int:
@@ -882,6 +1362,32 @@ def run_gpu_boundary_mode(args: argparse.Namespace) -> int:
         print("SETUP ERROR: --binary and --candidate must be distinct paths", file=sys.stderr)
         return 2
 
+    # Validate --backup-suffix BEFORE touching any file.
+    try:
+        backup_path = validate_backup_suffix(args.backup_suffix, binary_path, candidate_path)
+    except ValueError as exc:
+        print(f"SETUP ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    # Validate numeric threshold flags are finite.
+    try:
+        as_finite_float(args.min_gain_pct, "--min-gain-pct")
+        as_finite_float(args.max_regression_pct, "--max-regression-pct")
+        if args.residency_floor_pct is not None:
+            as_finite_float(args.residency_floor_pct, "--residency-floor-pct")
+    except ValueError as exc:
+        print(f"SETUP ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    # Refuse live binary swap under --allow-dirty (must use --dry-run).
+    if args.allow_dirty and not args.dry_run:
+        print(
+            "SETUP ERROR: --allow-dirty in --mode gpu-boundary requires --dry-run "
+            "(live binary swap refused on dirty/allow-dirty run)",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         git_state = inspect_git_state(repo)
     except RuntimeError as exc:
@@ -892,10 +1398,24 @@ def run_gpu_boundary_mode(args: argparse.Namespace) -> int:
     if not clean_ok and not args.allow_dirty:
         print(
             "FAIL: refusing gpu-boundary checkpoint on unclean repo "
-            "(use --allow-dirty for dry-run only; tagging stays refused)",
+            "(use --allow-dirty --dry-run for inspection only; live swap and tagging refused)",
             file=sys.stderr,
         )
         return 1
+
+    # Validate slug/tag name and check tag collision BEFORE touching/swapping the live binary.
+    try:
+        _, planned_tag_name = compute_tag_name(args, git_state, now)
+    except ValueError as exc:
+        print(f"SETUP ERROR: {exc}", file=sys.stderr)
+        return 2
+    if not args.dry_run and not args.allow_dirty and not args.no_tag:
+        if tag_exists(repo, planned_tag_name):
+            print(
+                f"SETUP ERROR: tag already exists: {planned_tag_name} (pass a distinct --slug)",
+                file=sys.stderr,
+            )
+            return 2
 
     prior_manifest_str: str | None = None
     prior_canary_sha: str | None = None
@@ -912,8 +1432,15 @@ def run_gpu_boundary_mode(args: argparse.Namespace) -> int:
             print(f"SETUP ERROR: invalid --prior-manifest: {exc}", file=sys.stderr)
             return 2
 
-    if args.expected_canary_sha256:
+    if args.expected_canary_sha256 is not None:
         exp = args.expected_canary_sha256.strip().lower()
+        if not exp or not HEX_SHA_RE.fullmatch(exp):
+            print(
+                f"SETUP ERROR: --expected-canary-sha256 must be a non-empty hex string (8-128 chars), "
+                f"got {args.expected_canary_sha256!r}",
+                file=sys.stderr,
+            )
+            return 2
         if prior_canary_sha and prior_canary_sha != exp:
             print(
                 f"SETUP ERROR: --expected-canary-sha256 ({exp}) conflicts with prior manifest ({prior_canary_sha})",
@@ -922,14 +1449,16 @@ def run_gpu_boundary_mode(args: argparse.Namespace) -> int:
             return 2
         prior_canary_sha = exp
 
+    orig_mode = stat.S_IMODE(binary_path.stat().st_mode)
     orig_sha, orig_bytes = sha256_file(binary_path)
     cand_sha, cand_bytes = sha256_file(candidate_path)
-    backup_path = pathlib.Path(str(binary_path) + args.backup_suffix)
 
     gates: list[dict[str, Any]] = []
     red_reasons: list[str] = []
     swapped = False
     rolled_back = False
+    rollback_attempted = False
+    rollback_catastrophic = False
     restored_sha: str | None = None
     rollback_verified: bool | None = None
     cand_tel: dict[str, Any] | None = None
@@ -940,6 +1469,7 @@ def run_gpu_boundary_mode(args: argparse.Namespace) -> int:
         "a_eff_delta": None,
     }
     classification = "FAIL"
+    all_pass = False
 
     # Step 1: fatbin_triage spill check on candidate BEFORE touching installed binary
     if not args.skip_fatbin:
@@ -957,122 +1487,148 @@ def run_gpu_boundary_mode(args: argparse.Namespace) -> int:
         else:
             gates.append(make_gate_record("fatbin_triage", [], None, 0.0, "SKIP", reason="fatbin_triage.py not found in repo"))
 
-    # Step 2: Atomic backup + swap (skipped on dry-run or pre-swap RED)
     backup_sha: str | None = None
-    if not red_reasons and not args.dry_run:
-        backup_sha = atomic_copy_file(binary_path, backup_path)
-        atomic_copy_file(candidate_path, binary_path)
-        swapped = True
+    post_swap_committed = False
+    unexpected_exc: BaseException | None = None
+    rc = 1
+    manifest_path: pathlib.Path | None = None
+    manifest: dict[str, Any] | None = None
 
-    # Step 3: Run canary command (against swapped binary, or candidate on dry-run)
-    canary_target = binary_path if swapped else candidate_path
-    if not red_reasons:
-        cenv = dict(os.environ)
-        cenv["CKPT_BINARY"] = str(canary_target)
-        cenv["CKPT_CANDIDATE"] = str(candidate_path)
-        cenv["CKPT_BACKUP"] = str(backup_path)
-        cenv["CKPT_STAGE"] = "post-swap" if swapped else "dry-run"
-        rc, out, err, elapsed = run_cmd(args.canary_cmd, cwd=repo, env=cenv, timeout=args.canary_timeout, shell=True)
-        if rc != 0:
-            red_reasons.append(f"canary_rc_nonzero:rc={rc}")
-            gates.append(make_gate_record("canary", args.canary_cmd, rc, elapsed, "FAIL", stdout=out, stderr=err))
-        else:
-            try:
-                cand_tel = parse_canary_telemetry(out)
-            except ValueError as exc:
-                red_reasons.append(f"canary_invalid_json:{exc}")
-                gates.append(
-                    make_gate_record("canary", args.canary_cmd, rc, elapsed, "FAIL", reason=str(exc), stdout=out, stderr=err)
-                )
+    try:
+        # Step 2: Atomic backup + swap (skipped on dry-run or pre-swap RED)
+        if not red_reasons and not args.dry_run:
+            backup_sha = atomic_copy_file(binary_path, backup_path, mode=orig_mode)
+            atomic_copy_file(candidate_path, binary_path, mode=orig_mode)
+            swapped = True
+
+        # Step 3: Run canary command (against swapped binary, or candidate on dry-run)
+        canary_target = binary_path if swapped else candidate_path
+        if not red_reasons:
+            cenv = dict(os.environ)
+            cenv["CKPT_BINARY"] = str(canary_target)
+            cenv["CKPT_CANDIDATE"] = str(candidate_path)
+            cenv["CKPT_BACKUP"] = str(backup_path)
+            cenv["CKPT_STAGE"] = "post-swap" if swapped else "dry-run"
+            rc_can, out, err, elapsed = run_cmd(
+                args.canary_cmd, cwd=repo, env=cenv, timeout=args.canary_timeout, shell=True
+            )
+            if rc_can != 0:
+                red_reasons.append(f"canary_rc_nonzero:rc={rc_can}")
+                gates.append(make_gate_record("canary", args.canary_cmd, rc_can, elapsed, "FAIL", stdout=out, stderr=err))
             else:
-                gates.append(make_gate_record("canary", args.canary_cmd, rc, elapsed, "PASS", stdout=out, stderr=err))
-                if prior_canary_sha is not None and cand_tel["canary_sha256"] != prior_canary_sha:
-                    red_reasons.append(
-                        f"canary_sha256_mismatch:{cand_tel['canary_sha256']}!={prior_canary_sha}"
+                try:
+                    cand_tel = parse_canary_telemetry(out)
+                except ValueError as exc:
+                    red_reasons.append(f"canary_invalid_json:{exc}")
+                    gates.append(
+                        make_gate_record("canary", args.canary_cmd, rc_can, elapsed, "FAIL", reason=str(exc), stdout=out, stderr=err)
                     )
-                deltas, cls_from_tel, tel_red = classify_telemetry(
-                    baseline_tel,
-                    cand_tel,
-                    min_gain_pct=args.min_gain_pct,
-                    max_regression_pct=args.max_regression_pct,
-                    residency_floor_pct=args.residency_floor_pct,
-                )
-                red_reasons.extend(tel_red)
-                if red_reasons:
-                    has_perf = any(r.startswith("perf_regression_") for r in red_reasons)
-                    classification = "REGRESSION" if has_perf else "FAIL"
                 else:
-                    classification = cls_from_tel
+                    gates.append(make_gate_record("canary", args.canary_cmd, rc_can, elapsed, "PASS", stdout=out, stderr=err))
+                    cand_sha_val = cand_tel.get("canary_sha256", "")
+                    if not isinstance(cand_sha_val, str) or not cand_sha_val.strip():
+                        red_reasons.append("canary_sha256_empty")
+                    elif prior_canary_sha is not None and cand_sha_val.lower() != prior_canary_sha:
+                        red_reasons.append(
+                            f"canary_sha256_mismatch:{cand_sha_val}!={prior_canary_sha}"
+                        )
+                    deltas, cls_from_tel, tel_red = classify_telemetry(
+                        baseline_tel,
+                        cand_tel,
+                        min_gain_pct=args.min_gain_pct,
+                        max_regression_pct=args.max_regression_pct,
+                        residency_floor_pct=args.residency_floor_pct,
+                    )
+                    red_reasons.extend(tel_red)
+                    if red_reasons:
+                        has_perf = any(r.startswith("perf_regression_") for r in red_reasons)
+                        classification = "REGRESSION" if has_perf else "FAIL"
+                    else:
+                        classification = cls_from_tel
 
-    all_pass = len(red_reasons) == 0
+        all_pass = len(red_reasons) == 0
 
-    # Step 4: Automatic rollback on ANY RED gate after swap
-    rollback_catastrophic = False
-    if swapped and not all_pass:
-        try:
-            atomic_copy_file(backup_path, binary_path)
-            restored_sha, _ = sha256_file(binary_path)
-            rollback_verified = restored_sha == orig_sha
-            rolled_back = rollback_verified
-            if not rollback_verified:
-                rollback_catastrophic = True
-                red_reasons.append(f"rollback_sha256_mismatch:{restored_sha}!={orig_sha}")
-        except Exception as exc:
-            rollback_catastrophic = True
-            rollback_verified = False
-            rolled_back = False
-            red_reasons.append(f"rollback_exception:{exc}")
+        # Step 4: Automatic rollback on ANY RED gate after swap (before manifest write)
+        if swapped and not all_pass:
+            rollback_attempted = True
+            rollback_catastrophic, rolled_back, restored_sha, rollback_verified = _perform_rollback(
+                backup_path, binary_path, orig_sha, orig_mode, red_reasons
+            )
 
-    final_sha, final_bytes = sha256_file(binary_path)
-    binaries: dict[str, dict[str, Any]] = {
-        "target": {"path": str(binary_path), "sha256": final_sha, "bytes": final_bytes},
-        "pre_swap": {"path": str(binary_path), "sha256": orig_sha, "bytes": orig_bytes},
-        "candidate": {"path": str(candidate_path), "sha256": cand_sha, "bytes": cand_bytes},
-    }
-    if backup_sha is not None:
-        binaries["backup"] = {"path": str(backup_path), "sha256": backup_sha, "bytes": orig_bytes}
+        final_sha, final_bytes = sha256_file(binary_path)
+        binaries: dict[str, dict[str, Any]] = {
+            "target": {"path": str(binary_path), "sha256": final_sha, "bytes": final_bytes},
+            "pre_swap": {"path": str(binary_path), "sha256": orig_sha, "bytes": orig_bytes},
+            "candidate": {"path": str(candidate_path), "sha256": cand_sha, "bytes": cand_bytes},
+        }
+        if backup_sha is not None:
+            binaries["backup"] = {"path": str(backup_path), "sha256": backup_sha, "bytes": orig_bytes}
 
-    manifest: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "mode": "gpu-boundary",
-        "utc_timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "host": host,
-        "dry_run": bool(args.dry_run),
-        "allow_dirty": bool(args.allow_dirty),
-        "git": git_state,
-        "policy": make_policy_block(args),
-        "build_cap": None,
-        "binaries": binaries,
-        "gates": gates,
-        "gpu_boundary": {
-            "prior_manifest": prior_manifest_str,
-            "prior_canary_sha256": prior_canary_sha,
-            "baseline_telemetry": baseline_tel,
-            "candidate_telemetry": cand_tel,
-            "deltas": deltas,
-            "classification": classification,
-            "red_reasons": red_reasons,
-            "swapped": swapped,
-            "rolled_back": rolled_back,
-            "restored_sha256": restored_sha,
-            "rollback_verified": rollback_verified,
-        },
-    }
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "mode": "gpu-boundary",
+            "utc_timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host": host,
+            "dry_run": bool(args.dry_run),
+            "allow_dirty": bool(args.allow_dirty),
+            "git": git_state,
+            "policy": make_policy_block(args),
+            "build_cap": None,
+            "binaries": binaries,
+            "gates": gates,
+            "gpu_boundary": {
+                "prior_manifest": prior_manifest_str,
+                "prior_canary_sha256": prior_canary_sha,
+                "baseline_telemetry": baseline_tel,
+                "candidate_telemetry": cand_tel,
+                "deltas": deltas,
+                "classification": classification,
+                "red_reasons": red_reasons,
+                "swapped": swapped,
+                "rolled_back": rolled_back,
+                "restored_sha256": restored_sha,
+                "rollback_verified": rollback_verified,
+            },
+        }
 
-    summary = (
-        f"UnbiasedHalo GPU-boundary checkpoint {'PASS' if all_pass else 'RED'} "
-        f"({classification}) at {git_state['super_sha']} on {host}"
-    )
-    rc, manifest_path = finalize_and_emit(
-        repo=repo,
-        manifest_dir=manifest_dir,
-        args=args,
-        git_state=git_state,
-        manifest=manifest,
-        all_pass=all_pass,
-        tag_summary=summary,
-    )
-    if not args.json:
+        summary = (
+            f"UnbiasedHalo GPU-boundary checkpoint {'PASS' if all_pass else 'RED'} "
+            f"({classification}) at {git_state['super_sha']} on {host}"
+        )
+        rc, manifest_path = finalize_and_emit(
+            repo=repo,
+            manifest_dir=manifest_dir,
+            args=args,
+            git_state=git_state,
+            manifest=manifest,
+            all_pass=all_pass,
+            tag_summary=summary,
+        )
+        if all_pass and rc == 0:
+            post_swap_committed = True
+    except BaseException as exc:
+        unexpected_exc = exc
+        red_reasons.append(f"post_swap_exception:{type(exc).__name__}:{exc}")
+        all_pass = False
+        classification = "FAIL"
+    finally:
+        if swapped and not post_swap_committed and not rollback_attempted:
+            rollback_attempted = True
+            rollback_catastrophic, rolled_back, restored_sha, rollback_verified = _perform_rollback(
+                backup_path, binary_path, orig_sha, orig_mode, red_reasons
+            )
+
+    if unexpected_exc is not None:
+        if isinstance(unexpected_exc, (KeyboardInterrupt, SystemExit)):
+            raise unexpected_exc
+        print(
+            f"FAIL: unhandled error in gpu-boundary ({type(unexpected_exc).__name__}: {unexpected_exc}); "
+            f"swapped={swapped} rolled_back={rolled_back} rollback_verified={rollback_verified}",
+            file=sys.stderr,
+        )
+        return 3 if rollback_catastrophic else 1
+
+    if not args.json and manifest is not None and manifest_path is not None:
         verdict = manifest.get("verdict", "ERROR")
         tag_str = manifest.get("tag") or f"none ({manifest.get('tag_refused_reason')})"
         print(

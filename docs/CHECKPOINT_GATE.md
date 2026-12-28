@@ -21,7 +21,8 @@ systemd-run --user --scope -p MemoryMax=16G nice -n 19 <build-cmd> -j4
 
 `tools/checkpoint_gate.py --mode cpu` enforces this directly:
 - Refuses `--build-cmd` on `node1` or `node2`.
-- Rejects unbounded `-j` / `--jobs` or parallelism above `--max-jobs 4` (including via `MAKEFLAGS`).
+- On `node3`, enforces hard ceilings that cannot be bypassed via CLI flags: `--max-jobs <= 4`, `--memory-max <= 16G`, and `--nice >= 19`.
+- Tokenizes `--build-cmd` with `shlex` (inspecting quoted tokens and shell subcommands), rejects unbounded or excessive `-j` / `--jobs` / `--parallel` flags and `CMAKE_BUILD_PARALLEL_LEVEL` / `MAKEFLAGS` above `--max-jobs` (in both process env and command text), and requires an explicit job cap (`<= --max-jobs`) on bare `cmake --build`, `ninja`, `make`, and `gmake` invocations.
 - Wraps `--build-cmd` in `systemd-run --user --scope -p MemoryMax=16G nice -n 19` (mandatory on `node3`).
 
 ## Mode 1: CPU Build / Merge Boundary (`--mode cpu`)
@@ -38,7 +39,7 @@ python3 tools/checkpoint_gate.py --mode cpu \
 
 What it enforces (fail-closed):
 1. **Clean git tree & submodule pins:** Refuses to run on dirty worktrees, uninitialized (`-`) or drifted (`+`/`U`) submodules, or uncommitted submodule changes. Only new untracked `bench/checkpoints/<UTC>-<sha8>(-NN)?/manifest.json` outputs are ignored so back-to-back checkpoints work without intermediate commits; any tracked modification anywhere or any other untracked file fails closed. `--allow-dirty` permits dry-run inspection only and **always refuses to tag**.
-2. **Capped build command (optional):** Runs `--build-cmd` under the `node3` cap invariant above.
+2. **Capped build command (optional):** Runs `--build-cmd` **first** under the `node3` cap invariant above, then verifies `--binary` exists, hashes the post-build artifact, and runs ELF/post-build gates against the newly built binary (so clean builds and rebuilds always record the post-build SHA-256).
 3. **Auto-detected repo gates** (disable with `--skip-auto-gates`):
    - `tools/check_switches.py <repo-root>`
    - `tools/check_doc_citations.py <repo-root>`
@@ -47,7 +48,7 @@ What it enforces (fail-closed):
    - `frontend/tests/e2e.sh` when `--frontend-bin` is supplied (or `unbiased-strata` beside `--binary`) and the vocab GGUF exists
    - `ctest --test-dir <dir> --output-on-failure` when `--ctest-dir` is supplied
    - Any additional repeatable `--gate-cmd "name=cmd"` checks
-4. **Immutable manifest:** Writes `bench/checkpoints/<UTC>-<sha8>/manifest.json` (mode `0444`, self-verifying `manifest_sha256` digest) recording UTC timestamp, super/submodule SHAs, host, policy metadata, build-cap metadata, binary SHA-256s, gate exit codes/timings/log tails, and verdict. Never overwrites an existing manifest.
+4. **Immutable atomic manifest:** Writes `bench/checkpoints/<UTC>-<sha8>/manifest.json` via temp file + `fsync` + `os.replace` + directory `fsync` (mode `0444`, strict RFC 8259 JSON with `allow_nan=False`, self-verifying `manifest_sha256` digest) recording UTC timestamp, repo root, super/submodule SHAs, host, policy metadata, build-cap metadata, binary SHA-256s, gate exit codes/timings/log tails, and verdict. Never overwrites an existing manifest.
 5. **Annotated local tag:** Creates `ckpt/<YYYYMMDD>-<slug>-<sha8>` **only** when every gate passes and neither `--dry-run`, `--allow-dirty`, nor `--no-tag` is set. Refuses to overwrite an existing tag.
 
 Re-verify any stored manifest:
@@ -55,6 +56,8 @@ Re-verify any stored manifest:
 ```bash
 python3 tools/checkpoint_gate.py --verify-manifest bench/checkpoints/<UTC>-<sha8>/manifest.json
 ```
+
+`--verify-manifest` checks strict RFC 8259 JSON, `manifest_sha256`, recorded binary SHA-256s, and verifies the recorded git tag is specifically an **annotated tag** (`git cat-file -t <tag> == "tag"`). If `--repo-root` is omitted for a custom `--manifest-dir`, it resolves the repo root from manifest metadata or `cwd`, failing closed if no git repository can be located.
 
 ## Mode 2: GPU Deploy / Window Boundary (`--mode gpu-boundary`)
 
@@ -87,15 +90,22 @@ The `--canary-cmd` must emit a single JSON object on stdout:
 ```
 
 Sequence and fail-closed guarantees:
-1. Pre-swap `fatbin_triage.py --require-clean` check on `--candidate` (when present; override with `--fatbin-tool` or skip explicitly with `--skip-fatbin`). Spill failure halts **before** touching `--binary`.
-2. Saves an atomic, fsynced, SHA-256-verified rollback backup `<binary>.ckpt-bak`, then atomically swaps `--candidate` into `--binary` (skipped on `--dry-run`).
-3. Runs `--canary-cmd` and evaluates hard RED gates:
-   - Non-zero canary exit code or invalid/incomplete JSON
-   - T=0 `canary_sha256` mismatch against `--prior-manifest` (or `--expected-canary-sha256`)
+1. **Pre-swap validation (before touching any file):**
+   - Validates `--backup-suffix` (non-empty, non-whitespace, no `/` / `\` / `..`, stays in `--binary`'s directory, and resolves distinctly from `--binary` and `--candidate`).
+   - Refuses live swap when `--allow-dirty` is set without `--dry-run`.
+   - Validates `--slug` / `--tag-prefix` and checks for git tag collisions **before** swapping `--binary`.
+   - Validates `--prior-manifest` strictly: must have `mode == "gpu-boundary"`, `verdict == "PASS"`, valid `manifest_sha256`, non-empty hex `canary_sha256`, and finite positive baseline metrics (`tps > 0`, `ms_per_step > 0`).
+   - Rejects empty or whitespace `--expected-canary-sha256` (never silently skips parity).
+   - Validates all threshold flags (`--min-gain-pct`, `--max-regression-pct`, `--residency-floor-pct`) are finite numbers.
+2. Pre-swap `fatbin_triage.py --require-clean` check on `--candidate` (when present; override with `--fatbin-tool` or skip explicitly with `--skip-fatbin`). Spill failure halts **before** touching `--binary`.
+3. Saves an atomic, fsynced, SHA-256-verified rollback backup `<binary>.ckpt-bak` preserving original file mode, then atomically swaps `--candidate` into `--binary` (skipped on `--dry-run`). The entire post-swap window (canary execution, telemetry parsing/classification, manifest write, tag creation) runs inside a strict `try/except/finally` so even unhandled exceptions guarantee automatic rollback.
+4. Runs `--canary-cmd` and evaluates hard RED gates:
+   - Non-zero canary exit code or invalid/incomplete/non-RFC8259 JSON (rejects `NaN`, `Infinity`, `-Infinity`, and booleans/non-finite numeric fields; manifests are serialized with `allow_nan=False`)
+   - Empty candidate `canary_sha256`, or T=0 `canary_sha256` mismatch against `--prior-manifest` (or `--expected-canary-sha256`)
    - `residency_pct` below `--residency-floor-pct` (when configured)
    - Measurable perf regression beyond `--max-regression-pct` (TPS drop `< -max_regression_pct` or `ms_per_step` rise `> +max_regression_pct`)
-4. **Automatic rollback on ANY RED gate:** Atomically restores `<binary>.ckpt-bak` to `--binary`, re-hashes to confirm exact match with the pre-swap SHA-256, records `"rolled_back": true` and `"rollback_verified": true` in `manifest.json`, refuses to tag, and exits non-zero (`1`, or `3` if rollback verification itself fails).
-5. **Low-improvement-floor classification (ctmar 2026-12-28):**
+5. **Automatic rollback on ANY RED gate or unhandled post-swap exception:** Atomically restores `<binary>.ckpt-bak` to `--binary` preserving the original mode, re-hashes to confirm exact match with the pre-swap SHA-256, records `"rolled_back": true` and `"rollback_verified": true` in `manifest.json`, refuses to tag, and exits non-zero (`1`, or `3` if rollback verification itself fails).
+6. **Low-improvement-floor classification (ctmar 2026-12-28):**
    - `IMPROVEMENT`: PASS with TPS delta `>= --min-gain-pct` (default `0.5%`, or `ms_per_step` delta `<= -min_gain_pct` when no baseline TPS exists)
    - `NEUTRAL`: PASS within the noise band
    - `BASELINE`: PASS with no prior telemetry baseline

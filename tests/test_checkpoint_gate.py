@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -569,6 +570,500 @@ class CheckpointGateTests(unittest.TestCase):
         res = self._run_cli("--selftest")
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
         self.assertIn("PASS: checkpoint_gate selftest", res.stdout)
+
+    # --- R2 Finding 1 [P0]: --mode cpu --build-cmd + --binary ordering ---
+    def test_r2_f1_cpu_clean_build_creates_binary_and_verifies(self) -> None:
+        repo = make_repo(self.tmp)
+        write_stub_tool(repo, "tools/check_switches.py", rc=0, msg="PASS")
+        write_stub_tool(repo, "tools/check_doc_citations.py", rc=0, msg="PASS")
+        # Fatbin stub checks that binary already exists and contains expected marker
+        fb = repo / "tools" / "fatbin_triage.py"
+        fb.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, sys\n"
+            "data = pathlib.Path(sys.argv[1]).read_bytes()\n"
+            "assert data == b'FRESH_BUILT_BIN', f'unexpected bytes: {data!r}'\n"
+            "print('PASS: fresh')\n",
+            encoding="utf-8",
+        )
+        fb.chmod(0o755)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "add gates")
+
+        out_bin = self.tmp / "build_out" / "strata"
+        self.assertFalse(out_bin.exists())
+        build_cmd = (
+            f"{shlex.quote(sys.executable)} -c "
+            + shlex.quote(
+                f"import pathlib; p=pathlib.Path({str(out_bin)!r}); "
+                f"p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(b'FRESH_BUILT_BIN')"
+            )
+        )
+        res = self._run_cli(
+            "--mode", "cpu",
+            "--repo-root", str(repo),
+            "--slug", "clean-build",
+            "--binary", str(out_bin),
+            "--build-cmd", build_cmd,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        mpath, doc = load_single_manifest(repo)
+        self.assertEqual(doc["verdict"], "PASS")
+        self.assertEqual(doc["binaries"]["target"]["sha256"], sha256_bytes(b"FRESH_BUILT_BIN"))
+        by_name = {g["name"]: g for g in doc["gates"]}
+        self.assertEqual(by_name["fatbin_triage"]["status"], "PASS")
+        v_ok = self._run_cli("--verify-manifest", str(mpath))
+        self.assertEqual(v_ok.returncode, 0, msg=v_ok.stdout + v_ok.stderr)
+
+    def test_r2_f1_cpu_rebuild_hashes_post_build_binary(self) -> None:
+        repo = make_repo(self.tmp)
+        write_stub_tool(repo, "tools/fatbin_triage.py", rc=0, msg="PASS")
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "add fatbin gate")
+
+        target_bin = self.tmp / "strata"
+        target_bin.write_bytes(b"STALE_PRE_BUILD_V1")
+        build_cmd = (
+            f"{shlex.quote(sys.executable)} -c "
+            + shlex.quote(
+                f"import pathlib; pathlib.Path({str(target_bin)!r}).write_bytes(b'REBUILT_POST_BUILD_V2')"
+            )
+        )
+        res = self._run_cli(
+            "--mode", "cpu",
+            "--repo-root", str(repo),
+            "--slug", "rebuild",
+            "--binary", str(target_bin),
+            "--build-cmd", build_cmd,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        mpath, doc = load_single_manifest(repo)
+        self.assertEqual(doc["binaries"]["target"]["sha256"], sha256_bytes(b"REBUILT_POST_BUILD_V2"))
+        self.assertNotEqual(doc["binaries"]["target"]["sha256"], sha256_bytes(b"STALE_PRE_BUILD_V1"))
+        v_ok = self._run_cli("--verify-manifest", str(mpath))
+        self.assertEqual(v_ok.returncode, 0, msg=v_ok.stdout + v_ok.stderr)
+
+    # --- R2 Finding 2 [P0]: NaN/Inf/bool fail-closed in canary JSON ---
+    def test_r2_f2_canary_nan_inf_bool_fail_closed_and_rollback(self) -> None:
+        repo = make_repo(self.tmp)
+        orig_bytes = b"GOOD_ORIG_V1"
+        cand_bytes = b"BAD_NAN_CAND"
+        installed = self.tmp / "strata"
+        candidate = self.tmp / "strata.cand"
+        installed.write_bytes(orig_bytes)
+        installed.chmod(0o755)
+        candidate.write_bytes(cand_bytes)
+        orig_sha = sha256_bytes(orig_bytes)
+
+        bad_payloads = [
+            ("nan", '{"canary_sha256":"' + "a" * 64 + '","a_eff":0.8,"ms_per_step":10.0,"residency_pct":NaN,"tps":50.0}'),
+            ("inf", '{"canary_sha256":"' + "a" * 64 + '","a_eff":0.8,"ms_per_step":10.0,"residency_pct":99.0,"tps":Infinity}'),
+            ("ninf", '{"canary_sha256":"' + "a" * 64 + '","a_eff":0.8,"ms_per_step":-Infinity,"residency_pct":99.0,"tps":50.0}'),
+            ("bool", '{"canary_sha256":"' + "a" * 64 + '","a_eff":0.8,"ms_per_step":10.0,"residency_pct":true,"tps":50.0}'),
+        ]
+        for label, raw_json in bad_payloads:
+            with self.subTest(payload=label):
+                installed.write_bytes(orig_bytes)
+                installed.chmod(0o755)
+                code = f"import sys; sys.stdout.write({raw_json!r})"
+                canary_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+                mdir = self.tmp / f"m_{label}"
+                res = self._run_cli(
+                    "--mode", "gpu-boundary",
+                    "--repo-root", str(repo),
+                    "--manifest-dir", str(mdir),
+                    "--slug", f"bad-{label}",
+                    "--binary", str(installed),
+                    "--candidate", str(candidate),
+                    "--canary-cmd", canary_cmd,
+                )
+                self.assertEqual(res.returncode, 1, msg=f"{label}: {res.stdout}\n{res.stderr}")
+                self.assertEqual(installed.read_bytes(), orig_bytes)
+                self.assertEqual(sha256_bytes(installed.read_bytes()), orig_sha)
+                self.assertEqual(list_ckpt_tags(repo), [])
+                mpath = next(mdir.glob("*/manifest.json"))
+                raw_manifest = mpath.read_text(encoding="utf-8")
+                doc = cg.loads_strict_json(raw_manifest)
+                self.assertEqual(doc["verdict"], "FAIL")
+                self.assertTrue(doc["gpu_boundary"]["rolled_back"])
+                self.assertTrue(doc["gpu_boundary"]["rollback_verified"])
+                self.assertIsNone(doc["tag"])
+                self.assertTrue(
+                    any(r.startswith("canary_invalid_json:") for r in doc["gpu_boundary"]["red_reasons"])
+                )
+
+    def test_r2_f2_json_dumps_rejects_nan(self) -> None:
+        with self.assertRaises(ValueError):
+            cg.canonical_json_bytes({"x": float("nan")})
+        with self.assertRaises(ValueError):
+            cg.canonical_json_bytes({"x": float("inf")})
+
+    # --- R2 Finding 3 [P0]: gpu-boundary pre-swap validation & exception rollback ---
+    def test_r2_f3_tag_collision_rejected_before_swap(self) -> None:
+        repo = make_repo(self.tmp)
+        orig_bytes = b"ORIG_UNTOUCHED"
+        cand_bytes = b"NEW_CANDIDATE"
+        installed = self.tmp / "strata"
+        candidate = self.tmp / "strata.cand"
+        installed.write_bytes(orig_bytes)
+        candidate.write_bytes(cand_bytes)
+
+        now = cg.utc_now()
+        sha8 = git(repo, "rev-parse", "HEAD")[:8]
+        colliding_tag = f"ckpt/{now.strftime('%Y%m%d')}-dup-slug-{sha8}"
+        git(repo, "tag", "-a", colliding_tag, "-m", "pre-existing")
+
+        canary_cmd = make_canary_cmd({
+            "canary_sha256": "1234abcd" * 8,
+            "a_eff": 0.8,
+            "ms_per_step": 10.0,
+            "residency_pct": 99.0,
+            "tps": 50.0,
+        })
+        res = self._run_cli(
+            "--mode", "gpu-boundary",
+            "--repo-root", str(repo),
+            "--slug", "dup-slug",
+            "--binary", str(installed),
+            "--candidate", str(candidate),
+            "--canary-cmd", canary_cmd,
+        )
+        self.assertEqual(res.returncode, 2, msg=res.stdout + res.stderr)
+        self.assertEqual(installed.read_bytes(), orig_bytes)
+        self.assertFalse(pathlib.Path(str(installed) + ".ckpt-bak").exists())
+
+    def test_r2_f3_invalid_backup_suffix_rejected_before_touching_binary(self) -> None:
+        repo = make_repo(self.tmp)
+        orig_bytes = b"ORIG_KEEP"
+        cand_bytes = b"CAND_NEW"
+        installed = self.tmp / "strata"
+        candidate = self.tmp / "strata.cand"
+        installed.write_bytes(orig_bytes)
+        candidate.write_bytes(cand_bytes)
+        canary_cmd = make_canary_cmd({
+            "canary_sha256": "1234abcd" * 8,
+            "a_eff": 0.8,
+            "ms_per_step": 10.0,
+            "residency_pct": 99.0,
+            "tps": 50.0,
+        })
+        for bad_suffix in ("", "   ", "/bad", "../escape", "sub/bak"):
+            with self.subTest(backup_suffix=bad_suffix):
+                res = self._run_cli(
+                    "--mode", "gpu-boundary",
+                    "--repo-root", str(repo),
+                    "--slug", "bad-bak",
+                    "--binary", str(installed),
+                    "--candidate", str(candidate),
+                    "--backup-suffix", bad_suffix,
+                    "--canary-cmd", canary_cmd,
+                )
+                self.assertEqual(res.returncode, 2, msg=f"{bad_suffix!r}: {res.stderr}")
+                self.assertEqual(installed.read_bytes(), orig_bytes)
+
+    def test_r2_f3_exception_mid_canary_auto_rollbacks(self) -> None:
+        repo = make_repo(self.tmp)
+        orig_bytes = b"ORIG_EXACT_FOR_EXC"
+        cand_bytes = b"CAND_DURING_EXC"
+        installed = self.tmp / "strata"
+        candidate = self.tmp / "strata.cand"
+        installed.write_bytes(orig_bytes)
+        installed.chmod(0o755)
+        candidate.write_bytes(cand_bytes)
+        orig_sha = sha256_bytes(orig_bytes)
+
+        ok_canary = make_canary_cmd({
+            "canary_sha256": "a" * 64,
+            "a_eff": 0.8,
+            "ms_per_step": 10.0,
+            "residency_pct": 99.0,
+            "tps": 50.0,
+        })
+        args = cg.build_parser().parse_args([
+            "--mode", "gpu-boundary",
+            "--repo-root", str(repo),
+            "--slug", "exc-rb",
+            "--binary", str(installed),
+            "--candidate", str(candidate),
+            "--canary-cmd", ok_canary,
+        ])
+        with mock.patch.object(cg, "parse_canary_telemetry", side_effect=RuntimeError("boom mid-canary")):
+            rc = cg.run_gpu_boundary_mode(args)
+        self.assertEqual(rc, 1)
+        bak_path = pathlib.Path(str(installed) + ".ckpt-bak")
+        self.assertTrue(bak_path.is_file(), "swap backup must exist proving swap happened before exception")
+        self.assertEqual(bak_path.read_bytes(), orig_bytes)
+        self.assertEqual(installed.read_bytes(), orig_bytes)
+        self.assertEqual(sha256_bytes(installed.read_bytes()), orig_sha)
+        self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+        self.assertEqual(list_ckpt_tags(repo), [])
+
+    def test_r2_f3_allow_dirty_refuses_live_gpu_swap(self) -> None:
+        repo = make_repo(self.tmp)
+        (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        orig_bytes = b"LIVE_ORIG"
+        cand_bytes = b"LIVE_CAND"
+        installed = self.tmp / "strata"
+        candidate = self.tmp / "strata.cand"
+        installed.write_bytes(orig_bytes)
+        candidate.write_bytes(cand_bytes)
+        canary_cmd = make_canary_cmd({
+            "canary_sha256": "abcd1234" * 8,
+            "a_eff": 0.8,
+            "ms_per_step": 10.0,
+            "residency_pct": 99.0,
+            "tps": 50.0,
+        })
+        res = self._run_cli(
+            "--mode", "gpu-boundary",
+            "--repo-root", str(repo),
+            "--slug", "dirty-live",
+            "--allow-dirty",
+            "--binary", str(installed),
+            "--candidate", str(candidate),
+            "--canary-cmd", canary_cmd,
+        )
+        self.assertEqual(res.returncode, 2, msg=res.stdout + res.stderr)
+        self.assertEqual(installed.read_bytes(), orig_bytes)
+        self.assertEqual(list_ckpt_tags(repo), [])
+
+    # --- R2 Finding 4 [P1]: --prior-manifest & --expected-canary-sha256 fail-closed ---
+    def test_r2_f4_prior_manifest_and_empty_sha_fail_closed(self) -> None:
+        repo = make_repo(self.tmp)
+        installed = self.tmp / "strata"
+        candidate = self.tmp / "strata.cand"
+        installed.write_bytes(b"ORIG")
+        candidate.write_bytes(b"CAND")
+        canary_cmd = make_canary_cmd({
+            "canary_sha256": "abcd1234" * 8,
+            "a_eff": 0.8,
+            "ms_per_step": 10.0,
+            "residency_pct": 99.0,
+            "tps": 50.0,
+        })
+
+        def write_signed_manifest(name: str, doc: dict) -> pathlib.Path:
+            p = self.tmp / name
+            d = dict(doc)
+            d["manifest_sha256"] = cg.compute_manifest_digest(d)
+            p.write_text(json.dumps(d, allow_nan=False), encoding="utf-8")
+            return p
+
+        base_git = {"super_sha": git(repo, "rev-parse", "HEAD"), "sha8": git(repo, "rev-parse", "HEAD")[:8]}
+        base_doc = {
+            "schema_version": cg.SCHEMA_VERSION,
+            "utc_timestamp": "2026-12-28T12:00:00Z",
+            "git": base_git,
+            "policy": {},
+        }
+
+        # 1. CPU prior manifest -> rejected rc=2
+        cpu_prior = write_signed_manifest("cpu_prior.json", {**base_doc, "mode": "cpu", "verdict": "PASS", "gpu_boundary": None})
+        # 2. FAIL prior manifest -> rejected rc=2
+        fail_prior = write_signed_manifest("fail_prior.json", {
+            **base_doc, "mode": "gpu-boundary", "verdict": "FAIL",
+            "gpu_boundary": {"candidate_telemetry": {"canary_sha256": "a" * 64, "a_eff": 0.8, "ms_per_step": 10.0, "residency_pct": 99.0, "tps": 50.0}},
+        })
+        # 3. Zero/negative baseline TPS -> rejected rc=2
+        zero_tps_prior = write_signed_manifest("zero_tps.json", {
+            **base_doc, "mode": "gpu-boundary", "verdict": "PASS",
+            "gpu_boundary": {"candidate_telemetry": {"canary_sha256": "a" * 64, "a_eff": 0.8, "ms_per_step": 10.0, "residency_pct": 99.0, "tps": 0.0}},
+        })
+        neg_ms_prior = write_signed_manifest("neg_ms.json", {
+            **base_doc, "mode": "gpu-boundary", "verdict": "PASS",
+            "gpu_boundary": {"candidate_telemetry": {"canary_sha256": "a" * 64, "a_eff": 0.8, "ms_per_step": -1.0, "residency_pct": 99.0, "tps": 50.0}},
+        })
+
+        for label, prior_path in (
+            ("cpu", cpu_prior),
+            ("fail", fail_prior),
+            ("zero-tps", zero_tps_prior),
+            ("neg-ms", neg_ms_prior),
+        ):
+            with self.subTest(prior=label):
+                res = self._run_cli(
+                    "--mode", "gpu-boundary",
+                    "--repo-root", str(repo),
+                    "--slug", f"prior-{label}",
+                    "--binary", str(installed),
+                    "--candidate", str(candidate),
+                    "--prior-manifest", str(prior_path),
+                    "--canary-cmd", canary_cmd,
+                )
+                self.assertEqual(res.returncode, 2, msg=f"{label}: {res.stdout}\n{res.stderr}")
+                self.assertEqual(installed.read_bytes(), b"ORIG")
+
+        # 4. Empty --expected-canary-sha256 "" -> rejected rc=2
+        for bad_exp in ("", "   "):
+            with self.subTest(expected_sha=bad_exp):
+                res = self._run_cli(
+                    "--mode", "gpu-boundary",
+                    "--repo-root", str(repo),
+                    "--slug", "empty-exp",
+                    "--binary", str(installed),
+                    "--candidate", str(candidate),
+                    "--expected-canary-sha256", bad_exp,
+                    "--canary-cmd", canary_cmd,
+                )
+                self.assertEqual(res.returncode, 2, msg=res.stderr)
+                self.assertEqual(installed.read_bytes(), b"ORIG")
+
+        # 5. Empty candidate canary_sha256 -> FAIL + rollback
+        empty_cand_cmd = make_canary_cmd({
+            "canary_sha256": "",
+            "a_eff": 0.8,
+            "ms_per_step": 10.0,
+            "residency_pct": 99.0,
+            "tps": 50.0,
+        })
+        mdir_empty = self.tmp / "m_empty_sha"
+        res_empty = self._run_cli(
+            "--mode", "gpu-boundary",
+            "--repo-root", str(repo),
+            "--manifest-dir", str(mdir_empty),
+            "--slug", "empty-cand",
+            "--binary", str(installed),
+            "--candidate", str(candidate),
+            "--expected-canary-sha256", "abcd1234" * 8,
+            "--canary-cmd", empty_cand_cmd,
+        )
+        self.assertEqual(res_empty.returncode, 1, msg=res_empty.stdout + res_empty.stderr)
+        self.assertEqual(installed.read_bytes(), b"ORIG")
+        self.assertEqual(list_ckpt_tags(repo), [])
+
+    # --- R2 Finding 5 [P1]: node3 build caps, atomic manifest write, annotated tag verify ---
+    def test_r2_f5_hardened_build_caps(self) -> None:
+        # --parallel 8, --parallel without count, bare ninja/make/cmake --build, quoted -j, env vars
+        bad_cmds = [
+            "cmake --build build --parallel 8",
+            "cmake --build build --parallel=8",
+            "cmake --build build --parallel",
+            "cmake --build build",
+            "ninja",
+            "make",
+            'make "-j" "8"',
+            "CMAKE_BUILD_PARALLEL_LEVEL=16 cmake --build build -j4",
+            "MAKEFLAGS=-j8 make -j4",
+            "env CMAKE_BUILD_PARALLEL_LEVEL=8 cmake --build build",
+            "bash -c 'ninja'",
+            "make -j$(nproc)",
+        ]
+        for cmd in bad_cmds:
+            with self.subTest(cmd=cmd):
+                with self.assertRaises(ValueError):
+                    cg.check_build_jobs_cap(cmd, max_jobs=4, env={})
+
+        # Valid capped commands pass
+        good_cmds = [
+            "cmake --build build -j4",
+            "cmake --build build --parallel 4",
+            "cmake --build build --parallel=2",
+            "ninja -j4",
+            "make -j 4",
+            "CMAKE_BUILD_PARALLEL_LEVEL=4 cmake --build build",
+        ]
+        for cmd in good_cmds:
+            with self.subTest(good_cmd=cmd):
+                cg.check_build_jobs_cap(cmd, max_jobs=4, env={})
+
+        # Env var caps
+        with self.assertRaises(ValueError):
+            cg.check_build_jobs_cap("cmake --build build -j4", max_jobs=4, env={"CMAKE_BUILD_PARALLEL_LEVEL": "16"})
+        with self.assertRaises(ValueError):
+            cg.check_build_jobs_cap("make -j4", max_jobs=4, env={"MAKEFLAGS": "-j8"})
+
+        # CLI flag bypass rejected on node3
+        with self.assertRaises(ValueError):
+            cg.prepare_build_command("make -j4", host="node3", max_jobs=8, memory_max="16G", nice_level=19, systemd_wrap="auto")
+        with self.assertRaises(ValueError):
+            cg.prepare_build_command("make -j4", host="node3", max_jobs=4, memory_max="32G", nice_level=19, systemd_wrap="auto")
+        with self.assertRaises(ValueError):
+            cg.prepare_build_command("make -j4", host="node3", max_jobs=4, memory_max="16G", nice_level=10, systemd_wrap="auto")
+
+    def test_r2_f5_atomic_manifest_write_and_annotated_tag_verify(self) -> None:
+        repo = make_repo(self.tmp)
+        custom_mdir = self.tmp / "custom_manifests"
+        replace_calls: list[tuple[str, str]] = []
+        real_replace = cg.os.replace
+
+        def spy_replace(src: str, dst: str) -> None:
+            replace_calls.append((str(src), str(dst)))
+            real_replace(src, dst)
+
+        with mock.patch.object(cg.os, "replace", side_effect=spy_replace):
+            doc = {
+                "schema_version": cg.SCHEMA_VERSION,
+                "mode": "cpu",
+                "utc_timestamp": "2026-12-28T12:00:00Z",
+                "git": {"repo_root": str(repo), "super_sha": git(repo, "rev-parse", "HEAD")},
+                "policy": {},
+                "verdict": "PASS",
+                "tag": None,
+            }
+            mpath = cg.write_immutable_manifest(custom_mdir, "20261228T120000Z-deadbeef", doc)
+
+        self.assertEqual(len(replace_calls), 1)
+        self.assertTrue(replace_calls[0][1].endswith("manifest.json"))
+        self.assertEqual(stat.S_IMODE(mpath.stat().st_mode), 0o444)
+        self.assertEqual(list(mpath.parent.glob(".manifest.*.tmp")), [])
+
+        # Lightweight tag MUST be rejected by --verify-manifest
+        lw_tag = "ckpt/20261228-lw-test"
+        git(repo, "tag", lw_tag)
+        self.assertEqual(git(repo, "cat-file", "-t", lw_tag), "commit")
+        lw_mdir = self.tmp / "lw_manifests"
+        lw_mpath = cg.write_immutable_manifest(
+            lw_mdir,
+            "20261228T120001Z-deadbeef",
+            {
+                "schema_version": cg.SCHEMA_VERSION,
+                "mode": "cpu",
+                "utc_timestamp": "2026-12-28T12:00:01Z",
+                "git": {"repo_root": str(repo), "super_sha": git(repo, "rev-parse", "HEAD")},
+                "policy": {},
+                "verdict": "PASS",
+                "tag": lw_tag,
+            },
+        )
+        v_lw = self._run_cli("--verify-manifest", str(lw_mpath))
+        self.assertEqual(v_lw.returncode, 1)
+        self.assertIn("expected annotated 'tag'", v_lw.stderr)
+
+        # Annotated tag in custom --manifest-dir resolves repo_root from metadata without --repo-root
+        ann_tag = "ckpt/20261228-ann-test"
+        git(repo, "tag", "-a", ann_tag, "-m", "annotated ok")
+        ann_mpath = cg.write_immutable_manifest(
+            lw_mdir,
+            "20261228T120002Z-deadbeef",
+            {
+                "schema_version": cg.SCHEMA_VERSION,
+                "mode": "cpu",
+                "utc_timestamp": "2026-12-28T12:00:02Z",
+                "git": {"repo_root": str(repo), "super_sha": git(repo, "rev-parse", "HEAD")},
+                "policy": {},
+                "verdict": "PASS",
+                "tag": ann_tag,
+            },
+        )
+        v_ann = self._run_cli("--verify-manifest", str(ann_mpath))
+        self.assertEqual(v_ann.returncode, 0, msg=v_ann.stdout + v_ann.stderr)
+
+        # Unresolvable repo for tag verification fails closed (never silently skips)
+        orphan_mpath = cg.write_immutable_manifest(
+            self.tmp / "orphan_manifests",
+            "20261228T120003Z-deadbeef",
+            {
+                "schema_version": cg.SCHEMA_VERSION,
+                "mode": "cpu",
+                "utc_timestamp": "2026-12-28T12:00:03Z",
+                "git": {"super_sha": git(repo, "rev-parse", "HEAD")},
+                "policy": {},
+                "verdict": "PASS",
+                "tag": ann_tag,
+            },
+        )
+        v_rc, v_msgs = cg.verify_manifest_file(orphan_mpath, repo_root=self.tmp / "nonexistent_repo")
+        self.assertEqual(v_rc, 1)
+        self.assertTrue(any("cannot locate git repository" in m for m in v_msgs))
 
 
 if __name__ == "__main__":
