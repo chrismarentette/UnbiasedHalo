@@ -6391,22 +6391,55 @@ int main(int argc, char** argv) {
         const bool per_layer = xcache.per_layer_admission();
         const int64_t want = per_layer ? (int64_t) profile.size()
                                        : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
+#if defined(__linux__)
+        // Use Linux O_DIRECT AIO for the startup profile fill (experts.bin and GGUF in place) when not already
+        // unbuffered; fall back cleanly to buffered mmap + POSIX_FADV_DONTNEED when unavailable or opted out.
+        if (srcp == &src && o.expert_cache > 0) {
+            if (src.unbuffered()) {
+                std::fprintf(stderr, "strata generate: startup profile fill uses O_DIRECT AIO (already unbuffered)\n");
+            } else {
+                std::string ub_why;
+                if (src.begin_startup_unbuffered(ub_why))
+                    std::fprintf(stderr, "strata generate: startup profile fill uses O_DIRECT AIO (%s)\n", ub_why.c_str());
+                else
+                    std::fprintf(stderr, "strata generate: startup profile fill uses mmap buffered (%s)\n", ub_why.c_str());
+            }
+        }
+        struct StartupUbGuard {
+            strata::core::FileExpertSource& s;
+            bool active;
+            ~StartupUbGuard() {
+                if (active) {
+                    std::string why;
+                    if (!s.end_startup_unbuffered(why))
+                        std::fprintf(stderr, "strata generate: WARNING: %s\n", why.c_str());
+                }
+            }
+        } startup_ub_guard{src, srcp == &src && src.startup_unbuffered()};
+#endif
         // #286: an unbuffered file tier reads the pairs in batches of 64, the next batch while this one is copied
-        std::future<void> ahead;
         auto read_batch = [&](int64_t at) { src.prefetch_pairs(profile.data() + at, std::min<int64_t>(64, want - at)); };
+        std::future<void> ahead;
+        struct AheadGuard {
+            std::future<void>& f;
+            ~AheadGuard() { if (f.valid()) f.get(); }
+        } ahead_guard{ahead};
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
-        if (!per_layer && srcp == &src && !src.unbuffered()) {
+        if (srcp == &src && !src.unbuffered()) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
-            fill_ahead = v == nullptr ? 256 : std::max(0, std::atoi(v));
+            fill_ahead = v == nullptr ? 64 : std::max(0, std::atoi(v));
             if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
+        const bool drop_buffered = srcp == &src && !src.unbuffered();
+        std::vector<std::pair<int32_t, int32_t>> copied_batch;
+        if (drop_buffered) copied_batch.reserve(64);
         for (int64_t i = 0; i < want; ++i) {
-            if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
+            if (srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
                 if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
@@ -6424,8 +6457,20 @@ int main(int argc, char** argv) {
                              (long long) i, err.c_str());
                 return 1;
             }
+            if (drop_buffered) {
+                copied_batch.push_back(profile[(size_t) i]);
+                if (copied_batch.size() == 64) {
+                    (void) src.release_pairs(copied_batch.data(), (int64_t) copied_batch.size());
+                    copied_batch.clear();
+                }
+            }
             fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
             ++prefilled;
+        }
+        if (ahead.valid()) ahead.get();
+        if (drop_buffered && !copied_batch.empty()) {
+            (void) src.release_pairs(copied_batch.data(), (int64_t) copied_batch.size());
+            copied_batch.clear();
         }
         const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
