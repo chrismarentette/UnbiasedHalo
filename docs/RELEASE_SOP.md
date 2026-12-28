@@ -1,6 +1,6 @@
 # Unbiased Halo Release SOP
 
-Four-step checklist for every tagged release (`vX.Y.Z`): Must satisfy [docs/REPORTING_ETHIC.md](REPORTING_ETHIC.md) (parity classes, controlled baselines, Section 4 artifact schema).
+Four-step checklist for every tagged release (`vX.Y.Z`): Must satisfy [docs/REPORTING_ETHIC.md](REPORTING_ETHIC.md) (parity classes, controlled baselines, Section 4 artifact schema) and the build-boundary checkpoint protocol in [docs/CHECKPOINT_GATE.md](CHECKPOINT_GATE.md) (`tools/checkpoint_gate.py`, `node3` build cap, ctmar 2026-12-28 low-improvement-floor policy).
 
 1. **Archive sanitized gate artifacts (`bench/results/`):**
    - Export verified benchmark and parity summary JSONs into `bench/results/` (strip all hostnames, LAN IPs, local usernames, and local filesystem prefixes).

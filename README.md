@@ -89,7 +89,7 @@ Hardware stamp: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`)**, **128 GB U
 
 7. **`strata-dsv41` Wave32 indexer + prefill skip-streamer (default ON on `gfx11`):** `DS4_INDEX_TC` int8 Wave32 WMMA indexer (`src/dsv41/ds4_model.cu`, kill switch `DS4_INDEX_TC=0`) and `DS4_SKIP_UNPICKED` unpicked-expert prefill skip when `file_experts` is active (kill switch `DS4_SKIP_UNPICKED=0`, alt-path mode `=alt`). Both are behavior flips versus `v0.5.0` and are documented in `CHANGELOG.md`.
 
-See [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) for architecture details and empirical negative results measured on `gfx1151`.
+See [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) for architecture details and empirical negative results measured on `gfx1151`, and [docs/CHECKPOINT_GATE.md](docs/CHECKPOINT_GATE.md) for the build-boundary checkpoint gate (`tools/checkpoint_gate.py`) and perf-gate ROI policy.
 
 ## Honest Trade-Offs (When to Use Something Else)
 
