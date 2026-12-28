@@ -32,6 +32,46 @@ enum class LoopTarget : int {
     kCount = 13,
 };
 
+/// Strictly > kVerifyMaxT (8) so verify windows never switch to cuBLAS/rocBLAS.
+inline constexpr int kLoopCublasMinTok = 16;
+
+enum class LoopStreamLane : int {
+    kMain = 0,
+    kSharedExpert = 1,
+};
+
+/// Pure resource-selection result for loop LoRA calls so main-stream and shared-expert
+/// (`STRATA_SH_STREAM=1`) launches never alias the same BLAS handle or scratch buffers.
+struct LoopLoraDispatch {
+    bool use_blas = false;
+    LoopStreamLane lane = LoopStreamLane::kMain;
+    bool use_sh_lora_tmp = false;
+    bool use_sh_f16_tmp = false;
+    bool use_sh_blas = false;
+};
+
+inline bool is_shared_expert_target(LoopTarget target) {
+    return target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown;
+}
+
+inline LoopLoraDispatch select_loop_lora_dispatch(LoopTarget target, int n_tok, int cublas_min_tok,
+                                                  bool has_main_blas, bool has_sh_blas, bool need_f16_stage,
+                                                  bool has_main_f16_tmp, bool has_sh_f16_tmp, int in_dim,
+                                                  int max_f16_in_dim, int max_sh_f16_in_dim) {
+    LoopLoraDispatch d;
+    const bool is_sh = is_shared_expert_target(target);
+    d.lane = is_sh ? LoopStreamLane::kSharedExpert : LoopStreamLane::kMain;
+    d.use_sh_lora_tmp = is_sh;
+    d.use_sh_f16_tmp = is_sh;
+    d.use_sh_blas = is_sh;
+    const bool blas_ok = is_sh ? has_sh_blas : has_main_blas;
+    const bool f16_ok = !need_f16_stage ||
+                        (is_sh ? (has_sh_f16_tmp && in_dim <= max_sh_f16_in_dim)
+                               : (has_main_f16_tmp && in_dim <= max_f16_in_dim));
+    d.use_blas = (n_tok >= cublas_min_tok && blas_ok && f16_ok);
+    return d;
+}
+
 struct LoopLoraPair {
     const float* a = nullptr;      ///< device [rank, in_dim] FP32 row-major
     const float* b_eff = nullptr;  ///< device [out_dim, rank] FP32 row-major (alpha/rank * pass_gate pre-folded)

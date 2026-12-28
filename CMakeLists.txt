@@ -453,6 +453,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(draft_fit_test PRIVATE include)
   add_test(NAME draft_fit_test COMMAND draft_fit_test)
   set_tests_properties(draft_fit_test PROPERTIES TIMEOUT 60)
+
+  # id:ccd4df: shared-expert vs main-stream BLAS/scratch isolation for loop LoRAs
+  add_executable(loop_sh_stream_test tests/cpp/loop_sh_stream_test.cpp)
+  target_include_directories(loop_sh_stream_test PRIVATE include)
+  add_test(NAME loop_sh_stream_test COMMAND loop_sh_stream_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/loop_adapter.cu)
+  set_tests_properties(loop_sh_stream_test PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
