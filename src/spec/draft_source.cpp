@@ -1,6 +1,7 @@
 // src/spec/draft_source.cpp - see include/strata/spec/draft_source.hpp.
 #include "strata/spec/draft_source.hpp"
 
+#include <array>
 #include <vector>
 
 namespace strata::spec {
@@ -16,12 +17,19 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     *source = -1;
     if (max_k <= 0) return 0;
     int best = 0;
-    std::vector<int32_t> buf((size_t) max_k);
+    constexpr int kStackMax = 32;
+    std::array<int32_t, kStackMax> stack_buf{};
+    std::vector<int32_t> heap_buf;
+    int32_t* buf = stack_buf.data();
+    if (max_k > kStackMax) {
+        heap_buf.resize((size_t) max_k);
+        buf = heap_buf.data();
+    }
     auto ask = [&](DraftSource& s, int index) {
         int m = 0;
-        const int k = s.propose(tail, n_tail, n_pending, max_k, buf.data(), &m);
+        const int k = s.propose(tail, n_tail, n_pending, max_k, buf, &m);
         if (k <= 0 || m < min_match || m <= *match) return;
-        for (int i = 0; i < k && i < max_k; ++i) out[i] = buf[(size_t) i];
+        for (int i = 0; i < k && i < max_k; ++i) out[i] = buf[i];
         best = k < max_k ? k : max_k;
         *match = m;
         *source = index;

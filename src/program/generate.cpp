@@ -14605,6 +14605,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
             std::vector<float> dprob(DS, 0.0f);
             std::vector<int32_t> sbuf((size_t) S, 0);
+            std::vector<int32_t> hsbuf;
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
                 sfx.reset();
@@ -15539,11 +15540,15 @@ int main(int argc, char** argv) {
                 }();
                 int32_t sfx_tok0 = -1;
                 if (o.suffix_draft > 0 && sfx_hyst_min > 0 && use_mtp && !eos && produced_n < max_new && !rb.forcing()) {
-                    std::vector<int32_t> hsbuf((size_t) std::max(2, o.suffix_draft));
-                    const int hk = sfx.propose((int) hsbuf.size(), hsbuf.data());
-                    if (hk >= 2 && sfx.last_match() >= sfx_hyst_min &&
-                        policy.choose((int) hsbuf.size(), hk, sfx.last_match()).lookup) {
-                        sfx_tok0 = hsbuf[0];
+                    const int hk_cap = S - 1;
+                    if (hk_cap >= 2) {
+                        hsbuf.clear();
+                        hsbuf.resize((size_t) hk_cap);
+                        const int hk = sfx.propose(hk_cap, hsbuf.data());
+                        if (hk >= 2 && sfx.last_match() >= sfx_hyst_min &&
+                            policy.choose(S_mtp, hk, sfx.last_match()).lookup) {
+                            sfx_tok0 = hsbuf[0];
+                        }
                     }
                 }
                 const bool drafted = !use_mtp || eos || produced_n >= max_new || rb.forcing() ||

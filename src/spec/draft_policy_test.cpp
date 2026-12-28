@@ -114,6 +114,25 @@ int main() {
               "chain: stale full size is re-probed despite a profitable shorter chain");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
     }
+    {
+        // STRATA_SUFFIX_HYST window-size check: comparing lookup against o.suffix_draft (e.g. 3) instead of
+        // S_mtp (e.g. 4, 3-draft MTP) prematurely picks a mediocre lookup; capping hk at o.suffix_draft (3)
+        // instead of S - 1 (5) hides a confident long continuation that beats S_mtp.
+        auto flat = [](int t) { return 40.0 + 2.0 * (t - 1); };
+        DraftPolicy p(6);
+        for (int t = 2; t <= 6; ++t)
+            for (int i = 0; i < 5; ++i) p.observe(false, t, t - 1, 0, flat(t));
+        for (int i = 0; i < 40; ++i) p.observe(false, 3, 2, 0, flat(3));   // 3/44 = 0.0682 tok/ms
+        for (int i = 0; i < 40; ++i) p.observe(false, 4, 3, 0, flat(4));   // 4/46 = 0.0870 tok/ms
+        for (int i = 0; i < 40; ++i) p.observe(true, 6, 4, 10, flat(6));   // q ~ 0.80 (bucket 1)
+        const bool wrong_t = p.choose(3, 5, 10).lookup;
+        const bool true_t = p.choose(4, 5, 10).lookup;
+        check(wrong_t && !true_t, "hyst: S_mtp=4 keeps strong MTP where t_mtp=3 picks mediocre lookup");
+        for (int i = 0; i < 40; ++i) p.observe(true, 6, 5, 30, flat(6));   // q > 0.95 (bucket 3)
+        const bool capped_hk = p.choose(4, 3, 30).lookup;
+        const bool full_hk = p.choose(4, 5, 30).lookup;
+        check(!capped_hk && full_hk, "hyst: hk=S-1 (5) beats S_mtp=4 where hk=3 does not");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
