@@ -451,7 +451,7 @@ if(STRATA_BUILD_TESTS)
   # id:4174de: the draft-context fit budget (llama.cpp #35189 rule port): header-only rule, no GPU, no engine link
   add_executable(draft_fit_test tests/core/draft_fit_test.cpp src/core/draft_fit.cpp)
   target_include_directories(draft_fit_test PRIVATE include)
-  add_test(NAME draft_fit_test COMMAND draft_fit_test)
+  add_test(NAME draft_fit_test COMMAND draft_fit_test ${CMAKE_CURRENT_SOURCE_DIR}/src/program/generate.cpp)
   set_tests_properties(draft_fit_test PROPERTIES TIMEOUT 60)
 
   # id:ccd4df: shared-expert vs main-stream BLAS/scratch isolation for loop LoRAs

@@ -5674,6 +5674,53 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // id:4174de (llama.cpp #35189 rule, 841b0c287) / id:ccd4df: the itemised draft-context budget - the drafter's
+    // KV ring, the bind/logit staging, and the per-slot multipliers for --batch-mtp - measured here above
+    // `if (o.mmap_experts)`, so both mmap and resident-arena paths populate `draft_fit_b` for pin sizing, auto
+    // sizing, and native-pack `sized_slots` sizing.
+    strata::core::DraftFitInputs draft_fit_in;
+    strata::core::DraftFitBudget draft_fit_b;
+    if (!o.mtp.empty()) {
+        const auto& dfs = last_st && !mtp_first ? last_st->ss : ss;
+        draft_fit_in.g = draft_geometry;
+        draft_fit_in.cls = strata::core::DrafterClass::Mtp;   // generate.cpp drafts with MTP; DSpark/DFly2/DFlash2 price via extra_bytes
+        draft_fit_in.kv = strata::core::qsa_kv_q4() ? strata::core::DrafterKvFormat::Q4
+                        : (strata::core::qsa_kv_hybrid() || strata::core::qsa_kv_int8())
+                              ? strata::core::DrafterKvFormat::Int8
+                              : strata::core::DrafterKvFormat::Fp16;
+        draft_fit_in.max_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT : o.spec;
+        draft_fit_in.slot_max_t = o.spec;
+        draft_fit_in.window = o.mtp_window;
+        draft_fit_in.max_cells = dfs.qsa_states[dfs.qsa_primary()].max_cells;
+        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+        draft_fit_in.n_slot_drafters = stages.empty() ? (int64_t) slot_mtp.size() : 0;
+        const strata::core::NativeHead* fit_head = (!o.mtp.empty() && native_head.loaded())
+                                                       ? &native_head
+                                                       : (mtp_first && last_st && last_st->head.loaded())
+                                                             ? &last_st->head : nullptr;
+        if (fit_head != nullptr) {
+            draft_fit_in.bind_bytes_solo = mtp.bind_bytes(fit_head->row_bytes(), n_vocab, head_sub_p);
+            if (draft_fit_in.n_slot_drafters > 0 && !slot_mtp.empty())
+                draft_fit_in.bind_bytes_slot_each = slot_mtp.front()->bind_bytes(fit_head->row_bytes(), n_vocab, head_sub_p);
+        }
+        if (batch_mtp && stages.empty() && !slot_mtp.empty())
+            draft_fit_in.residual_row_bytes_each =
+                (uint64_t) o.spec * (uint64_t) g.hc * (uint64_t) g.n_embd * sizeof(float);
+        draft_fit_b = strata::core::draft_fit_budget(draft_fit_in);
+        if (draft_fit_b.ok) {
+            const strata::core::OnDevice on_fit(last_st && !mtp_first ? last_st->dev : -1);
+            const uint64_t free_after_draft = strata::core::device_free_bytes();
+            if (free_after_draft > 0) {
+                const uint64_t draft_ceiling =
+                    strata::core::draft_fit_ceiling_after_load(free_after_draft, draft_fit_b.kv_ring_bytes);
+                draft_fit_b = strata::core::draft_fit_budget(draft_fit_in, draft_ceiling);
+            }
+        }
+        if (!draft_fit_b.ok) {   // fail closed: an oversubscribed draft context stops the start, naming it
+            std::fprintf(stderr, "strata generate: %s%s\n", draft_fit_b.error.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+    }
     strata::core::ArenaExpertSource arena_src;
     strata::core::ExpertSource* srcp = nullptr;
     if (o.mmap_experts) {
@@ -5770,45 +5817,6 @@ int main(int argc, char** argv) {
         else if (pin_wddm_cap)
             std::fprintf(stderr, "strata generate: multi-GPU under WDDM: at most 8 GiB of the expert arena is pinned "
                                  "(STRATA_ARENA_PIN_GIB changes it)\n");
-        // id:4174de (llama.cpp #35189 rule, 841b0c287): the itemised draft-context budget - the drafter's KV
-        // ring, the bind/logit staging, and the per-slot multipliers for --batch-mtp - measured here, before
-        // the cache is sized, by both the pin estimate below and the auto sizing's reserve.  The ring and the
-        // drafter weights are allocated at load(), before the free figure the sizing reads, so they are already
-        // out of it; DraftFitBudget::post_size_bytes (bind + slot staging) is what the reserve must carry.
-        strata::core::DraftFitInputs draft_fit_in;
-        strata::core::DraftFitBudget draft_fit_b;
-        if (!o.mtp.empty()) {
-            const auto& dfs = last_st && !mtp_first ? last_st->ss : ss;
-            draft_fit_in.g = draft_geometry;
-            draft_fit_in.cls = strata::core::DrafterClass::Mtp;   // generate.cpp drafts with MTP; DSpark/DFly2/DFlash2 price via extra_bytes
-            draft_fit_in.kv = strata::core::qsa_kv_q4() ? strata::core::DrafterKvFormat::Q4
-                            : (strata::core::qsa_kv_hybrid() || strata::core::qsa_kv_int8())
-                                  ? strata::core::DrafterKvFormat::Int8
-                                  : strata::core::DrafterKvFormat::Fp16;
-            draft_fit_in.max_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT : o.spec;
-            draft_fit_in.slot_max_t = o.spec;
-            draft_fit_in.window = o.mtp_window;
-            draft_fit_in.max_cells = dfs.qsa_states[dfs.qsa_primary()].max_cells;
-            // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
-            draft_fit_in.n_slot_drafters = stages.empty() ? (int64_t) slot_mtp.size() : 0;
-            const strata::core::NativeHead* fit_head = (!o.mtp.empty() && native_head.loaded())
-                                                           ? &native_head
-                                                           : (mtp_first && last_st && last_st->head.loaded())
-                                                                 ? &last_st->head : nullptr;
-            if (fit_head != nullptr) {
-                draft_fit_in.bind_bytes_solo = mtp.bind_bytes(fit_head->row_bytes(), n_vocab, head_sub_p);
-                if (draft_fit_in.n_slot_drafters > 0 && !slot_mtp.empty())
-                    draft_fit_in.bind_bytes_slot_each = slot_mtp.front()->bind_bytes(native_head.row_bytes(), n_vocab, head_sub_p);
-            }
-            if (batch_mtp && stages.empty() && !slot_mtp.empty())
-                draft_fit_in.residual_row_bytes_each =
-                    (uint64_t) o.spec * (uint64_t) g.hc * (uint64_t) g.n_embd * sizeof(float);
-            draft_fit_b = strata::core::draft_fit_budget(draft_fit_in);
-            if (!draft_fit_b.ok) {   // fail closed: an oversubscribed draft context stops the start, naming it
-                std::fprintf(stderr, "strata generate: %s%s\n", draft_fit_b.error.c_str(), vram_free_note().c_str());
-                return 1;
-            }
-        }
         // ---- STRATA_PIN_BY_NEED=1 (default off: the prefix pinning above, byte-identical).  WDDM does not let the
         // pin grow past ~RAM/2, and the prefix spends it on layers 0-31 whatever the GPU holds: layers 32-47 stay 100 %
         // CPU while ~10 GiB of pinned blobs sit in GPU-resident experts no DMA ever reads.  Pinning is registered
@@ -6213,7 +6221,10 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * lay.max_blob;
-        size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const size_t keep_free = (size_t) strata::core::draft_fit_keep_free_bytes(
+            (uint64_t) o.vram_reserve_mib << 20, (uint64_t) std::max<int64_t>(pipe_first, 0),
+            draft_fit_b.post_size_bytes);
+        size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
@@ -6242,7 +6253,9 @@ int main(int argc, char** argv) {
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((lay.max_blob + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first;
+        const size_t keep_free = (size_t) strata::core::draft_fit_keep_free_bytes(
+            (uint64_t) o.vram_reserve_mib << 20, (uint64_t) std::max<int64_t>(pipe_first, 0),
+            draft_fit_b.post_size_bytes);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {

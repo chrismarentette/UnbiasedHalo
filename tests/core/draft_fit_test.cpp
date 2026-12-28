@@ -13,6 +13,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <string>
 
 using namespace strata::core;
@@ -189,12 +192,68 @@ void test_qfn_2slot_residency() {
                  121.2);
 }
 
+void test_ccd4df_holes(const char* gen_path) {
+    // (a) Non-zero ceiling computed from free_after_load + kv_ring_bytes fails closed only when post_size > free_after_load
+    DraftFitInputs in = qfn_2slot(true);
+    DraftFitBudget base = draft_fit_budget(in);
+    check(base.ok && base.post_size_bytes > 0 && base.kv_ring_bytes > 0, "base budget populated");
+    check(draft_fit_ceiling_after_load(0, base.kv_ring_bytes) == 0,
+          "unavailable free_after_load (0) yields ceiling 0 (no false failure)");
+    const uint64_t tight_ok = draft_fit_ceiling_after_load(base.post_size_bytes, base.kv_ring_bytes);
+    check(draft_fit_budget(in, tight_ok).ok, "exact free_after_load == post_size_bytes fits (ring not double-charged)");
+    const uint64_t tight_over = draft_fit_ceiling_after_load(base.post_size_bytes - 1, base.kv_ring_bytes);
+#if defined(STRATA_NEGCTL_DRAFT_FIT_CEILING)
+    (void) tight_over;
+    check(!draft_fit_budget(in, 0).ok, "negctl: ceiling_bytes=0 never fails closed");
+#else
+    check(!draft_fit_budget(in, tight_over).ok, "1 byte short of post_size_bytes fails closed against real ceiling");
+#endif
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    check(draft_fit_ceiling_after_load(max_u64 - 10, 100) == max_u64, "ceiling addition saturates cleanly");
+
+    // (b) When native_head is unloaded (row_bytes=0) and fit_head is last_st->head, slot drafters must price fit_head
+    DraftFitInputs slot_zero = qfn_2slot(true);
+    slot_zero.bind_bytes_slot_each = 0;  // old bug when native_head.row_bytes() == 0
+    const DraftFitBudget b_zero = draft_fit_budget(slot_zero);
+    check(b_zero.bind_bytes < base.bind_bytes, "pricing slot drafters from unloaded native_head under-prices bind_bytes");
+
+    // (c) keep_free deducts post_size_bytes (+ pipe_first) and saturates safely
+    const uint64_t res = 700 * MiB;
+    const uint64_t pipe = 128 * MiB;
+    const uint64_t keep = draft_fit_keep_free_bytes(res, pipe, base.post_size_bytes);
+    check(keep == res + pipe + base.post_size_bytes, "keep_free sums reserve + pipe_first + post_size_bytes");
+    check(keep > res + pipe, "keep_free strictly exceeds reserve + pipe_first when MTP post_size > 0");
+    check(draft_fit_keep_free_bytes(max_u64 - 5, 10, 1) == max_u64, "keep_free saturates cleanly");
+
+    // (d) Verify live generate.cpp fixes all 4 ccd4df holes
+    if (gen_path != nullptr) {
+        std::ifstream f(gen_path);
+        check(static_cast<bool>(f), "must be able to read generate.cpp");
+        const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const size_t decl_pos = src.find("strata::core::DraftFitBudget draft_fit_b;");
+        const size_t mmap_pos = src.find("if (o.mmap_experts) {");
+        check(decl_pos != std::string::npos && mmap_pos != std::string::npos && decl_pos < mmap_pos,
+              "draft_fit_b must be hoisted above if (o.mmap_experts)");
+        check(src.find("draft_fit_ceiling_after_load(") != std::string::npos,
+              "generate.cpp must pass a real headroom ceiling via draft_fit_ceiling_after_load");
+        check(src.find("slot_mtp.front()->bind_bytes(native_head.row_bytes()") == std::string::npos,
+              "generate.cpp must not pass native_head.row_bytes() for bind_bytes_slot_each");
+        check(src.find("slot_mtp.front()->bind_bytes(fit_head->row_bytes()") != std::string::npos,
+              "generate.cpp must pass fit_head->row_bytes() for bind_bytes_slot_each");
+        const size_t kf1 = src.find("draft_fit_keep_free_bytes(");
+        const size_t kf2 = kf1 == std::string::npos ? std::string::npos : src.find("draft_fit_keep_free_bytes(", kf1 + 1);
+        check(kf1 != std::string::npos && kf2 != std::string::npos,
+              "generate.cpp must reserve post_size_bytes via draft_fit_keep_free_bytes in both sized_slots loops");
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     test_rule_shape();
     test_fail_closed();
     test_qfn_2slot_residency();
+    test_ccd4df_holes(argc > 1 ? argv[1] : nullptr);
     std::fprintf(stderr, "draft_fit_test: %d checks PASS\n", checks);
     return 0;
 }

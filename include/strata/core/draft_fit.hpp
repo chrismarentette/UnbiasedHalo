@@ -24,6 +24,7 @@
 #include "strata/core/geometry.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace strata::core {
@@ -70,5 +71,24 @@ struct DraftFitBudget {
 /// control's gate.  Every term is an upper bound of what load()/bind() allocate, never a lower one: the
 /// cache sized around it cannot be oversubscribed by a drafter the budget did not see.
 DraftFitBudget draft_fit_budget(const DraftFitInputs& in, uint64_t ceiling_bytes = 0);
+
+/// Convert a free-VRAM reading taken AFTER drafter `load()` (which already allocated `kv_ring_bytes`)
+/// into the `ceiling_bytes` expected by `draft_fit_budget`, avoiding double-charging the KV ring.
+/// Returns 0 when `free_after_load == 0` (headroom query unavailable) so dry-runs do not fail spuriously.
+inline uint64_t draft_fit_ceiling_after_load(uint64_t free_after_load, uint64_t kv_ring_bytes) {
+    if (free_after_load == 0) return 0;
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    return (free_after_load > max_u64 - kv_ring_bytes) ? max_u64 : (free_after_load + kv_ring_bytes);
+}
+
+/// Total reserve bytes that native-pack `sized_slots` sizing must keep free on device:
+/// `vram_reserve_bytes + pipe_first_bytes + post_size_bytes` (saturating on overflow).
+inline uint64_t draft_fit_keep_free_bytes(uint64_t vram_reserve_bytes, uint64_t pipe_first_bytes,
+                                          uint64_t post_size_bytes) {
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t sum1 =
+        (vram_reserve_bytes > max_u64 - pipe_first_bytes) ? max_u64 : (vram_reserve_bytes + pipe_first_bytes);
+    return (sum1 > max_u64 - post_size_bytes) ? max_u64 : (sum1 + post_size_bytes);
+}
 
 }  // namespace strata::core
