@@ -252,8 +252,16 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     d.location.id = a.dev;
     d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
-           CUDA_SUCCESS;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    // ROCm 7.x leaves stale UTCL2 page-table permissions on subsequent chunks when
+    // hipMemSetAccess spans separately hipMemMap'd granules (Strata@eea30acc / #10938).
+    constexpr bool kPerGranule = true;
+#else
+    constexpr bool kPerGranule = false;
+#endif
+    return vmm_set_access_range((uint64_t) base_, a.gran, lo, hi, kPerGranule, [&](uint64_t addr, size_t len) {
+        return a.access((CUdeviceptr) addr, len, &d, 1) == CUDA_SUCCESS;
+    });
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {

@@ -465,6 +465,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(hc_pad_policy_test PRIVATE include)
   add_test(NAME hc_pad_policy_test COMMAND hc_pad_policy_test ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
   set_tests_properties(hc_pad_policy_test PROPERTIES TIMEOUT 60)
+
+  # id:ccd4df: per-granule hipMemSetAccess for Linux ROCm 7.x VMM (Strata@eea30acc)
+  add_executable(vmm_access_test tests/core/vmm_access_test.cpp)
+  target_include_directories(vmm_access_test PRIVATE include)
+  add_test(NAME vmm_access_test COMMAND vmm_access_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/vmm.cpp)
+  set_tests_properties(vmm_access_test PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------

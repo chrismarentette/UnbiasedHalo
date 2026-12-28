@@ -23,6 +23,23 @@ uint64_t vmm_granularity();
 VmmChunk vmm_chunk_new();
 void vmm_chunk_free(VmmChunk h);
 
+/// Calls `fn(addr, size)` over chunk range `[lo, hi)` — either once per granule (required on
+/// Linux ROCm 7.x HIP where spanning `hipMemSetAccess` across separate `hipMemMap` granules leaves
+/// stale page-table permissions) or as a single spanning call (CUDA).  Stops on the first false
+/// return from `fn` and returns false.
+template <class AccessFn>
+inline bool vmm_set_access_range(uint64_t base, uint64_t gran, int64_t lo, int64_t hi, bool per_granule,
+                                 AccessFn&& fn) {
+    if (hi <= lo) return true;
+    if (!per_granule) {
+        return fn(base + (uint64_t) lo * gran, (size_t) ((uint64_t) (hi - lo) * gran));
+    }
+    for (int64_t i = lo; i < hi; ++i) {
+        if (!fn(base + (uint64_t) i * gran, (size_t) gran)) return false;
+    }
+    return true;
+}
+
 class VmmRange {
 public:
     VmmRange() = default;
