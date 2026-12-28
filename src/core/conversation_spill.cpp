@@ -174,6 +174,42 @@ bool ConversationSpillStore::write_entry_(const SavedConversation& meta, const s
                                           const SessionFileIdentity& id, uint64_t estimate, uint64_t protect_serial,
                                           std::string& error) {
     if (!enabled() || !meta.stage_images.empty()) return false;   // layer-split parking never spills
+    // Persist mode (ccd4df R2 / Strata@96c093d4): drop_superseded() preserves an equal-length identical
+    // persistent snapshot, so deduplicate here (covering spill_image, spill_direct, and flush_cache) to
+    // avoid duplicate .strsess files, 2x byte/slot accounting, or evicting unrelated persistent entries.
+    if (persist_active_ && !meta.live.ids.empty()) {
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const SpillEntry& ex = entries_[i];
+            if (ex.cvec != meta.cvec || ex.loop_passes != meta.loop_passes ||
+                ex.live_ids != meta.live.ids || ex.live_imgs != meta.live.imgs)
+                continue;
+            std::error_code ec;
+            const auto st = std::filesystem::symlink_status(ex.path, ec);
+            const bool is_file = !ec && std::filesystem::is_regular_file(st);
+            const uint64_t disk_bytes = is_file ? std::filesystem::file_size(ex.path, ec) : 0;
+            SessionFileMetadata disk_meta;
+            std::string ferr;
+            const bool valid = is_file && !ec && ex.file_bytes > 0 && disk_bytes == ex.file_bytes &&
+                               session_file_read_metadata(ex.path, id, disk_meta, ferr, opt_.reindex_limits) &&
+                               disk_meta.file_bytes == ex.file_bytes &&
+                               disk_meta.cvec == meta.cvec && disk_meta.loop_passes == meta.loop_passes &&
+                               disk_meta.live_ids == meta.live.ids && disk_meta.live_imgs == meta.live.imgs;
+            if (!valid) {
+                // Missing, symlinked, truncated, or header-corrupt: drop stale record (unless protected) and rewrite.
+                if (ex.serial != protect_serial) unlink_entry_(i);
+                continue;
+            }
+            // Identical valid persistent snapshot already on disk: bump MRU (index back + mtime) and skip rewrite.
+            if (i + 1 < entries_.size()) {
+                SpillEntry moved = std::move(entries_[i]);
+                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+                entries_.push_back(std::move(moved));
+            }
+            std::error_code tec;
+            std::filesystem::last_write_time(entries_.back().path, std::filesystem::file_time_type::clock::now(), tec);
+            return true;
+        }
+    }
     if (estimate > opt_.budget_bytes) {
         ++failed_;
         error = "over the spill budget (" + std::to_string(estimate >> 20) + " MiB, budget " +

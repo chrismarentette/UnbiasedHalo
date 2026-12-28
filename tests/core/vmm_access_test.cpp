@@ -76,7 +76,36 @@ int main(int argc, char** argv) {
         check(calls.back().first == kBase + 3 * kGran, "failure happened on chunk 3");
     }
 
-    // 3. Empty / inverted range is a no-op returning true
+    // 3. Invalid lo < 0 or gran == 0 fails closed without invoking callback
+    {
+        int n = 0;
+        check(!strata::core::vmm_set_access_range(kBase, kGran, -1, 2, true, [&](uint64_t, size_t) {
+                  ++n;
+                  return true;
+              }) &&
+                  n == 0,
+              "negative lo returns false without calling fn");
+        check(!strata::core::vmm_set_access_range(kBase, 0, 0, 2, true, [&](uint64_t, size_t) {
+                  ++n;
+                  return true;
+              }) &&
+                  n == 0,
+              "zero gran returns false without calling fn");
+        check(!strata::core::vmm_set_access_range(kBase, kGran, -2, 2, false, [&](uint64_t, size_t) {
+                  ++n;
+                  return true;
+              }) &&
+                  n == 0,
+              "negative lo (spanning) returns false without calling fn");
+        check(!strata::core::vmm_set_access_range(kBase, 0, 0, 2, false, [&](uint64_t, size_t) {
+                  ++n;
+                  return true;
+              }) &&
+                  n == 0,
+              "zero gran (spanning) returns false without calling fn");
+    }
+
+    // 4. Empty / inverted range is a no-op returning true
     {
         int n = 0;
         check(strata::core::vmm_set_access_range(kBase, kGran, 4, 4, true, [&](uint64_t, size_t) {

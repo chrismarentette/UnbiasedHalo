@@ -6190,14 +6190,22 @@ int main(int argc, char** argv) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
         const int64_t prefill_mib = owned_prefill_mib();
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + pipe_first;
-        const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob, 0);
+        const uint64_t draft_post = mtp_first ? draft_fit_b.post_size_bytes : 0;
+        const uint64_t reserve = strata::core::draft_fit_keep_free_bytes(
+            (uint64_t) std::max<int64_t>((int64_t) o.vram_reserve_mib + prefill_mib, 0) << 20,
+            (uint64_t) std::max<int64_t>(pipe_first, 0), draft_post);
+        const uint64_t max_blob = (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+        const int64_t fit = (max_blob > 0 && (uint64_t) free_b > reserve)
+                                ? (int64_t) (((uint64_t) free_b - reserve) / max_blob)
+                                : 0;
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
+            const std::string draft_note =
+                draft_post > 0 ? (", and the draft head (" + std::to_string(draft_post >> 20) + " MiB)") : std::string();
             std::fprintf(stderr, "strata generate: WARNING: layer split: --expert-cache %d leaves no room for the "
-                                 "prompt path's buffers (%lld MiB) and the %d MiB reserve on CUDA0: %lld slots instead "
+                                 "prompt path's buffers (%lld MiB), the %d MiB reserve%s on CUDA0: %lld slots instead "
                                  "(a smaller --vram-reserve-mib leaves more of them)\n", o.expert_cache,
-                         (long long) prefill_mib, o.vram_reserve_mib, (long long) fit);
+                         (long long) prefill_mib, o.vram_reserve_mib, draft_note.c_str(), (long long) fit);
             o.expert_cache = (int) fit;
         }
     }

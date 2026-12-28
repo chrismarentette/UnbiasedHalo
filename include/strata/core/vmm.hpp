@@ -30,6 +30,7 @@ void vmm_chunk_free(VmmChunk h);
 template <class AccessFn>
 inline bool vmm_set_access_range(uint64_t base, uint64_t gran, int64_t lo, int64_t hi, bool per_granule,
                                  AccessFn&& fn) {
+    if (lo < 0 || gran == 0) return false;
     if (hi <= lo) return true;
     if (!per_granule) {
         return fn(base + (uint64_t) lo * gran, (size_t) ((uint64_t) (hi - lo) * gran));

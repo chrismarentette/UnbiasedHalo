@@ -498,6 +498,140 @@ int main() {
               "superseded persistent prefix file unlinked when genuinely extended");
     }
 
+    {   // Bug 5 R2 (ccd4df): deduplicate identical persistent snapshots so capacity is never bloated
+        // and unrelated persistent conversations are never evicted by re-spilling / flush_cache / spill_direct.
+        auto count_strsess = [](const std::string& d) {
+            size_t n = 0;
+            std::error_code e;
+            for (const auto& de : std::filesystem::directory_iterator(d, e)) {
+                const std::string name = de.path().filename().string();
+                if (name.rfind("spill-", 0) == 0 && name.size() > 14 &&
+                    name.compare(name.size() - 8, 8, ".strsess") == 0)
+                    ++n;
+            }
+            return n;
+        };
+        const std::string ddir = root + "/persist_dedup";
+        auto conv_a = image({10,11,12,13,14}, 1 << 16, 2);
+        conv_a.live.imgs.push_back({1, 0xaaaabbbbccccddddULL});
+        conv_a.checkpoints.push_back(ConversationCheckpoint{});
+        conv_a.checkpoints.back().ids = conv_a.live.ids;
+        conv_a.checkpoints.back().imgs = conv_a.live.imgs;
+        conv_a.checkpoints.back().gdn.resize(2048, 21);
+
+        auto conv_b = image({20,21,22,23,24}, 1 << 16, 1);
+        conv_b.checkpoints.push_back(ConversationCheckpoint{});
+        conv_b.checkpoints.back().ids = conv_b.live.ids;
+        conv_b.checkpoints.back().gdn.resize(2048, 33);
+
+        auto conv_c = image({30,31,32,33,34}, 1 << 16, 1);
+
+        std::string err;
+        size_t a_bytes = 0, b_bytes = 0;
+        {
+            ConversationSpillStore probe(persist_opts(ddir + "_probe", 64ull << 20, 4, kId));
+            check(probe.spill_image(conv_a, kId, err), "probe spill A");
+            a_bytes = probe.bytes();
+            check(probe.spill_image(conv_b, kId, err), "probe spill B");
+            b_bytes = probe.bytes() - a_bytes;
+        }
+        // Tight byte budget AND exact slot cap (2): any duplicate write would trigger evict_disk_() and evict B.
+        ConversationSpillStore dstore(persist_opts(ddir, a_bytes + b_bytes + 64, 2, kId));
+        check(dstore.spill_image(conv_a, kId, err), "dedup seed A");
+        check(dstore.spill_image(conv_b, kId, err), "dedup seed B (fills exact slots=2 and tight budget)");
+        const size_t full_bytes = dstore.bytes();
+        const uint64_t serial_a = dstore.best(std::vector<int32_t>{10,11,12,13,14,99}, conv_a.live.imgs, true, 2).serial;
+        const uint64_t serial_b = dstore.best(std::vector<int32_t>{20,21,22,23,24,99}, {}, true, 1).serial;
+        check(dstore.size() == 2 && count_strsess(ddir) == 2 && serial_a != 0 && serial_b != 0,
+              "dedup store starts full with exactly 2 files");
+
+        // Re-spill identical A via spill_image: must NOT duplicate, bloat bytes, or evict unrelated B.
+        check(dstore.spill_image(conv_a, kId, err), "re-spill identical A via spill_image succeeds");
+        check(dstore.size() == 2, "re-spill identical A must keep entries_.size() == 2");
+        check(count_strsess(ddir) == 2, "re-spill identical A must keep exactly 2 .strsess files on disk");
+        check(dstore.bytes() == full_bytes, "re-spill identical A must keep total_bytes_ at 1x");
+        check(dstore.find(serial_b) != nullptr, "re-spill identical A must NOT evict unrelated B");
+        {
+            SavedConversation back_b;
+            size_t rbytes = 0;
+            std::string rerr;
+            check(session_file_read(dstore.find(serial_b)->path, kId, back_b, rbytes, rerr) &&
+                  back_b.live.ids == conv_b.live.ids && back_b.live.gdn == conv_b.live.gdn,
+                  "unrelated B still restores cleanly after re-spilling A");
+        }
+
+        // Re-park identical A via flush_cache: must NOT duplicate, bloat bytes, or evict unrelated B.
+        ConversationCache fcache(64ull << 20, 4, 0);
+        auto conv_a_copy = conv_a;
+        check(fcache.put(std::move(conv_a_copy)), "put identical A into RAM cache");
+        std::string ferr;
+        const size_t flushed = dstore.flush_cache(fcache, kId, ferr);
+        check(flushed == 1 && fcache.size() == 0 && ferr.empty(), "flush_cache handles identical A cleanly");
+        check(dstore.size() == 2 && count_strsess(ddir) == 2 && dstore.bytes() == full_bytes,
+              "flush_cache of identical A must keep 2 entries, 2 files, and 1x bytes");
+        check(dstore.find(serial_b) != nullptr && dstore.find(serial_a) != nullptr,
+              "both A and unrelated B survive flush_cache of identical A");
+
+        // Re-spill identical A via spill_direct: must NOT duplicate, bloat bytes, or evict unrelated B.
+        check(dstore.spill_direct(conv_a, {}, kId, err), "re-spill identical A via spill_direct succeeds");
+        check(dstore.size() == 2 && count_strsess(ddir) == 2 && dstore.bytes() == full_bytes &&
+              dstore.find(serial_b) != nullptr,
+              "spill_direct of identical A must keep 2 entries, 2 files, 1x bytes, and B intact");
+
+        // MRU refresh: A was refreshed after B, so spilling distinct C must evict B (oldest), keeping A.
+        check(dstore.spill_image(conv_c, kId, err), "spill distinct C into full store");
+        check(dstore.size() == 2 && count_strsess(ddir) == 2, "store stays bounded at 2 after C");
+        check(dstore.find(serial_a) != nullptr && dstore.find(serial_b) == nullptr,
+              "MRU refresh kept A and evicted oldest unrelated B when C arrived");
+
+        // Mismatched cvec / loop_passes at equal length must NOT be falsely deduped.
+        const std::string mddir = root + "/persist_dedup_mismatch";
+        ConversationSpillStore mstore(persist_opts(mddir, 64ull << 20, 8, kId));
+        auto base_m = image({41,42,43}, 8192, 2);
+        auto diff_cvec = base_m;
+        diff_cvec.cvec = false;
+        auto diff_lp = base_m;
+        diff_lp.loop_passes = 1;
+        check(mstore.spill_image(base_m, kId, err) && mstore.size() == 1, "seed base_m");
+        check(mstore.spill_image(diff_cvec, kId, err) && mstore.size() == 2,
+              "equal-length mismatched cvec must NOT be deduped");
+        check(mstore.spill_image(diff_lp, kId, err) && mstore.size() == 3,
+              "equal-length mismatched loop_passes must NOT be deduped");
+        check(mstore.spill_image(base_m, kId, err) && mstore.size() == 3 && count_strsess(mddir) == 3,
+              "exact match with base_m IS deduped");
+
+        // Externally deleted or header-corrupted persistent file must NOT be skipped (rewrite cleanly).
+        const std::string rdir = root + "/persist_dedup_recover";
+        ConversationSpillStore rstore(persist_opts(rdir, 64ull << 20, 4, kId));
+        auto rec = image({51,52,53}, 8192, 1);
+        check(rstore.spill_image(rec, kId, err) && rstore.size() == 1, "seed recoverable persistent snapshot");
+        const uint64_t rser1 = rstore.best(std::vector<int32_t>{51,52,53,99}, {}, true, 1).serial;
+        const std::string rpath1 = rstore.find(rser1)->path;
+        std::filesystem::remove(rpath1, ec);
+        check(!std::filesystem::exists(rpath1), "externally deleted file");
+        check(rstore.spill_image(rec, kId, err) && rstore.size() == 1 && count_strsess(rdir) == 1,
+              "re-spill after external delete rewrites fresh valid file without stale duplicate");
+        const uint64_t rser2 = rstore.best(std::vector<int32_t>{51,52,53,99}, {}, true, 1).serial;
+        const std::string rpath2 = rstore.find(rser2)->path;
+        {
+            std::fstream f(rpath2, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(16);
+            const char flip = static_cast<char>(0x5a);
+            f.write(&flip, 1);
+        }
+        check(rstore.spill_image(rec, kId, err) && rstore.size() == 1 && count_strsess(rdir) == 1,
+              "re-spill after same-size header corruption rewrites fresh valid file");
+        const uint64_t rser3 = rstore.best(std::vector<int32_t>{51,52,53,99}, {}, true, 1).serial;
+        {
+            SavedConversation back_rec;
+            size_t rbytes = 0;
+            std::string rerr;
+            check(session_file_read(rstore.find(rser3)->path, kId, back_rec, rbytes, rerr) &&
+                  back_rec.live.ids == rec.live.ids && back_rec.live.gdn == rec.live.gdn,
+                  "rewritten snapshot reads back cleanly after header corruption");
+        }
+    }
+
     std::filesystem::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks passed\n", checks);
 }
