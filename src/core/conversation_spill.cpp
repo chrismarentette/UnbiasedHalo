@@ -297,6 +297,13 @@ size_t ConversationSpillStore::drop_superseded(const std::vector<int32_t>& ids,
             if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
         if (e.cvec == cvec && e.loop_passes == loop_passes && deepest && !deepest->ids.empty() &&
             held(deepest->ids, deepest->imgs)) {
+            // Persist mode (Strata@96c093d4 / #11228): never unlink a valid persistent SSD snapshot when the
+            // exact same conversation (equal live_ids, live_imgs, cvec, loop_passes) is parked again without
+            // extension; strictly shorter superseded prefixes are still dropped.
+            if (persist_active_ && e.live_ids == ids && e.live_imgs == images) {
+                ++i;
+                continue;
+            }
             (void) unlink_entry_(i);
             ++dropped;
             continue;

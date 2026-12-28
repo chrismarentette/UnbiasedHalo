@@ -464,6 +464,40 @@ int main() {
               "session_file_read_metadata honors max_tokens limit");
     }
 
+    {   // Bug 5 (ccd4df / Strata@96c093d4): persist mode must NOT unlink an equal-length identical snapshot
+        const std::string pdir2 = root + "/persist_same_snapshot";
+        ConversationSpillStore pstore(persist_opts(pdir2, 64ull << 20, 8, kId));
+        auto snap = image({1,2,3,4,5}, 8192, 2);
+        snap.live.imgs.push_back({1, 0x123456789abcdef0ULL});
+        snap.checkpoints.push_back(ConversationCheckpoint{});
+        snap.checkpoints.back().ids = {1,2,3,4,5};
+        snap.checkpoints.back().imgs = snap.live.imgs;
+        snap.checkpoints.back().gdn.resize(1024, 11);
+        std::string err;
+        check(pstore.spill_image(snap, kId, err), "seed persistent equal-length snapshot");
+        const auto m_before = pstore.best(std::vector<int32_t>{1,2,3,4,5,99}, snap.live.imgs, true, 2);
+        check(m_before.tokens == 5 && m_before.live, "seeded persistent snapshot found");
+        const std::string snap_path = pstore.find(m_before.serial)->path;
+        // Identical conversation parked again without extension (matching live_ids, live_imgs, cvec, loop_passes)
+        check(pstore.drop_superseded(snap.live.ids, snap.live.imgs, snap.checkpoints, true, 2) == 0,
+              "persist drop_superseded must preserve equal-length identical snapshot");
+        check(pstore.size() == 1 && std::filesystem::exists(snap_path),
+              "persistent SSD snapshot file must remain on disk");
+        // Different cvec or loop_passes must also remain untouched
+        check(pstore.drop_superseded(snap.live.ids, snap.live.imgs, snap.checkpoints, false, 2) == 0,
+              "mismatched cvec must not drop persistent snapshot");
+        check(pstore.drop_superseded(snap.live.ids, snap.live.imgs, snap.checkpoints, true, 1) == 0,
+              "mismatched loop_passes must not drop persistent snapshot");
+        check(pstore.size() == 1 && std::filesystem::exists(snap_path),
+              "persistent snapshot untouched by mismatched modes");
+        // Negative control: strictly longer extension MUST still drop the superseded prefix
+        std::vector<ConversationCheckpoint> ext_ckpts = snap.checkpoints;
+        check(pstore.drop_superseded(std::vector<int32_t>{1,2,3,4,5,6}, snap.live.imgs, ext_ckpts, true, 2) == 1,
+              "strictly longer extension must still drop superseded persistent prefix");
+        check(pstore.size() == 0 && !std::filesystem::exists(snap_path),
+              "superseded persistent prefix file unlinked when genuinely extended");
+    }
+
     std::filesystem::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks passed\n", checks);
 }
