@@ -23,6 +23,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -62,6 +63,41 @@ inline std::vector<std::pair<int32_t, int32_t>> filter_profile_per_layer(
         out.push_back(p);
     }
     return out;
+}
+
+/// Reweight a ranked expert profile for looped inference (`--loop-expert-weight F`).
+/// STRP v1 stores rank order only (no raw frequencies), so each pair at 0-based rank `r` receives effective
+/// Zipf priority `((l in [core_start, core_end)) ? core_weight : 1.0) / (r + 1)` — equivalently effective rank
+/// `(r + 1) / weight` — and `ranked` is stably sorted ascending by effective rank (ties preserve prior order).
+/// No-op when `core_weight == 1.0f`, `ranked.empty()`, or `core_end <= core_start`. Fails closed on NaN/Inf/<= 0.
+inline bool reweight_loop_expert_profile(std::vector<std::pair<int32_t, int32_t>>& ranked,
+                                         int core_start, int core_end, float core_weight,
+                                         std::string& err) {
+    if (!std::isfinite(core_weight) || core_weight <= 0.0f) {
+        err = "reweight_loop_expert_profile: core_weight must be finite and > 0";
+        return false;
+    }
+    if (core_weight == 1.0f || ranked.empty() || core_end <= core_start) return true;
+    struct Entry {
+        double eff_rank;
+        size_t orig_rank;
+        std::pair<int32_t, int32_t> pair;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(ranked.size());
+    const double cw = static_cast<double>(core_weight);
+    for (size_t r = 0; r < ranked.size(); ++r) {
+        const int32_t l = ranked[r].first;
+        const bool is_core = (l >= core_start && l < core_end);
+        const double eff = is_core ? (static_cast<double>(r + 1) / cw) : static_cast<double>(r + 1);
+        entries.push_back(Entry{eff, r, ranked[r]});
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+        if (a.eff_rank != b.eff_rank) return a.eff_rank < b.eff_rank;
+        return a.orig_rank < b.orig_rank;
+    });
+    for (size_t r = 0; r < entries.size(); ++r) ranked[r] = entries[r].pair;
+    return true;
 }
 
 /// **THE STATIC RESIDENCY PLAN, READ BACK FROM THE FILE `tools/make_profile.py` WROTE.**

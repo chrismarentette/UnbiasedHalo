@@ -73,6 +73,12 @@ struct LoopAdapter {
     int entry_rank = 128;
     int mixer_rank = 128;
     int total_lora_hooks = 0;
+    int tensors_total = 0;         ///< non-__metadata__ tensors in safetensors file
+    int tensors_read = 0;          ///< tensors matched/consumed by loader
+    int tensors_unread = 0;        ///< unrecognized tensors (must be 0 on strict load)
+    int skipped_zero_loras = 0;    ///< LoRA pairs skipped because A or B_eff is identically zero
+    std::vector<int> mixer_layers; ///< sorted physical model layers carrying cross-pass mixers
+    std::string format;            ///< safetensors __metadata__.format if present (e.g. "alesha-v3")
     std::string mode = "gated_workspace";
     std::string ckpt_path;
 

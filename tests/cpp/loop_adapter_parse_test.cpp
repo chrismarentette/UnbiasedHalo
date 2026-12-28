@@ -3,6 +3,7 @@
 
 #define STRATA_LOOP_ADAPTER_CPU_ONLY 1
 #include "../../src/kernels/cuda/loop_adapter.cu"
+#include "strata/core/expert_cache.hpp"
 
 #include <sys/resource.h>
 
@@ -341,9 +342,11 @@ void test_sidecar_and_roundtrip(const fs::path& dir) {
         write_safetensors(valid_st, hdr, payload);
 
         std::map<std::string, HostTensor> tensors;
+        std::map<std::string, std::string> metadata;
         std::string err;
-        const bool ok = load_safetensors_cpu(valid_st.string(), tensors, err);
+        const bool ok = load_safetensors_cpu(valid_st.string(), tensors, err, &metadata);
         check(ok && err.empty(), "st_valid_roundtrip_load", err);
+        check(metadata.count("format") == 1 && metadata["format"] == "pt", "st_valid_roundtrip_metadata");
         check(tensors.size() == 5, "st_valid_roundtrip_count");
         if (ok && tensors.size() == 5) {
             const auto& tf = tensors.at("w_f32");
@@ -365,56 +368,281 @@ void test_sidecar_and_roundtrip(const fs::path& dir) {
     }
 
     // 2. Sidecar tests via loop_adapter_load(..., default_passes=1, max_passes=1, ...)
-    const fs::path valid_json = dir / "valid.json";
+    // Build a minimal valid alesha-v3 safetensors file so strict tensor accounting passes when sidecar is valid.
+    auto write_synthetic_adapter = [&](const fs::path& p, int64_t hc_dim, int rank,
+                                       const std::vector<int>& core_steps,
+                                       const std::string& extra_metadata_kv,
+                                       const std::vector<std::pair<std::string, std::vector<float>>>& extra_tensors,
+                                       const std::vector<std::pair<std::string, std::vector<int64_t>>>& extra_shapes,
+                                       const std::string& omit_key = {},
+                                       const std::string& format_name = "alesha-v3") {
+        struct EntryMeta {
+            std::string name;
+            std::vector<int64_t> shape;
+            size_t nelem;
+            int extra_idx;  // -1 => all-zero tensor streamed directly
+        };
+        std::vector<EntryMeta> entries;
+        auto add = [&](const std::string& name, std::vector<int64_t> shape, int extra_idx = -1) {
+            if (!omit_key.empty() && name == omit_key) return;
+            size_t n = 1;
+            for (int64_t d : shape) n *= static_cast<size_t>(d);
+            entries.push_back(EntryMeta{name, std::move(shape), n, extra_idx});
+        };
+        add("workspace_entry.entry_a", {rank, 2 * hc_dim});
+        add("workspace_entry.entry_b", {hc_dim, rank});
+        add("workspace_entry.g_mix_base", {hc_dim});
+        add("workspace_entry.g_mix_pass", {7, hc_dim});
+        add("workspace_entry.g_mix_rem", {7, hc_dim});
+        add("workspace_entry.g_state_base", {hc_dim});
+        add("workspace_entry.g_state_pass", {7, hc_dim});
+        add("workspace_entry.g_state_rem", {7, hc_dim});
+        add("workspace_entry.norm_a.weight", {hc_dim});
+        add("workspace_entry.norm_s.weight", {hc_dim});
+        for (int cs : core_steps) {
+            const std::string pfx = "core_steps." + std::to_string(cs) + ".mixer.";
+            add(pfx + "delta_kappa", {hc_dim});
+            add(pfx + "dkappa_pass", {7, hc_dim});
+            add(pfx + "dkappa_rem", {7, hc_dim});
+            add(pfx + "gamma", {hc_dim});
+            add(pfx + "gamma_pass", {7, hc_dim});
+            add(pfx + "gamma_rem", {7, hc_dim});
+            add(pfx + "mix_a", {rank, hc_dim});
+            add(pfx + "mix_b", {hc_dim, rank});
+            add(pfx + "norm.weight", {hc_dim});
+        }
+        for (size_t i = 0; i < extra_tensors.size(); ++i) {
+            add(extra_tensors[i].first, extra_shapes[i].second, static_cast<int>(i));
+        }
+
+        std::string hdr = "{\"__metadata__\":{\"format\":\"" + format_name + "\"";
+        if (!extra_metadata_kv.empty()) hdr += "," + extra_metadata_kv;
+        hdr += "}";
+        uint64_t off = 0;
+        for (const auto& e : entries) {
+            const uint64_t nbytes = static_cast<uint64_t>(e.nelem) * sizeof(float);
+            hdr += ",\"" + e.name + "\":{\"dtype\":\"F32\",\"shape\":[";
+            for (size_t si = 0; si < e.shape.size(); ++si) {
+                if (si > 0) hdr += ",";
+                hdr += std::to_string(e.shape[si]);
+            }
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+            off += nbytes;
+        }
+        hdr += "}";
+        std::ofstream f(p, std::ios::binary);
+        const uint64_t hdr_len = static_cast<uint64_t>(hdr.size());
+        f.write(reinterpret_cast<const char*>(&hdr_len), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        const std::vector<float> zero_chunk(4096, 0.0f);
+        for (const auto& e : entries) {
+            if (e.extra_idx >= 0) {
+                const auto& data = extra_tensors[static_cast<size_t>(e.extra_idx)].second;
+                f.write(reinterpret_cast<const char*>(data.data()),
+                        static_cast<std::streamsize>(data.size() * sizeof(float)));
+            } else {
+                size_t rem = e.nelem;
+                while (rem > 0) {
+                    const size_t n = std::min(rem, zero_chunk.size());
+                    f.write(reinterpret_cast<const char*>(zero_chunk.data()),
+                            static_cast<std::streamsize>(n * sizeof(float)));
+                    rem -= n;
+                }
+            }
+        }
+    };
+
+    const fs::path sidecar_st = dir / "sidecar_alesha.safetensors";
+    const fs::path sidecar_json = dir / "sidecar_alesha.json";
+    write_synthetic_adapter(sidecar_st, /*hc_dim=*/8, /*rank=*/2, {3, 7}, "", {}, {});
     {
         std::string summary, err;
-        // Without sidecar: succeeds with defaults
-        check(loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err), "sidecar_absent_ok", err);
+        // Without sidecar on n_layers=40 (q4_lite): geometry-aware default core=[12,28), coda=0
+        check(loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err) &&
+                  summary.find("core=[12,28) coda=0") != std::string::npos &&
+                  summary.find("28 tensors read, 0 skipped (all-zero), 0 unread") != std::string::npos,
+              "sidecar_absent_q4_defaults_ok", err.empty() ? summary : err);
 
         // Malformed sidecar: fails closed with clear err
-        write_text(valid_json, "{bad json");
+        write_text(sidecar_json, "{bad json");
         summary.clear();
         err.clear();
-        check(!loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err) &&
+        check(!loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err) &&
                   err.find("malformed sidecar") != std::string::npos,
               "sidecar_malformed_fails_closed", err);
 
         // Non-integral core_start
-        write_text(valid_json, "{\"core_start\":16.5}");
-        check(!loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err),
+        write_text(sidecar_json, "{\"core_start\":16.5}");
+        check(!loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err),
               "sidecar_non_integral_int_reject");
 
         // Out-of-range integer (> INT_MAX)
-        write_text(valid_json, "{\"core_start\":1e20}");
-        check(!loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err),
+        write_text(sidecar_json, "{\"core_start\":1e20}");
+        check(!loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err),
               "sidecar_int_overflow_reject");
 
         // Wrong type for core_start
-        write_text(valid_json, "{\"core_start\":\"16\"}");
-        check(!loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err),
+        write_text(sidecar_json, "{\"core_start\":\"16\"}");
+        check(!loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err),
               "sidecar_wrong_type_reject");
 
         // t_max out of [1, 8]
-        write_text(valid_json, "{\"t_max\":0}");
-        check(!loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err), "sidecar_tmax_0_reject");
+        write_text(sidecar_json, "{\"t_max\":0}");
+        check(!loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err), "sidecar_tmax_0_reject");
 
-        write_text(valid_json, "{\"t_max\":9}");
-        check(!loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err), "sidecar_tmax_9_reject");
+        write_text(sidecar_json, "{\"t_max\":9}");
+        check(!loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err), "sidecar_tmax_9_reject");
 
         // coda_lora_layers < 0
-        write_text(valid_json, "{\"coda_lora_layers\":-1}");
-        check(!loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err),
+        write_text(sidecar_json, "{\"coda_lora_layers\":-1}");
+        check(!loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err),
               "sidecar_neg_coda_reject");
 
-        // Valid sidecar with nested loop_config
-        write_text(valid_json,
+        // Valid sidecar with nested loop_config overriding core range
+        write_text(sidecar_json,
                    "{\"loop_config\":{\"core_start\":8,\"core_end\":16,\"coda_lora_layers\":4,"
-                   "\"t_max\":3,\"lora_alpha\":16.0,\"mode\":\"gated_workspace\"}}");
+                   "\"t_max\":3,\"lora_alpha\":16.0,\"lora_rank\":0,\"mode\":\"gated_workspace\"}}");
         summary.clear();
         err.clear();
-        const bool ok = loop_adapter_load(valid_st.string(), 1, 1, 0.0f, 48, 2560, 4, summary, err);
+        const bool ok = loop_adapter_load(sidecar_st.string(), 1, 1, 0.0f, 48, 2, 4, summary, err);
         check(ok && summary.find("core=[8,16) coda=4 t_max=3") != std::string::npos, "sidecar_valid_ok",
               ok ? summary : err);
+    }
+
+    // 3. Exact 46-tensor alesha-v3 schema (q4_lite: n_layers=40, n_embd=2048, hc=4 -> hc_dim=8192,
+    //    core=[12,28), core_steps.{3,7,11,15} -> model layers {15,19,23,27}, max_passes=8 -> dim 7, lora_rank=0).
+    //    Use rank=1 for synthetic payload so host test stays well under the 10 MiB RSS growth guard.
+    {
+        const fs::path a3_st = dir / "ckpt_best_alesha_v3.safetensors";
+        const fs::path a3_json = dir / "ckpt_best_alesha_v3.json";
+        write_synthetic_adapter(a3_st, /*hc_dim=*/8192, /*rank=*/1, {3, 7, 11, 15}, "", {}, {});
+        write_text(a3_json,
+                   "{\"version\":3,\"T_max\":3,\"num_tensors\":46,"
+                   "\"loop_config\":{"
+                   "\"mode\":\"gated_workspace\","
+                   "\"core_start\":12,\"core_end\":28,"
+                   "\"num_passes\":3,\"max_passes\":8,\"max_trained_passes\":3,"
+                   "\"hc_count\":4,\"hidden_size\":2048,"
+                   "\"entry_rank\":128,\"mixer_rank\":128,"
+                   "\"lora_rank\":0,\"lora_alpha\":32.0,"
+                   "\"coda_lora_rank\":0,\"coda_lora_layers\":0,"
+                   "\"per_pass_conditioning\":true,\"delta_rms_match\":true,"
+                   "\"mixer_layers\":[15,19,23,27],"
+                   "\"mixer_source\":\"core_exit\",\"s_hat_mode\":\"rms_match\"}}");
+        std::string summary, err;
+        const bool ok = loop_adapter_load(a3_st.string(), 1, 1, 0.0f, 40, 2048, 4, summary, err);
+        const auto& la = strata::kernels::loop_adapter();
+        const std::vector<int> want_layers = {15, 19, 23, 27};
+        check(ok && la.format == "alesha-v3" && la.core_start == 12 && la.core_end == 28 &&
+                  la.hc_dim == 8192 && la.coda_lora_layers == 0 &&
+                  la.tensors_total == 46 && la.tensors_read == 46 && la.tensors_unread == 0 &&
+                  la.skipped_zero_loras == 0 && la.mixer_layers == want_layers,
+              "alesha_v3_46_tensors_pass", ok ? summary : err);
+
+        // Negative control: extra unknown tensor -> FAIL CLOSED (unread > 0)
+        const fs::path unread_st = dir / "alesha_unread.safetensors";
+        write_synthetic_adapter(unread_st, /*hc_dim=*/8, /*rank=*/2, {3, 7, 11, 15}, "",
+                                {{"core_steps.3.mixer.mystery", {0.0f, 1.0f}}},
+                                {{"core_steps.3.mixer.mystery", {2}}});
+        summary.clear();
+        err.clear();
+        const bool unread_ok = loop_adapter_load(unread_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+        check(!unread_ok && err.find("1 unread") != std::string::npos &&
+                  err.find("core_steps.3.mixer.mystery") != std::string::npos,
+              "alesha_v3_unread_fails_closed", err);
+
+        // Negative control: missing required tensor -> FAIL CLOSED
+        const fs::path missing_st = dir / "alesha_missing.safetensors";
+        write_synthetic_adapter(missing_st, /*hc_dim=*/8, /*rank=*/2, {3, 7, 11, 15}, "", {}, {},
+                                "workspace_entry.entry_a");
+        summary.clear();
+        err.clear();
+        const bool miss_ok = loop_adapter_load(missing_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+        check(!miss_ok && err.find("workspace_entry.entry_a") != std::string::npos,
+              "alesha_v3_missing_required_fails_closed", err);
+
+        // Skip-all-zero LoRA test (Gap B):
+        //   q_proj: nonzero (kept)
+        //   k_proj: all-zero lora_a (skipped)
+        //   v_proj: all-zero lora_b (skipped)
+        //   o_proj: nonzero lora_a/b folded to zero by pass_delta = -1 (skipped)
+        //   mlp.gate: near-zero 1e-7f (MUST NOT be skipped)
+        const fs::path zero_st = dir / "alesha_zero_lora.safetensors";
+        std::vector<std::pair<std::string, std::vector<float>>> ldata = {
+            {"core_steps.3.layer.self_attn.q_proj.lora_a", {1.0f, 0.0f, 0.0f, 1.0f}},
+            {"core_steps.3.layer.self_attn.q_proj.lora_b", {0.5f, 0.0f, 0.0f, 0.5f}},
+            {"core_steps.3.layer.self_attn.k_proj.lora_a", {0.0f, 0.0f, 0.0f, 0.0f}},
+            {"core_steps.3.layer.self_attn.k_proj.lora_b", {1.0f, 1.0f, 1.0f, 1.0f}},
+            {"core_steps.3.layer.self_attn.v_proj.lora_a", {1.0f, 1.0f, 1.0f, 1.0f}},
+            {"core_steps.3.layer.self_attn.v_proj.lora_b", {0.0f, 0.0f, 0.0f, 0.0f}},
+            {"core_steps.3.layer.self_attn.o_proj.lora_a", {1.0f, 0.0f, 0.0f, 1.0f}},
+            {"core_steps.3.layer.self_attn.o_proj.lora_b", {1.0f, 0.0f, 0.0f, 1.0f}},
+            {"core_steps.3.layer.self_attn.o_proj.pass_delta", {-1.0f, -1.0f}},
+            {"core_steps.3.layer.self_attn.o_proj.rem_delta", {0.0f, 0.0f}},
+            {"core_steps.3.layer.mlp.gate.lora_a", {1e-7f, 0.0f, 0.0f, 0.0f}},
+            {"core_steps.3.layer.mlp.gate.lora_b", {1.0f, 0.0f, 0.0f, 0.0f}},
+        };
+        std::vector<std::pair<std::string, std::vector<int64_t>>> lshapes = {
+            {"", {2, 2}}, {"", {2, 2}},
+            {"", {2, 2}}, {"", {2, 2}},
+            {"", {2, 2}}, {"", {2, 2}},
+            {"", {2, 2}}, {"", {2, 2}},
+            {"", {1, 2}}, {"", {1, 2}},
+            {"", {2, 2}}, {"", {2, 2}},
+        };
+        write_synthetic_adapter(zero_st, /*hc_dim=*/8, /*rank=*/2, {3, 7, 11, 15}, "", ldata, lshapes);
+        summary.clear();
+        err.clear();
+        const bool z_ok = loop_adapter_load(zero_st.string(), 1, 1, 0.0f, 40, 2, 4, summary, err);
+        const auto& zl = strata::kernels::loop_adapter();
+        check(z_ok && zl.tensors_unread == 0 && zl.skipped_zero_loras == 3 && zl.total_lora_hooks == 2 &&
+                  zl.tensors_read == 46 + 12,
+              "skip_all_zero_loras_and_keep_near_zero", z_ok ? summary : err);
+    }
+
+    // 4. --loop-expert-weight reweighting tests (Gap C)
+    {
+        using Pair = std::pair<int32_t, int32_t>;
+        const std::vector<Pair> orig = {{0, 1}, {5, 2}, {35, 3}, {12, 4}, {27, 5}, {28, 6}};
+        std::vector<Pair> v1 = orig;
+        std::string err;
+        check(strata::core::reweight_loop_expert_profile(v1, 12, 28, 1.0f, err) && v1 == orig,
+              "loop_expert_weight_identity_noop");
+
+        std::vector<Pair> v2 = orig;
+        // Core layers [12,28): (12,4) at r=3 -> eff=(4/2)=2.0; (27,5) at r=4 -> eff=(5/2)=2.5
+        // Non-core: (0,1) eff=1.0, (5,2) eff=2.0 (tie w/ (12,4) -> orig rank 1 < 3!), (35,3) eff=3.0, (28,6) eff=6.0
+        const std::vector<Pair> want = {{0, 1}, {5, 2}, {12, 4}, {27, 5}, {35, 3}, {28, 6}};
+        check(strata::core::reweight_loop_expert_profile(v2, 12, 28, 2.0f, err) && v2 == want,
+              "loop_expert_weight_boost_and_stable_ties");
+
+        std::vector<Pair> vbad = orig;
+        check(!strata::core::reweight_loop_expert_profile(vbad, 12, 28, 0.0f, err), "loop_expert_weight_reject_0");
+        check(!strata::core::reweight_loop_expert_profile(vbad, 12, 28, -2.0f, err), "loop_expert_weight_reject_neg");
+        check(!strata::core::reweight_loop_expert_profile(vbad, 12, 28, std::numeric_limits<float>::quiet_NaN(), err),
+              "loop_expert_weight_reject_nan");
+        check(!strata::core::reweight_loop_expert_profile(vbad, 12, 28, std::numeric_limits<float>::infinity(), err),
+              "loop_expert_weight_reject_inf");
+    }
+
+    // 5. Bug 1 invariant: kCublasMinTok > kVerifyMaxT
+    static_assert(strata::kernels::kCublasMinTok > strata::kernels::kVerifyMaxT,
+                  "kCublasMinTok must exceed kVerifyMaxT");
+    check(strata::kernels::kCublasMinTok > strata::kernels::kVerifyMaxT, "kCublasMinTok_gt_kVerifyMaxT");
+
+    // 6. Bug 3 schedule invariants: core_start == 0 emits save_anchor_before
+    {
+        strata::kernels::g_pub = strata::kernels::LoopAdapter{};
+        strata::kernels::g_pub.is_loaded = true;
+        strata::kernels::g_pub.num_passes = 2;
+        strata::kernels::g_pub.max_passes = 8;
+        strata::kernels::g_pub.core_start = 0;
+        strata::kernels::g_pub.core_end = 4;
+        const auto sched = strata::kernels::build_loop_schedule(8, 4, 0, 8);
+        check(!sched.empty() && sched[0].save_anchor_before && sched[0].layer == 0 && sched[0].pass == 0,
+              "schedule_core_start_0_sets_save_anchor_before");
+        check(sched.size() == 12 && sched.back().layer == 7 && sched.back().materialize_after,
+              "schedule_core_start_0_counts_and_materialize");
     }
 
     loop_adapter_free();

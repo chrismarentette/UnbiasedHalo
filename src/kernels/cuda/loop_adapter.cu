@@ -2,6 +2,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
 #include <cublas_v2.h>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -29,7 +31,8 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
-constexpr int kCublasMinTok = 8;
+constexpr int kCublasMinTok = 16;  // strictly > kVerifyMaxT (8) so verify windows never switch to cuBLAS/rocBLAS
+static_assert(kCublasMinTok > kVerifyMaxT, "kCublasMinTok must exceed kVerifyMaxT");
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
@@ -221,7 +224,8 @@ bool as_u64(const JsonVal& v, uint64_t& out) {
     return true;
 }
 
-bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err) {
+bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err,
+                          std::map<std::string, std::string>* metadata_out = nullptr) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "loop_adapter: cannot open " + path; return false; }
     f.seekg(0, std::ios::end);
@@ -262,7 +266,14 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
     ranges.reserve(root.obj.size());
 
     for (const auto& [name, val] : root.obj) {
-        if (name == "__metadata__") continue;
+        if (name == "__metadata__") {
+            if (metadata_out != nullptr && val.type == JsonVal::kObj) {
+                for (const auto& [mk, mv] : val.obj) {
+                    if (mv.type == JsonVal::kStr) (*metadata_out)[mk] = mv.str;
+                }
+            }
+            continue;
+        }
         if (val.type != JsonVal::kObj) {
             err = "loop_adapter: malformed tensor entry '" + name + "'";
             return false;
@@ -369,12 +380,332 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
     return true;
 }
 
-#if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
 int clamp_slot(int idx, int n_slots, int max_slot) {
     int cap = n_slots - 1;
     if (max_slot >= 0) cap = std::min(cap, max_slot);
     return std::max(0, std::min(idx, cap));
 }
+
+bool is_all_zero_f32(const std::vector<float>& v) {
+    for (float x : v) {
+        if (x != 0.0f) return false;
+    }
+    return true;
+}
+
+const char* target_suffix(LoopTarget t) {
+    switch (t) {
+        case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
+        case LoopTarget::kGdnZ: return "linear_attn.in_proj_z";
+        case LoopTarget::kGdnA: return "linear_attn.in_proj_a";
+        case LoopTarget::kGdnB: return "linear_attn.in_proj_b";
+        case LoopTarget::kGdnOut: return "linear_attn.out_proj";
+        case LoopTarget::kQsaQ: return "self_attn.q_proj";
+        case LoopTarget::kQsaK: return "self_attn.k_proj";
+        case LoopTarget::kQsaV: return "self_attn.v_proj";
+        case LoopTarget::kQsaO: return "self_attn.o_proj";
+        case LoopTarget::kMoeGate: return "mlp.gate";
+        case LoopTarget::kShGate: return "mlp.shared_expert.gate_proj";
+        case LoopTarget::kShUp: return "mlp.shared_expert.up_proj";
+        case LoopTarget::kShDown: return "mlp.shared_expert.down_proj";
+        default: return "";
+    }
+}
+
+struct FoldedLoraCpu {
+    bool present = false;
+    bool skipped_zero = false;
+    int in_dim = 0;
+    int out_dim = 0;
+    int rank = 0;
+    const std::vector<float>* a_data = nullptr;
+    std::vector<float> b_eff;
+};
+
+bool fold_lora_cpu(const std::map<std::string, HostTensor>& tensors, const std::string& pfx, float lora_alpha,
+                   int p_idx, int rem_idx, bool per_pass, int max_slot, std::set<std::string>* consumed,
+                   FoldedLoraCpu& out, std::string& err) {
+    out = FoldedLoraCpu{};
+    const std::string key_a = pfx + ".lora_a";
+    const std::string key_b = pfx + ".lora_b";
+    auto ita = tensors.find(key_a);
+    auto itb = tensors.find(key_b);
+    if (ita == tensors.end() && itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA, lora_rank=0)
+    if (ita == tensors.end() || itb == tensors.end()) {
+        err = "loop_adapter: incomplete LoRA pair for " + pfx;
+        return false;
+    }
+    if (consumed) {
+        consumed->insert(key_a);
+        consumed->insert(key_b);
+    }
+    const HostTensor& ta = ita->second;
+    const HostTensor& tb = itb->second;
+    if (ta.shape.size() != 2 || tb.shape.size() != 2 || ta.shape[0] != tb.shape[1]) {
+        err = "loop_adapter: invalid LoRA shapes for " + pfx;
+        return false;
+    }
+    const int rank = (int) ta.shape[0];
+    const int in_dim = (int) ta.shape[1];
+    const int out_dim = (int) tb.shape[0];
+    if (rank < 0 || rank > kMaxRank) {
+        err = "loop_adapter: unsupported LoRA rank " + std::to_string(rank) + " for " + pfx;
+        return false;
+    }
+    out.present = true;
+    out.in_dim = in_dim;
+    out.out_dim = out_dim;
+    out.rank = rank;
+
+    // Optional per-pass conditioning deltas are part of the tensor schema even if LoRA is all-zero.
+    const std::string key_p = pfx + ".pass_delta";
+    const std::string key_r = pfx + ".rem_delta";
+    auto itp = tensors.find(key_p);
+    auto itr = tensors.find(key_r);
+    if ((itp != tensors.end()) != (itr != tensors.end())) {
+        err = "loop_adapter: incomplete pass/rem delta pair for " + pfx;
+        return false;
+    }
+    const bool has_deltas = (itp != tensors.end() && itr != tensors.end());
+    if (has_deltas) {
+        if (itp->second.shape.size() != 2 || itr->second.shape.size() != 2 ||
+            itp->second.shape[0] < 1 || itr->second.shape[0] != itp->second.shape[0] ||
+            itp->second.shape[1] != rank || itr->second.shape[1] != rank) {
+            err = "loop_adapter: invalid pass/rem delta shape for " + pfx;
+            return false;
+        }
+        if (consumed) {
+            consumed->insert(key_p);
+            consumed->insert(key_r);
+        }
+    }
+
+    if (rank == 0 || is_all_zero_f32(ta.data) || is_all_zero_f32(tb.data)) {
+        out.skipped_zero = true;
+        return true;
+    }
+
+    const float scale = (lora_alpha > 0.0f) ? (lora_alpha / (float) rank) : 1.0f;
+    std::vector<float> gate((size_t) rank, 1.0f);
+    if (per_pass && has_deltas && p_idx >= 0 && rem_idx >= 0) {
+        const int ns = (int) itp->second.shape[0];
+        const int pi = clamp_slot(p_idx, ns, max_slot);
+        const int ri = clamp_slot(rem_idx, ns, max_slot);
+        for (int r = 0; r < rank; ++r) {
+            gate[(size_t) r] += itp->second.data[(size_t) pi * (size_t) rank + (size_t) r] +
+                                itr->second.data[(size_t) ri * (size_t) rank + (size_t) r];
+        }
+    }
+    out.b_eff.resize((size_t) out_dim * (size_t) rank);
+    for (int o = 0; o < out_dim; ++o) {
+        for (int r = 0; r < rank; ++r) {
+            out.b_eff[(size_t) o * (size_t) rank + (size_t) r] =
+                tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
+        }
+    }
+    if (is_all_zero_f32(out.b_eff)) {
+        out.b_eff.clear();
+        out.skipped_zero = true;
+        return true;
+    }
+    out.a_data = &ta.data;
+    return true;
+}
+
+bool validate_and_account_cpu(const std::map<std::string, HostTensor>& tensors, LoopAdapter& cfg,
+                              bool per_pass_cond, const std::vector<int>& expected_mixer_layers,
+                              std::vector<bool>& has_mixer_step, std::string& err) {
+    std::set<std::string> consumed;
+    auto req = [&](const std::string& name) -> const HostTensor* {
+        auto it = tensors.find(name);
+        if (it == tensors.end()) {
+            err = "loop_adapter: missing tensor '" + name + "'";
+            return nullptr;
+        }
+        consumed.insert(name);
+        return &it->second;
+    };
+    auto check_pair_2d = [&](const std::string& kp, const std::string& kr, int64_t cols,
+                             const HostTensor** out_p, const HostTensor** out_r) -> bool {
+        auto ip = tensors.find(kp);
+        auto ir = tensors.find(kr);
+        if ((ip != tensors.end()) != (ir != tensors.end())) {
+            err = "loop_adapter: incomplete pass/rem tensor pair '" + kp + "' / '" + kr + "'";
+            return false;
+        }
+        if (ip == tensors.end()) {
+            if (out_p) *out_p = nullptr;
+            if (out_r) *out_r = nullptr;
+            return true;
+        }
+        if (ip->second.shape.size() != 2 || ir->second.shape.size() != 2 ||
+            ip->second.shape[0] < 1 || ip->second.shape[0] != ir->second.shape[0] ||
+            ip->second.shape[1] != cols || ir->second.shape[1] != cols) {
+            err = "loop_adapter: invalid pass/rem shape for '" + kp + "' / '" + kr + "'";
+            return false;
+        }
+        consumed.insert(kp);
+        consumed.insert(kr);
+        if (out_p) *out_p = &ip->second;
+        if (out_r) *out_r = &ir->second;
+        return true;
+    };
+
+    const int core_len = cfg.core_end - cfg.core_start;
+    const int max_slot = (cfg.t_max >= 2) ? std::max(0, cfg.t_max - 2) : -1;
+
+    // 1. WorkspaceEntry (required: 6 base + optional: 4 _pass/_rem)
+    const HostTensor* ns_w = req("workspace_entry.norm_s.weight");
+    const HostTensor* na_w = req("workspace_entry.norm_a.weight");
+    const HostTensor* ea = req("workspace_entry.entry_a");
+    const HostTensor* eb = req("workspace_entry.entry_b");
+    const HostTensor* gsb = req("workspace_entry.g_state_base");
+    const HostTensor* gmb = req("workspace_entry.g_mix_base");
+    if (!ns_w || !na_w || !ea || !eb || !gsb || !gmb) return false;
+    if ((int64_t) ns_w->data.size() != cfg.hc_dim || (int64_t) na_w->data.size() != cfg.hc_dim ||
+        (int64_t) gsb->data.size() != cfg.hc_dim || (int64_t) gmb->data.size() != cfg.hc_dim ||
+        ea->shape.size() != 2 || ea->shape[1] != 2 * cfg.hc_dim ||
+        eb->shape.size() != 2 || eb->shape[0] != cfg.hc_dim || eb->shape[1] != ea->shape[0]) {
+        err = "loop_adapter: workspace_entry tensor shape mismatch";
+        return false;
+    }
+    cfg.entry_rank = (int) ea->shape[0];
+    if (cfg.entry_rank <= 0 || cfg.entry_rank > kMaxRank) {
+        err = "loop_adapter: workspace_entry rank out of range (1.." + std::to_string(kMaxRank) + ")";
+        return false;
+    }
+    if (!check_pair_2d("workspace_entry.g_state_pass", "workspace_entry.g_state_rem", cfg.hc_dim, nullptr, nullptr) ||
+        !check_pair_2d("workspace_entry.g_mix_pass", "workspace_entry.g_mix_rem", cfg.hc_dim, nullptr, nullptr)) {
+        return false;
+    }
+
+    // 2. CrossPassMixers (sparse optional for alesha-v3 / explicit mixer_layers, dense otherwise)
+    has_mixer_step.assign((size_t) core_len, false);
+    std::vector<bool> want_mixer_step((size_t) core_len, false);
+    const bool has_explicit_mixers = !expected_mixer_layers.empty();
+    if (has_explicit_mixers) {
+        for (int ml : expected_mixer_layers) {
+            const int step = ml - cfg.core_start;
+            if (step < 0 || step >= core_len) {
+                err = "loop_adapter: mixer_layers entry " + std::to_string(ml) +
+                      " outside core [" + std::to_string(cfg.core_start) + "," + std::to_string(cfg.core_end) + ")";
+                return false;
+            }
+            want_mixer_step[(size_t) step] = true;
+        }
+    }
+    const bool allow_sparse_mixers = has_explicit_mixers || (cfg.format == "alesha-v3");
+    int active_mixers = 0;
+    cfg.mixer_layers.clear();
+    for (int i = 0; i < core_len; ++i) {
+        const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
+        bool any_key = false;
+        for (auto it = tensors.lower_bound(pfx); it != tensors.end() && it->first.rfind(pfx, 0) == 0; ++it) {
+            any_key = true;
+            break;
+        }
+        const bool require_step = has_explicit_mixers ? want_mixer_step[(size_t) i]
+                                                      : (!allow_sparse_mixers || any_key);
+        if (!require_step) continue;
+
+        const HostTensor* nw = req(pfx + "norm.weight");
+        const HostTensor* ma = req(pfx + "mix_a");
+        const HostTensor* mb = req(pfx + "mix_b");
+        const HostTensor* gm = req(pfx + "gamma");
+        const HostTensor* dk = req(pfx + "delta_kappa");
+        if (!nw || !ma || !mb || !gm || !dk) return false;
+        if ((int64_t) nw->data.size() != cfg.hc_dim ||
+            (int64_t) gm->data.size() != cfg.hc_dim || (int64_t) dk->data.size() != cfg.hc_dim ||
+            ma->shape.size() != 2 || ma->shape[1] != cfg.hc_dim ||
+            mb->shape.size() != 2 || mb->shape[0] != cfg.hc_dim || mb->shape[1] != ma->shape[0]) {
+            err = "loop_adapter: mixer shape mismatch at core step " + std::to_string(i);
+            return false;
+        }
+        const int mr = (int) ma->shape[0];
+        if (mr <= 0 || mr > kMaxRank) {
+            err = "loop_adapter: mixer rank out of range at core step " + std::to_string(i);
+            return false;
+        }
+        cfg.mixer_rank = mr;
+        if (!check_pair_2d(pfx + "gamma_pass", pfx + "gamma_rem", cfg.hc_dim, nullptr, nullptr) ||
+            !check_pair_2d(pfx + "dkappa_pass", pfx + "dkappa_rem", cfg.hc_dim, nullptr, nullptr)) {
+            return false;
+        }
+        has_mixer_step[(size_t) i] = true;
+        cfg.mixer_layers.push_back(cfg.core_start + i);
+        ++active_mixers;
+    }
+    if (allow_sparse_mixers && active_mixers == 0) {
+        err = "loop_adapter: no core_steps.*.mixer.* tensors found in checkpoint";
+        return false;
+    }
+
+    // 3. Core LoRAs (optional; lora_rank=0 checkpoints like alesha-v3 have none)
+    int total_hooks = 0;
+    int skipped_zero = 0;
+    const int check_p_idx = 0;
+    const int check_rem_idx = 0;
+    for (int i = 0; i < core_len; ++i) {
+        const std::string lpfx = "core_steps." + std::to_string(i) + ".layer.";
+        for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
+            FoldedLoraCpu folded;
+            if (!fold_lora_cpu(tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha,
+                               check_p_idx, check_rem_idx, per_pass_cond, max_slot, &consumed, folded, err)) {
+                return false;
+            }
+            if (folded.present) {
+                if (folded.skipped_zero) ++skipped_zero;
+                else ++total_hooks;
+            }
+        }
+    }
+
+    // 4. Coda LoRAs (optional; coda_lora_layers=0 in alesha-v3)
+    const int n_coda = std::max(0, std::min(cfg.coda_lora_layers, (int) (cfg.n_layers - cfg.core_end)));
+    cfg.coda_lora_layers = n_coda;
+    for (int j = 0; j < n_coda; ++j) {
+        const std::string cpfx = "coda." + std::to_string(j) + ".";
+        for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
+            FoldedLoraCpu folded;
+            if (!fold_lora_cpu(tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha,
+                               -1, -1, false, max_slot, &consumed, folded, err)) {
+                return false;
+            }
+            if (folded.present) {
+                if (folded.skipped_zero) ++skipped_zero;
+                else ++total_hooks;
+            }
+        }
+    }
+
+    // 5. Strict unread-tensor accounting (fail closed on any unrecognized key)
+    std::vector<std::string> unread;
+    for (const auto& [name, _] : tensors) {
+        if (consumed.find(name) == consumed.end()) unread.push_back(name);
+    }
+    cfg.tensors_total = (int) tensors.size();
+    cfg.tensors_read = (int) consumed.size();
+    cfg.tensors_unread = (int) unread.size();
+    cfg.skipped_zero_loras = skipped_zero;
+    cfg.total_lora_hooks = total_hooks;
+
+    if (!unread.empty()) {
+        std::string sample;
+        const size_t show = std::min<size_t>(unread.size(), 5);
+        for (size_t k = 0; k < show; ++k) {
+            if (k > 0) sample += ", ";
+            sample += unread[k];
+        }
+        if (unread.size() > show) sample += ", ...";
+        err = "loop_adapter: " + std::to_string(cfg.tensors_read) + " tensors read, " +
+              std::to_string(cfg.skipped_zero_loras) + " skipped (all-zero), " +
+              std::to_string(cfg.tensors_unread) + " unread (failing closed): " + sample;
+        return false;
+    }
+    return true;
+}
+
+#if !defined(STRATA_LOOP_ADAPTER_CPU_ONLY)
 
 struct WorkspaceEntryDev {
     float* norm_s_w = nullptr;   // [hc_dim]
@@ -384,6 +715,7 @@ struct WorkspaceEntryDev {
 };
 
 struct CrossPassMixerStepDev {
+    bool present = false;
     float* norm_w = nullptr;     // [hc_dim]
     float* mix_a = nullptr;      // [mixer_rank, hc_dim]
     float* mix_b = nullptr;      // [hc_dim, mixer_rank]
@@ -767,87 +1099,39 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     }
 }
 
-const char* target_suffix(LoopTarget t) {
-    switch (t) {
-        case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
-        case LoopTarget::kGdnZ: return "linear_attn.in_proj_z";
-        case LoopTarget::kGdnA: return "linear_attn.in_proj_a";
-        case LoopTarget::kGdnB: return "linear_attn.in_proj_b";
-        case LoopTarget::kGdnOut: return "linear_attn.out_proj";
-        case LoopTarget::kQsaQ: return "self_attn.q_proj";
-        case LoopTarget::kQsaK: return "self_attn.k_proj";
-        case LoopTarget::kQsaV: return "self_attn.v_proj";
-        case LoopTarget::kQsaO: return "self_attn.o_proj";
-        case LoopTarget::kMoeGate: return "mlp.gate";
-        case LoopTarget::kShGate: return "mlp.shared_expert.gate_proj";
-        case LoopTarget::kShUp: return "mlp.shared_expert.up_proj";
-        case LoopTarget::kShDown: return "mlp.shared_expert.down_proj";
-        default: return "";
-    }
-}
-
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
                         const std::string& pfx, float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot,
-                        std::map<std::string, float*>& shared_a, LoopLoraPair& dst, std::string& err) {
-    auto ita = tensors.find(pfx + ".lora_a");
-    auto itb = tensors.find(pfx + ".lora_b");
-    if (ita == tensors.end() || itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
-    const HostTensor& ta = ita->second;
-    const HostTensor& tb = itb->second;
-    if (ta.shape.size() != 2 || tb.shape.size() != 2 || ta.shape[0] != tb.shape[1]) {
-        err = "loop_adapter: invalid LoRA shapes for " + pfx;
+                        std::map<std::string, float*>& shared_a, LoopLoraPair& dst, int* skipped_zero_out,
+                        std::string& err) {
+    FoldedLoraCpu folded;
+    if (!fold_lora_cpu(tensors, pfx, lora_alpha, p_idx, rem_idx, per_pass, max_slot, nullptr, folded, err)) {
         return false;
     }
-    const int rank = (int) ta.shape[0];
-    const int in_dim = (int) ta.shape[1];
-    const int out_dim = (int) tb.shape[0];
-    if (rank <= 0 || rank > kMaxRank) {
-        err = "loop_adapter: unsupported LoRA rank " + std::to_string(rank) + " for " + pfx;
-        return false;
-    }
-    const float scale = (lora_alpha > 0.0f) ? (lora_alpha / (float) rank) : 1.0f;
-    std::vector<float> gate((size_t) rank, 1.0f);
-    if (per_pass && p_idx >= 0 && rem_idx >= 0) {
-        auto itp = tensors.find(pfx + ".pass_delta");
-        auto itr = tensors.find(pfx + ".rem_delta");
-        if (itp != tensors.end() && itr != tensors.end() && itp->second.shape.size() == 2 &&
-            itp->second.shape[1] == rank) {
-            const int ns = (int) itp->second.shape[0];
-            const int pi = clamp_slot(p_idx, ns, max_slot);
-            const int ri = clamp_slot(rem_idx, ns, max_slot);
-            for (int r = 0; r < rank; ++r) {
-                gate[(size_t) r] += itp->second.data[(size_t) pi * (size_t) rank + (size_t) r] +
-                                    itr->second.data[(size_t) ri * (size_t) rank + (size_t) r];
-            }
-        }
-    }
-    std::vector<float> b_eff((size_t) out_dim * (size_t) rank);
-    for (int o = 0; o < out_dim; ++o) {
-        for (int r = 0; r < rank; ++r) {
-            b_eff[(size_t) o * (size_t) rank + (size_t) r] =
-                tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
-        }
+    if (!folded.present) return true;
+    if (folded.skipped_zero) {
+        if (skipped_zero_out) ++(*skipped_zero_out);
+        return true;  // keep dst empty; zero VRAM allocated & fused kernels stay active
     }
     float* d_a = nullptr;
     auto it_sa = shared_a.find(pfx);
     if (it_sa != shared_a.end()) {
         d_a = it_sa->second;
     } else {
-        d_a = st.upload_f32(ta.data, err);
+        d_a = st.upload_f32(*folded.a_data, err);
         if (!d_a) return false;
         shared_a.emplace(pfx, d_a);
     }
     dst.a = d_a;
-    dst.b_eff = st.upload_f32(b_eff, err);
+    dst.b_eff = st.upload_f32(folded.b_eff, err);
     if (!dst.b_eff) return false;
-    dst.in_dim = in_dim;
-    dst.out_dim = out_dim;
-    dst.rank = rank;
+    dst.in_dim = folded.in_dim;
+    dst.out_dim = folded.out_dim;
+    dst.rank = folded.rank;
     return true;
 }
 
 bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, HostTensor>& tensors, LoopAdapter& cfg,
-                     bool per_pass_cond, std::string& err) {
+                     bool per_pass_cond, const std::vector<bool>& has_mixer_step, std::string& err) {
     st.reset();
     st.device = dev;
 
@@ -870,19 +1154,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const HostTensor* ea = req("workspace_entry.entry_a");
         const HostTensor* eb = req("workspace_entry.entry_b");
         if (!ns_w || !na_w || !ea || !eb || !gsb || !gmb) { st.reset(); return false; }
-        if ((int64_t) ns_w->data.size() != cfg.hc_dim || (int64_t) na_w->data.size() != cfg.hc_dim ||
-            ea->shape.size() != 2 || ea->shape[1] != 2 * cfg.hc_dim || eb->shape.size() != 2 ||
-            eb->shape[0] != cfg.hc_dim || eb->shape[1] != ea->shape[0]) {
-            err = "loop_adapter: workspace_entry tensor shape mismatch";
-            st.reset();
-            return false;
-        }
         cfg.entry_rank = (int) ea->shape[0];
-        if (cfg.entry_rank > kMaxRank) {
-            err = "loop_adapter: workspace_entry rank exceeds " + std::to_string(kMaxRank);
-            st.reset();
-            return false;
-        }
         st.we.norm_s_w = st.upload_f32(ns_w->data, err);
         st.we.norm_a_w = st.upload_f32(na_w->data, err);
         st.we.entry_a = st.upload_f32(ea->data, err);
@@ -893,10 +1165,11 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         }
     }
 
-    // 2. CrossPassMixers shared weights [core_len]
+    // 2. CrossPassMixers shared weights [core_len] (sparse optional per core step)
     st.mixers.resize((size_t) core_len);
     std::vector<const HostTensor*> mix_gm((size_t) core_len, nullptr), mix_dk((size_t) core_len, nullptr);
     for (int i = 0; i < core_len; ++i) {
+        if ((size_t) i >= has_mixer_step.size() || !has_mixer_step[(size_t) i]) continue;
         const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
         const HostTensor* nw = req(pfx + "norm.weight");
         const HostTensor* ma = req(pfx + "mix_a");
@@ -904,14 +1177,9 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const HostTensor* gm = req(pfx + "gamma");
         const HostTensor* dk = req(pfx + "delta_kappa");
         if (!nw || !ma || !mb || !gm || !dk) { st.reset(); return false; }
-        if ((int64_t) nw->data.size() != cfg.hc_dim || ma->shape.size() != 2 || ma->shape[1] != cfg.hc_dim ||
-            mb->shape.size() != 2 || mb->shape[0] != cfg.hc_dim || mb->shape[1] != ma->shape[0]) {
-            err = "loop_adapter: mixer shape mismatch at core step " + std::to_string(i);
-            st.reset();
-            return false;
-        }
         cfg.mixer_rank = (int) ma->shape[0];
         auto& mx = st.mixers[(size_t) i];
+        mx.present = true;
         mx.norm_w = st.upload_f32(nw->data, err);
         mx.mix_a = st.upload_f32(ma->data, err);
         mx.mix_b = st.upload_f32(mb->data, err);
@@ -926,6 +1194,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     const size_t n_tgt = (size_t) LoopTarget::kCount;
     int max_in_dim = (int) cfg.n_embd;
     int total_hooks = 0;
+    int skipped_zero = 0;
     auto it_gsp = tensors.find("workspace_entry.g_state_pass");
     auto it_gsr = tensors.find("workspace_entry.g_state_rem");
     auto it_gmp = tensors.find("workspace_entry.g_mix_pass");
@@ -964,35 +1233,38 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             if (!plan.we_gs_eff[(size_t) p_idx] || !plan.we_gm_eff[(size_t) p_idx]) { st.reset(); return false; }
 
             for (int i = 0; i < core_len; ++i) {
-                const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
-                auto it_gp = tensors.find(pfx + "gamma_pass");
-                auto it_gr = tensors.find(pfx + "gamma_rem");
-                auto it_dp = tensors.find(pfx + "dkappa_pass");
-                auto it_dr = tensors.find(pfx + "dkappa_rem");
-                std::vector<float> gv = mix_gm[(size_t) i]->data;
-                std::vector<float> dv = mix_dk[(size_t) i]->data;
-                if (per_pass_cond && it_gp != tensors.end() && it_gr != tensors.end() && it_dp != tensors.end() &&
-                    it_dr != tensors.end()) {
-                    const int nsl = (int) it_gp->second.shape[0];
-                    const int pi = clamp_slot(p_idx, nsl, max_slot);
-                    const int ri = clamp_slot(rem_idx, nsl, max_slot);
-                    for (int64_t j = 0; j < cfg.hc_dim; ++j) {
-                        gv[(size_t) j] += it_gp->second.data[(size_t) pi * (size_t) cfg.hc_dim + (size_t) j] +
-                                          it_gr->second.data[(size_t) ri * (size_t) cfg.hc_dim + (size_t) j];
-                        dv[(size_t) j] += it_dp->second.data[(size_t) pi * (size_t) cfg.hc_dim + (size_t) j] +
-                                          it_dr->second.data[(size_t) ri * (size_t) cfg.hc_dim + (size_t) j];
-                    }
-                }
                 const size_t mi = (size_t) p_idx * (size_t) core_len + (size_t) i;
-                plan.mix_g_eff[mi] = st.upload_f32(gv, err);
-                plan.mix_dk_eff[mi] = st.upload_f32(dv, err);
-                if (!plan.mix_g_eff[mi] || !plan.mix_dk_eff[mi]) { st.reset(); return false; }
+                if (st.mixers[(size_t) i].present) {
+                    const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
+                    auto it_gp = tensors.find(pfx + "gamma_pass");
+                    auto it_gr = tensors.find(pfx + "gamma_rem");
+                    auto it_dp = tensors.find(pfx + "dkappa_pass");
+                    auto it_dr = tensors.find(pfx + "dkappa_rem");
+                    std::vector<float> gv = mix_gm[(size_t) i]->data;
+                    std::vector<float> dv = mix_dk[(size_t) i]->data;
+                    if (per_pass_cond && it_gp != tensors.end() && it_gr != tensors.end() && it_dp != tensors.end() &&
+                        it_dr != tensors.end()) {
+                        const int nsl = (int) it_gp->second.shape[0];
+                        const int pi = clamp_slot(p_idx, nsl, max_slot);
+                        const int ri = clamp_slot(rem_idx, nsl, max_slot);
+                        for (int64_t j = 0; j < cfg.hc_dim; ++j) {
+                            gv[(size_t) j] += it_gp->second.data[(size_t) pi * (size_t) cfg.hc_dim + (size_t) j] +
+                                              it_gr->second.data[(size_t) ri * (size_t) cfg.hc_dim + (size_t) j];
+                            dv[(size_t) j] += it_dp->second.data[(size_t) pi * (size_t) cfg.hc_dim + (size_t) j] +
+                                              it_dr->second.data[(size_t) ri * (size_t) cfg.hc_dim + (size_t) j];
+                        }
+                    }
+                    plan.mix_g_eff[mi] = st.upload_f32(gv, err);
+                    plan.mix_dk_eff[mi] = st.upload_f32(dv, err);
+                    if (!plan.mix_g_eff[mi] || !plan.mix_dk_eff[mi]) { st.reset(); return false; }
+                }
 
                 const std::string lpfx = "core_steps." + std::to_string(i) + ".layer.";
                 for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
                     LoopLoraPair& dst = plan.core_loras[mi * n_tgt + (size_t) t];
                     if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, p_idx,
-                                            rem_idx, per_pass_cond, max_slot, shared_a, dst, err)) {
+                                            rem_idx, per_pass_cond, max_slot, shared_a, dst,
+                                            (T == 2) ? &skipped_zero : nullptr, err)) {
                         st.reset();
                         return false;
                     }
@@ -1014,7 +1286,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
             if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, -1, -1, false,
-                                    max_slot, shared_a, dst, err)) {
+                                    max_slot, shared_a, dst, &skipped_zero, err)) {
                 st.reset();
                 return false;
             }
@@ -1042,6 +1314,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     }
 
     cfg.total_lora_hooks = total_hooks;
+    cfg.skipped_zero_loras = skipped_zero;
     st.ready = true;
     return true;
 }
@@ -1110,9 +1383,76 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
     cfg.hc = hc;
     cfg.hc_dim = n_embd * hc;
     cfg.ckpt_path = safetensors_path;
+    // Geometry-aware defaults when neither __metadata__ nor sidecar JSON overrides them.
+    if (n_layers == 40) {  // q4_lite (Qwen4-35B-A3B)
+        cfg.core_start = 12;
+        cfg.core_end = 28;
+    } else if (n_layers == 48) {  // flash_next (Qwen3.8-Flash-Next)
+        cfg.core_start = 16;
+        cfg.core_end = 32;
+    }
     bool per_pass_cond = true;
+    bool has_coda_override = false;
+    std::vector<int> expected_mixer_layers;
 
-    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
+    std::map<std::string, HostTensor> tensors;
+    std::map<std::string, std::string> metadata;
+    if (!load_safetensors_cpu(safetensors_path, tensors, err, &metadata)) return false;
+
+    // Apply safetensors __metadata__ first (sidecar JSON overrides below if present).
+    {
+        auto parse_meta_int = [&](const char* k, int& dst) -> bool {
+            auto it = metadata.find(k);
+            if (it == metadata.end()) return true;
+            char* ep = nullptr;
+            const long v = std::strtol(it->second.c_str(), &ep, 10);
+            if (ep == it->second.c_str() || *ep != '\0' || v < std::numeric_limits<int>::min() ||
+                v > std::numeric_limits<int>::max()) {
+                err = "loop_adapter: invalid integer metadata '" + std::string(k) + "'='" + it->second + "'";
+                return false;
+            }
+            dst = static_cast<int>(v);
+            return true;
+        };
+        auto parse_meta_flt = [&](const char* k, float& dst) -> bool {
+            auto it = metadata.find(k);
+            if (it == metadata.end()) return true;
+            char* ep = nullptr;
+            const float v = std::strtof(it->second.c_str(), &ep);
+            if (ep == it->second.c_str() || *ep != '\0' || !std::isfinite(v)) {
+                err = "loop_adapter: invalid float metadata '" + std::string(k) + "'='" + it->second + "'";
+                return false;
+            }
+            dst = v;
+            return true;
+        };
+        auto it_fmt = metadata.find("format");
+        if (it_fmt != metadata.end()) cfg.format = it_fmt->second;
+        auto it_mode = metadata.find("mode");
+        if (it_mode != metadata.end()) cfg.mode = it_mode->second;
+        auto it_coda = metadata.find("coda_lora_layers");
+        if (it_coda != metadata.end()) has_coda_override = true;
+        if (!parse_meta_int("core_start", cfg.core_start) ||
+            !parse_meta_int("core_end", cfg.core_end) ||
+            !parse_meta_int("coda_lora_layers", cfg.coda_lora_layers) ||
+            !parse_meta_int("t_max", cfg.t_max) ||
+            !parse_meta_int("T_max", cfg.t_max) ||
+            !parse_meta_int("max_trained_passes", cfg.t_max) ||
+            !parse_meta_flt("lora_alpha", cfg.lora_alpha)) {
+            return false;
+        }
+        auto it_ppc = metadata.find("per_pass_conditioning");
+        if (it_ppc != metadata.end()) {
+            if (it_ppc->second == "true" || it_ppc->second == "1") per_pass_cond = true;
+            else if (it_ppc->second == "false" || it_ppc->second == "0") per_pass_cond = false;
+            else {
+                err = "loop_adapter: invalid boolean metadata 'per_pass_conditioning'='" + it_ppc->second + "'";
+                return false;
+            }
+        }
+    }
+
+    // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode, mixer_layers.
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
@@ -1180,11 +1520,40 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
                         dst = it->second.str;
                         return true;
                     };
+                    auto get_int_arr = [&](const char* k, std::vector<int>& dst) -> bool {
+                        auto it = obj_val.obj.find(k);
+                        if (it == obj_val.obj.end()) return true;
+                        if (it->second.type != JsonVal::kArr) {
+                            err = "loop_adapter: invalid array '" + std::string(k) + "' in sidecar " + jpath;
+                            return false;
+                        }
+                        dst.clear();
+                        for (const auto& elem : it->second.arr) {
+                            if (elem.type != JsonVal::kNum || !std::isfinite(elem.num) ||
+                                elem.num != std::floor(elem.num) ||
+                                elem.num < static_cast<double>(std::numeric_limits<int>::min()) ||
+                                elem.num > static_cast<double>(std::numeric_limits<int>::max())) {
+                                err = "loop_adapter: invalid integer in '" + std::string(k) + "' in sidecar " + jpath;
+                                return false;
+                            }
+                            dst.push_back(static_cast<int>(elem.num));
+                        }
+                        return true;
+                    };
+                    if (obj_val.obj.find("coda_lora_layers") != obj_val.obj.end()) has_coda_override = true;
+                    int lora_rank_dummy = 0;
+                    if (!get_int("lora_rank", lora_rank_dummy)) return false;
+                    if (lora_rank_dummy < 0 || lora_rank_dummy > kMaxRank) {
+                        err = "loop_adapter: invalid lora_rank=" + std::to_string(lora_rank_dummy) +
+                              " (expected [0, " + std::to_string(kMaxRank) + "])";
+                        return false;
+                    }
                     return get_int("core_start", cfg.core_start) && get_int("core_end", cfg.core_end) &&
                            get_int("coda_lora_layers", cfg.coda_lora_layers) && get_int("t_max", cfg.t_max) &&
                            get_int("T_max", cfg.t_max) && get_int("max_trained_passes", cfg.t_max) &&
                            get_flt("lora_alpha", cfg.lora_alpha) &&
-                           get_bool("per_pass_conditioning", per_pass_cond) && get_str("mode", cfg.mode);
+                           get_bool("per_pass_conditioning", per_pass_cond) && get_str("mode", cfg.mode) &&
+                           get_int_arr("mixer_layers", expected_mixer_layers);
                 };
                 if (!read_cfg_obj(jroot)) return false;
                 auto it_lc = jroot.obj.find("loop_config");
@@ -1193,6 +1562,14 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
                 }
             }
         }
+    }
+
+    if (!has_coda_override && cfg.format == "alesha-v3") {
+        bool any_coda = false;
+        for (const auto& [k, _] : tensors) {
+            if (k.rfind("coda.", 0) == 0) { any_coda = true; break; }
+        }
+        if (!any_coda) cfg.coda_lora_layers = 0;
     }
 
     if (cfg.core_start < 0 || cfg.core_end <= cfg.core_start || cfg.core_end > n_layers) {
@@ -1213,13 +1590,21 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
         return false;
     }
 
-    std::map<std::string, HostTensor> tensors;
-    if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
+    // Strict schema + unread-tensor accounting + zero-LoRA check on CPU before any GPU allocation.
+    std::vector<bool> has_mixer_step;
+    if (!validate_and_account_cpu(tensors, cfg, per_pass_cond, expected_mixer_layers, has_mixer_step, err)) {
+        return false;
+    }
 
     if (max_passes == 1) {
-        char buf[256];
-        std::snprintf(buf, sizeof buf, "T=1 (stock parity) core=[%d,%d) coda=%d t_max=%d mode=%s", cfg.core_start,
-                      cfg.core_end, cfg.coda_lora_layers, cfg.t_max, cfg.mode.c_str());
+        g_pub = cfg;
+        g_per_pass_cond = per_pass_cond;
+        char buf[384];
+        std::snprintf(buf, sizeof buf,
+                      "T=1 (stock parity) core=[%d,%d) coda=%d t_max=%d mode=%s; "
+                      "%d tensors read, %d skipped (all-zero), %d unread",
+                      cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.t_max, cfg.mode.c_str(),
+                      cfg.tensors_read, cfg.skipped_zero_loras, cfg.tensors_unread);
         summary = buf;
         return true;
     }
@@ -1229,17 +1614,20 @@ bool loop_adapter_load(const std::string& safetensors_path, int default_passes, 
     return false;
 #else
     const int dev = current_dev();
-    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, has_mixer_step, err)) return false;
 #endif
 
     cfg.is_loaded = true;
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
 
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d (max=%d) core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f",
+    char buf[384];
+    std::snprintf(buf, sizeof buf,
+                  "T=%d (max=%d) core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f; "
+                  "%d tensors read, %d skipped (all-zero), %d unread",
                   cfg.num_passes, cfg.max_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers,
-                  cfg.total_lora_hooks, cfg.mode.c_str(), cfg.cd_omega);
+                  cfg.total_lora_hooks, cfg.mode.c_str(), cfg.cd_omega,
+                  cfg.tensors_read, cfg.skipped_zero_loras, cfg.tensors_unread);
     summary = buf;
     return true;
 }
@@ -1275,7 +1663,11 @@ bool loop_adapter_replicate(std::string& err) {
     std::map<std::string, HostTensor> tensors;
     if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
     LoopAdapter cfg_copy = g_pub;
-    return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, err);
+    std::vector<bool> has_mixer_step;
+    if (!validate_and_account_cpu(tensors, cfg_copy, g_per_pass_cond, cfg_copy.mixer_layers, has_mixer_step, err)) {
+        return false;
+    }
+    return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, has_mixer_step, err);
 #endif
 }
 
@@ -1553,6 +1945,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const size_t mi = (size_t) pass_idx * (size_t) la.core_len() + (size_t) core_step;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const auto& mx = st.mixers[(size_t) core_step];
+    if (!mx.present || plan.mix_g_eff[mi] == nullptr || plan.mix_dk_eff[mi] == nullptr) return;
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;

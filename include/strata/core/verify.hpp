@@ -26,6 +26,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -481,6 +482,7 @@ private:
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
     int fl_T_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
+    std::vector<strata::kernels::LoopStep> pl_plan_;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
@@ -579,7 +581,7 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
-    static constexpr int kMaxLoopGraphPasses = 4;   ///< HIP Graph banks for loop_passes = 1..4
+    static constexpr int kMaxLoopGraphPasses = 8;   ///< HIP Graph banks for loop_passes = 1..8 (matches loop_adapter_load)
     int pass_slot() const;   // 0..kMaxLoopGraphPasses-1 (loop_passes - 1 when loop_adapter capable, else 0)
     cudaGraphExec_t exec_[kMaxLoopGraphPasses][9][2] = {};      ///< [pass_slot][window T][head slot]
     cudaGraphExec_t exec_nr_[kMaxLoopGraphPasses][9][2] = {};   // #871: doorbell variant

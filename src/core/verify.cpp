@@ -1255,6 +1255,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
+        if (stp.save_anchor_before) {
+            cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cs);
+        }
         if (stp.run_workspace_entry) {
             loop_workspace_entry(R_anchor_ + (size_t) tb * HC * N, R_mprev_ + (size_t) tb * HC * N, Rt(tb),
                                  pass - 1, n, cs);
@@ -3413,7 +3417,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit()) {
+    if (last_t_ == 1 && !always_publish_ && !g_qfuse() && one_token_self_commit()) {
         // a one-token window has advanced the state itself (record_window): no commit graph
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -4219,7 +4223,12 @@ bool Verifier::capture_all(std::string& err) {
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const auto& la = strata::kernels::loop_adapter();
     const int orig_passes = la.num_passes;
-    const int p_max = la.capable() ? std::min(la.max_passes, kMaxLoopGraphPasses) : 1;
+    if (la.capable() && la.max_passes > kMaxLoopGraphPasses) {
+        err = "verify: loop adapter max_passes=" + std::to_string(la.max_passes) +
+              " exceeds kMaxLoopGraphPasses=" + std::to_string(kMaxLoopGraphPasses);
+        return false;
+    }
+    const int p_max = la.capable() ? la.max_passes : 1;
     struct RestoreLoopPasses {
         int saved;
         bool active;
@@ -4310,9 +4319,10 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
     const int G = groups_[T] > 0 ? groups_[T] : 1;
+    pl_plan_ = strata::kernels::build_loop_schedule(g_->n_layers, g_->qsa_interval, lb_, le_);
     fl_T_ = T;
     fl_k_ = 0;
-    fl_total_ = (le_ - lb_) * G;
+    fl_total_ = (int64_t) pl_plan_.size() * G;
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -4369,7 +4379,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     while (fl_k_ < fl_total_) {
-        const int64_t l = lb_ + fl_k_ / G;
+        const int64_t step_idx = fl_k_ / G;
+        const int64_t l = (step_idx >= 0 && (size_t) step_idx < pl_plan_.size())
+                              ? pl_plan_[(size_t) step_idx].layer
+                              : (lb_ + step_idx);
         const uint32_t want = (uint32_t) (fl_k_ + 1);
         if (*(volatile uint32_t*) h_seq_ < want) {
             const double now = now_ms();
