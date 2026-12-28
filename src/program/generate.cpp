@@ -6386,15 +6386,19 @@ int main(int argc, char** argv) {
     // the policy rather than a hint.
     int64_t prefilled = 0;
     if (!profile.empty() && srcp != nullptr) {
-        // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
-        // its range is full (one full layer used to end the whole fill, leaving most layers empty)
+        // #369 (dag08): per layer, pre-filter admitted pairs using the exact same per-layer slot cap logic so
+        // prefetch_pairs / advise_pairs / release_pairs never read, advise, or leak rejected experts.
         const bool per_layer = xcache.per_layer_admission();
-        const int64_t want = per_layer ? (int64_t) profile.size()
-                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
+        const std::vector<std::pair<int32_t, int32_t>> admitted_profile =
+            per_layer ? strata::core::filter_profile_per_layer(profile, g.n_layers, g.n_expert, xcache.slots())
+                      : std::vector<std::pair<int32_t, int32_t>>{};
+        const auto& fill_profile = per_layer ? admitted_profile : profile;
+        const int64_t want = per_layer ? (int64_t) fill_profile.size()
+                                       : std::min<int64_t>((int64_t) fill_profile.size(), xcache.slots());
 #if defined(__linux__)
         // Use Linux O_DIRECT AIO for the startup profile fill (experts.bin and GGUF in place) when not already
         // unbuffered; fall back cleanly to buffered mmap + POSIX_FADV_DONTNEED when unavailable or opted out.
-        if (srcp == &src && o.expert_cache > 0) {
+        if (srcp == &src && o.expert_cache > 0 && want > 0) {
             if (src.unbuffered()) {
                 std::fprintf(stderr, "strata generate: startup profile fill uses O_DIRECT AIO (already unbuffered)\n");
             } else {
@@ -6418,7 +6422,7 @@ int main(int argc, char** argv) {
         } startup_ub_guard{src, srcp == &src && src.startup_unbuffered()};
 #endif
         // #286: an unbuffered file tier reads the pairs in batches of 64, the next batch while this one is copied
-        auto read_batch = [&](int64_t at) { src.prefetch_pairs(profile.data() + at, std::min<int64_t>(64, want - at)); };
+        auto read_batch = [&](int64_t at) { src.prefetch_pairs(fill_profile.data() + at, std::min<int64_t>(64, want - at)); };
         std::future<void> ahead;
         struct AheadGuard {
             std::future<void>& f;
@@ -6426,10 +6430,10 @@ int main(int argc, char** argv) {
         } ahead_guard{ahead};
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
-        if (srcp == &src && !src.unbuffered()) {
+        if (srcp == &src && !src.unbuffered() && want > 0) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 64 : std::max(0, std::atoi(v));
-            if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
+            if (fill_ahead > 0 && !src.advise_pairs(fill_profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
@@ -6444,27 +6448,28 @@ int main(int argc, char** argv) {
                 else read_batch(i);
                 if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
             }
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
-            const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(fill_profile.data() + i + fill_ahead, 1);
+            const auto& pair = fill_profile[(size_t) i];
+            const int32_t slot = xcache.admit(pair.first, pair.second);
             if (slot == strata::core::kNotResident) {
                 if (per_layer) continue;
                 break;
             }
-            const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
+            const uint8_t* b = srcp->blob_stable(pair.first, pair.second);
             if (b == nullptr || !xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first))) {
+                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pair.first))) {
                 std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
             if (drop_buffered) {
-                copied_batch.push_back(profile[(size_t) i]);
+                copied_batch.push_back(pair);
                 if (copied_batch.size() == 64) {
                     (void) src.release_pairs(copied_batch.data(), (int64_t) copied_batch.size());
                     copied_batch.clear();
                 }
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(pair.first);
             ++prefilled;
         }
         if (ahead.valid()) ahead.get();
@@ -6476,9 +6481,9 @@ int main(int argc, char** argv) {
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
-        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                srcp->blob_stable(profile[0].first, profile[0].second), err,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first))) {
+        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(fill_profile[0].first, fill_profile[0].second),
+                                srcp->blob_stable(fill_profile[0].first, fill_profile[0].second), err,
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(fill_profile[0].first))) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }

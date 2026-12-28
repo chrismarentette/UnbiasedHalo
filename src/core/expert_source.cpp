@@ -1058,6 +1058,9 @@ void FileExpertSource::close() {
     direct_.clear();
     for (void* h : pdirect_) close_direct(h);
     pdirect_.clear();
+    startup_ub_ = false;
+    startup_blob_bytes_ = 0;
+    startup_us_ = 0;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
         // the buffers' last copies end before they are freed (#1237)
@@ -1546,31 +1549,71 @@ bool FileExpertSource::release_pairs(const std::pair<int32_t, int32_t>* pairs, i
     if (base_ == nullptr || unmapped_ || !direct_.empty() || pairs == nullptr || n <= 0) return false;
     const long ps = ::sysconf(_SC_PAGESIZE);
     const uint64_t page = ps > 0 ? (uint64_t) ps : 4096ULL;
-    auto drop = [&](int fd, uint64_t off, uint64_t bytes) -> bool {
-        if (fd < 0 || bytes == 0) return false;
-        const uint64_t aligned_s = (off + page - 1) & ~(page - 1);
-        const uint64_t aligned_e = (off + bytes) & ~(page - 1);
-        if (aligned_e <= aligned_s) return false;
-        return ::posix_fadvise(fd, (off_t) aligned_s, (off_t) (aligned_e - aligned_s), POSIX_FADV_DONTNEED) == 0;
+    if ((page & (page - 1)) != 0) return false;
+    struct Span {
+        const uint8_t* map_base;
+        uint64_t map_bytes;
+        int fd;
+        uint64_t start;
+        uint64_t end;
     };
-    bool any = false;
+    std::vector<Span> spans;
+    spans.reserve((size_t) n * (role_ptr_.empty() ? 1u : 3u));
+    auto push_span = [&](const uint8_t* map_base, uint64_t map_bytes, int fd, uint64_t off, uint64_t bytes) {
+        if (map_base == nullptr || fd < 0 || bytes == 0 || off >= map_bytes || bytes > map_bytes - off) return;
+        spans.push_back({map_base, map_bytes, fd, off, off + bytes});
+    };
     for (int64_t i = 0; i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         if (role_ptr_.empty()) {   // experts.bin: one contiguous range
             const uint64_t per = layer_blob_bytes_[(size_t) l];
             const uint64_t off = layer_offsets_[(size_t) l] + (uint64_t) e * per;
-            any |= drop(fd_, off, per);
+            push_span(base_, mapped_bytes_, fd_, off, per);
             continue;
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
             const Map& m = maps_[(size_t) role_file_[k]];
-            if (m.closed || m.fd < 0) continue;
+            if (m.closed || m.fd < 0 || m.base == nullptr) continue;
             const uint64_t off = (uint64_t) (role_ptr_[k] - m.base) + (uint64_t) e * role_bytes_[k];
-            any |= drop(m.fd, off, role_bytes_[k]);
+            push_span(m.base, m.bytes, m.fd, off, role_bytes_[k]);
         }
     }
+    if (spans.empty()) return false;
+    // Coalesce touching/overlapping ranges per (fd, map_base) before rounding inward to page boundaries:
+    // adjacent copied blobs then release their shared boundary page safely (essential for Linux large folios),
+    // while outer boundary pages shared with adjacent uncopied blobs or dense tensors are never touched.
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        if (a.fd != b.fd) return a.fd < b.fd;
+        if (a.map_base != b.map_base) return a.map_base < b.map_base;
+        if (a.start != b.start) return a.start < b.start;
+        return a.end < b.end;
+    });
+    auto drop = [&](const Span& s) -> bool {
+        // Evict only full interior pages wholly inside [s.start, s.end). Sub-page spans are skipped safely.
+        const uint64_t aligned_s = (s.start + page - 1) & ~(page - 1);
+        const uint64_t aligned_e = s.end & ~(page - 1);
+        if (aligned_e <= aligned_s || aligned_e > s.map_bytes) return false;
+        const uint64_t len = aligned_e - aligned_s;
+        // Unmap the MAP_SHARED PTEs first: Linux invalidate_mapping_pages() skips still-mapped PTEs,
+        // making a bare posix_fadvise(POSIX_FADV_DONTNEED) a silent no-op on mmap'd files.
+        const bool madv_ok = ::madvise((void*) (s.map_base + (size_t) aligned_s), (size_t) len, MADV_DONTNEED) == 0;
+        const bool fadv_ok = ::posix_fadvise(s.fd, (off_t) aligned_s, (off_t) len, POSIX_FADV_DONTNEED) == 0;
+        return madv_ok && fadv_ok;
+    };
+    bool any = false;
+    Span cur = spans[0];
+    for (size_t i = 1; i < spans.size(); ++i) {
+        const Span& next = spans[i];
+        if (next.fd == cur.fd && next.map_base == cur.map_base && next.start <= cur.end) {
+            if (next.end > cur.end) cur.end = next.end;
+        } else {
+            any |= drop(cur);
+            cur = next;
+        }
+    }
+    any |= drop(cur);
     return any;
 #else
     (void) pairs; (void) n;

@@ -811,8 +811,8 @@ public:
     /// Mapped reads: asks the OS for these pairs' blobs ahead (platform::advise_willneed).  False when unbuffered,
     /// when read-ahead is off, or before `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
-    /// Mapped reads (Linux): drops these pairs' inward page-aligned spans from the page cache
-    /// (POSIX_FADV_DONTNEED) after they are copied into VRAM.  False when unbuffered, closed, or non-Linux.
+    /// Mapped reads (Linux): drops these pairs' inward page-aligned spans via madvise(MADV_DONTNEED) followed by
+    /// POSIX_FADV_DONTNEED after they are copied into VRAM.  False when unbuffered, closed, or non-Linux.
     bool release_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const;
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;

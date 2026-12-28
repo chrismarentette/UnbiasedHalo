@@ -10,34 +10,43 @@
 //   3. Graceful fallback on tmpfs (/tmp) when O_DIRECT is unsupported (zero fd leak, buffered reads exact).
 //   4. STRATA_STARTUP_UNBUFFERED=0 opt-out.
 //   5. Prior unbuffered() preservation: end_startup_unbuffered() leaves set_unbuffered() state intact.
-//   6. release_pairs() inward page-aligned POSIX_FADV_DONTNEED safety and edge cases.
+//   6. release_pairs() inward page-aligned madvise(MADV_DONTNEED) + POSIX_FADV_DONTNEED safety, edge cases,
+//      and empirical mincore() page-cache eviction verification on ext4/NVMe (experts.bin and GGUF).
+//   7. close() resets startup_unbuffered() cleanly on reopen-after-close.
+//   8. filter_profile_per_layer() pre-filter matches ExpertCache::layer_slot_range exactly.
 
+#include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include "gguf_fixture.hpp"
 
+#include <iostream>
+
+#if defined(__linux__)
+
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/statfs.h>
 #include <sys/vfs.h>
+#include <unistd.h>
 #ifndef TMPFS_MAGIC
 #define TMPFS_MAGIC 0x01021994
-#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -103,10 +112,48 @@ bool path_is_tmpfs(const fs::path& p) {
 #endif
 }
 
+void fsync_file(const fs::path& p) {
+    const int fd = ::open(p.c_str(), O_RDONLY);
+    require(fd >= 0, "open for fsync failed: " + p.string());
+    const int rc = ::fsync(fd);
+    ::close(fd);
+    require(rc == 0, "fsync failed: " + p.string());
+}
+
+void touch_range(const uint8_t* ptr, size_t len) {
+    volatile uint8_t sink = 0;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const size_t page = ps > 0 ? (size_t) ps : 4096u;
+    for (size_t off = 0; off < len; off += page) sink ^= ptr[off];
+    if (len > 0) sink ^= ptr[len - 1];
+    (void) sink;
+}
+
+std::pair<size_t, size_t> count_resident_pages(const uint8_t* ptr, size_t len, bool interior_only) {
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const uintptr_t page = ps > 0 ? (uintptr_t) ps : 4096u;
+    const uintptr_t start = (uintptr_t) ptr;
+    const uintptr_t end = start + len;
+    const uintptr_t a = interior_only ? ((start + page - 1) & ~(page - 1)) : (start & ~(page - 1));
+    const uintptr_t b = interior_only ? (end & ~(page - 1)) : ((end + page - 1) & ~(page - 1));
+    if (b <= a) return {0, 0};
+    const size_t n_pages = (size_t) ((b - a) / page);
+    std::vector<unsigned char> vec(n_pages, 0);
+    const int rc = ::mincore((void*) a, (size_t) (b - a), vec.data());
+    require(rc == 0, "mincore failed");
+    size_t res = 0;
+    for (unsigned char v : vec)
+        if ((v & 1u) != 0) ++res;
+    return {res, n_pages};
+}
+
 void write_experts_pack(const fs::path& dir, const std::vector<uint8_t>& data) {
-    std::ofstream out(dir / "experts.bin", std::ios::binary | std::ios::trunc);
+    const fs::path p = dir / "experts.bin";
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
     out.write((const char*) data.data(), (std::streamsize) data.size());
+    out.close();
     require((bool) out, "failed writing synthetic experts.bin");
+    fsync_file(p);
 }
 
 void test_experts_bin_odirect_and_lifecycle() {
@@ -193,17 +240,51 @@ void test_experts_bin_odirect_and_lifecycle() {
     require(src.end_startup_unbuffered(why), "second end_startup_unbuffered failed");
     require(count_open_fds() == fd_base, "second end_startup_unbuffered changed fd count");
 
-    // Buffered release_pairs() edge cases + normal path.
+    // Buffered release_pairs() edge cases + normal path + empirical mincore() eviction proof.
     require(!src.release_pairs(nullptr, 1), "release_pairs accepted null");
     require(!src.release_pairs(pairs.data(), 0), "release_pairs accepted n=0");
     const std::pair<int32_t, int32_t> bad_pairs[2] = {{-1, 0}, {layers, 0}};
     require(!src.release_pairs(bad_pairs, 2), "release_pairs accepted out-of-bounds pairs");
+    const uint8_t* evict_ptr = src.blob(0, 0);
+    require(evict_ptr != nullptr, "blob(0, 0) null before mincore test");
+    touch_range(evict_ptr, (size_t) blob_b);
+    const auto [res_before, total_pages] = count_resident_pages(evict_ptr, (size_t) blob_b, false);
+    const auto [int_before, int_pages] = count_resident_pages(evict_ptr, (size_t) blob_b, true);
+    require(total_pages > 4 && int_pages > 2, "expected multi-page expert blob for mincore test");
+    require(res_before == total_pages && int_before == int_pages,
+            "expected all blob pages resident after touch: " + std::to_string(res_before) + "/" +
+                std::to_string(total_pages));
     require(src.release_pairs(pairs.data(), (int64_t) pairs.size()), "release_pairs failed on buffered experts.bin");
+    const auto [res_after, total_after] = count_resident_pages(evict_ptr, (size_t) blob_b, false);
+    const auto [int_after, int_after_total] = count_resident_pages(evict_ptr, (size_t) blob_b, true);
+    require(total_after == total_pages && int_after_total == int_pages, "mincore page count changed");
+    std::cout << "startup_unbuffered_test: experts.bin mincore eviction " << res_before << "->" << res_after
+              << "/" << total_pages << " (interior " << int_before << "->" << int_after << "/" << int_pages << ")\n";
+    require(int_after == 0, "expected 0 interior pages resident after release_pairs(), got " +
+                                std::to_string(int_after) + "/" + std::to_string(int_pages));
+    require(res_after <= 2, "expected <= 2 boundary pages resident after release_pairs(), got " +
+                                std::to_string(res_after) + "/" + std::to_string(total_pages));
 
-    // Verify buffered reads are still byte-exact after end_startup_unbuffered().
+    // Verify buffered reads are still byte-exact after release_pairs() and end_startup_unbuffered().
     std::vector<uint8_t> copy((size_t) blob_b);
     require(src.copy_blob(1, 2, copy.data()) && copy == ref[(size_t) (1 * experts + 2)],
             "post-end buffered copy_blob mismatch");
+
+    // Verify close() resets startup_ub_ cleanly on reopen-after-close without end_startup_unbuffered().
+    why.clear();
+    require(src.begin_startup_unbuffered(why), "second begin_startup_unbuffered failed: " + why);
+    require(src.startup_unbuffered() && src.unbuffered(), "flags not set before close()");
+    src.close();
+    require(!src.startup_unbuffered() && !src.unbuffered(), "close() left startup_ub_/unbuffered() set");
+    require(count_open_fds() == fd_base - 1, "close() leaked an fd while startup_ub_ was active");
+    const bool reopen_clean_ok = src.open(dir.path.string(), layers, experts, err);
+    require(reopen_clean_ok, "reopen after close() failed: " + err);
+    require(!src.startup_unbuffered() && !src.unbuffered(), "reopen after close() saw stale startup_ub_");
+    require(count_open_fds() == fd_base, "reopen after close() fd count mismatch");
+    why.clear();
+    require(src.begin_startup_unbuffered(why), "begin_startup_unbuffered after close/reopen failed: " + why);
+    require(src.end_startup_unbuffered(why), "end_startup_unbuffered after close/reopen failed: " + why);
+    require(count_open_fds() == fd_base, "fd leak after close/reopen startup cycle");
 
     // Verify prior set_unbuffered() state is preserved when begin_startup_unbuffered() is declined.
     set_env("STRATA_UNBUFFERED_LOAD", "1");
@@ -284,6 +365,8 @@ void test_gguf_multishard_unaligned_odirect() {
     auto kv1 = fixture::split_keys(1, 2, t1.size());
     kv1.push_back(fixture::str("general.name", "unaligned-odirect-shard1-padding-xyz"));
     const fixture::Written w1 = fixture::write(s1, kv1, t1);
+    fsync_file(s0);
+    fsync_file(s1);
 
     const uint64_t g0_off = w0.data_start + w0.offsets[0];
     const uint64_t u0_off = w0.data_start + w0.offsets[1];
@@ -359,8 +442,45 @@ void test_gguf_multishard_unaligned_odirect() {
     require(!src.unbuffered() && !src.startup_unbuffered(), "GGUF end_startup_unbuffered left flags set");
     require(count_open_fds() == fd_base, "GGUF end_startup_unbuffered leaked O_DIRECT fd(s)");
 
-    // Buffered release_pairs() across multi-shard GGUF must succeed cleanly.
-    require(src.release_pairs(pairs.data(), (int64_t) pairs.size()), "GGUF release_pairs failed");
+    // Buffered release_pairs() across multi-shard GGUF must succeed cleanly and preserve data.
+    // Also verify page-cache eviction on shard 0 via mincore() without holding a second live MAP_SHARED
+    // mapping during release_pairs() (a second live PTE would legitimately block eviction).
+    // Note: g0 starts in page 0 alongside the GGUF header, so release_pairs() protects page 0 (which on
+    // Linux large-folio kernels keeps the initial header folio resident); blk.1 gate (g1) sits wholly past
+    // the header folio and proves genuine multi-shard eviction (and that page 0 stays protected).
+    {
+        const size_t s0_bytes = (size_t) fs::file_size(s0);
+        const size_t g1_len = (size_t) f1.up_off;
+        // Touch via src.blob() so src's own shard mapping (m.base) holds the PTEs, matching production.
+        for (const auto& [l, e] : pairs) require(src.blob(l, e) != nullptr, "GGUF blob touch failed");
+        auto check_s0_residency = [&](size_t off, size_t len, bool interior_only) {
+            const int sfd = ::open(s0.c_str(), O_RDONLY);
+            require(sfd >= 0, "open shard 0 for mincore failed");
+            void* smap = ::mmap(nullptr, s0_bytes, PROT_READ, MAP_SHARED, sfd, 0);
+            require(smap != MAP_FAILED, "mmap shard 0 for mincore failed");
+            const auto res = count_resident_pages((const uint8_t*) smap + off, len, interior_only);
+            ::munmap(smap, s0_bytes);
+            ::close(sfd);
+            return res;
+        };
+        const auto [hdr_b, hdr_t] = check_s0_residency(0, 4096, false);
+        const auto [rb, tp] = check_s0_residency((size_t) g1_off, g1_len, false);
+        const auto [ib, ip] = check_s0_residency((size_t) g1_off, g1_len, true);
+        require(tp > 4 && ip > 2 && rb == tp && ib == ip, "GGUF shard 0 g1 pages not resident before release_pairs");
+        require(src.release_pairs(pairs.data(), (int64_t) pairs.size()), "GGUF release_pairs failed");
+        const auto [hdr_a, hdr_ta] = check_s0_residency(0, 4096, false);
+        const auto [ra, tpa] = check_s0_residency((size_t) g1_off, g1_len, false);
+        const auto [ia, ipa] = check_s0_residency((size_t) g1_off, g1_len, true);
+        std::cout << "startup_unbuffered_test: GGUF shard0 g1 mincore eviction " << rb << "->" << ra << "/" << tp
+                  << " (interior " << ib << "->" << ia << "/" << ip << "; header page0 "
+                  << hdr_b << "->" << hdr_a << "/" << hdr_t << ")\n";
+        require(hdr_t == 1 && hdr_ta == 1 && hdr_a == 1, "GGUF header page 0 was unexpectedly evicted");
+        require(tpa == tp && ipa == ip, "GGUF mincore page count changed");
+        require(ia == 0, "expected 0 GGUF g1 interior pages resident after release_pairs(), got " +
+                             std::to_string(ia) + "/" + std::to_string(ip));
+        require(ra <= 2, "expected <= 2 GGUF g1 boundary pages resident after release_pairs(), got " +
+                             std::to_string(ra) + "/" + std::to_string(tp));
+    }
 
     // Subsequent staged blob() AND copy_blob() must still allocate properly (proves stage_blob_ wasn't zeroed!).
     for (const auto& [l, e] : pairs) {
@@ -435,6 +555,40 @@ void test_tmpfs_graceful_fallback() {
     std::cout << "startup_unbuffered_test: tmpfs " << (ub ? "O_DIRECT" : "fallback") << " (" << why << ") PASS\n";
 }
 
+void test_per_layer_profile_prefilter() {
+    using strata::core::filter_profile_per_layer;
+    // Empty / invalid bounds
+    require(filter_profile_per_layer({}, 4, 8, 10).empty(), "empty profile should return empty");
+    require(filter_profile_per_layer({{0, 0}}, 0, 8, 10).empty(), "zero layers should return empty");
+    require(filter_profile_per_layer({{0, 0}}, 4, 0, 10).empty(), "zero experts should return empty");
+    require(filter_profile_per_layer({{0, 0}}, 4, 8, 0).empty(), "zero slots should return empty");
+
+    // 3 layers, 6 experts, 7 slots -> q=2, caps: layer0=2, layer1=2, layer2=3 (matches layer_slot_range).
+    const std::vector<std::pair<int32_t, int32_t>> ranked = {
+        {-1, 0}, {3, 0}, {0, -1}, {0, 6},   // out of range: skipped
+        {0, 1}, {0, 1}, {0, 2}, {0, 3}, {0, 4},  // layer 0: admits (0,1),(0,2); dedups (0,1); rejects (0,3),(0,4)
+        {1, 5}, {1, 0}, {1, 2},                   // layer 1: admits (1,5),(1,0); rejects (1,2)
+        {2, 0}, {2, 1}, {2, 2}, {2, 3},           // layer 2 (last): admits 3 slots (2,0),(2,1),(2,2); rejects (2,3)
+    };
+    const auto got = filter_profile_per_layer(ranked, 3, 6, 7);
+    const std::vector<std::pair<int32_t, int32_t>> expected = {
+        {0, 1}, {0, 2},
+        {1, 5}, {1, 0},
+        {2, 0}, {2, 1}, {2, 2},
+    };
+    require(got == expected, "per-layer prefilter mismatch for normal remainder case");
+
+    // slots < n_layers -> q=0, only last layer receives slots (matching ExpertCache::layer_slot_range).
+    const std::vector<std::pair<int32_t, int32_t>> tiny_ranked = {
+        {0, 0}, {1, 0}, {2, 4}, {2, 1}, {2, 2},
+    };
+    const auto tiny_got = filter_profile_per_layer(tiny_ranked, 3, 6, 2);
+    const std::vector<std::pair<int32_t, int32_t>> tiny_expected = {{2, 4}, {2, 1}};
+    require(tiny_got == tiny_expected, "per-layer prefilter mismatch when slots < n_layers");
+
+    std::cout << "startup_unbuffered_test: per-layer profile prefilter PASS\n";
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +598,7 @@ int main() {
         test_gguf_multishard_unaligned_odirect();
 #endif
         test_tmpfs_graceful_fallback();
+        test_per_layer_profile_prefilter();
         std::cout << "startup_unbuffered_test: PASS\n";
         return 0;
     } catch (const std::exception& e) {
@@ -451,3 +606,12 @@ int main() {
         return 1;
     }
 }
+
+#else
+
+int main() {
+    std::cout << "startup_unbuffered_test: Linux-only, skipped\n";
+    return 0;
+}
+
+#endif
