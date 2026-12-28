@@ -793,14 +793,14 @@ public:
     /// 32 measured 2.35 GB/s with experts.bin mapped and 3.57 GB/s without.  After this every file read goes through
     /// read_direct (mapped_blob answers nullptr).  Returns whether the view was closed; `why` says why not.
     bool drop_mapping(std::string& why);
-    /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
-    /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
-    /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the
-    /// RAM copy, and on a PC short of RAM that pages other memory out.  The bytes and their places are the same.
-    /// end_startup_unbuffered maps the view again and closes the unbuffered handles and the stage buffers, as before
-    /// the startup.  STRATA_STARTUP_UNBUFFERED=0: the mapped copy (A/B).  False (and `why`) when it does not apply.
+    /// Startup unbuffered reads (Windows experts.bin; Linux experts.bin and GGUF in place): the startup reads -
+    /// the GPU cache's fill from the profile (and on Windows, the RAM copy) - go unbuffered (read_direct).  On
+    /// Windows the view is closed meanwhile; on Linux the mappings stay live and O_DIRECT descriptors open beside
+    /// them (zero munmap/remap, clean fallback to the mapping if unavailable).
+    /// end_startup_unbuffered closes the unbuffered handles and the stage buffers (mapping again on Windows).
+    /// STRATA_STARTUP_UNBUFFERED=0: the mapped copy (A/B).  False (and `why`) when it does not apply.
     bool begin_startup_unbuffered(std::string& why);
-    /// False when the view could not be mapped again: then the file tier stays unbuffered, `why` says so.
+    /// False when a Windows view could not be mapped again: then the file tier stays unbuffered, `why` says so.
     bool end_startup_unbuffered(std::string& why);
     bool startup_unbuffered() const { return startup_ub_; }
     /// Every expert's bytes (n_layers x n_expert blobs).
@@ -811,6 +811,9 @@ public:
     /// Mapped reads: asks the OS for these pairs' blobs ahead (platform::advise_willneed).  False when unbuffered,
     /// when read-ahead is off, or before `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
+    /// Mapped reads (Linux): drops these pairs' inward page-aligned spans via madvise(MADV_DONTNEED) followed by
+    /// POSIX_FADV_DONTNEED after they are copied into VRAM.  False when unbuffered, closed, or non-Linux.
+    bool release_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const;
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     /// With io prefetch in the experts.bin tier, the mapping itself (blob() may hand out a recycled staging buffer).

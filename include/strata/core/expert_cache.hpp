@@ -22,10 +22,12 @@
 // (Written when nothing consumed the slots yet and `--expert-cache` defaulted to 0; setup's configs use `auto`.)
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "strata/core/vmm.hpp"
@@ -36,6 +38,31 @@ namespace strata::core {
 /// needs, and a table that has to be re-derived from a bitmask is a table that will be re-derived differently
 /// in the two places that use it.
 inline constexpr int32_t kNotResident = -1;
+
+/// Pre-filter a ranked profile for R4.2g per-layer admission using the exact same slot-range partition as
+/// `ExpertCache::layer_slot_range` (`q = slots / n_layers`, last layer gets the remainder), deduplicating repeats
+/// and skipping out-of-range pairs so startup prefetch/advise/release never touch rejected experts.
+inline std::vector<std::pair<int32_t, int32_t>> filter_profile_per_layer(
+    const std::vector<std::pair<int32_t, int32_t>>& profile, int64_t n_layers, int64_t n_expert, int64_t slots) {
+    std::vector<std::pair<int32_t, int32_t>> out;
+    if (profile.empty() || n_layers <= 0 || n_expert <= 0 || slots <= 0) return out;
+    const int64_t q = slots / n_layers;
+    out.reserve(std::min<size_t>(profile.size(), (size_t) slots));
+    std::vector<int64_t> used((size_t) n_layers, 0);
+    std::vector<uint8_t> seen((size_t) n_layers * (size_t) n_expert, 0);
+    for (const auto& p : profile) {
+        const int64_t l = p.first, e = p.second;
+        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) continue;
+        const size_t at = (size_t) l * (size_t) n_expert + (size_t) e;
+        if (seen[at]) continue;
+        const int64_t cap = (l == n_layers - 1) ? (slots - (n_layers - 1) * q) : q;
+        if (used[(size_t) l] >= cap) continue;
+        seen[at] = 1;
+        ++used[(size_t) l];
+        out.push_back(p);
+    }
+    return out;
+}
 
 /// **THE STATIC RESIDENCY PLAN, READ BACK FROM THE FILE `tools/make_profile.py` WROTE.**
 ///

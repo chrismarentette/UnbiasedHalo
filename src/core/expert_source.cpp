@@ -1058,6 +1058,9 @@ void FileExpertSource::close() {
     direct_.clear();
     for (void* h : pdirect_) close_direct(h);
     pdirect_.clear();
+    startup_ub_ = false;
+    startup_blob_bytes_ = 0;
+    startup_us_ = 0;
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
         // the buffers' last copies end before they are freed (#1237)
@@ -1541,6 +1544,83 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
     return true;
 }
 
+bool FileExpertSource::release_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
+#if defined(__linux__)
+    if (base_ == nullptr || unmapped_ || !direct_.empty() || pairs == nullptr || n <= 0) return false;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const uint64_t page = ps > 0 ? (uint64_t) ps : 4096ULL;
+    if ((page & (page - 1)) != 0) return false;
+    struct Span {
+        const uint8_t* map_base;
+        uint64_t map_bytes;
+        int fd;
+        uint64_t start;
+        uint64_t end;
+    };
+    std::vector<Span> spans;
+    spans.reserve((size_t) n * (role_ptr_.empty() ? 1u : 3u));
+    auto push_span = [&](const uint8_t* map_base, uint64_t map_bytes, int fd, uint64_t off, uint64_t bytes) {
+        if (map_base == nullptr || fd < 0 || bytes == 0 || off >= map_bytes || bytes > map_bytes - off) return;
+        spans.push_back({map_base, map_bytes, fd, off, off + bytes});
+    };
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t l = pairs[i].first, e = pairs[i].second;
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+        if (role_ptr_.empty()) {   // experts.bin: one contiguous range
+            const uint64_t per = layer_blob_bytes_[(size_t) l];
+            const uint64_t off = layer_offsets_[(size_t) l] + (uint64_t) e * per;
+            push_span(base_, mapped_bytes_, fd_, off, per);
+            continue;
+        }
+        for (int r = 0; r < 3; ++r) {
+            const size_t k = (size_t) (3 * l + r);
+            const Map& m = maps_[(size_t) role_file_[k]];
+            if (m.closed || m.fd < 0 || m.base == nullptr) continue;
+            const uint64_t off = (uint64_t) (role_ptr_[k] - m.base) + (uint64_t) e * role_bytes_[k];
+            push_span(m.base, m.bytes, m.fd, off, role_bytes_[k]);
+        }
+    }
+    if (spans.empty()) return false;
+    // Coalesce touching/overlapping ranges per (fd, map_base) before rounding inward to page boundaries:
+    // adjacent copied blobs then release their shared boundary page safely (essential for Linux large folios),
+    // while outer boundary pages shared with adjacent uncopied blobs or dense tensors are never touched.
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        if (a.fd != b.fd) return a.fd < b.fd;
+        if (a.map_base != b.map_base) return a.map_base < b.map_base;
+        if (a.start != b.start) return a.start < b.start;
+        return a.end < b.end;
+    });
+    auto drop = [&](const Span& s) -> bool {
+        // Evict only full interior pages wholly inside [s.start, s.end). Sub-page spans are skipped safely.
+        const uint64_t aligned_s = (s.start + page - 1) & ~(page - 1);
+        const uint64_t aligned_e = s.end & ~(page - 1);
+        if (aligned_e <= aligned_s || aligned_e > s.map_bytes) return false;
+        const uint64_t len = aligned_e - aligned_s;
+        // Unmap the MAP_SHARED PTEs first: Linux invalidate_mapping_pages() skips still-mapped PTEs,
+        // making a bare posix_fadvise(POSIX_FADV_DONTNEED) a silent no-op on mmap'd files.
+        const bool madv_ok = ::madvise((void*) (s.map_base + (size_t) aligned_s), (size_t) len, MADV_DONTNEED) == 0;
+        const bool fadv_ok = ::posix_fadvise(s.fd, (off_t) aligned_s, (off_t) len, POSIX_FADV_DONTNEED) == 0;
+        return madv_ok && fadv_ok;
+    };
+    bool any = false;
+    Span cur = spans[0];
+    for (size_t i = 1; i < spans.size(); ++i) {
+        const Span& next = spans[i];
+        if (next.fd == cur.fd && next.map_base == cur.map_base && next.start <= cur.end) {
+            if (next.end > cur.end) cur.end = next.end;
+        } else {
+            any |= drop(cur);
+            cur = next;
+        }
+    }
+    any |= drop(cur);
+    return any;
+#else
+    (void) pairs; (void) n;
+    return false;
+#endif
+}
+
 void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     if (todo.empty()) return;
     if (!direct_.empty()) {
@@ -1834,8 +1914,61 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
     std::string again;
     why = map_view(again) ? fail : fail + "; " + again;
     return false;
+#elif defined(__linux__)
+    if (const char* v = std::getenv("STRATA_STARTUP_UNBUFFERED"); v != nullptr && v[0] != '\0' && std::atoi(v) == 0) {
+        why = "STRATA_STARTUP_UNBUFFERED=0";
+        return false;
+    }
+    if (base_ == nullptr || unmapped_ || startup_ub_ || paths_.empty() || layer_blob_bytes_.empty() ||
+        n_layers_ <= 0 || n_expert_ <= 0) {
+        why = "no expert files open";
+        return false;
+    }
+    if (!role_ptr_.empty() && maps_.size() != paths_.size()) {
+        why = "GGUF shard mapping mismatch";
+        return false;
+    }
+    if (!direct_.empty()) {
+        why = "the file tier reads unbuffered already";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    // Keep the Linux mappings live beside O_DIRECT fds: no munmap/remap needed, and any failed read falls back cleanly.
+    std::vector<uint8_t> ref((size_t) layer_blob_bytes_[0]);
+    if (!copy_from_files(0, 0, ref.data())) {
+        why = "the first blob is not mapped";
+        return false;
+    }
+    std::string fail;
+    if (!open_direct(fail)) {
+        if (fail.rfind("; ", 0) == 0) fail.erase(0, 2);
+        why = fail.empty() ? "O_DIRECT open failed" : fail;
+        return false;
+    }
+    std::vector<uint8_t> probe(ref.size());
+    const Fill f{0, 0, 0, probe.data()};
+    if (read_direct(&f, 1) && std::memcmp(probe.data(), ref.data(), ref.size()) == 0) {
+        startup_ub_ = true;
+        startup_blob_bytes_ = file_blob_bytes_.load();
+        startup_us_ = file_us_.load();
+        char note[128];
+        std::snprintf(note, sizeof note, "%s, %zu file%s, %.0f ms",
+                      role_ptr_.empty() ? "experts.bin" : "GGUF in place",
+                      paths_.size(), paths_.size() == 1 ? "" : "s",
+                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        why = note;
+        return true;
+    }
+    for (void* d : direct_) close_direct(d);
+    direct_.clear();
+    if (role_ptr_.empty() && !io_pf_) {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        stage_blob_ = 0;
+    }
+    why = "O_DIRECT probe of the first blob failed or differed from the mapping";
+    return false;
 #else
-    why = "Windows only";
+    why = "Windows or Linux only";
     return false;
 #endif
 }
@@ -1843,15 +1976,24 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
 bool FileExpertSource::end_startup_unbuffered(std::string& why) {
     if (!startup_ub_) return true;
     startup_ub_ = false;
+#if defined(_WIN32)
     // the view first: closing the unbuffered handles beside a buffered one purges nothing
     if (!map_view(why)) {
         why += ": the file tier reads it unbuffered";
         return false;   // as after drop_mapping: every read goes through read_direct
     }
+#else
+    (void) why;
+#endif
     for (void* d : direct_) close_direct(d);
     direct_.clear();
     {   // the mapped tier hands out the mapping: the startup's stage buffers go
         std::lock_guard<std::mutex> lk(stage_mu_);
+        bool any_ev = false;
+        for (void* e : stage_ev_)
+            if (e != nullptr) { any_ev = true; break; }
+        if (any_ev) (void) cudaDeviceSynchronize();
+        stage_free_events();
         stage_buf_.clear();
         stage_key_.clear();
         stage_epoch_.clear();
@@ -1859,7 +2001,15 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
         stage_busy_.clear();
         stage_pf_.clear();
         stage_of_.clear();
-        stage_blob_ = 0;
+        stage_seq_ = 0;
+        stage_grew_ = false;
+        if (role_ptr_.empty() && !io_pf_) {
+            stage_blob_ = 0;
+        } else {
+            uint64_t max_b = 0;
+            for (uint64_t b : layer_blob_bytes_) max_b = std::max(max_b, b);
+            stage_blob_ = max_b;
+        }
     }
     file_blob_bytes_.store(startup_blob_bytes_);
     file_us_.store(startup_us_);
