@@ -1212,7 +1212,7 @@ void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16
 // Ampere class: 1..8 rows with dp4a (ncx_sm86_trunk.cuh); the same arithmetic for every row count (K = 1536 / 3072 / 4096 / 6144)
 // sp-trunk: plane scratch of the dp4a trunk GEMV, one slot for `main_st` and one for `second_st` (the mixer branch); called once at load
 void dm_set_global(bool on) { sm86q::g_dm_global = on; }
-void dm_init_slots(cudaStream_t second_st) {
+void dm_init_slots(cudaStream_t second_st, cudaStream_t main_st, cudaStream_t third_st) {
     if (sm86q::dm_slots_ready()) return;
     for (int i = 0; i < 2; ++i) {
         sm86q::DmSlot& s = sm86q::g_dm_slot[i];
@@ -1226,9 +1226,14 @@ void dm_init_slots(cudaStream_t second_st) {
 #endif
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
-    (void)hipiq::init_act_buf(second_st);
+    (void)hipiq::init_act_buf(main_st, second_st, third_st);
 #endif
     (void)0;
+}
+void dm_free_slots() {
+#if defined(STRATA_USE_HIP)
+    hipiq::free_act_buf();
+#endif
 }
 bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144 || K == 12288); }
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,

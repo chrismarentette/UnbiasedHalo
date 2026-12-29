@@ -397,6 +397,10 @@ inline HipActBuf* act_buf_for(cudaStream_t st) {
             return (g_act_slots[i].buf.xq && g_act_slots[i].buf.xsc) ? &g_act_slots[i].buf : nullptr;
         }
     }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;  // fail-closed: never malloc during stream capture
+    }
     for (int i = 0; i < kMaxActSlots; ++i) {
         if (!g_act_slots[i].in_use) {
             if (!g_act_slots[i].buf.ensure()) return nullptr;
@@ -408,14 +412,14 @@ inline HipActBuf* act_buf_for(cudaStream_t st) {
     return nullptr;  // fail-closed: table full
 }
 
-inline bool init_act_buf(cudaStream_t second_st = nullptr) {
-    if (!act_buf_for(nullptr)) {
-        free_act_buf();
-        return false;
-    }
-    if (second_st != nullptr && !act_buf_for(second_st)) {
-        free_act_buf();
-        return false;
+inline bool init_act_buf(cudaStream_t s0 = nullptr, cudaStream_t s1 = nullptr, cudaStream_t s2 = nullptr) {
+    const cudaStream_t streams[3] = {s0, s1, s2};
+    for (int i = 0; i < 3; ++i) {
+        if (streams[i] == nullptr) continue;
+        if (!act_buf_for(streams[i])) {
+            free_act_buf();
+            return false;
+        }
     }
     return true;
 }
