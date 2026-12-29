@@ -9223,6 +9223,10 @@ int main(int argc, char** argv) {
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        // Single-device --batch: share main_stream between Prefill (sp) and Verifier (ver) so intra-chunk
+        // step-boundary batch_step() windows execute strictly FIFO on one stream (0-ULP by construction).
+        if (o.batch > 0 && n_stages == 1 && !pipe && !split_same && !o.prefill_head_alias)
+            ver.set_stream(main_stream);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -12519,7 +12523,7 @@ int main(int argc, char** argv) {
                     if (!reclaim_batch_slot(rb, rerr))
                         std::fprintf(stderr, "strata batch: lazy slot %d reclaim skipped: %s\n", rb, rerr.c_str());
                 }
-                if (!batch_on() && bslot_lazy.total_borrowed_bytes() > 0)
+                if (!batch_on() && !in_prompt_read && bslot_lazy.total_borrowed_bytes() > 0)
                     try_restore_cache_after_reclaim();
             }
             strata::core::progress().busy.store(was_busy);
@@ -14630,6 +14634,7 @@ int main(int argc, char** argv) {
             }();
             bool batch_fatal = false;
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
+            int64_t il_step_windows = 0;   // the slots' windows run inside chunks at loop_plan step boundaries
             double il_ms = 0;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
             int yielded_slot = -1;
@@ -15078,9 +15083,77 @@ int main(int argc, char** argv) {
                 if (piece <= 0) return run(a0, b0);
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);
+                    strata::program::StepYieldState sy;
+                    const bool sy_on = strata::program::step_yield_allowed({
+                        o.batch > 0,
+                        stages.empty() && !piped && !split_same,
+                        batch_on(),
+                        sp.stream() != nullptr && sp.stream() == (void*) ver.stream(),
+                        o.prefill_head_alias,
+                        peer.valid(),
+                        !req_imgs.empty(),
+                        pr_on,
+                        decode_share,
+                        r - q,
+                    });
                     const auto tq = Clock::now();
-                    if (!run(q, r)) return false;
+                    struct StepYieldGuard {
+                        std::function<bool(int64_t, size_t, size_t, std::string&)>& hook;
+                        bool& in_pr;
+                        bool saved_in_pr;
+                        ~StepYieldGuard() {
+                            hook = {};
+                            in_pr = saved_in_pr;
+                        }
+                    } sy_guard{sp.yield_between_steps, in_prompt_read, in_prompt_read};
+                    if (sy_on) {
+                        sp.yield_between_steps = [&](int64_t T_chunk, size_t sidx, size_t total_steps,
+                                                     std::string& yerr) -> bool {
+                            if (!batch_on() || decode_share <= 0.0) return true;
+                            const double host_elapsed = std::max(
+                                0.0, std::chrono::duration<double, std::milli>(Clock::now() - tq).count() -
+                                         sy.decode_spent_ms);
+                            if (!sy.should_try_yield(decode_share, (int64_t) sidx, (int64_t) total_steps, T_chunk,
+                                                     host_elapsed))
+                                return true;
+                            const cudaError_t se = cudaStreamSynchronize((cudaStream_t) sp.stream());
+                            if (se != cudaSuccess) {
+                                yerr = std::string("prefill: step yield sync failed: ") + cudaGetErrorString(se);
+                                return false;
+                            }
+                            const double exact_prefill = std::max(
+                                0.0, std::chrono::duration<double, std::milli>(Clock::now() - tq).count() -
+                                         sy.decode_spent_ms);
+                            if (!sy.commit_sync_and_should_run(decode_share, (int64_t) sidx, exact_prefill))
+                                return true;
+                            const auto tw = Clock::now();
+                            const bool prev_in_pr = in_prompt_read;
+                            in_prompt_read = true;
+                            const bool ok_w = batch_step();
+                            in_prompt_read = prev_in_pr;
+                            if (!ok_w) {
+                                batch_fatal = true;
+                                yerr = "a batch window failed";
+                                return false;
+                            }
+                            sy.record_window(std::chrono::duration<double, std::milli>(Clock::now() - tw).count());
+                            return true;
+                        };
+                    }
+                    const bool run_ok = run(q, r);
+                    sp.yield_between_steps = {};
+                    if (!run_ok) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    if (sy.yields > 0) {
+                        il_step_windows += sy.yields;
+                        il_ms += sy.decode_spent_ms;
+                        if (trace) {
+                            std::fprintf(stderr, "strata trace: prompt chunk [%lld, %lld): %lld in-chunk decode "
+                                                 "windows (%.0f ms)\n",
+                                         (long long) q, (long long) r, (long long) sy.yields, sy.decode_spent_ms);
+                            std::fflush(stderr);
+                        }
+                    }
                     if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
                     const int64_t piece_tokens = r - q;
                     q = r;
@@ -15122,7 +15195,9 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (decode_share <= 0.0 || !batch_on()) continue;
-                    const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    const double budget = sy.yields > 0 ? sy.remaining_chunk_budget_ms(decode_share, piece_ms)
+                                                        : decode_share * piece_ms;
+                    if (sy.yields > 0 && budget <= 0.0) continue;
                     const auto td = Clock::now();
                     in_prompt_read = true;
                     do {
@@ -15439,9 +15514,13 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
             tr("prompt done (slots refilled)");
-            if (il_parts > 0)
+            if (il_parts > 0 && il_step_windows == 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
+            else if (il_parts > 0 || il_step_windows > 0)
+                std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms "
+                                     "(%lld in-chunk windows)\n",
+                             (long long) il_parts + 1, il_ms, (long long) il_step_windows);
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);

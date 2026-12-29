@@ -84,4 +84,89 @@ inline bool piped_read_lead_in(bool enabled, bool beside_slots, double ms_since_
            ms_since_prev_end <= kPipedLeadInWindowMs + std::max(0.0, budget_ms);
 }
 
+/// Minimum chunk token count for intra-chunk step-boundary decode yields (matches `on_layer_progress`'s floor).
+inline constexpr int64_t kStepYieldMinTokens = 256;
+
+/// Preconditions for single-device intra-chunk batch_step() yields between `loop_plan` steps on the same stream.
+struct StepYieldSetup {
+    bool batch = false;
+    bool single_device = false;        ///< no layer split, not piped, not --split-device 0
+    bool has_active_slots = false;
+    bool same_stream = false;          ///< prefill stream == verifier stream (non-null)
+    bool prefill_head_alias = false;   ///< --prefill-head-alias unloads the output head during prefill
+    bool peer_device = false;          ///< --peer-device active
+    bool has_images = false;           ///< multimodal prompt read
+    bool piped_read = false;           ///< STRATA_PIPED_READ_PIECE path
+    double decode_share = 0.0;         ///< STRATA_BATCH_DECODE_SHARE
+    int64_t chunk_tokens = 0;
+};
+
+/// Whether intra-chunk step-boundary yielding is allowed for this chunk.
+inline bool step_yield_allowed(const StepYieldSetup& s) {
+    return s.batch && s.single_device && s.has_active_slots && s.same_stream && !s.prefill_head_alias &&
+           !s.peer_device && !s.has_images && !s.piped_read && s.decode_share > 0.0 &&
+           s.chunk_tokens >= kStepYieldMinTokens;
+}
+
+/// True strictly between two `loop_plan` steps (never after the final step, never for single-step plans).
+inline bool step_yield_boundary(int64_t step_idx, int64_t total_steps) {
+    return total_steps > 1 && step_idx >= 0 && (step_idx + 1) < total_steps;
+}
+
+/// Per-chunk budget tracker for intra-chunk step-boundary decode yields.
+/// Keeps `decode_spent_ms` strictly equal to executed window time (excluding prefill stream sync drains)
+/// so the remaining between-chunk budget never double-counts decode time.
+struct StepYieldState {
+    double prefill_measured_ms = 0.0;
+    double decode_spent_ms = 0.0;
+    double mean_step_ms = 0.0;
+    int64_t synced_steps = 0;
+    int64_t yields = 0;
+
+    void reset() { *this = StepYieldState{}; }
+
+    /// Estimated cumulative prefill time (host + GPU) through the end of `step_idx` (0-indexed).
+    double est_prefill_ms(int64_t step_idx, double host_elapsed_ms) const {
+        const double host_ms = std::max(0.0, host_elapsed_ms);
+        if (synced_steps <= 0) return host_ms;
+        const int64_t pending_steps = std::max<int64_t>(0, (step_idx + 1) - synced_steps);
+        return std::max(prefill_measured_ms + (double) pending_steps * std::max(0.0, mean_step_ms), host_ms);
+    }
+
+    /// True if boundary `step_idx` should synchronize the stream and evaluate running one `batch_step()`.
+    /// Before the first sync on a qualifying chunk, returns true to measure real GPU step latency.
+    bool should_try_yield(double share, int64_t step_idx, int64_t total_steps, int64_t chunk_tokens,
+                          double host_elapsed_ms) const {
+        if (share <= 0.0 || chunk_tokens < kStepYieldMinTokens) return false;
+        if (!step_yield_boundary(step_idx, total_steps)) return false;
+        if (synced_steps <= 0) return true;
+        return decode_spent_ms < share * est_prefill_ms(step_idx, host_elapsed_ms);
+    }
+
+    /// Record exact cumulative prefill time measured right after synchronizing the prefill stream at `step_idx`.
+    /// Returns true if one `batch_step()` window should run now.
+    bool commit_sync_and_should_run(double share, int64_t step_idx, double exact_prefill_ms) {
+        const int64_t done_steps = step_idx + 1;
+        prefill_measured_ms = std::max(prefill_measured_ms, std::max(0.0, exact_prefill_ms));
+        if (done_steps > 0 && done_steps >= synced_steps) {
+            synced_steps = done_steps;
+            mean_step_ms = prefill_measured_ms / (double) done_steps;
+        }
+        return share > 0.0 && decode_spent_ms < share * prefill_measured_ms;
+    }
+
+    void record_window(double window_ms) {
+        decode_spent_ms += std::max(0.0, window_ms);
+        ++yields;
+    }
+
+    /// Remaining between-chunk decode budget from total chunk wall time `chunk_total_ms` (which includes
+    /// `decode_spent_ms`). Subtracts `decode_spent_ms` first so decode windows are never double-counted.
+    double remaining_chunk_budget_ms(double share, double chunk_total_ms) const {
+        if (share <= 0.0) return 0.0;
+        const double prefill_ms = std::max(0.0, chunk_total_ms - decode_spent_ms);
+        return std::max(0.0, share * prefill_ms - decode_spent_ms);
+    }
+};
+
 }  // namespace strata::program

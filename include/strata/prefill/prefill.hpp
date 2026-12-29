@@ -190,6 +190,15 @@ public:
     /// layers `layer_done`, and total layers `total_layers`. Final stage only (`next_ == nullptr`).
     std::function<void(int64_t pos0, int64_t T, int64_t layer_done, int64_t total_layers)> on_layer_progress;
 
+    /// Single-device intra-chunk interleave hook: called between `loop_plan` steps (never after the last step),
+    /// only when single-device (`next_ == nullptr && hand_in_ == nullptr && helper_ == nullptr && !m.pp`).
+    /// Runs on the caller's thread with no kernel launch of its own, so a caller sharing `stream()` preserves
+    /// identical prompt launches in FIFO order (0-ULP by construction). Returning false aborts `run()` with `err`.
+    std::function<bool(int64_t T, size_t step_idx, size_t total_steps, std::string& err)> yield_between_steps;
+
+    /// Compute stream bound by `init()` (opaque `cudaStream_t` / `hipStream_t`), or nullptr before init / after reset.
+    void* stream() const;
+
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
     /// The first stage only, checked before every chunk but the first: true ends the run there as if the prompt

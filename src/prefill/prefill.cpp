@@ -1067,6 +1067,8 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() { release(); }
 
+void* Prefill::stream() const { return impl_ ? (void*) impl_->cs : nullptr; }
+
 void Prefill::reset() {
     release();
     impl_.reset(new Impl);
@@ -4709,6 +4711,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } else {
                     (void) cudaGetLastError();
                 }
+            }
+            if (yield_between_steps && next_ == nullptr && hand_in_ == nullptr && helper_ == nullptr && !m.pp &&
+                (sidx + 1) < loop_plan.size()) {
+                if (!yield_between_steps(T, sidx, loop_plan.size(), err)) return false;
             }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts

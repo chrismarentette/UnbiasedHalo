@@ -1,6 +1,7 @@
 // batch_read.hpp: the pieces of a --batch prompt read, where the concurrent read runs (synthetic: no model, no GPU).
 #include "strata/program/batch_read.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -8,9 +9,14 @@
 using strata::program::batch_read_piece;
 using strata::program::concurrent_read_off;
 using strata::program::ConcurrentReadSetup;
+using strata::program::kStepYieldMinTokens;
 using strata::program::piped_decode_budget_ms;
 using strata::program::piped_read_lead_in;
 using strata::program::piped_read_piece;
+using strata::program::step_yield_allowed;
+using strata::program::step_yield_boundary;
+using strata::program::StepYieldSetup;
+using strata::program::StepYieldState;
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
@@ -80,6 +86,118 @@ int main() {
     CHECK(!piped_read_lead_in(true, true, -1.0, 400.0));
     CHECK(!piped_read_lead_in(false, true, 0.0, 400.0));
     CHECK(!piped_read_lead_in(true, false, 0.0, 400.0));
+    // ---- intra-chunk step-boundary interleave (5a100d)
+    auto ok_setup = [] {
+        StepYieldSetup s;
+        s.batch = true;
+        s.single_device = true;
+        s.has_active_slots = true;
+        s.same_stream = true;
+        s.decode_share = 0.5;
+        s.chunk_tokens = 8192;
+        return s;
+    };
+    CHECK(step_yield_allowed(ok_setup()));
+    {
+        StepYieldSetup s = ok_setup();
+        s.chunk_tokens = kStepYieldMinTokens;
+        CHECK(step_yield_allowed(s));
+        s.chunk_tokens = kStepYieldMinTokens - 1;
+        CHECK(!step_yield_allowed(s));
+    }
+    {
+        StepYieldSetup s = ok_setup(); s.batch = false; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.single_device = false; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.has_active_slots = false; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.same_stream = false; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.prefill_head_alias = true; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.peer_device = true; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.has_images = true; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.piped_read = true; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.decode_share = 0.0; CHECK(!step_yield_allowed(s));
+        s = ok_setup(); s.decode_share = -0.5; CHECK(!step_yield_allowed(s));
+    }
+    // strictly between steps: never on the last step, never for <= 1 step, never negative index
+    CHECK(!step_yield_boundary(-1, 60));
+    CHECK(!step_yield_boundary(0, 0));
+    CHECK(!step_yield_boundary(0, 1));
+    CHECK(step_yield_boundary(0, 2));
+    CHECK(!step_yield_boundary(1, 2));
+    CHECK(step_yield_boundary(0, 60));
+    CHECK(step_yield_boundary(58, 60));
+    CHECK(!step_yield_boundary(59, 60));
+    // gfx1151 fast-decode sim: 60 steps x 120 ms prefill, 40 ms batch_step, share 0.5
+    {
+        StepYieldState st;
+        constexpr int64_t N = 60;
+        constexpr double step_ms = 120.0, win_ms = 40.0, share = 0.5;
+        int64_t max_gap_steps = 0, last_yield = -1;
+        double exact_prefill = 0.0;
+        for (int64_t i = 0; i < N; ++i) {
+            exact_prefill += step_ms;
+            const double host_ms = (double) (i + 1) * 0.5;
+            if (!st.should_try_yield(share, i, N, 8192, i == 0 ? 0.0 : host_ms)) continue;
+            if (st.commit_sync_and_should_run(share, i, exact_prefill)) {
+                st.record_window(win_ms);
+                const int64_t gap = i - last_yield;
+                if (gap > max_gap_steps) max_gap_steps = gap;
+                last_yield = i;
+            }
+        }
+        CHECK(st.yields == 59);
+        CHECK(max_gap_steps == 1);
+        const double total_wall = exact_prefill + st.decode_spent_ms;
+        const double rem = st.remaining_chunk_budget_ms(share, total_wall);
+        CHECK(std::fabs(rem - (0.5 * exact_prefill - st.decode_spent_ms)) < 1e-6);
+        CHECK(rem > 0.0);
+        // reset cleanly isolates the next chunk
+        st.reset();
+        CHECK(st.yields == 0 && st.synced_steps == 0 && st.decode_spent_ms == 0.0);
+    }
+    // slow-decode sim: 60 steps x 120 ms prefill, 100 ms batch_step, share 0.5 -> bounded spacing, skips without sync
+    {
+        StepYieldState st;
+        constexpr int64_t N = 60;
+        constexpr double step_ms = 120.0, win_ms = 100.0, share = 0.5;
+        int64_t syncs = 0, max_gap_steps = 0, last_yield = -1;
+        double exact_prefill = 0.0;
+        for (int64_t i = 0; i < N; ++i) {
+            exact_prefill += step_ms;
+            if (!st.should_try_yield(share, i, N, 8192, (double) (i + 1))) continue;
+            ++syncs;
+            if (st.commit_sync_and_should_run(share, i, exact_prefill)) {
+                st.record_window(win_ms);
+                const int64_t gap = i - last_yield;
+                if (gap > max_gap_steps) max_gap_steps = gap;
+                last_yield = i;
+            }
+        }
+        CHECK(syncs == st.yields);   // every sync produced a real window (zero wasted syncs on uniform steps)
+        CHECK(max_gap_steps <= 2);   // sibling wait <= 2 steps (~240 ms vs 7200 ms)
+        CHECK(st.yields >= 30 && st.yields <= 36);
+        CHECK(st.remaining_chunk_budget_ms(share, exact_prefill + st.decode_spent_ms) == 0.0);
+    }
+    // heterogeneous step sim: one fast 1 ms step must not starve later heavy steps
+    {
+        StepYieldState st;
+        constexpr int64_t N = 20;
+        constexpr double win_ms = 80.0, share = 0.5;
+        double exact_prefill = 0.0;
+        for (int64_t i = 0; i < N; ++i) {
+            exact_prefill += (i == 1) ? 1.0 : 120.0;
+            if (!st.should_try_yield(share, i, N, 1500, (double) (i + 1))) continue;
+            if (st.commit_sync_and_should_run(share, i, exact_prefill)) st.record_window(win_ms);
+        }
+        CHECK(st.yields >= 10);
+        CHECK(st.mean_step_ms > 50.0);
+    }
+    // tiny chunk and zero share stay inert
+    {
+        StepYieldState st;
+        CHECK(!st.should_try_yield(0.5, 0, 60, kStepYieldMinTokens - 1, 10.0));
+        CHECK(!st.should_try_yield(0.0, 0, 60, 8192, 10.0));
+        CHECK(st.remaining_chunk_budget_ms(0.0, 5000.0) == 0.0);
+    }
     if (fails == 0) std::printf("batch_read_test: ok\n");
     return fails == 0 ? 0 : 1;
 }
