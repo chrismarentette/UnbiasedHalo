@@ -210,11 +210,34 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err);
     bool record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err);
+    bool record_batch_greedy_body(int T, const QsaState* const* slot_states, cudaStream_t cs, std::string& err);
+    bool capture_batch_greedy_step(int T, uint64_t gkey, const QsaState* const* slot_states,
+                                   cudaGraphExec_t& out_exec, std::string& err);
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
     bool capture_chain(int T, int max_steps, bool coupled, std::string& err);
     bool capture_tail(int max_steps, bool coupled, std::string& err);
     bool use_baked_src_R() const { return !force_on_ && src_R_ != nullptr && src_R_ != window_R_; }
+    struct BatchStepGraphEntry {
+        uint64_t key = 0;
+        cudaGraphExec_t exec = nullptr;
+        uint64_t last_use = 0;
+        int active_count = 0;
+        const void* k_pool[8] = {};
+        const void* v_pool[8] = {};
+        const void* k_q[8] = {};
+        const void* v_q[8] = {};
+        const void* k_scale[8] = {};
+        const void* v_scale[8] = {};
+        const void* k_q4[8] = {};
+        const void* v_q4[8] = {};
+        const void* page_table[8] = {};
+        const void* cos_tab[8] = {};
+        const void* sin_tab[8] = {};
+    };
+    static constexpr int kBatchStepGraphCacheCap = 16;
+    BatchStepGraphEntry batch_graph_cache_[kBatchStepGraphCacheCap] = {};
+    uint64_t batch_graph_clock_ = 0;
     cudaGraphExec_t step_exec_[9] = {};
     // Fused round(T) + step(1..max_steps-1) chain graph for min_p <= 0 && sfx_tok0 < 0
     cudaGraphExec_t chain_exec_[9][8] = {};
@@ -355,6 +378,8 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
+    float *sh_gate_m_ = nullptr, *sh_up_m_ = nullptr, *sh_g_m_ = nullptr;
+    uint16_t* sh_x_bf16_m_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;

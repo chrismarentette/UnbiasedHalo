@@ -23,10 +23,15 @@ struct BatchMtpSlotInput {
     bool coupled = false;   ///< True iff coupled T>0 sampling (STRATA_SPEC_COUPLED) is active for this slot.
 };
 
+/// Maximum slot_id that fits cleanly in the uint64_t graph key's slot mask (5 bits reserved for active_count/coupled).
+inline constexpr int kBatchMtpMaxMaskSlotId = 59;
+
 /// Active slot layout for one batched draft step j (T = active_count).
 struct BatchMtpStepPlan {
     int active_count = 0;
-    int slot_indices[kBatchMtpMaxSlots] = {};  ///< Indices into the caller's BatchMtpSlotInput array.
+    int slot_indices[kBatchMtpMaxSlots] = {};  ///< Indices into the caller's BatchMtpSlotInput array, sorted by ascending slot_id.
+    uint64_t slot_mask = 0;                    ///< Bitmask of active logical slot_ids (bit slot_id set when slot_id < 59).
+    bool slot_mask_valid = true;               ///< False if any active slot_id >= kBatchMtpMaxMaskSlotId (skip graph cache).
     bool any_coupled = false;                  ///< True if at least one active slot uses coupled sampling.
     bool all_coupled = false;                  ///< True if every active slot uses coupled sampling.
 };
@@ -57,9 +62,10 @@ inline int64_t batch_mtp_coupled_cell(int64_t pos, int accept_idx, int step_j) {
 }
 
 /// Compute a compact graph cache key for a batched draft step.
-/// Keyed only on active_S and whether any active slot is coupled.
-inline uint32_t batch_mtp_graph_key(int active_count, bool any_coupled) {
-    return ((uint32_t) active_count << 1) | (any_coupled ? 1u : 0u);
+/// Keyed on active_count, any_coupled, and the canonical active logical slot_id bitmask so captured graphs
+/// never alias across different per-slot QsaState pool pointers.
+inline uint64_t batch_mtp_graph_key(int active_count, bool any_coupled, uint64_t slot_mask) {
+    return (slot_mask << 5) | (((uint64_t) (active_count & 0xF)) << 1) | (any_coupled ? 1ull : 0ull);
 }
 
 /// Plan a batched multi-slot MTP draft round from S slot descriptors.
@@ -124,11 +130,18 @@ inline bool plan_batch_mtp_draft(const BatchMtpSlotInput* in, int S, int max_t, 
     for (int j = 0; j < max_steps_overall; ++j) {
         BatchMtpStepPlan& step = out.steps[j];
         int active = 0;
+        uint64_t mask = 0;
+        bool mask_valid = true;
         bool any_c = false;
         bool all_c = true;
         for (int i = 0; i < S; ++i) {
             if (j < out.clamped_max_steps[i]) {
                 step.slot_indices[active++] = i;
+                if (in[i].slot_id >= 0 && in[i].slot_id < kBatchMtpMaxMaskSlotId) {
+                    mask |= (1ull << in[i].slot_id);
+                } else {
+                    mask_valid = false;
+                }
                 if (in[i].coupled) {
                     any_c = true;
                 } else {
@@ -136,7 +149,13 @@ inline bool plan_batch_mtp_draft(const BatchMtpSlotInput* in, int S, int max_t, 
                 }
             }
         }
+        // Canonicalize active slot ordering by ascending logical slot_id so slot_mask uniquely identifies
+        // the exact ordered row -> per-slot QsaState binding for graph caching.
+        std::sort(step.slot_indices, step.slot_indices + active,
+                  [in](int a, int b) { return in[a].slot_id < in[b].slot_id; });
         step.active_count = active;
+        step.slot_mask = mask;
+        step.slot_mask_valid = mask_valid;
         step.any_coupled = any_c;
         step.all_coupled = active > 0 && all_c;
         if (S >= 2 && active >= 2) out.use_batched = true;

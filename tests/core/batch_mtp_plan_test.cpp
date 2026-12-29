@@ -91,15 +91,21 @@ void test_asymmetric_and_mixed_coupled() {
     CHECK(plan.steps[0].active_count == 2);
     CHECK(plan.steps[0].slot_indices[0] == 0);
     CHECK(plan.steps[0].slot_indices[1] == 1);
+    CHECK(plan.steps[0].slot_mask == ((1ull << 0) | (1ull << 2)));
+    CHECK(plan.steps[0].slot_mask_valid);
     CHECK(plan.steps[0].any_coupled);
     CHECK(!plan.steps[0].all_coupled);
 
     CHECK(plan.steps[1].active_count == 1);
     CHECK(plan.steps[1].slot_indices[0] == 1);
+    CHECK(plan.steps[1].slot_mask == (1ull << 2));
+    CHECK(plan.steps[1].slot_mask_valid);
     CHECK(!plan.steps[1].any_coupled);
 
     CHECK(plan.steps[2].active_count == 1);
     CHECK(plan.steps[2].slot_indices[0] == 1);
+    CHECK(plan.steps[2].slot_mask == (1ull << 2));
+    CHECK(plan.steps[2].slot_mask_valid);
     CHECK(!plan.steps[2].any_coupled);
 }
 
@@ -123,9 +129,45 @@ void test_context_clamp_and_philox_cell() {
     CHECK(batch_mtp_coupled_cell(100, 2, 1) == 103);
     CHECK(batch_mtp_coupled_cell(100, 2, 2) == 104);
 
-    // Graph keys distinguish (active_S, any_coupled)
-    CHECK(batch_mtp_graph_key(2, false) != batch_mtp_graph_key(2, true));
-    CHECK(batch_mtp_graph_key(1, false) != batch_mtp_graph_key(2, false));
+    // Graph keys distinguish (active_S, any_coupled, slot_mask) for per-slot QsaState capture safety.
+    const uint64_t m01 = (1ull << 0) | (1ull << 1);
+    const uint64_t m02 = (1ull << 0) | (1ull << 2);
+    const uint64_t m12 = (1ull << 1) | (1ull << 2);
+    CHECK(batch_mtp_graph_key(2, false, m01) != batch_mtp_graph_key(2, true, m01));
+    CHECK(batch_mtp_graph_key(1, false, (1ull << 0)) != batch_mtp_graph_key(2, false, m01));
+    CHECK(batch_mtp_graph_key(2, false, m01) != batch_mtp_graph_key(2, false, m02));
+    CHECK(batch_mtp_graph_key(2, false, m02) != batch_mtp_graph_key(2, false, m12));
+    CHECK(batch_mtp_graph_key(2, true, m01) != batch_mtp_graph_key(2, true, m02));
+
+    // Reordered inputs canonicalize to ascending slot_id order -> identical slot_mask and graph key.
+    BatchMtpSlotInput ord_a[2] = {
+        {0, 4, 1, 100, 4096, 3, false},
+        {2, 4, 1, 200, 4096, 3, false},
+    };
+    BatchMtpSlotInput ord_b[2] = {
+        {2, 4, 1, 200, 4096, 3, false},
+        {0, 4, 1, 100, 4096, 3, false},
+    };
+    BatchMtpPlan pa, pb;
+    CHECK(plan_batch_mtp_draft(ord_a, 2, 4, pa, &err));
+    CHECK(plan_batch_mtp_draft(ord_b, 2, 4, pb, &err));
+    CHECK(pa.steps[0].slot_mask == m02);
+    CHECK(pb.steps[0].slot_mask == m02);
+    CHECK(ord_a[pa.steps[0].slot_indices[0]].slot_id == 0);
+    CHECK(ord_b[pb.steps[0].slot_indices[0]].slot_id == 0);
+    CHECK(ord_a[pa.steps[0].slot_indices[1]].slot_id == 2);
+    CHECK(ord_b[pb.steps[0].slot_indices[1]].slot_id == 2);
+    CHECK(batch_mtp_graph_key(pa.steps[0].active_count, pa.steps[0].any_coupled, pa.steps[0].slot_mask) ==
+          batch_mtp_graph_key(pb.steps[0].active_count, pb.steps[0].any_coupled, pb.steps[0].slot_mask));
+
+    // slot_id >= kBatchMtpMaxMaskSlotId disables mask validity cleanly (no UB shift).
+    BatchMtpSlotInput hi[2] = {
+        {0, 4, 0, 10, 1024, 2, false},
+        {kBatchMtpMaxMaskSlotId, 4, 0, 10, 1024, 2, false},
+    };
+    BatchMtpPlan phi;
+    CHECK(plan_batch_mtp_draft(hi, 2, 4, phi, &err));
+    CHECK(!phi.steps[0].slot_mask_valid);
 }
 
 void test_negative_invariants() {

@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -138,6 +139,7 @@ MtpDrafter::~MtpDrafter() {
     if (dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
+    for (auto& e : batch_graph_cache_) { if (e.exec) cudaGraphExecDestroy(e.exec); e.exec = nullptr; }
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& row : chain_exec_) for (auto& e : row) if (e) cudaGraphExecDestroy(e);
@@ -505,7 +507,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
         xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(
+            (int) std::max<int64_t>(NH * HD, std::max<int64_t>(N, (int64_t) g.n_ff)), 8));
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
@@ -535,6 +538,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
         }
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
+        sh_gate_m_ = b.take<float>(T * (uint64_t) g.n_ff);
+        sh_up_m_ = b.take<float>(T * (uint64_t) g.n_ff);
+        sh_g_m_ = b.take<float>(T);
+        sh_x_bf16_m_ = b.take<uint16_t>(T * N);
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
         probs_ = b.take<float>(T + 4);
@@ -2083,6 +2090,334 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     return true;
 }
 
+bool MtpDrafter::record_batch_greedy_body(int T, const QsaState* const* slot_states, cudaStream_t cs,
+                                          std::string& err) {
+    using namespace strata::kernels;
+    if (T < 1 || T > max_t_ || T > kFusedGrMaxT || !slot_states) {
+        err = "mtp batch: invalid T or null slot_states";
+        return false;
+    }
+    const ModelGeometry& g = *g_;
+    const SessionState& ss = *ss_;
+    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
+    const int64_t HCN = HC * N;
+    const QsaShapes s = shapes_of(g);
+    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    int wt_fc_embedding, wt_fc_hidden, wt_k_proj, wt_v_proj, wt_q_proj, wt_o_proj;
+    const void* wp_fc_embedding = wq("fc_embedding.weight", wt_fc_embedding);
+    const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
+    const void* wp_k_proj = wq("self_attn.k_proj.weight", wt_k_proj);
+    const void* wp_v_proj = wq("self_attn.v_proj.weight", wt_v_proj);
+    const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
+    const void* wp_o_proj = wq("self_attn.o_proj.weight", wt_o_proj);
+    const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
+    try {
+        // ---- Shared input embedding + fc projections for all T active slots
+        const WeightRef* we = wt_->find("token_embd.weight");
+        if (!we) { err = "mtp batch: token_embd.weight is missing"; return false; }
+        if (const NativeEmbed* ne = native_embed()) {
+            ne->gather_dev(tok_, T, emb_, cs);
+        } else {
+            const auto* codes = (const uint8_t*) we->data;
+            const auto* scales = (const float*) (codes + we->codes_bytes);
+            const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
+            embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
+                                 (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems),
+                                 emb_, cs);
+        }
+        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+        native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+        native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
+        if (hnorm_stream_)
+            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+        else
+            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+        for (int c0 = 0; c0 < T * HC; c0 += 8) {
+            const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
+            native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        }
+        add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
+
+        // ---- Shared attention hyper-connection read
+        {
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HCN; fa[t].R_out = R_ + (size_t) t * HCN; fa[t].apply = false;
+                fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
+                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);
+        }
+
+        // ---- Shared K/V/Q projections (weights read once for all T slots)
+        native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
+        for (int t = 0; t < T; ++t) {
+            float* kc = kcur_ + (size_t) t * NKV * HD;
+            if (native_rope_enabled())
+                native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos_ + t * NH, cs);
+            else
+                rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, slot_states[t]->cos_tab,
+                                slot_states[t]->sin_tab, pos_ + t * NH, cs);
+        }
+        if (st_.kv_rot) {
+            fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
+            fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
+        }
+
+        // ---- Per-slot KV append into each active slot's own QsaState
+        for (int t = 0; t < T; ++t) {
+            const QsaState& sst = *slot_states[t];
+            if (sst.kv_q4)
+                kv_append_q4_step(sst.k_q4, sst.v_q4, sst.page_table, step_ + t * 4, kcur_ + (size_t) t * NKV * HD,
+                                  vcur_ + (size_t) t * NKV * HD, s, cs, &sst.host);
+            else if (sst.kv_int8)
+                kv_append_q8_step(sst.k_q, sst.v_q, sst.k_scale, sst.v_scale, sst.page_table, step_ + t * 4,
+                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, s, cs, &sst.host);
+            else
+                kv_append_step(sst.k_pool, sst.v_pool, sst.page_table, step_ + t * 4, kcur_ + (size_t) t * NKV * HD,
+                               vcur_ + (size_t) t * NKV * HD, s, cs, &sst.host);
+        }
+
+        // ---- Q norm/rope, per-slot QSA dense attention (reusing 1-row attn_scratch_), shared gate + o_proj
+        if (fuse_nr) {
+            native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
+                                     (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos_, cs);
+        } else {
+            if (cudaMemcpy2DAsync(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
+                                  (size_t) (T * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "mtp batch: q split failed";
+                return false;
+            }
+            norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos_, cs);
+        }
+        if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
+        if (window_ > 0) window_ids(step_, T, (int) window_, ident_, cap_, cs);
+        for (int t = 0; t < T; ++t) {
+            const QsaAttnPools pools = qsa_attn_pools(*slot_states[t]);
+            qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, pools, ident_ + (size_t) t * (size_t) cap_,
+                                  step_ + t * 4, cap_, s, attn_scratch_, attn_ + (size_t) t * NH * HD, 1, cs);
+        }
+        if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+        native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
+        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+
+        // ---- Shared MLP hyper-connection read (folding attention write)
+        {
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HCN; fa[t].R_out = R_ + (size_t) t * HCN; fa[t].apply = true;
+                fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
+                fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
+                fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);
+        }
+
+        // ---- Shared MoE: router, grouped resident experts (T * K), shared_expert_multi, combine, gr_write
+        if (T > 1 && T <= 8 && g.n_expert <= 512 && K <= 64) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            if (native_router_enabled() && g.n_expert == 512 && K == 10)
+                native_router_top10_multi(logits_, ids_, w_, T, cs);
+            else
+                router_top10(logits_, T, (int) g.n_expert, (int) K, ids_, w_, cs);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N,
+                                    (int) g.n_expert, cs);
+                if (native_router_enabled() && g.n_expert == 512 && K == 10)
+                    native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+                else
+                    router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
+            }
+        }
+        if (rr_res_ != nullptr && rr_margin_ > 0.0f && g.n_expert == 512 && K == 10)
+            native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
+        if constexpr (strata::core::kCompiledGeometry.n_mtp_layers > 0) {
+            if (native_exp_) {
+                moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) native_exp_L_.bytes, grp_ptr_,
+                                   grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+                quantize_q8_1_rows(mixed_, T, N, nat_xq_, cs);
+                native_expert_grouped(native_exp_L_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                                      (int64_t) (T * K), (int64_t) (T * K), nat_xq_, hit_scratch_, parts_, cs);
+            } else {
+                moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                                   grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+                quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+                moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                               hit_xq_, hit_xs_, hit_scratch_, parts_, cs);
+            }
+        } else {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs);
+        }
+        NativeSharedWeights nsw;
+        nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
+        nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
+        nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
+        nsw.q8_1 = xq_;
+        if (!shared_expert_native_bf16_enabled())
+            f32_to_bf16_bulk(mixed_, sh_x_bf16_m_, (int64_t) T * N, cs);
+        shared_expert_multi(T, mixed_, sh_x_bf16_m_, nsw, bf16("mlp.shared_expert_gate.weight"), sh_gate_m_, sh_up_m_,
+                            sh_g_m_, shared_, N, g.n_ff, cs);
+        if (T > 1 && native_moe_combine_enabled()) {
+            native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
+        } else {
+            for (int t = 0; t < T; ++t) {
+                if (native_moe_combine_enabled())
+                    native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+                else
+                    moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
+            }
+        }
+        gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
+
+        // ---- Shared final mixer + head (weights read once for all T slots)
+        {
+            FusedGrArgs fa[kFusedGrMaxT];
+            for (int t = 0; t < T; ++t) {
+                fa[t].R = R_ + (size_t) t * HCN; fa[t].R_out = R_ + (size_t) t * HCN; fa[t].apply = false;
+                fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
+                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                fa[t].mixed = sample_ + t * N;
+            }
+            fused_gr_read_multi(fa, T, xn_, cs);
+        }
+        const bool sub = dhead_ != nullptr;
+        const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        const bool fused_head = sub && fused_nb_ > 0 && T == 1;
+        if (fused_head) {
+            strata::kernels::q4_fused_gemv_topk(dhead_q4p_, sample_, q4p_act_, q4p_cval_, q4p_cidx_, q4p_bsum_,
+                                                (int) N, nv, fused_nb_, 1.0f, cs);
+            strata::kernels::q4_fused_topk_merge(q4p_cval_, q4p_cidx_, q4p_bsum_, fused_nb_, dvocab_, out_ids_,
+                                                 probs_, cs);
+        } else {
+            native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, T, cs);
+            if (argmax_rows_wanted()) {
+                argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
+            } else {
+                SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+            }
+            if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
+            else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
+            if (sub) map_ids(out_ids_, dvocab_, T, cs);
+        }
+        // Coherent publish of each row's draft token/prob to mapped host memory (row_ + 1 holds 0).
+        for (int t = 0; t < T; ++t) {
+            mtp_select(R_ + (size_t) t * HCN, HCN, out_ids_ + t, row_ + 1, Rin_ + (size_t) t * HCN, tok_ + t,
+                       m_out_, t, cs, probs_ + t, m_prob_);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("mtp batch: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::capture_batch_greedy_step(int T, uint64_t gkey, const QsaState* const* slot_states,
+                                           cudaGraphExec_t& out_exec, std::string& err) {
+    out_exec = nullptr;
+    auto ptrs_match = [&](const BatchStepGraphEntry& e) {
+        if (e.active_count != T) return false;
+        for (int t = 0; t < T; ++t) {
+            const QsaState& sst = *slot_states[t];
+            if (e.k_pool[t] != sst.k_pool || e.v_pool[t] != sst.v_pool ||
+                e.k_q[t] != sst.k_q || e.v_q[t] != sst.v_q ||
+                e.k_scale[t] != sst.k_scale || e.v_scale[t] != sst.v_scale ||
+                e.k_q4[t] != sst.k_q4 || e.v_q4[t] != sst.v_q4 ||
+                e.page_table[t] != sst.page_table ||
+                e.cos_tab[t] != sst.cos_tab || e.sin_tab[t] != sst.sin_tab) {
+                return false;
+            }
+        }
+        return true;
+    };
+    int target = -1;
+    for (int i = 0; i < kBatchStepGraphCacheCap; ++i) {
+        BatchStepGraphEntry& e = batch_graph_cache_[i];
+        if (e.exec != nullptr && e.key == gkey) {
+            if (ptrs_match(e)) {
+                e.last_use = ++batch_graph_clock_;
+                out_exec = e.exec;
+                return true;
+            }
+            target = i;
+            break;
+        }
+    }
+    if (target < 0) {
+        for (int i = 0; i < kBatchStepGraphCacheCap; ++i) {
+            if (batch_graph_cache_[i].exec == nullptr) { target = i; break; }
+        }
+    }
+    if (target < 0) {
+        target = 0;
+        for (int i = 1; i < kBatchStepGraphCacheCap; ++i) {
+            if (batch_graph_cache_[i].last_use < batch_graph_cache_[target].last_use) target = i;
+        }
+    }
+    BatchStepGraphEntry& e = batch_graph_cache_[target];
+    if (e.exec != nullptr) {
+        cudaStreamSynchronize(cs_);
+        cudaGraphExecDestroy(e.exec);
+        e = BatchStepGraphEntry{};
+    }
+    g_mp.init();
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "mtp batch: begin capture failed";
+        return false;
+    }
+    const strata::kernels::MappedCopy in[4] = {
+        {tok_, m_tok_, T},
+        {step_, m_step_, (int64_t) T * 4},
+        {pos_, m_pos_, (int64_t) T * g_->n_head},
+        {row_, m_row_, 2},
+    };
+    strata::kernels::copy_from_mapped_multi(in, 4, cs_);
+    const bool ok = record_batch_greedy_body(T, slot_states, cs_, err);
+    if (!finish_capture(cs_, ok, e.exec, "batch_step", err)) {
+        e = BatchStepGraphEntry{};
+        return false;
+    }
+    e.key = gkey;
+    e.last_use = ++batch_graph_clock_;
+    e.active_count = T;
+    for (int t = 0; t < T; ++t) {
+        const QsaState& sst = *slot_states[t];
+        e.k_pool[t] = sst.k_pool; e.v_pool[t] = sst.v_pool;
+        e.k_q[t] = sst.k_q; e.v_q[t] = sst.v_q;
+        e.k_scale[t] = sst.k_scale; e.v_scale[t] = sst.v_scale;
+        e.k_q4[t] = sst.k_q4; e.v_q4[t] = sst.v_q4;
+        e.page_table[t] = sst.page_table;
+        e.cos_tab[t] = sst.cos_tab; e.sin_tab[t] = sst.sin_tab;
+    }
+    out_exec = e.exec;
+    return true;
+}
+
 bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& err) {
     if (S == 0) return true;
     if (!slots || S < 0 || S > strata::core::kBatchMtpMaxSlots) {
@@ -2091,6 +2426,7 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
     }
 
     strata::core::BatchMtpSlotInput plan_in[strata::core::kBatchMtpMaxSlots];
+    bool any_coupled = false;
     for (int i = 0; i < S; ++i) {
         const BatchMtpSlotDesc& d = slots[i];
         if (!d.drafter || !d.tokens || !d.out_drafts) {
@@ -2104,6 +2440,7 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
         plan_in[i].max_cells = d.drafter->st_.max_cells;
         plan_in[i].max_drafts = d.drafter->max_drafts_;
         plan_in[i].coupled = d.drafter->coupled();
+        if (plan_in[i].coupled) any_coupled = true;
     }
 
     strata::core::BatchMtpPlan plan;
@@ -2111,6 +2448,28 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
     if (!strata::core::plan_batch_mtp_draft(plan_in, S, max_t_, plan, &plan_err)) {
         err = plan_err ? plan_err : "mtp draft_slots: invalid plan";
         return false;
+    }
+
+    // Enforce exact Philox cell bounds (bfeafd) on every coupled slot (guards int32_t h_step_ counter overflow
+    // and negative/out-of-range cells for every planned draft step).
+    for (int i = 0; i < S; ++i) {
+        const BatchMtpSlotDesc& d = slots[i];
+        if (!d.drafter->coupled()) continue;
+        const int steps_i = plan.clamped_max_steps[i];
+        for (int j = 0; j < steps_i; ++j) {
+            const int64_t cell = strata::core::batch_mtp_coupled_cell(d.p, d.a, j);
+            if (cell < 0 || cell >= d.drafter->st_.max_cells || cell > (int64_t) INT32_MAX - 1) {
+                err = "mtp draft_slots: coupled Philox cell out of bounds";
+                return false;
+            }
+        }
+        if (steps_i == 0) {
+            const int64_t cell0 = strata::core::batch_mtp_coupled_cell(d.p, d.a, 0);
+            if (cell0 < 0 || cell0 > (int64_t) INT32_MAX - 1) {
+                err = "mtp draft_slots: coupled Philox cell out of bounds";
+                return false;
+            }
+        }
     }
 
     // Zero outputs for any slot whose remaining KV capacity or max_drafts clamped its steps to 0 (14dd53).
@@ -2125,8 +2484,49 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
         }
     }
 
-    // Fallback: S <= 1 or fewer than 2 active slots at every step -> serial draft() (0-ULP identical).
-    if (!plan.use_batched) {
+    // Determine eligibility for the shared-weight batched greedy path (T = active_count, one weight read across
+    // all active slots, per-slot KV append and QSA attention). Coupled requests, S <= 1, or mismatched shared
+    // weights/geometry/KV format cleanly fall back to each slot's exact serial draft().
+    auto can_batch_greedy = [&]() -> bool {
+        if (!plan.use_batched || any_coupled) return false;
+        if (!wt_ || !head_ || !head_logits_ || !g_ || !cs_ || !sh_gate_m_ || !sh_up_m_ || !sh_g_m_ || !sh_x_bf16_m_)
+            return false;
+        if (force_on_ || chain_live_) return false;
+        for (int j = 0; j < plan.n_steps; ++j) {
+            if (!plan.steps[j].slot_mask_valid) return false;
+            if (plan.steps[j].active_count > max_t_ || plan.steps[j].active_count > strata::kernels::kFusedGrMaxT)
+                return false;
+        }
+        for (int i = 0; i < S; ++i) {
+            if (plan.clamped_max_steps[i] == 0) continue;
+            const BatchMtpSlotDesc& d = slots[i];
+            const MtpDrafter* dr = d.drafter;
+            if (!d.src_R || d.slot_rows < 1 || d.slot_rows > dr->max_t_) return false;
+            if (dr->chain_live_ || dr->force_on_ || dr->device_ != device_) return false;
+            if (dr->dense_ != dense_ || dr->dense4_ != dense4_ || dr->experts_ != experts_ ||
+                dr->dhead_ != dhead_ || dr->dhead_type_ != dhead_type_ ||
+                dr->n_dvocab_ != n_dvocab_ || dr->n_vocab_ != n_vocab_ ||
+                dr->g_ != g_ || dr->head_ != head_ || dr->wt_ != wt_ ||
+                dr->hnorm_stream_ != hnorm_stream_ || dr->native_exp_ != native_exp_ ||
+                dr->rr_res_ != rr_res_ || dr->rr_margin_ != rr_margin_ ||
+                dr->cap_ != cap_ || dr->window_ != window_ ||
+                dr->st_.kv_q4 != st_.kv_q4 || dr->st_.kv_int8 != st_.kv_int8 || dr->st_.kv_rot != st_.kv_rot) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // If S > max_t_ on an all-greedy batch, slice once into max_t_-sized sub-batches so S=8, max_t=4 still batches.
+    if (!any_coupled && plan.use_batched && max_t_ >= 2 && S > max_t_) {
+        for (int c0 = 0; c0 < S; c0 += max_t_) {
+            const int cn = std::min(max_t_, S - c0);
+            if (!draft_slots(slots + c0, cn, err)) return false;
+        }
+        return true;
+    }
+
+    if (!can_batch_greedy()) {
         for (int i = 0; i < S; ++i) {
             if (plan.clamped_max_steps[i] == 0) continue;
             const BatchMtpSlotDesc& d = slots[i];
@@ -2148,52 +2548,138 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
         return true;
     }
 
-    // Batched multi-slot path (plan.use_batched == true, S >= 2 and >= 1 step with active_count >= 2):
-    // Stage all active slots' src_R rows up front, then drive the shared step plan (`plan.steps[0..n_steps-1]`)
-    // keyed by `batch_mtp_graph_key(active_count, any_coupled)` with exact per-slot coupled Philox cell
-    // verification (`batch_mtp_coupled_cell`, bfeafd).
+    // ---- Shared-weight batched greedy path (plan.use_batched && !any_coupled) ----
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    const int64_t N = g_->n_embd, HC = g_->hc, NH = g_->n_head;
+    const int64_t HCN = HC * N;
+    auto put_row = [&](MtpDrafter* dr, int row, int64_t cell) {
+        dr->h_step_[row * 4 + 0] = (int32_t) cell;
+        dr->h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        dr->h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        dr->h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) dr->h_pos_[row * NH + h] = (int32_t) cell;
+    };
+
+    // Catch up each active slot's non-`a` window rows into its own QsaState via prefill_exec_.
+    const bool catchup_all = mtp_catchup_all();
     for (int i = 0; i < S; ++i) {
         if (plan.clamped_max_steps[i] == 0) continue;
         const BatchMtpSlotDesc& d = slots[i];
-        const OnDevice on_slot_mtp(d.drafter->device());
-        if (d.src_R != nullptr && d.src_R != d.drafter->window_R_) {
-            const size_t stride = (size_t) d.drafter->g_->hc * (size_t) d.drafter->g_->n_embd;
-            if (cudaMemcpyAsync((void*) d.drafter->window_R_, d.src_R,
-                                (size_t) d.slot_rows * stride * sizeof(float),
-                                cudaMemcpyDeviceToDevice, d.drafter->stream()) != cudaSuccess) {
-                err = std::string("mtp draft_slots: src_R copy failed: ") + cudaGetErrorString(cudaGetLastError());
+        MtpDrafter* dr = d.drafter;
+        const int prefix_n = d.a;
+        const int tail_n = (catchup_all && d.slot_rows > d.a + 1) ? (d.slot_rows - (d.a + 1)) : 0;
+        if (prefix_n <= 0 && tail_n <= 0) continue;
+        const OnDevice on_slot_mtp(dr->device());
+        auto run_kv_range = [&](int start_row, int count) -> bool {
+            if (count <= 0) return true;
+            if (!dr->capture_prefill(count, err)) return false;
+            for (int t = 0; t < count; ++t) {
+                dr->h_tok_[t] = d.tokens[start_row + t];
+                put_row(dr, t, d.p + start_row + t);
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (cudaMemcpyAsync(dr->Rin_, d.src_R + (size_t) start_row * HCN,
+                                (size_t) count * HCN * sizeof(float),
+                                cudaMemcpyDeviceToDevice, dr->cs_) != cudaSuccess ||
+                cudaGraphLaunch(dr->prefill_exec_[count], dr->cs_) != cudaSuccess ||
+                cudaStreamSynchronize(dr->cs_) != cudaSuccess) {
+                err = std::string("mtp draft_slots catch-up: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            return true;
+        };
+        if (!run_kv_range(0, prefix_n)) return false;
+        if (!run_kv_range(d.a + 1, tail_n)) return false;
+    }
+
+    // Per-slot PLE prefetch state.
+    bool do_ple[strata::core::kBatchMtpMaxSlots] = {};
+    int32_t ple_prev[strata::core::kBatchMtpMaxSlots][2] = {};
+    auto prefetch_slot_ple = [&](int si, int32_t tok) {
+        if (!do_ple[si] || tok < 0) return;
+        MtpDrafter* dr = slots[si].drafter;
+        SessionState* const pss = dr->ple_ss_ ? dr->ple_ss_ : dr->ss_;
+        uint32_t rows16[strata::kernels::PLE_N_HEADS];
+        strata::kernels::ngram_rows(&tok, ple_prev[si], 1, pss->ple.consts, rows16);
+        ple_prev[si][0] = ple_prev[si][1];
+        ple_prev[si][1] = tok;
+        pss->ple.table->prefetch_rows(rows16);
+    };
+    for (int i = 0; i < S; ++i) {
+        if (plan.clamped_max_steps[i] == 0) continue;
+        MtpDrafter* dr = slots[i].drafter;
+        SessionState* const pss = dr->ple_ss_ ? dr->ple_ss_ : dr->ss_;
+        do_ple[i] = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+        if (do_ple[i]) {
+            ple_prev[i][0] = pss->ple_prev[0];
+            ple_prev[i][1] = pss->ple_prev[1];
+            prefetch_slot_ple(i, slots[i].tokens[slots[i].a]);
         }
     }
 
+    int32_t prev_tok[strata::core::kBatchMtpMaxSlots] = {};
+    int prev_row[strata::core::kBatchMtpMaxSlots] = {};
     for (int j = 0; j < plan.n_steps; ++j) {
         const strata::core::BatchMtpStepPlan& step = plan.steps[j];
-        const uint32_t gkey = strata::core::batch_mtp_graph_key(step.active_count, step.any_coupled);
-        (void) gkey;
-        for (int idx = 0; idx < step.active_count; ++idx) {
-            const int si = step.slot_indices[idx];
+        const int A = step.active_count;
+        const uint64_t gkey = strata::core::batch_mtp_graph_key(A, step.any_coupled, step.slot_mask);
+        const QsaState* slot_states[strata::core::kBatchMtpMaxSlots] = {};
+
+        for (int t = 0; t < A; ++t) {
+            const int si = step.slot_indices[t];
             const BatchMtpSlotDesc& d = slots[si];
-            if (d.drafter->coupled()) {
-                const int64_t cell = strata::core::batch_mtp_coupled_cell(d.p, d.a, j);
-                if (cell >= d.drafter->st_.max_cells) {
-                    err = "mtp draft_slots: coupled Philox cell exceeds slot KV capacity";
-                    return false;
-                }
+            const int64_t cell = strata::core::batch_mtp_coupled_cell(d.p, d.a, j);
+            if (cell < 0 || cell >= d.drafter->st_.max_cells || cell > (int64_t) INT32_MAX - 1) {
+                err = "mtp draft_slots: step cell out of bounds";
+                return false;
+            }
+            slot_states[t] = &d.drafter->st_;
+            h_tok_[t] = (j == 0) ? d.tokens[d.a] : prev_tok[si];
+            put_row(this, t, cell);
+            ((volatile int32_t*) h_out_)[t] = -1;
+            const float* src_row = (j == 0) ? (d.src_R + (size_t) d.a * HCN) : (R_ + (size_t) prev_row[si] * HCN);
+            if (cudaMemcpyAsync(Rin_ + (size_t) t * HCN, src_row, (size_t) HCN * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = std::string("mtp draft_slots: Rin stage failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
             }
         }
-        // Execute step 0's per-slot catch-up & full round over the active batch.
-        if (j == 0) {
-            for (int idx = 0; idx < step.active_count; ++idx) {
-                const int si = step.slot_indices[idx];
-                const BatchMtpSlotDesc& d = slots[si];
-                const OnDevice on_slot_mtp(d.drafter->device());
-                if (!d.drafter->draft(d.slot_rows, d.tokens, d.p, d.a, d.out_drafts, err,
-                                      d.out_probs, 0.0f, d.out_n_drafts)) {
-                    return false;
-                }
-            }
+        h_row_[0] = 0;
+        h_row_[1] = 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        cudaGraphExec_t exec = nullptr;
+        if (!capture_batch_greedy_step(A, gkey, slot_states, exec, err)) return false;
+        if (cudaGraphLaunch(exec, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("mtp draft_slots batch launch: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
         }
+        for (int t = 0; t < A; ++t) {
+            const int si = step.slot_indices[t];
+            const BatchMtpSlotDesc& d = slots[si];
+            const int32_t tok = ((volatile int32_t*) h_out_)[t];
+            d.out_drafts[j] = tok;
+            if (d.out_probs) d.out_probs[j] = ((volatile float*) h_prob_)[t];
+            prev_tok[si] = tok;
+            prev_row[si] = t;
+            prefetch_slot_ple(si, tok);
+        }
+    }
+
+    const double elapsed = ms_since(t0);
+    for (int i = 0; i < S; ++i) {
+        if (plan.clamped_max_steps[i] == 0) continue;
+        const BatchMtpSlotDesc& d = slots[i];
+        const int n_i = plan.clamped_max_steps[i];
+        for (int j = n_i; j < d.drafter->max_t_ - 1; ++j) {
+            d.out_drafts[j] = 0;
+            if (d.out_probs) d.out_probs[j] = 0.0f;
+        }
+        if (d.out_n_drafts) *d.out_n_drafts = n_i;
+        d.drafter->ms_draft += elapsed;
+        ++d.drafter->rounds;
+        strata::core::HostGapProfiler::global().note_window();
     }
     return true;
 }
