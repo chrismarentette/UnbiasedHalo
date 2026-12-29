@@ -61,4 +61,51 @@ inline std::vector<std::vector<std::pair<int32_t, int32_t>>> order_refill_batche
     return batches;
 }
 
+/// Partition `lent` `(flat_idx, slot)` entries into bounded chunks whose unique `(layer, expert)` pair count
+/// never exceeds `std::min(batch_size, kRefillBatchSize)`. Interleaving prefetch and H2D per chunk keeps
+/// staged blobs strictly below `FileExpertSource`'s `kStageSeq = 256` eviction window.
+struct RefillChunk {
+    std::vector<std::pair<int32_t, int32_t>> pairs;    ///< unique (layer, expert) pairs to prefetch (<= 64)
+    std::vector<std::pair<int32_t, int32_t>> entries;  ///< corresponding (flat_idx, slot) entries to H2D
+};
+
+inline std::vector<RefillChunk> plan_refill_chunks(
+    const std::vector<std::pair<int32_t, int32_t>>& lent,
+    int32_t n_expert,
+    const std::vector<std::vector<std::pair<int32_t, int32_t>>>& ordered_batches,
+    std::size_t batch_size = kRefillBatchSize) {
+    std::vector<RefillChunk> chunks;
+    if (n_expert <= 0 || lent.empty() || ordered_batches.empty()) return chunks;
+    const std::size_t cap = std::min(batch_size == 0 ? kRefillBatchSize : batch_size, kRefillBatchSize);
+
+    // Group lent entries by flat_idx for O(1) lookup? Simple linear scan over sorted copy is fast and pure.
+    std::vector<std::pair<int32_t, int32_t>> by_flat;
+    by_flat.reserve(lent.size());
+    for (const auto& entry : lent) {
+        if (entry.first >= 0) by_flat.push_back(entry);
+    }
+    std::sort(by_flat.begin(), by_flat.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    for (const auto& batch : ordered_batches) {
+        for (std::size_t off = 0; off < batch.size(); off += cap) {
+            const std::size_t end = std::min(off + cap, batch.size());
+            RefillChunk ch;
+            ch.pairs.assign(batch.begin() + static_cast<std::ptrdiff_t>(off),
+                            batch.begin() + static_cast<std::ptrdiff_t>(end));
+            for (const auto& [layer, expert] : ch.pairs) {
+                const int32_t flat = layer * n_expert + expert;
+                auto it = std::lower_bound(
+                    by_flat.begin(), by_flat.end(), flat,
+                    [](const auto& e, int32_t key) { return e.first < key; });
+                for (; it != by_flat.end() && it->first == flat; ++it) {
+                    ch.entries.push_back(*it);
+                }
+            }
+            if (!ch.entries.empty()) chunks.push_back(std::move(ch));
+        }
+    }
+    return chunks;
+}
+
 }  // namespace strata::core::refill_batch

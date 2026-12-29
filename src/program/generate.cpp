@@ -13774,22 +13774,9 @@ int main(int argc, char** argv) {
                     if (strata::core::refill_detail::refill_needs_drain(issued))
                         (void) p.cache->drain_after_failed_refill(derr);
                 };
-                // c18d7c (1b): batch/prefetch lent (layer, expert) pairs in ascending file-offset order ahead of H2D.
-                if (!refill_blocking() && !p.lent.empty()) {
-                    const auto unique_pairs = strata::core::refill_batch::collect_refill_pairs(p.lent, (int32_t) g.n_expert);
-                    if (!unique_pairs.empty()) {
-                        const auto read_order = strata::core::file_read_order(*srcp, unique_pairs);
-                        const auto batches = strata::core::refill_batch::order_refill_batches(unique_pairs, read_order);
-                        if (auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp); fsrc && fsrc->unbuffered()) {
-                            for (const auto& batch : batches) {
-                                fsrc->prefetch_pairs(batch.data(), (int64_t) batch.size());
-                            }
-                        } else {
-                            (void) srcp->advise_pairs(unique_pairs.data(), (int64_t) unique_pairs.size());
-                        }
-                    }
-                }
-                for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                // c18d7c (1b): interleave bounded <=64-pair chunks (prefetch -> H2D -> next chunk) in ascending
+                // file-offset order so staged blobs never exceed FileExpertSource's kStageSeq = 256 eviction window.
+                const auto fill_entry = [&](int32_t i, int32_t slot) -> bool {
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
@@ -13801,7 +13788,7 @@ int main(int argc, char** argv) {
                         }
                         host_res[(size_t) i] = slot;
                         queued = true;
-                        continue;
+                        return true;
                     }
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                     const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
@@ -13813,6 +13800,28 @@ int main(int argc, char** argv) {
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                     host_res[(size_t) i] = slot;
                     queued = true;
+                    return true;
+                };
+                if (!refill_blocking() && !p.lent.empty()) {
+                    const auto unique_pairs = strata::core::refill_batch::collect_refill_pairs(p.lent, (int32_t) g.n_expert);
+                    if (!unique_pairs.empty()) {
+                        const auto read_order = strata::core::file_read_order(*srcp, unique_pairs);
+                        const auto batches = strata::core::refill_batch::order_refill_batches(unique_pairs, read_order);
+                        const auto chunks = strata::core::refill_batch::plan_refill_chunks(p.lent, (int32_t) g.n_expert, batches);
+                        auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
+                        const bool ub = fsrc && fsrc->unbuffered();
+                        if (!ub) (void) srcp->advise_pairs(unique_pairs.data(), (int64_t) unique_pairs.size());
+                        for (const auto& ch : chunks) {
+                            if (ub) fsrc->prefetch_pairs(ch.pairs.data(), (int64_t) ch.pairs.size());
+                            for (const auto& [i, slot] : ch.entries) {
+                                if (!fill_entry(i, slot)) return false;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    if (!fill_entry(i, slot)) return false;
                 }
                 return true;
             };
@@ -14668,6 +14677,8 @@ int main(int argc, char** argv) {
                 }
                 in.all_stages_ar_live = all_ar;
                 in.min_stage_max_t = mt;
+                in.mtp_active = use_mtp;
+                in.mtp_max_t = use_mtp ? mtp.max_t() : 0;
                 return strata::program::merge_first::merge_from_decision(in);
             };
             for (const int64_t to : cuts) {
@@ -15725,8 +15736,13 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                const std::vector<int32_t> merged_mtp_toks =
+                    (merged && use_mtp)
+                        ? strata::program::merge_first::merged_window_mtp_tokens(window.data(), T, outv[(size_t) a])
+                        : std::vector<int32_t>{};
+                const int32_t* mtp_tok_ptr = merged_mtp_toks.empty() ? outv.data() : merged_mtp_toks.data();
                 const bool drafted = !use_mtp || eos || produced_n >= max_new || rb.forcing() ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                     mtp.draft(T, mtp_tok_ptr, p, a, drafts.data(), err, dprob.data(),
                                                (float) req_spec_min_p, nullptr, sfx_tok0);
                 {
                     const Clock::time_point tw3 = Clock::now();

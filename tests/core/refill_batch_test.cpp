@@ -20,6 +20,7 @@ int g_fail = 0;
 using strata::core::refill_batch::collect_refill_pairs;
 using strata::core::refill_batch::kRefillBatchSize;
 using strata::core::refill_batch::order_refill_batches;
+using strata::core::refill_batch::plan_refill_chunks;
 
 }  // namespace
 
@@ -75,6 +76,29 @@ int main() {
         CHECK(batches[1].size() == 64, "batch 1 has 64");
         CHECK(batches[2].size() == 2, "batch 2 has 2");
         CHECK(batches[0][0] == pairs[129], "reverse order preserved in batch 0");
+    }
+    // 6: 512+ lent slots interleaved into bounded <=64-pair chunks (never overflowing kStageSeq=256)
+    {
+        std::vector<std::pair<int32_t, int32_t>> lent;
+        for (int32_t i = 0; i < 520; ++i) {
+            lent.emplace_back(i, i + 1000);
+        }
+        const int32_t n_expert = 32;
+        const auto pairs = collect_refill_pairs(lent, n_expert);
+        CHECK(pairs.size() == 520, "520 unique pairs collected");
+        std::vector<int64_t> order;
+        order.reserve(pairs.size());
+        for (int64_t i = 0; i < static_cast<int64_t>(pairs.size()); ++i) order.push_back(i);
+        const auto batches = order_refill_batches(pairs, order, kRefillBatchSize);
+        const auto chunks = plan_refill_chunks(lent, n_expert, batches, kRefillBatchSize);
+        CHECK(chunks.size() == 9, "520 lent slots split into 9 chunks (8x64 + 8)");
+        std::size_t total_entries = 0;
+        for (const auto& ch : chunks) {
+            CHECK(ch.pairs.size() <= kRefillBatchSize, "chunk pairs <= 64");
+            CHECK(ch.entries.size() >= ch.pairs.size(), "chunk has entries for its pairs");
+            total_entries += ch.entries.size();
+        }
+        CHECK(total_entries == 520, "all 520 lent entries preserved across chunks");
     }
 
     std::printf("refill_batch_test: %s (failures=%d)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);

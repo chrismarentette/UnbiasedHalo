@@ -17,6 +17,7 @@ int g_fail = 0;
 
 using strata::program::merge_first::MergeFirstInputs;
 using strata::program::merge_first::merge_from_decision;
+using strata::program::merge_first::merged_window_mtp_tokens;
 using strata::program::merge_first::parse_merge_first_env;
 
 MergeFirstInputs base_valid() {
@@ -218,6 +219,38 @@ int main() {
         in.a0 = 50;
         in.min_stage_max_t = 4;
         CHECK(merge_from_decision(in) == 101, "min_stage_max_t=4 caps fold window");
+    }
+    // 31-33: mtp_max_t clamp when mtp_active is true
+    {
+        auto in = base_valid();
+        in.a0 = 50;
+        in.min_stage_max_t = 8;
+        in.max_t_cap = 8;
+        in.mtp_active = true;
+        in.mtp_max_t = 5;
+        CHECK(merge_from_decision(in) == 100, "mtp_active clamps fold window to mtp_max_t=5");
+    }
+    {
+        auto in = base_valid();
+        in.mtp_active = true;
+        in.mtp_max_t = 1;
+        CHECK(merge_from_decision(in) == -1, "mtp_active with mtp_max_t < 2 rejected");
+    }
+    {
+        auto in = base_valid();
+        in.a0 = 50;
+        in.mtp_active = false;
+        in.mtp_max_t = 1;
+        CHECK(merge_from_decision(in) == 97, "mtp_max_t ignored when mtp_active=false");
+    }
+    // 34: merged window-0 committed MTP token sequence uses prompt window[1..T-1] + emitted outv[T-1]
+    {
+        const int32_t window[4] = {10, 20, 30, 40};
+        const int32_t emitted = 99;
+        const auto toks = merged_window_mtp_tokens(window, 4, emitted);
+        CHECK(toks.size() == 4, "merged_window_mtp_tokens length == T");
+        CHECK(toks.size() == 4 && toks[0] == 20 && toks[1] == 30 && toks[2] == 40 && toks[3] == 99,
+              "merged_window_mtp_tokens == [window[1..T-1], emitted]");
     }
 
     std::printf("merge_first_test: %s (failures=%d)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);

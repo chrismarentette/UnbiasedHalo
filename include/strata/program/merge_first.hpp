@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace strata::program::merge_first {
 
@@ -49,6 +50,8 @@ struct MergeFirstInputs {
     bool loop_passes_match = true;    ///< request loop_passes matches active engine/slot setting
     int min_stage_max_t = 0;          ///< minimum stage verifier max_t()
     int max_t_cap = 8;                ///< strata::kernels::kVerifyMaxT
+    bool mtp_active = false;          ///< --mtp active for this request
+    int mtp_max_t = 0;                ///< mtp.max_t() when mtp_active
 };
 
 /// Returns the prompt index `merge_at` at which the first verify/reply window should start,
@@ -77,11 +80,24 @@ inline int64_t merge_from_decision(const MergeFirstInputs& in) {
     if (in.host_res_empty || !in.pending_empty || in.has_unresident) return -1;
     if (!in.all_stages_ar_live || !in.loop_passes_match) return -1;
 
-    const int mt = std::min(in.max_t_cap, in.min_stage_max_t);
+    int mt = std::min(in.max_t_cap, in.min_stage_max_t);
+    if (in.mtp_active) mt = std::min(mt, in.mtp_max_t);
     if (mt < 2) return -1;
     if (in.n <= 0 || in.a0 >= in.n) return -1;
 
     return std::max(in.a0, in.n - static_cast<int64_t>(mt));
+}
+
+/// Build the committed next-token sequence for MTP on a merged window 0 of length `T`.
+/// Rows [0..T-2] are prompt rows and MUST receive the actual prompt tokens `window[1..T-1]`;
+/// row T-1 receives the emitted token `emitted` (i.e. `outv[T-1]`).
+inline std::vector<int32_t> merged_window_mtp_tokens(const int32_t* window, int T, int32_t emitted) {
+    std::vector<int32_t> toks;
+    if (T <= 0 || window == nullptr) return toks;
+    toks.reserve(static_cast<std::size_t>(T));
+    for (int i = 1; i < T; ++i) toks.push_back(window[i]);
+    toks.push_back(emitted);
+    return toks;
 }
 
 }  // namespace strata::program::merge_first
