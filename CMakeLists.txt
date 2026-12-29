@@ -353,6 +353,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(hip_graph_guard_test PRIVATE include)
   add_test(NAME hip_graph_guard_test COMMAND hip_graph_guard_test)
   set_tests_properties(hip_graph_guard_test PROPERTIES TIMEOUT 60)
+  # Pillar C C4+C5 split-half prefetch & IQ WMMA else-branch 0-ULP indexing/accumulation test (unbiased-halo:1d6874)
+  add_executable(test_ncx_spills_wmma_0ulp tests/test_ncx_spills_wmma_0ulp.cpp)
+  target_include_directories(test_ncx_spills_wmma_0ulp PRIVATE third_party/strata-nemochonk/src/nemochonk/ncx)
+  add_test(NAME test_ncx_spills_wmma_0ulp COMMAND test_ncx_spills_wmma_0ulp)
+  set_tests_properties(test_ncx_spills_wmma_0ulp PROPERTIES TIMEOUT 60)
   # the same container read from the other side: tools/kld_bench.py (which scores the A/B arms) writes STPK with its
   # own struct layout, and this requires the two encoders to produce the SAME BYTES.  A width or order drift between
   # them parses fine and scores the wrong row, so value equality would not be enough.  Needs python3 + numpy.

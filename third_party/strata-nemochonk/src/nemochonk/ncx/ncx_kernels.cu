@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "ncx_split_half_helpers.h"
 
 namespace ncx {
 
