@@ -336,6 +336,65 @@ void test_mtp_coexist_bind_rebind_detach() {
     expect(drafter.ple_ss_ == &stage0_slot0_v2 && !drafter.ple_ss_->freed, "re-admit rebinds ple_ss_ cleanly");
 }
 
+void test_slot_D_fallback_before_lazy_setup() {
+    // Model the generate.cpp startup ordering:
+    // resolve slot_D <= 0 fallback (batch_mtp=false, o.batch shrink, resolve_groups_auto())
+    // STRICTLY BEFORE computing lazy_slots and configuring BatchSlotLazyState.
+    int batch = 12;
+    int batch_groups = 1;
+    bool batch_mtp = true;
+    const int kv_resident = 0;
+    constexpr int kVerifyMaxT = 8;
+    const int slot_D = 0;  // budget yields D=0
+
+    auto resolve_groups_auto = [&](bool bmtp) {
+        if (!bmtp && batch > 1) batch_groups = 2;
+    };
+
+    bool lazy_slots = false;
+    BatchSlotLazyState bslot_lazy;
+
+#ifdef STRATA_NEGCTL_LATE_SLOT_D_FALLBACK
+    // Broken (R1) ordering: configure lazy_slots/bslot_lazy BEFORE slot_D <= 0 fallback.
+    resolve_groups_auto(batch_mtp);
+    lazy_slots = (batch_groups == 1 && kv_resident <= 0);
+    if (lazy_slots) bslot_lazy.configure(true, batch, 512 * kMiB);
+    if (slot_D <= 0) {
+        batch_mtp = false;
+        if (batch > kVerifyMaxT) batch = kVerifyMaxT;
+        resolve_groups_auto(batch_mtp);
+    }
+#else
+    // Fixed (R2) ordering: resolve slot_D <= 0 fallback FIRST.
+    if (slot_D <= 0) {
+        batch_mtp = false;
+        if (batch > kVerifyMaxT) batch = kVerifyMaxT;
+    }
+    resolve_groups_auto(batch_mtp);
+    lazy_slots = (batch_groups == 1 && kv_resident <= 0);
+    if (lazy_slots) bslot_lazy.configure(true, batch, 512 * kMiB);
+#endif
+
+    expect(!batch_mtp, "slot_D <= 0 disables batch_mtp");
+    expect(batch == kVerifyMaxT, "slot_D <= 0 shrinks o.batch to kVerifyMaxT");
+    expect(batch_groups == 2, "resolve_groups_auto flips batch_groups > 1 after batch_mtp disabled");
+    expect(!lazy_slots, "lazy_slots MUST stay false when resolve_groups_auto flips batch_groups > 1");
+    expect(!bslot_lazy.enabled(), "bslot_lazy MUST stay disabled when lazy_slots is false");
+
+    // Single-group fallback: max_slots must track shrunk o.batch (not pre-fallback batch).
+    int batch2 = 12;
+    int batch_groups2 = 1;
+    BatchSlotLazyState bslot_lazy2;
+#ifdef STRATA_NEGCTL_LATE_SLOT_D_FALLBACK
+    if (batch_groups2 == 1 && kv_resident <= 0) bslot_lazy2.configure(true, batch2, 512 * kMiB);
+    if (slot_D <= 0 && batch2 > kVerifyMaxT) batch2 = kVerifyMaxT;
+#else
+    if (slot_D <= 0 && batch2 > kVerifyMaxT) batch2 = kVerifyMaxT;
+    if (batch_groups2 == 1 && kv_resident <= 0) bslot_lazy2.configure(true, batch2, 512 * kMiB);
+#endif
+    expect(bslot_lazy2.max_slots() == batch2, "bslot_lazy.max_slots() tracks shrunk o.batch");
+}
+
 }  // namespace
 
 int main() {
@@ -346,6 +405,7 @@ int main() {
     test_lru_cached_victim_and_cache_restore();
     test_post_borrow_recheck_fallback();
     test_mtp_coexist_bind_rebind_detach();
+    test_slot_D_fallback_before_lazy_setup();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_slot_lazy_test: %d FAILED\n", g_fail);
         return 1;
