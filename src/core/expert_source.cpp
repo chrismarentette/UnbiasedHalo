@@ -1511,6 +1511,26 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
     }
 }
 
+// BC-7 sort key: where a blob lives on disk, as the interface's (file index, byte offset). The GGUF mapped in
+// place answers with the gate role (the first range of every blob: its three tensors sit together per expert);
+// experts.bin has a single file, so the file index is 0 and the key is the blob's own offset. Out-of-range
+// pairs and closed views answer (0, 0), which the stable sort leaves in profile order - read-only, exact, and
+// safe to call before or while any fill runs (open() never moves a role pointer afterwards).
+std::pair<int64_t, uint64_t> FileExpertSource::file_position(int64_t layer, int64_t expert) const {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return {0, 0};
+    if (!role_ptr_.empty()) {   // GGUF in place: three mapped shards, one range per role
+        if (unmapped_) return {0, 0};   // drop_mapping closed the views: no trustworthy position
+        const size_t k = (size_t) (3 * layer);
+        if (role_ptr_[k] == nullptr) return {0, 0};
+        const Map& m = maps_[(size_t) role_file_[k]];
+        if (m.closed || m.base == nullptr || role_ptr_[k] < m.base) return {0, 0};
+        const uint64_t off = (uint64_t) (role_ptr_[k] - m.base) + (uint64_t) expert * role_bytes_[k];
+        return {(int64_t) role_file_[k], off};
+    }
+    if (layer_offsets_.size() < (size_t) n_layers_ || layer_blob_bytes_.size() < (size_t) n_layers_) return {0, 0};
+    return {0, layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer]};
+}
+
 void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) {
     if (direct_.empty() || pairs == nullptr || n <= 0) return;   // unbuffered only: the mapped fill stays as it was
     std::vector<Fill> todo;
@@ -1864,6 +1884,31 @@ bool FileExpertSource::drop_mapping(std::string& why) {
 #endif
 }
 
+#if defined(__linux__)
+namespace {
+// BC-7 probe-blob eviction, folio-granular (used only by begin_startup_unbuffered, right after the canonical
+// release_pairs((0,0))). On Linux 6.x+/file-THP kernels POSIX_FADV_DONTNEED reaches invalidate_mapping_pages(),
+// which SKIPS a 2 MiB folio while any page of it still has a mapped PTE - and one expert blob is rarely
+// folio-aligned, so the single-pair release above is a silent no-op there. A probe blob is faulted, read-only
+// and about to be re-read through O_DIRECT anyway, so dropping the WHOLE folios around it is data-safe: they
+// are clean file-backed pages that simply refault. Range = the enclosing 2 MiB folios of [off, off+bytes),
+// clamped so file page 0 (a GGUF header's folio) is never zapped or dropped.
+void evict_probe_folios(const uint8_t* map_base, uint64_t map_bytes, int fd, uint64_t off, uint64_t bytes) {
+    constexpr uint64_t kFolio = (uint64_t) 2 << 20;
+    if (map_base == nullptr || fd < 0 || bytes == 0 || off >= map_bytes) return;
+    const uint64_t hi = std::min(((off + bytes + kFolio - 1) / kFolio) * kFolio, map_bytes);
+    uint64_t lo = (off / kFolio) * kFolio;
+    // Never drop folio [0, 2 MiB) unless the span itself starts at file offset 0 (the experts.bin blob (0,0)
+    // owns it): invalidate_mapping_pages() evicts whole folios, so one page of it (a GGUF header) pins - or is
+    // taken with - the entire folio.
+    if (lo == 0 && off != 0) lo = kFolio;
+    if (hi <= lo) return;
+    (void) ::madvise((void*) (map_base + lo), (size_t) (hi - lo), MADV_DONTNEED);
+    (void) ::posix_fadvise(fd, (off_t) lo, (off_t) (hi - lo), POSIX_FADV_DONTNEED);
+}
+}  // namespace
+#endif
+
 bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
 #if defined(_WIN32)
     if (const char* v = std::getenv("STRATA_STARTUP_UNBUFFERED"); v != nullptr && v[0] != '\0' && std::atoi(v) == 0) {
@@ -1938,6 +1983,24 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
     if (!copy_from_files(0, 0, ref.data())) {
         why = "the first blob is not mapped";
         return false;
+    }
+    // BC-7: the copy above faulted blob (0, 0) through the mapping into the page cache purely for the parity
+    // probe below.  The bytes are in `ref` now, so drop them again through 9b0198's own release path
+    // (madvise(MADV_DONTNEED) + POSIX_FADV_DONTNEED) - a successful start must not leak the probe blob there.
+    // On file-THP kernels a lone unaligned blob cannot leave the cache that way (the folio stays half-mapped),
+    // so the whole enclosing 2 MiB folio span is dropped right after (clamped clear of folio 0 unless starting
+    // at offset 0; clean file-backed pages, data-safe).
+    const std::pair<int32_t, int32_t> probe_pair{0, 0};
+    (void) release_pairs(&probe_pair, 1);
+    if (!role_ptr_.empty()) {
+        for (int r = 0; r < 3; ++r) {   // layer 0's gate / up / down ranges, per their own shards
+            if (role_ptr_[(size_t) r] == nullptr) continue;
+            const Map& m = maps_[(size_t) role_file_[(size_t) r]];
+            if (m.closed || m.fd < 0 || m.base == nullptr || role_ptr_[(size_t) r] < m.base) continue;
+            evict_probe_folios(m.base, m.bytes, m.fd, (uint64_t) (role_ptr_[(size_t) r] - m.base), role_bytes_[(size_t) r]);
+        }
+    } else if (base_ != nullptr && fd_ >= 0) {
+        evict_probe_folios(base_, mapped_bytes_, fd_, 0, layer_blob_bytes_[(size_t) 0]);
     }
     std::string fail;
     if (!open_direct(fail)) {

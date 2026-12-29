@@ -238,12 +238,41 @@ public:
     virtual void warm(int64_t layer, const int64_t* experts, int64_t n) { (void) layer; (void) experts; (void) n; }
     /// Whether `warm` does anything (the predictor is not run otherwise).
     virtual bool warms() const { return false; }
+    /// BC-7: where a blob's bytes live on disk - (file index, byte offset in that file) - so a startup fill can
+    /// read the admitted experts in ascending file order instead of the profile's scattered hotness order (the
+    /// `O_DIRECT` stream then seeks far less across shards/NVMe; `Strata@PR#12152` on top of `9b0198`).
+    /// Read-only: it changes nothing about WHICH bytes are read. Sources with no file position (RAM/VRAM copies)
+    /// answer (0, 0) for every pair, which leaves an order built on it (stably sorted) exactly in input order.
+    virtual std::pair<int64_t, uint64_t> file_position(int64_t layer, int64_t expert) const {
+        (void) layer; (void) expert;
+        return {0, 0};
+    }
 protected:
     /// What model_inputs() returns; set by a source's open().
     void record_inputs(const std::string& pack_experts, const std::string& gguf,
                        const strata::kernels::cpu::ExpertLayout& lay, bool from_gguf);
     std::vector<std::pair<std::string, std::string>> inputs_;
 };
+
+/// BC-7 read order: the indices of `pairs` sorted ascending by `file_position` - the disk order in which a
+/// startup fill should read the admitted experts. Membership and multiplicity are untouched (the result is a
+/// permutation), and slot mapping stays keyed by (layer, expert): only the READ order changes, never what any
+/// slot ends up holding. The sort is stable, so equal keys - and every source that answers the default (0, 0)
+/// - keep the profile's hotness order.
+inline std::vector<int64_t> file_read_order(const ExpertSource& src,
+                                            const std::vector<std::pair<int32_t, int32_t>>& pairs) {
+    std::vector<int64_t> order;
+    std::vector<std::pair<int64_t, uint64_t>> keys;
+    order.reserve(pairs.size());
+    keys.reserve(pairs.size());
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        order.push_back((int64_t) i);
+        keys.push_back(src.file_position(pairs[i].first, pairs[i].second));
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [&keys](int64_t a, int64_t b) { return keys[(size_t) a] < keys[(size_t) b]; });
+    return order;
+}
 
 /// CS-T, routing-aware prefetch of the file tier: when the CPU pool starts layer `l`, a worker thread applies layer
 /// l+1's router (BF16, host copy) to layer l's MoE input - the residual stream changes little from one layer to the
@@ -814,6 +843,10 @@ public:
     /// Mapped reads (Linux): drops these pairs' inward page-aligned spans via madvise(MADV_DONTNEED) followed by
     /// POSIX_FADV_DONTNEED after they are copied into VRAM.  False when unbuffered, closed, or non-Linux.
     bool release_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const;
+    /// BC-7: this source's file layout under the interface's (file index, byte offset) key: the GGUF in place
+    /// answers with the blob's gate-role shard and offset, experts.bin with its single file and the blob's offset.
+    /// Out-of-range pairs and closed views answer the default (0, 0) (the stable sort then keeps profile order).
+    std::pair<int64_t, uint64_t> file_position(int64_t layer, int64_t expert) const override;
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     /// With io prefetch in the experts.bin tier, the mapping itself (blob() may hand out a recycled staging buffer).

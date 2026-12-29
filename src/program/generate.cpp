@@ -6478,8 +6478,36 @@ int main(int argc, char** argv) {
             }
         } startup_ub_guard{src, srcp == &src && src.startup_unbuffered()};
 #endif
+        // BC-7: admission runs FIRST, over the whole profile in exactly the old order, so membership and slot
+        // assignment are bit-identical (the same experts, the same slots, the same break/continue boundaries).
+        // Only the order in which the admitted pairs are READ changes: ascending by (file_idx, file_offset), so
+        // the startup stream no longer seeks all over the shards in hotness order (Strata@PR#12152 on top of
+        // 9b0198). Slots stay keyed by (layer, expert), so slot contents - and the decode - do not change.
+        std::vector<std::pair<int32_t, int32_t>> read_pairs;
+        std::vector<int32_t> read_slots;
+        read_pairs.reserve((size_t) want);
+        read_slots.reserve((size_t) want);
+        for (int64_t i = 0; i < want; ++i) {
+            const auto& pair = fill_profile[(size_t) i];
+            const int32_t slot = xcache.admit(pair.first, pair.second);
+            if (slot == strata::core::kNotResident) {
+                if (per_layer) continue;
+                break;
+            }
+            read_pairs.push_back(pair);
+            read_slots.push_back(slot);
+        }
+        const std::vector<int64_t> read_order = strata::core::file_read_order(*srcp, read_pairs);
+        const int64_t n_read = (int64_t) read_order.size();
         // #286: an unbuffered file tier reads the pairs in batches of 64, the next batch while this one is copied
-        auto read_batch = [&](int64_t at) { src.prefetch_pairs(fill_profile.data() + at, std::min<int64_t>(64, want - at)); };
+        // (BC-7: a batch is 64 pairs in the file-offset read order, one ascending run per shard)
+        auto read_batch = [&](int64_t at) {
+            std::vector<std::pair<int32_t, int32_t>> batch;
+            batch.reserve(64);
+            for (int64_t j = at; j < std::min<int64_t>(at + 64, n_read); ++j)
+                batch.push_back(read_pairs[(size_t) read_order[(size_t) j]]);
+            src.prefetch_pairs(batch.data(), (int64_t) batch.size());
+        };
         std::future<void> ahead;
         struct AheadGuard {
             std::future<void>& f;
@@ -6487,10 +6515,16 @@ int main(int argc, char** argv) {
         } ahead_guard{ahead};
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
-        if (srcp == &src && !src.unbuffered() && want > 0) {
+        if (srcp == &src && !src.unbuffered() && n_read > 0) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 64 : std::max(0, std::atoi(v));
-            if (fill_ahead > 0 && !src.advise_pairs(fill_profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
+            if (fill_ahead > 0) {
+                std::vector<std::pair<int32_t, int32_t>> first;
+                first.reserve((size_t) std::min<int64_t>(fill_ahead, n_read));
+                for (int64_t j = 0; j < std::min<int64_t>(fill_ahead, n_read); ++j)
+                    first.push_back(read_pairs[(size_t) read_order[(size_t) j]]);
+                if (!src.advise_pairs(first.data(), (int64_t) first.size())) fill_ahead = 0;
+            }
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
@@ -6499,24 +6533,23 @@ int main(int argc, char** argv) {
         const bool drop_buffered = srcp == &src && !src.unbuffered();
         std::vector<std::pair<int32_t, int32_t>> copied_batch;
         if (drop_buffered) copied_batch.reserve(64);
-        for (int64_t i = 0; i < want; ++i) {
-            if (srcp == &src && src.unbuffered() && i % 64 == 0) {
+        for (int64_t j = 0; j < n_read; ++j) {
+            const auto& pair = read_pairs[(size_t) read_order[(size_t) j]];
+            if (srcp == &src && src.unbuffered() && j % 64 == 0) {
                 if (ahead.valid()) ahead.get();
-                else read_batch(i);
-                if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
+                else read_batch(j);
+                if (j + 64 < n_read) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, j + 64);
             }
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(fill_profile.data() + i + fill_ahead, 1);
-            const auto& pair = fill_profile[(size_t) i];
-            const int32_t slot = xcache.admit(pair.first, pair.second);
-            if (slot == strata::core::kNotResident) {
-                if (per_layer) continue;
-                break;
+            if (fill_ahead > 0 && j + fill_ahead < n_read) {
+                const auto& ahead_pair = read_pairs[(size_t) read_order[(size_t) (j + fill_ahead)]];
+                (void) src.advise_pairs(&ahead_pair, 1);
             }
+            const int32_t slot = read_slots[(size_t) read_order[(size_t) j]];
             const uint8_t* b = srcp->blob_stable(pair.first, pair.second);
             if (b == nullptr || !xcache.fill_slot_blocking(slot, b, err,
                     (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pair.first))) {
-                std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
-                             (long long) i, err.c_str());
+                std::fprintf(stderr, "strata generate: the profile fill failed at fill position %lld: %s\n",
+                             (long long) j, err.c_str());
                 return 1;
             }
             if (drop_buffered) {
@@ -16809,6 +16842,8 @@ int main(int argc, char** argv) {
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
+        // read once, like the serve loop's: this knob never changes mid-run, and the decode loop must not getenv per round
+        const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -16840,7 +16875,7 @@ int main(int argc, char** argv) {
                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
                                                              std::min(o.lookup_chain, room - T), o.lookup_chain_min,
                                                              cbuf.data(), &cm, &csrc);
-                if (chain_n > 0 && std::getenv("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
+                if (chain_n > 0 && !chain_fixed) {
                     double p_mtp = 1.0;
                     for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
                     chain_n = policy.chain(T, p_mtp, chain_n, cm);
