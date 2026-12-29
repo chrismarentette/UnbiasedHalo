@@ -2715,6 +2715,13 @@ if(STRATA_BUILD_TESTS)
   endif()
   add_test(NAME test_iq_lds_gfx1151 COMMAND test_iq_lds_gfx1151)
   set_tests_properties(test_iq_lds_gfx1151 PROPERTIES TIMEOUT 120)
+  # the dsv41 hipk Wave32 WMMA policy (include/strata/dsv41/ds4_hipk_policy.hpp): no GPU, no model - the pure
+  # arch / mode / D-row / LDS-budget logic (tests/dsv41/ds4_hipk_policy_test.cpp), incl. the planted negative controls
+  add_executable(ds4_hipk_policy_test tests/dsv41/ds4_hipk_policy_test.cpp)
+  target_include_directories(ds4_hipk_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_features(ds4_hipk_policy_test PRIVATE cxx_std_20)
+  add_test(NAME ds4_hipk_policy_test COMMAND ds4_hipk_policy_test)
+  set_tests_properties(ds4_hipk_policy_test PROPERTIES TIMEOUT 120)
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)

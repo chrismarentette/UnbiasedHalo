@@ -10,18 +10,39 @@
 #if defined(STRATA_USE_HIP)
 
 namespace hipk {
+namespace hp = ::strata::dsv41k::hipk;   // the shared WMMA policy (include/strata/dsv41/ds4_hipk_policy.hpp), included by ds4_iq.cu
 constexpr int kStH = 72;   // halves a shared row: 64 + 8 (the pad spreads the banks; rows stay 16-byte aligned)
 using hv2 = _Float16 __attribute__((ext_vector_type(2)));
 using hv8 = _Float16 __attribute__((ext_vector_type(8)));
+using h16v = _Float16 __attribute__((ext_vector_type(16)));
 using fv8 = float __attribute__((ext_vector_type(8)));
 
 template <int T>
 constexpr bool kTypes = T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ3_XXS || T == kIQ3_S || T == kIQ4_XS ||
                         T == kIQ1_S || T == kIQ1_M || T == kIQ4_NL;
 
-__device__ __forceinline__ fv8 wmma16(hv8 a, hv8 b, fv8 c) {
+// A 16-half WMMA fragment operand from a shared-memory address: two 16-byte loads, bit-cast (the i-quant tiles are
+// 16-byte aligned per row; the AMD hardware takes the unaligned tail as well).  The gfx11 wave32 WMMA takes the whole
+// 16-half fragment; gfx12 takes half of it (wmma16 below).
+__device__ __forceinline__ h16v frag16(const _Float16* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
+    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(h16v, w);
+}
+__device__ __forceinline__ fv8 wmma16(h16v a, h16v b, fv8 c) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    using h8 = _Float16 __attribute__((ext_vector_type(8)));
+    const int k0 = (threadIdx.x & 31) / 16 * 8;
+    h8 aa, bb;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        aa[i] = a[k0 + i];
+        bb[i] = b[k0 + i];
+    }
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(aa, bb, c);
+#elif defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+      defined(__gfx1150__) || defined(__gfx1151__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     return c;
 #endif
@@ -58,6 +79,12 @@ __global__ void __launch_bounds__(256) set_kernel(const SetArgs a, int dbg) {
     const int K = GU ? a.n_embd : a.n_ff;
     const size_t rb = row_bytes_t<T>(K);
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+#if defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr bool kGfx11 = true;   // gfx11 wave32 WMMA: the D row mapping is 2 * q + hi
+#else
+    constexpr bool kGfx11 = false;  // gfx12 (and anything else): the D row mapping is 8 * hi + q
+#endif
     if (tid < BM) srow[tid] = GU ? a.idx[r0 + min(tid, nr - 1)] : r0 + min(tid, nr - 1);
     __syncthreads();
     const int nst = K / 64;
@@ -174,6 +201,10 @@ __global__ void __launch_bounds__(256) set_kernel(const SetArgs a, int dbg) {
         store(R0, 0);
     }
     __syncthreads();
+    // gfx11: do not unroll the step loop - keeps LLVM from holding every step's WMMA fragments and their shared-memory
+    // loads live at once, which would spill VGPRs on gfx1151 (the same guard as the attn block loop, ds4_kernels.cu).
+    // The loop is runtime-bounded, so this only makes the intent explicit and costs nothing on gfx12.
+#pragma unroll 1
     for (int s = 0; s < nst; ++s) {
         const int b = s & 1;
         Regs R;
@@ -181,14 +212,14 @@ __global__ void __launch_bounds__(256) set_kernel(const SetArgs a, int dbg) {
         if (s + 1 + PF < nst) touch(s + 1 + PF);
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
-            hv8 af[MT];
+            h16v af[MT];
 #pragma unroll
-            for (int i = 0; i < MT; ++i) af[i] = *(const hv8*) &xs[b][wm * (16 * MT) + i * 16 + l16][kk * 16 + hi * 8];
+            for (int i = 0; i < MT; ++i) af[i] = frag16(&xs[b][wm * (16 * MT) + i * 16 + l16][kk * 16]);
 #pragma unroll
             for (int m = 0; m < NM; ++m)
 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
-                    const hv8 bf = *(const hv8*) &ws[b][m][wn * (16 * NT) + j * 16 + l16][kk * 16 + hi * 8];
+                    const h16v bf = frag16(&ws[b][m][wn * (16 * NT) + j * 16 + l16][kk * 16]);
 #pragma unroll
                     for (int i = 0; i < MT; ++i)
                         if (!(dbg & 1) && wm * (16 * MT) + i * 16 < nr) acc[m][i][j] = wmma16(af[i], bf, acc[m][i][j]);   // (a tile past the rows: skipped, uniform)
@@ -198,12 +229,12 @@ __global__ void __launch_bounds__(256) set_kernel(const SetArgs a, int dbg) {
         __syncthreads();
     }
     if (touched == 0x7fffffff && tid == 12345) a.y[0] = 0.0f;
-    // D[row = 8 hi + i][col = l16] of every tile
+    // D[row][col = l16] of every tile: the row mapping is 2 * q + hi on gfx11, 8 * hi + q on gfx12 (hipk_wmma_d_row)
 #pragma unroll
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
-            const int row = wm * (16 * MT) + i * 16 + 8 * hi + q;
+            const int row = wm * (16 * MT) + i * 16 + hp::hipk_wmma_d_row(kGfx11, hi, q);
             if (row >= nr) continue;
             const size_t lr = (size_t) (r0 + row);
 #pragma unroll
@@ -217,21 +248,27 @@ __global__ void __launch_bounds__(256) set_kernel(const SetArgs a, int dbg) {
 
 #include "ds4_iq_hip_r.inc"
 
-inline bool ok_device() {   // gfx12 unless STRATA_DS4_HIPK=0
+inline int ok_device_mode() {   // the hipk mode for the current device (0 off, 1 runr, 2 run), cached per device;
+                                // the arch check and the mode selection come from ds4_hipk_policy.hpp (no shadow logic)
     static std::atomic<int> state[16];
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 16) return false;
+    if (dev < 0 || dev >= 16) return 0;
     int v = state[dev].load(std::memory_order_relaxed);
     if (v == 0) {
         cudaDeviceProp prop{};
-        const bool gfx12 = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
+        const bool ok = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
+        const char* gcn = ok ? prop.gcnArchName : nullptr;
+        const bool is_gfx11 = strata::kernels::gfx_arch_is_gfx11_wmma(gcn);
+        const bool is_gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(gcn);
         const char* e = std::getenv("STRATA_DS4_HIPK");
-        v = gfx12 && !(e != nullptr && e[0] == '0') ? 1 : 2;   // (on by default on gfx12; STRATA_DS4_HIPK=0 off)
+        v = hp::hipk_select_mode(e, is_gfx11, is_gfx12) + 1;   // (+1 so the cached 0 stays the "not computed" sentinel)
         state[dev].store(v, std::memory_order_relaxed);
     }
-    return v == 1;
+    return v - 1;
 }
+
+inline bool ok_device() { return ok_device_mode() != 0; }
 
 template <int T, bool GU, int BM, int BN, int WM, int WN>
 inline bool run(const SetArgs& a, cudaStream_t s) {
@@ -251,8 +288,8 @@ inline bool launch(const SetArgs& a, cudaStream_t s) {
         const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
         if (K % 256 != 0 || N % 64 != 0 || a.ldx % 8 != 0 || a.ldo % 2 != 0) return false;
         if (((uintptr_t) (GU ? (const void*) a.xf : (const void*) a.xh) & 15) != 0) return false;
-        static const int var = std::getenv("STRATA_DS4_HIPK") ? std::atoi(std::getenv("STRATA_DS4_HIPK")) : 0;
-        if (var != 2) {   // 2: the shared-memory weights kernel
+        const int mode = ok_device_mode();
+        if (mode == 1) {   // runr: the register-weights kernel (the default; on gfx11 the run path is rejected by the policy)
             static const int cfg = std::getenv("HIPK_CFG") ? std::atoi(std::getenv("HIPK_CFG")) : 0;
             if (cfg == 1 && a.max_rows <= 32) return runr<T, GU, 32, 4, 1>(a, s);
             if (cfg == 2 && a.max_rows <= 32) return runr<T, GU, 32, 8, 1>(a, s);

@@ -4,6 +4,10 @@
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
 #include "ds4_iq.cuh"
 #include "ds4_numerics.cuh"
+// The hipk Wave32 WMMA policy (arch / mode / D-row / LDS budget) shared with the host unit test, and the runtime
+// gcnArchName arch checks; both pure host headers, included at top level (never inside the namespace below).
+#include "strata/dsv41/ds4_hipk_policy.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 
 #include <cuda_fp16.h>
 #if !defined(STRATA_USE_HIP)

@@ -290,7 +290,9 @@ __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
 template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
     static_assert(NW >= raw_words(T), "raw words");
     if constexpr (T == T_IQ2_XXS) {
-        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
+        // 201d75 Site 1: IQ2_XXS's two 32-bit sub-block loads take the aligned-address form (ld32a: one 32-bit load
+        // when 4-byte aligned, else the two 16-bit loads) - identical bytes, 0-ULP.
+        w[0] = ld32a(bp + 2 + 8 * ib); w[1] = ld32a(bp + 6 + 8 * ib); w[2] = ld16(bp);
     } else if constexpr (T == T_IQ2_XS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16);
     } else if constexpr (T == T_IQ2_S) {
