@@ -4502,11 +4502,19 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             st.st[nb] = W.h;
             if (msg) {
                 k::attn_res(st, nb + 1, Ly.res_score, Ly.n_res_q, T, C, 1e-6f, W.lp_in, g_s);
-                k::LoopGate gt[3];
-                for (int j = 0; j < 3; ++j)
-                    gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
-                             Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
-                k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                if (use_loop_f16()) {
+                    k::LoopGate16 gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down16[j],
+                                 Ly.lp_forget16[j], Ly.lp_gain16[j], x3[j]};
+                    k::loop_gates16(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    k::LoopGate gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
+                                 Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
+                    k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                }
                 for (int j = 0; j < 3; ++j) k::rms_f16(x3[j], nw[j], T, C, c.eps, y16[j], x3[j], g_s);
                 sep = true;
             } else if (l > 0) {
@@ -4626,8 +4634,13 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             st.st[nb] = W.r;
             if (msg) {
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
-                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
-                k::loop_gates(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                if (use_loop_f16()) {
+                    const k::LoopGate16 gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down16[3], Ly.lp_forget16[3], Ly.lp_gain16[3], W.xq};
+                    k::loop_gates16(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                    k::loop_gates(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                }
                 k::rms(W.xq, Ly.ffn_norm, T, C, c.eps, W.xq, g_s);
             } else {
                 k::RmsOuts outs{};
