@@ -115,6 +115,25 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int32_t sfx_tok0 = -1);
 
+    /// UnbiasedHalo 971142 ([batch-mtp-shared-draft]): per-slot descriptor for batched multi-slot MTP drafting.
+    struct BatchMtpSlotDesc {
+        int slot_id = -1;            ///< Logical batch slot index.
+        MtpDrafter* drafter = nullptr;  ///< Slot's drafter (owns per-slot QsaState, PLE session, coupled state).
+        const float* src_R = nullptr;   ///< Device pointer: slot_rows * hc * n_embd.
+        const int32_t* tokens = nullptr; ///< Host window argmax tokens (slot_rows elements).
+        int64_t p = 0;               ///< Window base position.
+        int a = 0;                   ///< keep[b] - 1 (last accepted row in slot window).
+        int slot_rows = 0;           ///< 1 + n_d_arr[t].
+        int32_t* out_drafts = nullptr; ///< Host output draft buffer.
+        float* out_probs = nullptr;  ///< Optional host output prob buffer.
+        int* out_n_drafts = nullptr; ///< Optional host output count.
+    };
+
+    /// Plan and execute a multi-slot MTP draft round using `batch_mtp_plan.hpp`.
+    /// Preserves per-slot KV cache, PLE history, coupled T>0 Philox sampling (bfeafd), and max_context clamps (14dd53).
+    /// Falls back cleanly to serial `slot_mtp[b]->draft(...)` when S <= 1 or !plan.use_batched.
+    bool draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& err);
+
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
@@ -191,11 +210,35 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err);
     bool record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err);
+    bool record_batch_greedy_body(int T, const QsaState* const* slot_states, cudaStream_t cs, std::string& err);
+    bool capture_batch_greedy_step(int T, uint64_t gkey, const QsaState* const* slot_states,
+                                   cudaGraphExec_t& out_exec, std::string& err);
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
     bool capture_chain(int T, int max_steps, bool coupled, std::string& err);
     bool capture_tail(int max_steps, bool coupled, std::string& err);
     bool use_baked_src_R() const { return !force_on_ && src_R_ != nullptr && src_R_ != window_R_; }
+    struct BatchStepGraphEntry {
+        uint64_t key = 0;
+        cudaGraphExec_t exec = nullptr;
+        uint64_t last_use = 0;
+        int active_count = 0;
+        const void* k_pool[8] = {};
+        const void* v_pool[8] = {};
+        const void* k_q[8] = {};
+        const void* v_q[8] = {};
+        const void* k_scale[8] = {};
+        const void* v_scale[8] = {};
+        const void* k_q4[8] = {};
+        const void* v_q4[8] = {};
+        const void* page_table[8] = {};
+        const void* cos_tab[8] = {};
+        const void* sin_tab[8] = {};
+        const void* host[8] = {};
+    };
+    static constexpr int kBatchStepGraphCacheCap = 16;
+    BatchStepGraphEntry batch_graph_cache_[kBatchStepGraphCacheCap] = {};
+    uint64_t batch_graph_clock_ = 0;
     cudaGraphExec_t step_exec_[9] = {};
     // Fused round(T) + step(1..max_steps-1) chain graph for min_p <= 0 && sfx_tok0 < 0
     cudaGraphExec_t chain_exec_[9][8] = {};
@@ -329,6 +372,8 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
+    float *sh_gate_m_ = nullptr, *sh_up_m_ = nullptr, *sh_g_m_ = nullptr;
+    uint16_t* sh_x_bf16_m_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;

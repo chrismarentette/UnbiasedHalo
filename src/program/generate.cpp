@@ -11961,6 +11961,8 @@ int main(int argc, char** argv) {
                 bt_accepted += keep[active[a]] - 1;
                 bt_offered += n_d_arr[a];
             }
+            strata::core::MtpDrafter::BatchMtpSlotDesc mtp_batch[8];
+            int mtp_batch_n = 0;
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -12001,8 +12003,7 @@ int main(int argc, char** argv) {
                 }
                 if (batch_mtp && sl.active) {
                     // The slot's residual rows (the final residuals of the last stage: ver.final_R_all() follows the
-                    // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
-                    // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
+                    // chain, so with a layer split they are on the last stage's GPU, where the drafters are).
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     // bfeafd: the next window's row-0 penalty history for the coupled drafter (sl.ids holds this
                     // window's committed tokens, sl.x is the next fed-back token) - the slot's own set_draft_history,
@@ -12011,17 +12012,34 @@ int main(int argc, char** argv) {
                         slot_mtp[(size_t) b]->set_draft_history(sl.ids.data(), (int64_t) sl.ids.size(), sl.x);
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     const int slot_rows = 1 + n_d_arr[t];
-                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
-                                        ver.final_R_all() + (size_t) first[t] * stride,
-                                        (size_t) slot_rows * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                        slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(slot_rows, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                    sl.draft.data(), err, nullptr, 0.0f, &sl.n_drafts)) {
-                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
-                        return false;
+                    if (mtp_batch_n == 8) {
+                        if (!mtp_batch[0].drafter->draft_slots(mtp_batch, mtp_batch_n, err)) {
+                            std::printf("ERR batch MTP draft_slots (%d slots): %s\n", mtp_batch_n, err.c_str());
+                            return false;
+                        }
+                        for (int i = 0; i < mtp_batch_n; ++i)
+                            bs[(size_t) mtp_batch[i].slot_id].draft_ready = true;
+                        mtp_batch_n = 0;
                     }
-                    sl.draft_ready = true;
+                    strata::core::MtpDrafter::BatchMtpSlotDesc& d = mtp_batch[mtp_batch_n++];
+                    d.slot_id = b;
+                    d.drafter = slot_mtp[(size_t) b].get();
+                    d.src_R = ver.final_R_all() + (size_t) first[t] * stride;
+                    d.tokens = outb + first[t];
+                    d.p = pos[first[t]];
+                    d.a = keep[b] - 1;
+                    d.slot_rows = slot_rows;
+                    d.out_drafts = sl.draft.data();
+                    d.out_n_drafts = &sl.n_drafts;
                 }
+            }
+            if (batch_mtp && mtp_batch_n > 0) {
+                if (!mtp_batch[0].drafter->draft_slots(mtp_batch, mtp_batch_n, err)) {
+                    std::printf("ERR batch MTP draft_slots (%d slots): %s\n", mtp_batch_n, err.c_str());
+                    return false;
+                }
+                for (int i = 0; i < mtp_batch_n; ++i)
+                    bs[(size_t) mtp_batch[i].slot_id].draft_ready = true;
             }
             std::fflush(stdout);
             bt_emit += msd(w2, Clock::now());
