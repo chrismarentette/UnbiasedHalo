@@ -11969,16 +11969,16 @@ int main(int argc, char** argv) {
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                    if (!ver.flush_deferred_batch_commit(true, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return false;
+                    }
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
                     ver.set_slot_head_vocab(b, true);   // f7e966: neutral for conservative AND once idle
                     nan_flush = true;
-                    if (!ver.flush_deferred_batch_commit(true, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        return false;
-                    }
                     continue;
                 }
                 for (int j = 0; j < keep[b]; ++j) {
@@ -11991,14 +11991,14 @@ int main(int argc, char** argv) {
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
-                        sl.active = false;
-                        ver.set_slot_head_vocab(b, true);   // f7e966: neutral for conservative AND once idle
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         if (!ver.flush_deferred_batch_commit(true, err)) {
                             std::printf("ERR %s\n", err.c_str());
                             return false;
                         }
+                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+                        sl.active = false;
+                        ver.set_slot_head_vocab(b, true);   // f7e966: neutral for conservative AND once idle
+                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         break;
                     }
                     sl.x = y;
@@ -12162,6 +12162,10 @@ int main(int argc, char** argv) {
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                        if (!ver.flush_deferred_batch_commit(true, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
                         std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
                         sl.active = false;
                         sl.cached = false;
@@ -12181,6 +12185,10 @@ int main(int argc, char** argv) {
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                        if (!ver.flush_deferred_batch_commit(true, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
                         std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
                         sl.active = false;
                         ver.set_slot_head_vocab(gi * GS + t, true);   // f7e966: neutral for conservative AND once idle
@@ -12333,6 +12341,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (line.rfind("BYIELD", 0) == 0) {   // for a prompt read that has ended meanwhile
+                (void) ver.flush_deferred_batch_commit(true, err);
                 if (trace && piped)
                     std::fprintf(stderr, "strata trace: BYIELD dropped, %d groups in flight\n",
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
@@ -12373,7 +12382,10 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
-            if (line == "QUIT") break;
+            if (line == "QUIT") {
+                (void) ver.flush_deferred_batch_commit(true, err);
+                break;
+            }
             // the watchdog watches a request from here until this iteration ends, whichever way it ends
             struct BusyScope {
                 BusyScope() {
@@ -14143,6 +14155,7 @@ int main(int argc, char** argv) {
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
+                if (!ver.flush_deferred_batch_commit(true, e)) return false;
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
                 // the same chunks whether it is read in one run, in pieces beside decoding slots, or goes on after a
