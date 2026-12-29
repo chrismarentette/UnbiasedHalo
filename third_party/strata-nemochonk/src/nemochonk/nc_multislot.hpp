@@ -20,6 +20,7 @@
 //   -DSTRATA_NEGCTL_NC_HEAD_Q8_IGNORE_SKIP_MTP omit skip_mtp_update from head_q8 gate (cc22bd)
 //   -DSTRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_ULP bypass per-buffer ULP threshold in --check-batch (abff7e)
 //   -DSTRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_EXACT bypass exact token/pos/mtp_pos/ckpt checks in --check-batch (abff7e)
+//   -DSTRATA_NEGCTL_NC_DET_MOE_UNORDERED   bypass sequential per-task/per-group MoE launch in deterministic mode (d0a57c)
 #pragma once
 
 #include <algorithm>
@@ -1292,6 +1293,42 @@ inline bool nc_should_prequant_head_q8(int chunk, bool is_last_chunk,
     const bool mtp_update = nc_should_update_mtp(has_token_ids, mtp_loaded, skip_mtp_update);
 #endif
     return chunk <= 6 && is_last_chunk && !mtp_update && head_is_kquant;
+}
+
+// ---- Deterministic MoE W2 combine helpers for --check-batch (unbiased-halo:d0a57c) ----
+// In normal production mode (deterministic == false), launches a single batched/grouped kernel
+// for maximum throughput. In deterministic verification mode (--check-batch), dispatches one
+// task or one expert-group at a time in canonical stream order so no two concurrent thread
+// blocks ever atomicAdd into the same latent_accum[tok * L + row] element (k_moe_router_topk
+// guarantees strictly distinct experts per token). Zero new device kernels, zero new env vars.
+template <typename LaunchOneFn, typename LaunchAllFn>
+inline void nc_dispatch_moe_ordered(int count, bool deterministic,
+                                    LaunchOneFn&& launch_one,
+                                    LaunchAllFn&& launch_all) {
+    if (count <= 0) return;
+#ifndef STRATA_NEGCTL_NC_DET_MOE_UNORDERED
+    if (deterministic && count > 1) {
+        for (int i = 0; i < count; ++i) {
+            launch_one(i);
+        }
+        return;
+    }
+#else
+    (void)deterministic;
+    (void)launch_one;
+#endif
+    launch_all(count);
+}
+
+// Freeze MoE VRAM/peer/CPU residency while deterministic verification mode is active so solo
+// and interleaved multi-slot phases never observe different tier partitions across slots.
+inline int nc_effective_promote_thresh(int requested, bool deterministic) {
+#ifdef STRATA_NEGCTL_NC_DET_MOE_UNORDERED
+    (void)deterministic;
+    return requested;
+#else
+    return deterministic ? 0 : requested;
+#endif
 }
 
 }  // namespace strata::nemochonk

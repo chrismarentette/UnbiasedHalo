@@ -375,6 +375,9 @@ public:
     int slot_cur_pos(int slot_id) const;
     int slot_mtp_pos(int slot_id) const;
     const std::vector<int>& slot_active_tokens(int slot_id) const;
+    // Internal deterministic MoE combine toggle (used by --check-batch; off in production).
+    void set_deterministic_moe(bool on);
+    bool deterministic_moe() const;
 
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring.
     // `pinned` protects the checkpoint from transient eviction inside the checkpoint ring (message-boundary retention).

@@ -773,6 +773,12 @@ int run_check_batch(NcEngine& eng, const NcEngineOpts& opts, int check_n, int ge
         std::fprintf(stderr, "[check-batch] FAIL slot isolation: %s\n", err.c_str());
         return 1;
     }
+    struct DetMoeGuard {
+        NcEngine& eng;
+        bool prev;
+        explicit DetMoeGuard(NcEngine& e) : eng(e), prev(e.deterministic_moe()) { eng.set_deterministic_moe(true); }
+        ~DetMoeGuard() { eng.set_deterministic_moe(prev); }
+    } det_moe_guard(eng);
     const int max_steps = std::max(2, std::min(gen_n > 0 ? gen_n : 8, std::max(2, opts.max_ctx - 32)));
     const std::vector<std::vector<int>> prompts =
         nc_make_check_batch_prompts(check_n, eng.config().vocab_size, opts.max_ctx, TekkenTokenizer::ID_BOS);

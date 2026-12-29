@@ -477,6 +477,15 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME test_nc_check_batch_ulp COMMAND test_nc_check_batch_ulp)
   set_tests_properties(test_nc_check_batch_ulp PROPERTIES TIMEOUT 60)
 
+  # NemoChonk --check-batch deterministic MoE W2 combine + RED negctl (unbiased-halo:d0a57c)
+  add_executable(test_nc_check_batch_det_moe tests/test_nc_check_batch_det_moe.cpp)
+  target_include_directories(test_nc_check_batch_det_moe PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  target_compile_definitions(test_nc_check_batch_det_moe PRIVATE
+    NC_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  add_test(NAME test_nc_check_batch_det_moe COMMAND test_nc_check_batch_det_moe)
+  set_tests_properties(test_nc_check_batch_det_moe PROPERTIES TIMEOUT 60)
+
   # ik2 per-slot lookup + DSpark drafting under --parallel > 1 (unbiased-halo:216033)
   add_executable(ik2_par_spec_test tests/core/ik2_par_spec_test.cpp src/spec/suffix_drafter.cpp)
   target_include_directories(ik2_par_spec_test PRIVATE

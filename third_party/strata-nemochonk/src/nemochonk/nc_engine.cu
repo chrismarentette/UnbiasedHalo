@@ -945,6 +945,7 @@ struct NcEngine::Impl {
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
     bool seg_graphs_on = false;     // --cuda-graph / STRATA_NC_CUDA_GRAPH
+    std::atomic<bool> deterministic_moe{false}; // --check-batch sequential per-task/group MoE combine (d0a57c)
     // Phase 2 concurrency locks (strict ordering:
     //   prefill_mu -> elastic_mu -> g.promo_mu -> *m.lru_mu
     //   conv_mu    -> elastic_mu -> g.promo_mu -> *m.lru_mu
@@ -3068,6 +3069,8 @@ struct NcEngine::Impl {
         const int L = cfg.expert_latent_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
+        const bool det_moe = deterministic_moe.load(std::memory_order_relaxed);
+        const int eff_promote = nc_effective_promote_thresh(promote_thresh, det_moe);
 
         cudaEventSynchronize(g.ev_router);
 
@@ -3109,7 +3112,7 @@ struct NcEngine::Impl {
         const float*   h_latf = single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + ids_b + wts_b) : g.h_latent_in;
 
         std::unique_lock<std::mutex> lru_lk(*m.lru_mu);
-        if (T <= GpuCtx::SINGLE_D2H_MAX_T && promote_thresh > 0 && !m.expert_hits.empty()) {
+        if (T <= GpuCtx::SINGLE_D2H_MAX_T && eff_promote > 0 && !m.expert_hits.empty()) {
             if ((m.heat_rows / 128u) != ((m.heat_rows + (uint64_t)T) / 128u)) {
                 for (auto& h : m.expert_hits) h >>= 1;
             }
@@ -3193,9 +3196,9 @@ struct NcEngine::Impl {
                     cg.token_idx[0] = 0;
                     cg.weight[0]    = wt;
                     plan.cpu_groups.push_back(cg);
-                    if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
+                    if (eff_promote > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
                         (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT) &&
-                        (int)m.expert_hits[(size_t)e] >= promote_thresh) {
+                        (int)m.expert_hits[(size_t)e] >= eff_promote) {
                         plan.promote_candidates.push_back(e);
                     }
                 }
@@ -3254,18 +3257,18 @@ struct NcEngine::Impl {
                     } else {
                         stats.cpu_expert_misses++;
                         c_buckets[(size_t)e].push_back({t, wt});
-                        if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
+                        if (eff_promote > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
                             (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                             m.expert_hits[(size_t)e]++;
                         }
                     }
                 }
             }
-            if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
+            if (eff_promote > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
                 const int max_cands = (T >= 32) ? MoeLayerWeights::MAX_PROMO_BATCH : 1;
                 std::vector<std::pair<uint32_t, int>> hot;
                 hot.reserve(32);
-                const uint32_t min_h = (uint32_t)promote_thresh;
+                const uint32_t min_h = (uint32_t)eff_promote;
                 for (int e = 0; e < E; ++e) {
                     if (!c_buckets[(size_t)e].empty() && m.expert_to_slot[(size_t)e] < 0 &&
                         (m.peer_expert_to_slot.empty() || m.peer_expert_to_slot[(size_t)e] < 0) &&
@@ -3532,16 +3535,35 @@ struct NcEngine::Impl {
                     cudaMemcpyAsync(peer.d_task_wt, peer.h_task_wt, (size_t)pcnt * sizeof(float), cudaMemcpyHostToDevice, peer.stream);
                 }
                 if (m.is_kquant) {
-                    nc_kquant_experts_gpu_batched(
-                        m.w1_qtype, m.w2_qtype, peer.d_latent_in, T,
-                        pp_w1, pp_w2, pp_tk, pp_wt,
-                        peer.d_moe_inter, peer.d_moe_lat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                    nc_dispatch_moe_ordered(plan.n_peer_tasks, det_moe,
+                        [&](int i) {
+                            nc_kquant_experts_gpu_batched(
+                                m.w1_qtype, m.w2_qtype, (i == 0) ? peer.d_latent_in : nullptr, T,
+                                pp_w1 + i, pp_w2 + i, pp_tk + i, pp_wt + i,
+                                peer.d_moe_inter, peer.d_moe_lat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
+                                1, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        },
+                        [&](int n) {
+                            nc_kquant_experts_gpu_batched(
+                                m.w1_qtype, m.w2_qtype, peer.d_latent_in, T,
+                                pp_w1, pp_w2, pp_tk, pp_wt,
+                                peer.d_moe_inter, peer.d_moe_lat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
+                                n, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        });
                 } else {
-                    nc_mxfp4_experts_gpu_batched(
-                        peer.d_latent_in, pp_w1, pp_s1, pp_w2, pp_s2, pp_tk, pp_wt,
-                        peer.d_moe_inter, peer.d_latent_accum,
-                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                    nc_dispatch_moe_ordered(plan.n_peer_tasks, det_moe,
+                        [&](int i) {
+                            nc_mxfp4_experts_gpu_batched(
+                                peer.d_latent_in, pp_w1 + i, pp_s1 + i, pp_w2 + i, pp_s2 + i, pp_tk + i, pp_wt + i,
+                                peer.d_moe_inter, peer.d_latent_accum,
+                                1, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        },
+                        [&](int n) {
+                            nc_mxfp4_experts_gpu_batched(
+                                peer.d_latent_in, pp_w1, pp_s1, pp_w2, pp_s2, pp_tk, pp_wt,
+                                peer.d_moe_inter, peer.d_latent_accum,
+                                n, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        });
                 }
             } else {
                 const GpuExpertGroup* p_grps = peer.d_groups;
@@ -3562,12 +3584,23 @@ struct NcEngine::Impl {
                     peer.h2d_groups_pending = true;
                 }
                 if (m.is_kquant) {
-                    nc_kquant_experts_gpu_grouped(
-                        m.w1_qtype, m.w2_qtype, peer.d_latent_in, T,
-                        p_grps, plan.n_peer_groups, plan.n_peer_tasks,
-                        p_toks, p_wts, peer.d_moe_inter,
-                        peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                    nc_dispatch_moe_ordered(plan.n_peer_groups, det_moe,
+                        [&](int i) {
+                            nc_kquant_experts_gpu_grouped(
+                                m.w1_qtype, m.w2_qtype, (i == 0) ? peer.d_latent_in : nullptr, T,
+                                p_grps + i, 1, plan.n_peer_tasks,
+                                p_toks, p_wts, peer.d_moe_inter,
+                                peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
+                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        },
+                        [&](int n) {
+                            nc_kquant_experts_gpu_grouped(
+                                m.w1_qtype, m.w2_qtype, peer.d_latent_in, T,
+                                p_grps, n, plan.n_peer_tasks,
+                                p_toks, p_wts, peer.d_moe_inter,
+                                peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
+                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        });
                 } else if (m.is_planar_mxfp4) {
                     if (plan.has_planar_esc && !plan.p_esc_ok) {
                         std::fprintf(stderr, "[nc] ERROR: skipping peer planar MoE launch due to escape buffer OOM\n");
@@ -3581,18 +3614,38 @@ struct NcEngine::Impl {
                                 peer.h2d_esc_pending = true;
                             }
                         }
-                        nc_mxfp4_experts_planar_grouped(
-                            peer.d_latent_in, p_grps, plan.has_planar_esc ? peer.d_group_esc : nullptr,
-                            plan.n_peer_groups, plan.max_peer_group_count,
-                            p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
-                            L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        const GpuExpertEsc* p_esc = plan.has_planar_esc ? peer.d_group_esc : nullptr;
+                        nc_dispatch_moe_ordered(plan.n_peer_groups, det_moe,
+                            [&](int i) {
+                                nc_mxfp4_experts_planar_grouped(
+                                    peer.d_latent_in, p_grps + i, p_esc ? (p_esc + i) : nullptr,
+                                    1, plan.max_peer_group_count,
+                                    p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
+                                    L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                            },
+                            [&](int n) {
+                                nc_mxfp4_experts_planar_grouped(
+                                    peer.d_latent_in, p_grps, p_esc,
+                                    n, plan.max_peer_group_count,
+                                    p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
+                                    L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                            });
                     }
                 } else {
-                    nc_mxfp4_experts_gpu_grouped(
-                        peer.d_latent_in, p_grps, plan.n_peer_groups,
-                        p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
-                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 16 && nc_mxfp4_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    const bool peer_tc = (T >= 16 && nc_mxfp4_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
+                    nc_dispatch_moe_ordered(plan.n_peer_groups, det_moe,
+                        [&](int i) {
+                            nc_mxfp4_experts_gpu_grouped(
+                                peer.d_latent_in, p_grps + i, 1,
+                                p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
+                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream, peer_tc);
+                        },
+                        [&](int n) {
+                            nc_mxfp4_experts_gpu_grouped(
+                                peer.d_latent_in, p_grps, n,
+                                p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
+                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream, peer_tc);
+                        });
                 }
             }
             if (peer_direct_signal) {
@@ -3635,6 +3688,7 @@ struct NcEngine::Impl {
                            NcStats& stats, MoeDispatchPlan& plan) {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
+        const bool det_moe = deterministic_moe.load(std::memory_order_relaxed);
 
         if (plan.n_gpu_tasks > 0) {
             const uint8_t* const* dp_w1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
@@ -3650,41 +3704,92 @@ struct NcEngine::Impl {
 
             if (m.is_kquant) {
                 if (!plan.use_grouped_gpu) {
-                    nc_kquant_experts_gpu_batched(
-                        m.w1_qtype, m.w2_qtype, g.d_latent_in, T,
-                        dp_w1, dp_w2, dp_tk, dp_wt,
-                        g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream,
-                        (T == 1) ? g.d_moe_lat_q8 : nullptr);
+                    const uint8_t* lat_pre = (T == 1) ? g.d_moe_lat_q8 : nullptr;
+                    nc_dispatch_moe_ordered(plan.n_gpu_tasks, det_moe,
+                        [&](int i) {
+                            nc_kquant_experts_gpu_batched(
+                                m.w1_qtype, m.w2_qtype, (i == 0) ? g.d_latent_in : nullptr, T,
+                                dp_w1 + i, dp_w2 + i, dp_tk + i, dp_wt + i,
+                                g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                                1, L, I, cfg.clamp_scale, g.stream, lat_pre);
+                        },
+                        [&](int n) {
+                            nc_kquant_experts_gpu_batched(
+                                m.w1_qtype, m.w2_qtype, g.d_latent_in, T,
+                                dp_w1, dp_w2, dp_tk, dp_wt,
+                                g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                                n, L, I, cfg.clamp_scale, g.stream, lat_pre);
+                        });
                 } else {
-                    nc_kquant_experts_gpu_grouped(
-                        m.w1_qtype, m.w2_qtype, (T <= 6) ? nullptr : g.d_latent_in, T,
-                        dg_grps, plan.n_gpu_groups, plan.n_gpu_tasks,
-                        dg_toks, dg_wts, g.d_moe_inter,
-                        g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream);
+                    const __nv_bfloat16* g_lat = (T <= 6) ? nullptr : g.d_latent_in;
+                    nc_dispatch_moe_ordered(plan.n_gpu_groups, det_moe,
+                        [&](int i) {
+                            nc_kquant_experts_gpu_grouped(
+                                m.w1_qtype, m.w2_qtype, (i == 0) ? g_lat : nullptr, T,
+                                dg_grps + i, 1, plan.n_gpu_tasks,
+                                dg_toks, dg_wts, g.d_moe_inter,
+                                g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream);
+                        },
+                        [&](int n) {
+                            nc_kquant_experts_gpu_grouped(
+                                m.w1_qtype, m.w2_qtype, g_lat, T,
+                                dg_grps, n, plan.n_gpu_tasks,
+                                dg_toks, dg_wts, g.d_moe_inter,
+                                g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream);
+                        });
                 }
             } else if (!plan.use_grouped_gpu) {
-                nc_mxfp4_experts_gpu_batched(
-                    g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
-                    dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                nc_dispatch_moe_ordered(plan.n_gpu_tasks, det_moe,
+                    [&](int i) {
+                        nc_mxfp4_experts_gpu_batched(
+                            g.d_latent_in, dp_w1 + i, dp_s1 + i, dp_w2 + i, dp_s2 + i,
+                            dp_tk + i, dp_wt + i, g.d_moe_inter, g.d_latent_accum,
+                            1, L, I, cfg.clamp_scale, g.stream);
+                    },
+                    [&](int n) {
+                        nc_mxfp4_experts_gpu_batched(
+                            g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
+                            dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
+                            n, L, I, cfg.clamp_scale, g.stream);
+                    });
             } else if (m.is_planar_mxfp4) {
                 if (plan.has_planar_esc && !plan.g_esc_ok) {
                     std::fprintf(stderr, "[nc] ERROR: skipping planar MoE launch due to escape buffer OOM\n");
                 } else {
-                    nc_mxfp4_experts_planar_grouped(
-                        g.d_latent_in, dg_grps, plan.has_planar_esc ? g.d_group_esc : nullptr,
-                        plan.n_gpu_groups, plan.max_gpu_group_count,
-                        dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream);
+                    const GpuExpertEsc* g_esc = plan.has_planar_esc ? g.d_group_esc : nullptr;
+                    nc_dispatch_moe_ordered(plan.n_gpu_groups, det_moe,
+                        [&](int i) {
+                            nc_mxfp4_experts_planar_grouped(
+                                g.d_latent_in, dg_grps + i, g_esc ? (g_esc + i) : nullptr,
+                                1, plan.max_gpu_group_count,
+                                dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream);
+                        },
+                        [&](int n) {
+                            nc_mxfp4_experts_planar_grouped(
+                                g.d_latent_in, dg_grps, g_esc,
+                                n, plan.max_gpu_group_count,
+                                dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream);
+                        });
                 }
             } else {
-                nc_mxfp4_experts_gpu_grouped(
-                    g.d_latent_in, dg_grps, plan.n_gpu_groups,
-                    dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream,
-                    (T >= 16 && nc_mxfp4_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                const bool use_tc = (T >= 16 && nc_mxfp4_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
+                nc_dispatch_moe_ordered(plan.n_gpu_groups, det_moe,
+                    [&](int i) {
+                        nc_mxfp4_experts_gpu_grouped(
+                            g.d_latent_in, dg_grps + i, 1,
+                            dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
+                            L, I, cfg.clamp_scale, g.stream, use_tc);
+                    },
+                    [&](int n) {
+                        nc_mxfp4_experts_gpu_grouped(
+                            g.d_latent_in, dg_grps, n,
+                            dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
+                            L, I, cfg.clamp_scale, g.stream, use_tc);
+                    });
             }
         }
         // All GPU kernels referencing expert_to_slot / d_w*_esc_slots are now queued on g.stream.
@@ -3743,17 +3848,37 @@ struct NcEngine::Impl {
                 cudaStreamWaitEvent(g.stream, g.ev_cold_copy[buf], 0);
                 if (m.is_kquant) {
                     const __nv_bfloat16* kq_lat_in = (base == 0 && plan.n_gpu_tasks == 0) ? g.d_latent_in : nullptr;
-                    nc_kquant_experts_gpu_grouped(
-                        m.w1_qtype, m.w2_qtype, kq_lat_in, T,
-                        g.d_cold_groups[buf], c_grps, c_toks,
-                        g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
-                        g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream);
+                    nc_dispatch_moe_ordered(c_grps, det_moe,
+                        [&](int i) {
+                            nc_kquant_experts_gpu_grouped(
+                                m.w1_qtype, m.w2_qtype, (i == 0) ? kq_lat_in : nullptr, T,
+                                g.d_cold_groups[buf] + i, 1, c_toks,
+                                g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
+                                g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream);
+                        },
+                        [&](int n) {
+                            nc_kquant_experts_gpu_grouped(
+                                m.w1_qtype, m.w2_qtype, kq_lat_in, T,
+                                g.d_cold_groups[buf], n, c_toks,
+                                g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
+                                g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream);
+                        });
                 } else {
-                    nc_mxfp4_experts_gpu_grouped(
-                        g.d_latent_in, g.d_cold_groups[buf], c_grps,
-                        g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape);
+                    nc_dispatch_moe_ordered(c_grps, det_moe,
+                        [&](int i) {
+                            nc_mxfp4_experts_gpu_grouped(
+                                g.d_latent_in, g.d_cold_groups[buf] + i, 1,
+                                g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape);
+                        },
+                        [&](int n) {
+                            nc_mxfp4_experts_gpu_grouped(
+                                g.d_latent_in, g.d_cold_groups[buf], n,
+                                g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
+                                L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape);
+                        });
                 }
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);
             }
@@ -6191,6 +6316,14 @@ const std::vector<int>& NcEngine::slot_active_tokens(int slot_id) const {
     static const std::vector<int> kEmpty{};
     if (!impl_ || slot_id < 0 || slot_id >= (int)impl_->slots.size() || !impl_->slots[(size_t)slot_id]) return kEmpty;
     return impl_->slot_cref(slot_id).active_tokens;
+}
+
+void NcEngine::set_deterministic_moe(bool on) {
+    if (impl_) impl_->deterministic_moe.store(on, std::memory_order_relaxed);
+}
+
+bool NcEngine::deterministic_moe() const {
+    return impl_ && impl_->deterministic_moe.load(std::memory_order_relaxed);
 }
 
 bool NcEngine::verify_slot_isolation(std::string& err) const {
