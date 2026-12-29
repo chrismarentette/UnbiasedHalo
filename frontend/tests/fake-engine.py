@@ -65,7 +65,7 @@ def say(s):
     out.flush()
 
 
-info = "INFO engine=fake batch_slots=0"
+info = "INFO engine=fake batch_slots=%d" % int(env("FAKE_BATCH_SLOTS", "0") or 0)
 if n_slots:
     info += " slots=%d" % n_slots
 if env("FAKE_INFO"):
@@ -77,11 +77,71 @@ say("READY %s%s" % (env("FAKE_CONTEXT", "4096"), "" if env("FAKE_NO_STOP") else 
 
 first = True
 pending = []  # lines read while checking for STOP that are not STOP/QUIT
+batch_cap = int(env("FAKE_BATCH_SLOTS", "0") or 0)
+batch_active = {}  # slot -> {"tokens": [...], "produced": int, "max_new": int, "stop": bool, "t0": float}
+eos_id = int(env("FAKE_EOS_ID")) if env("FAKE_EOS_ID") else None
+
+
+def log_gen(text):
+    if env("FAKE_GEN_LOG"):
+        try:
+            with open(env("FAKE_GEN_LOG"), "a") as gf:
+                gf.write(text + "\n")
+                gf.flush()
+        except Exception:
+            pass
+
+
+def make_tokens(prompt):
+    if env("FAKE_N_TOKENS"):
+        return [int(env("FAKE_TOKEN_ID", "100"))] * int(env("FAKE_N_TOKENS"))
+    if env("FAKE_TOKENS"):
+        return [int(x) for x in env("FAKE_TOKENS").split(",") if x]
+    return list(prompt)
+
+
+def batch_tick():
+    """Emit one BT (and BDONE if finished/stopped) for each active batch slot."""
+    for s in sorted(list(batch_active.keys())):
+        sl = batch_active[s]
+        ms = (time.monotonic() - sl["t0"]) * 1000.0
+        if sl["stop"]:
+            say("BDONE %d %d cancel %.1f" % (s, sl["produced"], ms))
+            del batch_active[s]
+            continue
+        if sl["produced"] >= sl["max_new"] or not sl["tokens"]:
+            fin = "length" if sl["produced"] >= sl["max_new"] else "stop"
+            say("BDONE %d %d %s %.1f" % (s, sl["produced"], fin, ms))
+            del batch_active[s]
+            continue
+        tok = sl["tokens"].pop(0)
+        say("BT %d %d" % (s, tok))
+        sl["produced"] += 1
+        if eos_id is not None and tok == eos_id:
+            say("BDONE %d %d stop %.1f" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0))
+            del batch_active[s]
+        elif sl["produced"] >= sl["max_new"]:
+            say("BDONE %d %d length %.1f" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0))
+            del batch_active[s]
+        elif not sl["tokens"]:
+            say("BDONE %d %d stop %.1f" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0))
+            del batch_active[s]
 
 
 def readline():
     if pending:
         return pending.pop(0)
+    if batch_cap > 0 and batch_active:
+        delay = float(env("FAKE_DELAY_MS", "0")) / 1000.0
+        wait = delay if delay > 0 else 0.0
+        while batch_active:
+            ready, _, _ = select.select([sys.stdin], [], [], wait)
+            if ready:
+                line = sys.stdin.readline()
+                if line == "":
+                    sys.exit(0)
+                return line.rstrip("\n")
+            batch_tick()
     line = sys.stdin.readline()
     if line == "":
         sys.exit(0)
@@ -112,7 +172,64 @@ while True:
     if line == "STOP" or line == "":
         continue
     parts = line.split()
+    if parts[0] == "BSTOP" and len(parts) == 2 and parts[1].isdigit():
+        log_gen(line)
+        s = int(parts[1])
+        if s in batch_active:
+            batch_active[s]["stop"] = True
+        continue
+    if parts[0] in ("BGEN", "BGENI") and batch_cap > 0:
+        if len(parts) < 4 or not parts[1].isdigit() or not parts[2].isdigit():
+            say("ERR BGEN: no such free slot (--batch %d) or a bad max_new" % batch_cap)
+            continue
+        bslot = int(parts[1])
+        max_new = int(parts[2])
+        if bslot < 0 or bslot >= batch_cap or bslot in batch_active or max_new < 1:
+            say("ERR BGEN: no such free slot (--batch %d) or a bad max_new" % batch_cap)
+            continue
+        log_gen(" ".join(parts))
+        prompt = [int(x) for x in parts[-1].split(",") if x]
+        prompt_n = len(prompt)
+        if env("FAKE_ERR"):
+            say("ERR " + env("FAKE_ERR"))
+            continue
+        # Interleave active batch ticks before admitting so concurrent traffic is visible on the wire.
+        if batch_active:
+            batch_tick()
+        say("RESUME 0")
+        say("PP %d %d 1 1000" % (prompt_n, prompt_n))
+        tokens = make_tokens(prompt)
+        t0 = time.monotonic()
+        first_tok = tokens.pop(0)
+        say("T %d" % first_tok)
+        produced = 1
+        if eos_id is not None and first_tok == eos_id:
+            fin = "stop"
+            cont = False
+        elif not tokens:
+            fin = "stop"
+            cont = False
+        elif max_new <= 1:
+            fin = "length"
+            cont = False
+        else:
+            fin = "length"
+            cont = True
+        say("DONE %d %s 12.5 %.1f %s 0 0 0" % (produced, env("FAKE_PROMPT_N", str(prompt_n)), (time.monotonic() - t0) * 1000.0, fin))
+        if cont:
+            batch_active[bslot] = {
+                "tokens": tokens,
+                "produced": produced,
+                "max_new": max_new,
+                "stop": False,
+                "t0": t0,
+            }
+        say("BADM %d %d" % (bslot, 1 if cont else 0))
+        continue
     if parts[0] == "VRAM" and len(parts) <= 2:
+        if batch_active:
+            say("ERR VRAM: not while batch slots are writing")
+            continue
         # the #533 control command (docs/VRAM_ELASTIC.md, halo-opt-5b). FAKE_VRAM_ERR answers ERR instead;
         # FAKE_VRAM_BUSY_MS sleeps before answering (the engine-side timeout test); FAKE_VRAM_LOG records every
         # VRAM line - the /v1/vram tests and the --vram-state-file replay assert on it.

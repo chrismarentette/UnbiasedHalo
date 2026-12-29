@@ -23,6 +23,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "multislot_router.hpp"
+
 namespace strata_frontend {
 
 // Reap a dead child: kill(pid, 0) would report a zombie as alive. The pid slot is shared with quit() on another
@@ -54,9 +56,12 @@ inline bool child_running(std::atomic<pid_t> & pid_slot, std::string & why) {
 
 // One line from the engine, already classified.
 struct EngineLine {
-    enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, SLOT, OTHER, EOF_ } kind = NONE;
+    enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, SLOT, BTOKEN, BDONE, BADM, OTHER, EOF_ } kind = NONE;
     std::string raw;
     int32_t token = -1;
+    // Batch protocol (--batch N): BT <slot> <tok>, BDONE <slot> <produced> <finish> <decode_ms>, BADM <slot> <0|1>
+    int bslot = -1;
+    int badm_ok = 0;
     // PP <done> <total> [<ms> <tok/s>]
     long long pp_done = 0, pp_total = 0;
     // RESUME <n> / REUSED <n>
@@ -187,6 +192,31 @@ public:
     // Asks the engine to end the current request. Its output continues until a DONE with finish=cancel.
     bool stop() {
         return send("STOP\n");
+    }
+
+    // Batch protocol (--batch N): admit a request into a free batch slot.
+    bool send_bgen(int slot, const std::string & header, const std::vector<int32_t> & ids) {
+        return send(MultiSlotRouter::format_bgen(slot, header, ids));
+    }
+
+    // Batch protocol (--batch N): immediately end one active batch slot at its next window (no pipe drain).
+    bool bstop(int slot) {
+        return send(MultiSlotRouter::format_bstop(slot));
+    }
+
+    // Batch protocol (--batch N): yield an in-progress prompt read to a waiting request.
+    bool byield() {
+        return send("BYIELD\n");
+    }
+
+    // Number of concurrent batch decode slots advertised via INFO batch_slots=N (0 if absent / solo).
+    int batch_slots() const {
+        const auto it = info_.find("batch_slots");
+        if (it == info_.end()) {
+            return 0;
+        }
+        const int n = std::atoi(it->second.c_str());
+        return n > 0 ? n : 0;
     }
 
     // One classified line, waiting at most `timeout_ms` (0: only what is buffered). Returns false on timeout.
@@ -409,6 +439,35 @@ private:
         } else if (line.rfind("SLOT ", 0) == 0) {
             out.kind = EngineLine::SLOT;
             std::sscanf(line.c_str(), "SLOT %lld %lld %lld %lld", &out.slot, &out.slot_n, &out.slot_held, &out.slot_prompt_n);
+        } else if (line.rfind("BT ", 0) == 0) {
+            const MultiSlotEvent ev = MultiSlotRouter::parse_line(line);
+            if (ev.kind == MultiSlotEventKind::TOKEN) {
+                out.kind  = EngineLine::BTOKEN;
+                out.bslot = ev.slot;
+                out.token = ev.token;
+            } else {
+                out.kind = EngineLine::OTHER;
+            }
+        } else if (line.rfind("BDONE ", 0) == 0) {
+            const MultiSlotEvent ev = MultiSlotRouter::parse_line(line);
+            if (ev.kind == MultiSlotEventKind::DONE) {
+                out.kind      = EngineLine::BDONE;
+                out.bslot     = ev.slot;
+                out.produced  = ev.produced;
+                out.finish    = ev.finish;
+                out.decode_ms = ev.decode_ms;
+            } else {
+                out.kind = EngineLine::OTHER;
+            }
+        } else if (line.rfind("BADM ", 0) == 0) {
+            const MultiSlotEvent ev = MultiSlotRouter::parse_line(line);
+            if (ev.kind == MultiSlotEventKind::ADM_OK || ev.kind == MultiSlotEventKind::ADM_REFUSED) {
+                out.kind    = EngineLine::BADM;
+                out.bslot   = ev.slot;
+                out.badm_ok = (ev.kind == MultiSlotEventKind::ADM_OK) ? 1 : 0;
+            } else {
+                out.kind = EngineLine::OTHER;
+            }
         } else if (line.rfind("ERR", 0) == 0) {
             out.kind    = EngineLine::ERR;
             out.message = line.size() > 4 ? line.substr(4) : "the engine reported an error";
