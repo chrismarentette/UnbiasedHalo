@@ -85,6 +85,8 @@
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/program/batch_groups.hpp"
+#include "strata/program/merge_first.hpp"
+#include "strata/core/refill_batch.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/progress.hpp"
@@ -183,15 +185,14 @@ bool pipe_byield_nodrain_env() {
     }();
     return on;
 }
-// STRATA_ADMIT_MERGE_FIRST=1 (read once; off by default): a batch admission reads the last prompt tokens of its last
-// windowed part (up to a window's max_t, the last prompt token included) and its first token in ONE window instead of
+// STRATA_ADMIT_MERGE_FIRST (read once; ON by default, set =0 to opt out): fold the last prompt tokens of the last
+// windowed part (up to a window's max_t, the last prompt token included) and its first token into ONE window instead of
 // the part's last windows and a window of the last token alone.  A row computes what it computes in any window while
 // every expert is in VRAM, and row T-1 is the first window's position with its history and its Philox draw, so the
-// token and the state are the same; the rows before it commit as the prompt windows commit them
+// token and the state are the same; the rows before it commit as the prompt windows commit them.
 bool admit_merge_first_env() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_ADMIT_MERGE_FIRST");
-        return v && v[0] != '0';
+        return strata::program::merge_first::parse_merge_first_env(std::getenv("STRATA_ADMIT_MERGE_FIRST"));
     }();
     return on;
 }
@@ -13773,6 +13774,21 @@ int main(int argc, char** argv) {
                     if (strata::core::refill_detail::refill_needs_drain(issued))
                         (void) p.cache->drain_after_failed_refill(derr);
                 };
+                // c18d7c (1b): batch/prefetch lent (layer, expert) pairs in ascending file-offset order ahead of H2D.
+                if (!refill_blocking() && !p.lent.empty()) {
+                    const auto unique_pairs = strata::core::refill_batch::collect_refill_pairs(p.lent, (int32_t) g.n_expert);
+                    if (!unique_pairs.empty()) {
+                        const auto read_order = strata::core::file_read_order(*srcp, unique_pairs);
+                        const auto batches = strata::core::refill_batch::order_refill_batches(unique_pairs, read_order);
+                        if (auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp); fsrc && fsrc->unbuffered()) {
+                            for (const auto& batch : batches) {
+                                fsrc->prefetch_pairs(batch.data(), (int64_t) batch.size());
+                            }
+                        } else {
+                            (void) srcp->advise_pairs(unique_pairs.data(), (int64_t) unique_pairs.size());
+                        }
+                    }
+                }
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
@@ -14615,20 +14631,44 @@ int main(int argc, char** argv) {
             // and the serial loop with nothing else reading its windows
             int64_t merge_at = -1;
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
-                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
-                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
-                if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
-                if (std::getenv("STRATA_LOGPOS") != nullptr) return -1;
-                if (host_res.empty() || !pending.empty() ||
-                    std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
-                    return -1;
+                strata::program::merge_first::MergeFirstInputs in;
+                in.env_on = admit_merge_first_env();
+                in.is_serve = true;
+                in.admit_slot = admit_slot;
+                in.max_new = max_new;
+                in.batch_mtp = batch_mtp;
+                in.pipe = pipe;
+                in.a0 = a0;
+                in.to = to;
+                in.n = n;
+                in.turn_at = turn_at;
+                in.root_at = root_at;
+                in.message_at = message_at;
+                in.pin_at = pin_at;
+                in.has_embd_rows = !req_imgs.empty();
+                in.kvg_on = kvg.on;
+                in.peer_valid = peer.valid();
+                in.remote_caches = remote_caches;
+                in.remote_opt = remote_opt;
+                in.fs_swap = fs_swap;
+                in.logpos_on = (std::getenv("STRATA_LOGPOS") != nullptr);
+                in.host_res_empty = host_res.empty();
+                in.pending_empty = pending.empty();
+                in.has_unresident = std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; });
+                in.loop_passes_match = (req_loop_passes == boot_loop_passes);
+                in.max_t_cap = strata::kernels::kVerifyMaxT;
+                bool all_ar = true;
                 int mt = strata::kernels::kVerifyMaxT;
                 for (int k = 0; k < n_pipe; ++k) {
-                    if (!stage_verifier(k).ar_live()) return -1;
+                    if (!stage_verifier(k).ar_live()) {
+                        all_ar = false;
+                        break;
+                    }
                     mt = std::min(mt, stage_verifier(k).max_t());
                 }
-                if (mt < 2) return -1;
-                return std::max(a0, n - mt);
+                in.all_stages_ar_live = all_ar;
+                in.min_stage_max_t = mt;
+                return strata::program::merge_first::merge_from_decision(in);
             };
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
