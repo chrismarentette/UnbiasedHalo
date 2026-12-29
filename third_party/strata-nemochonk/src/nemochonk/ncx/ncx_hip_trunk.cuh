@@ -12,34 +12,93 @@
 
 namespace hipq {
 
+// (5c8328) P-part split-K prefetch/consume bodies for k_gemv_q8h. Each body streams the
+// contiguous part [c0, c1) of [0, NC) through the qq/e staging arrays (sized [RW][MAX_P]) and
+// accumulates c = c0..c1-1 in the EXACT sequential order, so the per-row FP accumulation order
+// stays 100% identical to the whole-row c = 0..NC-1 reference (0-ULP bit-exact). The fixed
+// MAX_P trip count keeps the array indices compile-time after unrolling, so the prefetch
+// registers stay scalarized in VGPRs (no dynamic-index scratch round-trips).
+template <int K, int RW, bool X16, int MAX_P>
+__device__ __forceinline__ void ncx_q8h_prefetch_part(
+    uint4 (&qq)[RW][MAX_P], float (&e)[RW][MAX_P],
+    const int8_t* __restrict__ q, const float* __restrict__ sc,
+    int row0, int lane, int N, int c0, int c1) {
+    #pragma unroll
+    for (int i = 0; i < MAX_P; ++i) {
+        const int c = c0 + i;
+        if (c < c1) {
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const int row = min(row0 + r, N - 1);
+                const int8_t* qr = q + (size_t)row * K;
+                const float* sr = sc + (size_t)row * (K >> 6);
+                const int base = c * 512 + lane * 16;
+                qq[r][i] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
+                e[r][i] = sr[base >> 6];
+            }
+        }
+    }
+}
+
+template <int K, int RW, bool X16, int MAX_P>
+__device__ __forceinline__ void ncx_q8h_consume_part(
+    float (&acc)[RW], uint4 (&qq)[RW][MAX_P], float (&e)[RW][MAX_P],
+    const int8_t (&xh)[K], const int8_t (&xl)[X16 ? K : 16], const float (&xsc)[K / 128],
+    int lane, int c0, int c1) {
+    #pragma unroll
+    for (int i = 0; i < MAX_P; ++i) {
+        const int c = c0 + i;
+        if (c < c1) {
+            const int base = c * 512 + lane * 16;
+            const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
+            uint4 l4 = make_uint4(0, 0, 0, 0);
+            if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(xl + base);
+            const float s = xsc[base >> 7];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                int sh = __dp4a((int)qq[r][i].x, (int)h4.x, 0);
+                sh = __dp4a((int)qq[r][i].y, (int)h4.y, sh);
+                sh = __dp4a((int)qq[r][i].z, (int)h4.z, sh);
+                sh = __dp4a((int)qq[r][i].w, (int)h4.w, sh);
+                if constexpr (X16) {
+                    int sl = __dp4a((int)qq[r][i].x, (int)l4.x, 0);
+                    sl = __dp4a((int)qq[r][i].y, (int)l4.y, sl);
+                    sl = __dp4a((int)qq[r][i].z, (int)l4.z, sl);
+                    sl = __dp4a((int)qq[r][i].w, (int)l4.w, sl);
+                    acc[r] = fmaf(e[r][i] * s, (float)(sh * 256 + sl), acc[r]);
+                } else {
+                    acc[r] = fmaf(e[r][i] * s, (float)sh, acc[r]);
+                }
+            }
+        }
+    }
+}
+
 template <int KT, int RW, bool X16, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N,
                                                   int fwht, float clamp_scale, OutT* __restrict__ y) {
     constexpr int K = KT, NC = K / 512, NCH = K / 128;
-    constexpr int NC_H0 = ncx_split_half_h0(NC);
-    constexpr int NC_H1 = ncx_split_half_h1(NC);
+    // (5c8328) Deterministic P-part split-K streaming of the NC weight-prefetch chunks:
+    // PARTS = 4 when NC >= 8 && RW >= 3 && X16 (halves the live prefetch VGPRs vs the 1d6874
+    // two-half split - 120 -> 60 at K=6144, absorbing the 53-dword spill), else 2 when
+    // NC >= 6 (reproduces the 1d6874 6+6 behavior, 0 spills, for X16=false), else 1.
+    // The parts tile [0, NC) contiguously and are consumed in the exact sequential
+    // c = 0..NC-1 order (0-ULP bit-exact).
+    constexpr int PARTS = ncx_split_k_parts(NC, RW, X16);
+    constexpr int MAX_P = ncx_split_k_max_part(NC, PARTS);
     __shared__ __align__(16) int8_t xh[K];
     __shared__ __align__(16) int8_t xl[X16 ? K : 16];
     __shared__ float xsc[NCH];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 8 + warp) * RW;
-    // Stream NC weight-prefetch chunks in two halves to avoid 256-VGPR register spills at K>=6144
-    // while keeping the first half in flight across the activation prologue and preserving exact
-    // per-row c=0..NC-1 accumulation order (0-ULP bit-exact).
-    uint4 qq[RW][NC_H0];
-    float e[RW][NC_H0];
-    #pragma unroll
-    for (int r = 0; r < RW; ++r) {
-        const int row = min(row0 + r, N - 1);
-        const int8_t* qr = q + (size_t)row * K;
-        const float* sr = sc + (size_t)row * (K >> 6);
-        #pragma unroll
-        for (int c = 0; c < NC_H0; ++c) {
-            const int base = c * 512 + lane * 16;
-            qq[r][c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
-            e[r][c] = sr[base >> 6];
-        }
-    }
+    // Stream part 0 before the activation prologue (the loads hide its latency), then stream
+    // parts 1..PARTS-1 one at a time after the prologue so each part's live range stays
+    // separate instead of merging back into one whole-row prefetch.
+    uint4 qq[RW][MAX_P];
+    float e[RW][MAX_P];
+    constexpr int C0 = ncx_split_k_start(NC, PARTS, 0);
+    constexpr int C1 = ncx_split_k_end(NC, PARTS, 0);
+    ncx_q8h_prefetch_part<K, RW, X16, MAX_P>(qq, e, q, sc, row0, lane, N, C0, C1);
     for (int ch = warp; ch < NCH; ch += 8) {
         float v[4];
         const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
@@ -60,68 +119,24 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
     float acc[RW];
     #pragma unroll
     for (int r = 0; r < RW; ++r) acc[r] = 0.f;
-    #pragma unroll
-    for (int c = 0; c < NC_H0; ++c) {
-        const int base = c * 512 + lane * 16;
-        const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
-        uint4 l4 = make_uint4(0, 0, 0, 0);
-        if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(xl + base);
-        const float s = xsc[base >> 7];
-        #pragma unroll
-        for (int r = 0; r < RW; ++r) {
-            int sh = __dp4a((int)qq[r][c].x, (int)h4.x, 0);
-            sh = __dp4a((int)qq[r][c].y, (int)h4.y, sh);
-            sh = __dp4a((int)qq[r][c].z, (int)h4.z, sh);
-            sh = __dp4a((int)qq[r][c].w, (int)h4.w, sh);
-            if constexpr (X16) {
-                int sl = __dp4a((int)qq[r][c].x, (int)l4.x, 0);
-                sl = __dp4a((int)qq[r][c].y, (int)l4.y, sl);
-                sl = __dp4a((int)qq[r][c].z, (int)l4.z, sl);
-                sl = __dp4a((int)qq[r][c].w, (int)l4.w, sl);
-                acc[r] = fmaf(e[r][c] * s, (float)(sh * 256 + sl), acc[r]);
-            } else {
-                acc[r] = fmaf(e[r][c] * s, (float)sh, acc[r]);
-            }
+    ncx_q8h_consume_part<K, RW, X16, MAX_P>(acc, qq, e, xh, xl, xsc, lane, C0, C1);
+    if constexpr (PARTS >= 4) {
+        // unroll 1: keep each part's prefetch live range separate - LLVM must NOT merge the
+        // parts' registers back together (that would undo the VGPR savings).
+        #pragma unroll 1
+        for (int p = 1; p < PARTS; ++p) {
+            const int c0 = ncx_split_k_start(NC, PARTS, p);
+            const int c1 = ncx_split_k_end(NC, PARTS, p);
+            ncx_q8h_prefetch_part<K, RW, X16, MAX_P>(qq, e, q, sc, row0, lane, N, c0, c1);
+            ncx_q8h_consume_part<K, RW, X16, MAX_P>(acc, qq, e, xh, xl, xsc, lane, c0, c1);
         }
-    }
-    if constexpr (NC_H1 > 0) {
-        uint4 qq1[RW][NC_H1];
-        float e1[RW][NC_H1];
+    } else {
         #pragma unroll
-        for (int r = 0; r < RW; ++r) {
-            const int row = min(row0 + r, N - 1);
-            const int8_t* qr = q + (size_t)row * K;
-            const float* sr = sc + (size_t)row * (K >> 6);
-            #pragma unroll
-            for (int c = 0; c < NC_H1; ++c) {
-                const int base = ncx_split_half_base(1, c, NC_H0, lane);
-                qq1[r][c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
-                e1[r][c] = sr[base >> 6];
-            }
-        }
-        #pragma unroll
-        for (int c = 0; c < NC_H1; ++c) {
-            const int base = ncx_split_half_base(1, c, NC_H0, lane);
-            const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
-            uint4 l4 = make_uint4(0, 0, 0, 0);
-            if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(xl + base);
-            const float s = xsc[base >> 7];
-            #pragma unroll
-            for (int r = 0; r < RW; ++r) {
-                int sh = __dp4a((int)qq1[r][c].x, (int)h4.x, 0);
-                sh = __dp4a((int)qq1[r][c].y, (int)h4.y, sh);
-                sh = __dp4a((int)qq1[r][c].z, (int)h4.z, sh);
-                sh = __dp4a((int)qq1[r][c].w, (int)h4.w, sh);
-                if constexpr (X16) {
-                    int sl = __dp4a((int)qq1[r][c].x, (int)l4.x, 0);
-                    sl = __dp4a((int)qq1[r][c].y, (int)l4.y, sl);
-                    sl = __dp4a((int)qq1[r][c].z, (int)l4.z, sl);
-                    sl = __dp4a((int)qq1[r][c].w, (int)l4.w, sl);
-                    acc[r] = fmaf(e1[r][c] * s, (float)(sh * 256 + sl), acc[r]);
-                } else {
-                    acc[r] = fmaf(e1[r][c] * s, (float)sh, acc[r]);
-                }
-            }
+        for (int p = 1; p < PARTS; ++p) {
+            const int c0 = ncx_split_k_start(NC, PARTS, p);
+            const int c1 = ncx_split_k_end(NC, PARTS, p);
+            ncx_q8h_prefetch_part<K, RW, X16, MAX_P>(qq, e, q, sc, row0, lane, N, c0, c1);
+            ncx_q8h_consume_part<K, RW, X16, MAX_P>(acc, qq, e, xh, xl, xsc, lane, c0, c1);
         }
     }
     #pragma unroll
