@@ -98,11 +98,16 @@ struct SessionState {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// When `share_rope` is non-null, the session's primary QSA state borrows its RoPE table without overwriting or
+/// registering the device-global table (`STRATA_ROPE_TABLE=1`), and without taking ownership of it.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// Releases everything host-owned by `s` (registered RoPE tables, pinned QSA staging, and `qsa_states` array) so a
+/// lazily reclaimed `kv_mode == 0` slot arena can be `cudaFree`d without leaking host or pinned memory.
+void session_free(SessionState& s);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
