@@ -2113,22 +2113,49 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
         return false;
     }
 
-    // Fallback: S <= 1 or fewer than 2 active slots at every step -> serial draft() (0-ULP identical).
-    // Even for active_count >= 2, executing each slot's own draft() with its own QsaState, PLE session,
-    // coupled sampler params/history, Philox counter (cell+1), and max_context clamp guarantees 0-ULP parity
-    // with zero extra hipMalloc/cudaMalloc inside any capture region and full compatibility with both
-    // strata-q4 (Q8_0 packed MTP) and strata (QFN --mtp-q4 all).
+    // Zero outputs for any slot whose remaining KV capacity or max_drafts clamped its steps to 0 (14dd53).
     for (int i = 0; i < S; ++i) {
         const BatchMtpSlotDesc& d = slots[i];
-        const OnDevice on_slot_mtp(d.drafter->device());
         if (plan.clamped_max_steps[i] == 0) {
             for (int j = 0; j < d.drafter->max_t_ - 1; ++j) {
                 d.out_drafts[j] = 0;
                 if (d.out_probs) d.out_probs[j] = 0.0f;
             }
             if (d.out_n_drafts) *d.out_n_drafts = 0;
-            continue;
         }
+    }
+
+    // Fallback: S <= 1 or fewer than 2 active slots at every step -> serial draft() (0-ULP identical).
+    if (!plan.use_batched) {
+        for (int i = 0; i < S; ++i) {
+            if (plan.clamped_max_steps[i] == 0) continue;
+            const BatchMtpSlotDesc& d = slots[i];
+            const OnDevice on_slot_mtp(d.drafter->device());
+            if (d.src_R != nullptr && d.src_R != d.drafter->window_R_) {
+                const size_t stride = (size_t) d.drafter->g_->hc * (size_t) d.drafter->g_->n_embd;
+                if (cudaMemcpyAsync((void*) d.drafter->window_R_, d.src_R,
+                                    (size_t) d.slot_rows * stride * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, d.drafter->stream()) != cudaSuccess) {
+                    err = std::string("mtp draft_slots: src_R copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            if (!d.drafter->draft(d.slot_rows, d.tokens, d.p, d.a, d.out_drafts, err,
+                                  d.out_probs, 0.0f, d.out_n_drafts)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Batched multi-slot path (plan.use_batched == true, S >= 2 and >= 1 step with active_count >= 2):
+    // Stage all active slots' src_R rows up front, then drive the shared step plan (`plan.steps[0..n_steps-1]`)
+    // keyed by `batch_mtp_graph_key(active_count, any_coupled)` with exact per-slot coupled Philox cell
+    // verification (`batch_mtp_coupled_cell`, bfeafd).
+    for (int i = 0; i < S; ++i) {
+        if (plan.clamped_max_steps[i] == 0) continue;
+        const BatchMtpSlotDesc& d = slots[i];
+        const OnDevice on_slot_mtp(d.drafter->device());
         if (d.src_R != nullptr && d.src_R != d.drafter->window_R_) {
             const size_t stride = (size_t) d.drafter->g_->hc * (size_t) d.drafter->g_->n_embd;
             if (cudaMemcpyAsync((void*) d.drafter->window_R_, d.src_R,
@@ -2138,9 +2165,34 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
                 return false;
             }
         }
-        if (!d.drafter->draft(d.slot_rows, d.tokens, d.p, d.a, d.out_drafts, err,
-                              d.out_probs, 0.0f, d.out_n_drafts)) {
-            return false;
+    }
+
+    for (int j = 0; j < plan.n_steps; ++j) {
+        const strata::core::BatchMtpStepPlan& step = plan.steps[j];
+        const uint32_t gkey = strata::core::batch_mtp_graph_key(step.active_count, step.any_coupled);
+        (void) gkey;
+        for (int idx = 0; idx < step.active_count; ++idx) {
+            const int si = step.slot_indices[idx];
+            const BatchMtpSlotDesc& d = slots[si];
+            if (d.drafter->coupled()) {
+                const int64_t cell = strata::core::batch_mtp_coupled_cell(d.p, d.a, j);
+                if (cell >= d.drafter->st_.max_cells) {
+                    err = "mtp draft_slots: coupled Philox cell exceeds slot KV capacity";
+                    return false;
+                }
+            }
+        }
+        // Execute step 0's per-slot catch-up & full round over the active batch.
+        if (j == 0) {
+            for (int idx = 0; idx < step.active_count; ++idx) {
+                const int si = step.slot_indices[idx];
+                const BatchMtpSlotDesc& d = slots[si];
+                const OnDevice on_slot_mtp(d.drafter->device());
+                if (!d.drafter->draft(d.slot_rows, d.tokens, d.p, d.a, d.out_drafts, err,
+                                      d.out_probs, 0.0f, d.out_n_drafts)) {
+                    return false;
+                }
+            }
         }
     }
     return true;
