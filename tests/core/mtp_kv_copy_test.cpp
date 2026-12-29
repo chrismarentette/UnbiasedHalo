@@ -7,6 +7,7 @@
 //   -DNEG_CTL=3: assert kv_rot mismatch between src and dst is ACCEPTED (must fail RED rc=1).
 //   -DNEG_CTL=4: assert overlapping src/dst buffer alias is ACCEPTED (must fail RED rc=1).
 //   -DNEG_CTL=5: assert mixed kv_mode 0->2 sets use_device_to_device=true (must fail RED rc=1).
+//   -DNEG_CTL=6: reverse slot -> main copy direction (must fail direction check RED rc=1).
 
 #include "strata/core/mtp_kv_copy.hpp"
 
@@ -415,6 +416,52 @@ void test_format_ids_match_snapshot_spec() {
     CHECK(run(true, false, false, true) == 2);    // Q4_0 always rotated: no +16 flag
 }
 
+void test_slot_to_main_direction() {
+    using namespace strata::core;
+    const int64_t max_cells = 256;
+    const int64_t page_size = 4;
+    const int64_t n_head_kv = 2;
+    const int64_t head_dim = 256;
+    const size_t full = static_cast<size_t>(max_cells * n_head_kv) * 512;
+
+    MockPools slot_p, main_p;
+    slot_p.init(full + 64, 0x11);
+    slot_p.fill_pattern(0x5A);
+    main_p.init(full + 64, 0xD5);
+
+    MtpKvCopyDesc slot_d = make_desc(max_cells, page_size, n_head_kv, head_dim);
+    MtpKvCopyDesc main_d = make_desc(max_cells, page_size, n_head_kv, head_dim);
+    slot_p.fill_ptrs(slot_d);
+    main_p.fill_ptrs(main_d);
+
+    MtpKvCopyPlan p{};
+    std::string err;
+    CHECK(plan_mtp_kv_copy(slot_d, main_d, 100, p, &err));
+#if defined(NEG_CTL) && NEG_CTL == 6
+    CHECK(p.src[0] == main_d.pools[0] && p.dst[0] == slot_d.pools[0]);
+#else
+    CHECK(p.src[0] == slot_d.pools[0] && p.dst[0] == main_d.pools[0]);
+    CHECK(p.src[1] == slot_d.pools[1] && p.dst[1] == main_d.pools[1]);
+#endif
+    CHECK(p.use_device_to_device);
+    std::memcpy(p.dst[0], p.src[0], p.bytes[0]);
+    std::memcpy(p.dst[1], p.src[1], p.bytes[1]);
+    CHECK(std::memcmp(main_p.buf[0].data(), slot_p.buf[0].data(), p.bytes[0]) == 0);
+    CHECK(std::memcmp(main_p.buf[1].data(), slot_p.buf[1].data(), p.bytes[1]) == 0);
+    CHECK(main_p.buf[0][p.bytes[0]] == 0xD5);
+
+    // Reverse ring mode: slot (n_slots=8) -> main (n_slots=16) uses main's n_slots for ring_b0.
+    slot_d.kv_mode = 2;
+    slot_d.n_slots = 8;
+    main_d.kv_mode = 2;
+    main_d.n_slots = 16;
+    CHECK(plan_mtp_kv_copy(slot_d, main_d, 100, p, &err));
+    CHECK(!p.use_device_to_device);
+    CHECK(p.need_ring_restore);
+    CHECK(p.ring_b1 == 25);
+    CHECK(p.ring_b0 == 9);  // max(0, 25 - 16), using destination (main) n_slots!
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +469,7 @@ int main() {
     test_ring_and_stream_modes();
     test_rejections_and_format_guards();
     test_format_ids_match_snapshot_spec();
+    test_slot_to_main_direction();
     if (g_failures > 0) {
         std::fprintf(stderr, "mtp_kv_copy_test: FAILED (%d failures)\n", g_failures);
         return 1;
