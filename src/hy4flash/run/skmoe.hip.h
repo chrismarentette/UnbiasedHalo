@@ -1839,6 +1839,23 @@ __device__ __forceinline__ void gguf_gu_grouped_fast(const GgufMoeLayerDev& laye
     }
 }
 
+// clang-21 __clang_hip_math.h defines __fadd_rn/__fmul_rn as plain +/* without
+// OCML_BASIC_ROUNDED_OPERATIONS, allowing hipcc to contract them into v_fma_f32.
+// Force strict IEEE-754 rounding without FMA contraction for 0-ULP M==1 vs M>1 parity.
+__device__ __forceinline__ float hy4_fadd_rn(float a, float b) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    return a + b;
+}
+
+__device__ __forceinline__ float hy4_fmul_rn(float a, float b) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    return a * b;
+}
+
 template <int TB, int RAW_U32, int MT>
 __device__ __forceinline__ void gguf_dn_grouped_fast(const GgufMoeLayerDev& layer, const uint8_t* dp,
                                                      const float* h_in, const float* topk_w, const int* pairs,
@@ -1892,7 +1909,7 @@ __device__ __forceinline__ void gguf_dn_grouped_fast(const GgufMoeLayerDev& laye
                 for (int o = 16; o >= 1; o >>= 1) yv += __shfl_xor(yv, o);
                 if (lane == 0) {
                     const int pid = pairs[base + m0 + mm];
-                    pair_out[(size_t)pid * MOE_D + row] = __fmul_rn(topk_w[pid], __fmul_rn(yv, ds));
+                    pair_out[(size_t)pid * MOE_D + row] = hy4_fmul_rn(topk_w[pid], hy4_fmul_rn(yv, ds));
                 }
             }
         }
@@ -1945,7 +1962,7 @@ __device__ __forceinline__ void gguf_dn_reduce_fast(const GgufMoeLayerDev& layer
             float yv = sum[0];
 #pragma unroll
             for (int o = 16; o >= 1; o >>= 1) yv += __shfl_xor(yv, o);
-            if (lane == 0) acc = __fadd_rn(acc, __fmul_rn(topk_w[p], __fmul_rn(yv, ds)));
+            if (lane == 0) acc = hy4_fadd_rn(acc, hy4_fmul_rn(topk_w[p], hy4_fmul_rn(yv, ds)));
         }
     }
     if (valid_row && lane == 0) z_out[(size_t)tok * MOE_D + row] = acc;
@@ -2175,8 +2192,8 @@ __global__ void __launch_bounds__(256) k_moe_gguf_dn_reduce(GgufMoeLayerDev laye
         if ((unsigned)e >= (unsigned)MOE_E) continue;
         const uint8_t* dp = layer.down + ((size_t)e * MOE_D + (size_t)row) * d_rb;
         const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
-        const float yv = __fmul_rn(gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)p * MOE_D, MOE_D), ds);
-        if (lane == 0) acc = __fadd_rn(acc, __fmul_rn(topk_w[p], yv));
+        const float yv = hy4_fmul_rn(gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)p * MOE_D, MOE_D), ds);
+        if (lane == 0) acc = hy4_fadd_rn(acc, hy4_fmul_rn(topk_w[p], yv));
     }
     if (lane == 0) z_out[(size_t)tok * MOE_D + row] = acc;
 }
@@ -2216,8 +2233,8 @@ __global__ void __launch_bounds__(256) k_moe_gguf_dn_grouped(GgufMoeLayerDev lay
     if (!valid_row) return;
     for (int m0 = 0; m0 < n; ++m0) {
         const int pid = pairs[base + m0];
-        const float yv = __fmul_rn(gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)pid * MOE_D, MOE_D), ds);
-        if (lane == 0) pair_out[(size_t)pid * MOE_D + row] = __fmul_rn(topk_w[pid], yv);
+        const float yv = hy4_fmul_rn(gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)pid * MOE_D, MOE_D), ds);
+        if (lane == 0) pair_out[(size_t)pid * MOE_D + row] = hy4_fmul_rn(topk_w[pid], yv);
     }
 }
 
@@ -2237,7 +2254,7 @@ __global__ void __launch_bounds__(256) k_moe_gguf_reduce_pairs(const float* __re
         const int p = tok * MOE_TOPK + s;
         const int e = topk_idx[p];
         if ((unsigned)e >= (unsigned)MOE_E) continue;
-        acc = __fadd_rn(acc, pair_out[(size_t)p * MOE_D + idx]);
+        acc = hy4_fadd_rn(acc, pair_out[(size_t)p * MOE_D + idx]);
     }
     z_out[(size_t)tok * MOE_D + idx] = acc;
 }
