@@ -9277,14 +9277,24 @@ void experts_block_down_q8(const uint8_t* const* blob, const int* n, const int* 
 void mv_q8p_cols(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                  cudaStream_t s) {
     if (N <= 0 || T <= 0) return;
-    if (K % 128 || ((uintptr_t) q & 3) || ((uintptr_t) x & 15) || (x_ld & 3) || T > 8) {
+    if (K % 128 || ((uintptr_t) q & 3) || ((uintptr_t) x & 15) || (x_ld & 3) || T > 16) {
         std::fprintf(stderr, "ik2::k::mv_q8p_cols: K %d, x_ld %d, %d tokens, or q / x not aligned\n", K, x_ld, T);
         std::abort();
+    }
+    constexpr int WARPS = 4;
+    if (T > 8) {
+        // Batched speculative verify (e.g. dual-slot wmax=5 -> T=10..16): cap R=2 to bound register footprint
+        // while still reading each weight matrix exactly once with identical per-token FMA order.
+        const unsigned g2 = (unsigned) ((N + WARPS * 2 - 1) / (WARPS * 2));
+        if (T <= 10) mv_q8p_cols_kernel<WARPS, 2, 10><<<g2, WARPS * 32, 0, s>>>(q, d, N, K, x, x_ld, T, y, y_ld);
+        else if (T <= 12) mv_q8p_cols_kernel<WARPS, 2, 12><<<g2, WARPS * 32, 0, s>>>(q, d, N, K, x, x_ld, T, y, y_ld);
+        else mv_q8p_cols_kernel<WARPS, 2, 16><<<g2, WARPS * 32, 0, s>>>(q, d, N, K, x, x_ld, T, y, y_ld);
+        check("mv_q8p_cols");
+        return;
     }
     // (a warp's rows: more share each x load - the window's x is read once per R rows - fewer warps in flight)
     static const int rr = getenv("IK2_COLS_R") ? atoi(getenv("IK2_COLS_R")) : 0;
     const int R = rr == 2 || rr == 4 || rr == 8 ? rr : (T <= 2 ? 2 : 4);
-    constexpr int WARPS = 4;
     const unsigned g = (unsigned) ((N + WARPS * R - 1) / (WARPS * R));
 #define IK2_COLS(RR, TT) mv_q8p_cols_kernel<WARPS, RR, TT><<<g, WARPS * 32, 0, s>>>(q, d, N, K, x, x_ld, T, y, y_ld)
 #define IK2_COLS_T(RR) \

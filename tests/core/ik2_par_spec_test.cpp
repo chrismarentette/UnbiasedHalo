@@ -15,6 +15,8 @@
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_IGNORE_F_RNN_POS
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_NO_INTERLEAVE_CAP
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALIAS_BATCH_ROWS
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_DROP_UNPACKED
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALLOW_DUP_SLOT
 #include "../../frontend/multislot_router.hpp"
 #include "../../include/strata/spec/suffix_drafter.hpp"
 #include "../../src/ik2/ik2_multislot.hpp"
@@ -23,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -421,6 +424,25 @@ void test_prefill_decode_interleave_and_spec_batch_plan() {
     check(ik2::par_spec::interleave_prefill_chunk(2048, 0, true, false) == 0,
           "interleave_zero_rem");
 
+    // Effective row cap respects both Work::Tm and kParSpecMaxBatchRows (16).
+    check(ik2::par_spec::kParSpecMaxBatchRows >= 10, "spec_batch_max_rows_ge_10");
+    check(ik2::par_spec::spec_batch_row_cap(2048) == ik2::par_spec::kParSpecMaxBatchRows,
+          "spec_batch_row_cap_clamped_max");
+    check(ik2::par_spec::spec_batch_row_cap(8) == 8, "spec_batch_row_cap_respects_work_tm");
+    check(ik2::par_spec::spec_batch_row_cap(0) == 0 && ik2::par_spec::spec_batch_row_cap(-4) == 0,
+          "spec_batch_row_cap_nonpositive");
+
+    // Default wmax=5 dual-slot {5, 5} = 10 rows MUST batch cleanly with default max_batch_rows.
+    {
+        const auto p55 = ik2::par_spec::plan_spec_batch({0, 1}, {0, 1}, {100, 200}, {5, 5}, {1, 2});
+        check(p55.can_batch() && p55.total_rows == 10 && p55.slots.size() == 2 && p55.n_unpacked == 0 &&
+                  p55.unpacked_req_idx.empty(),
+              "spec_batch_default_wmax5_5_plus_5");
+        check(p55.slots[0].row_offset == 0 && p55.slots[0].B == 5 &&
+                  p55.slots[1].row_offset == 5 && p55.slots[1].B == 5,
+              "spec_batch_5_plus_5_non_overlapping");
+    }
+
     // Dual-slot batched speculative verify plan: non-overlapping contiguous row offsets.
     const std::vector<int> spec_idx = {0, 1};
     const std::vector<int> req_slots = {0, 1};
@@ -428,7 +450,7 @@ void test_prefill_decode_interleave_and_spec_batch_plan() {
     const std::vector<int> chosen_B = {3, 4};
     const std::vector<int> chosen_src = {1, 2};
     const auto plan = ik2::par_spec::plan_spec_batch(spec_idx, req_slots, req_pos0, chosen_B, chosen_src, 8);
-    check(plan.can_batch() && plan.total_rows == 7 && plan.slots.size() == 2,
+    check(plan.can_batch() && plan.total_rows == 7 && plan.slots.size() == 2 && plan.n_unpacked == 0,
           "spec_batch_dual_slot_fits");
     check(plan.slots[0].row_offset == 0 && plan.slots[0].B == 3 &&
               plan.slots[1].row_offset == 3 && plan.slots[1].B == 4,
@@ -437,15 +459,99 @@ void test_prefill_decode_interleave_and_spec_batch_plan() {
               plan.slots[1].slot == 1 && plan.slots[1].pos0 == 200,
           "spec_batch_preserves_slot_metadata");
 
-    // Overflow guard: 5 + 5 > 8 packs only slot 0.
+    // Overflow guard: {5, 5} with cap=8 routes ri=1 to unpacked_req_idx (zero silent drops).
     const auto over = ik2::par_spec::plan_spec_batch(spec_idx, req_slots, req_pos0, {5, 5}, chosen_src, 8);
-    check(!over.can_batch() && over.total_rows == 5 && over.slots.size() == 1,
-          "spec_batch_overflow_guard");
+    check(!over.can_batch() && over.total_rows == 5 && over.slots.size() == 1 &&
+              over.n_unpacked == 1 && over.unpacked_req_idx == std::vector<int>({1}),
+          "spec_batch_overflow_guard_routes_unpacked");
+
+    // Exact partition invariant: {5, 5, 2} with max_batch_rows=8 keeps EVERY request in slots U unpacked.
+    {
+        const auto p3 = ik2::par_spec::plan_spec_batch({0, 1, 2}, {0, 1, 2}, {10, 20, 30}, {5, 5, 2}, {1, 1, 2}, 8);
+        std::set<int> seen;
+        for (const auto& s : p3.slots) seen.insert(s.req_idx);
+        for (int ri : p3.unpacked_req_idx) seen.insert(ri);
+        check(p3.can_batch() && p3.slots.size() == 2 && p3.total_rows == 7 &&
+                  p3.n_unpacked == 1 && p3.unpacked_req_idx == std::vector<int>({1}) &&
+                  p3.slots[0].req_idx == 0 && p3.slots[0].row_offset == 0 &&
+                  p3.slots[1].req_idx == 2 && p3.slots[1].row_offset == 5 &&
+                  seen == std::set<int>({0, 1, 2}) &&
+                  (int) (p3.slots.size() + p3.unpacked_req_idx.size()) == 3,
+              "spec_batch_5_5_2_exact_partition");
+    }
+
+    // Duplicate slot IDs {0, 0} MUST NEVER be packed into the same concurrent batch.
+    {
+        const auto dup = ik2::par_spec::plan_spec_batch({0, 1}, {0, 0}, {10, 20}, {3, 3}, {1, 2}, 16);
+        check(!dup.can_batch() && dup.slots.size() == 1 && dup.slots[0].req_idx == 0 &&
+                  dup.n_unpacked == 1 && dup.unpacked_req_idx == std::vector<int>({1}),
+              "spec_batch_rejects_duplicate_slot");
+    }
+
+    // Negative slot ID is routed to unpacked instead of packed.
+    {
+        const auto neg_sl = ik2::par_spec::plan_spec_batch({0, 1}, {-1, 2}, {10, 20}, {3, 3}, {1, 2}, 16);
+        check(!neg_sl.can_batch() && neg_sl.slots.size() == 1 && neg_sl.slots[0].slot == 2 &&
+                  neg_sl.n_unpacked == 1 && neg_sl.unpacked_req_idx == std::vector<int>({0}),
+              "spec_batch_rejects_negative_slot");
+    }
+
+    // Signed-overflow-safe bounds checks under extreme int values (UBSan clean).
+    {
+        const int imax = std::numeric_limits<int>::max();
+        const int imin = std::numeric_limits<int>::min();
+        const auto ov1 = ik2::par_spec::plan_spec_batch({0, 1}, {0, 1}, {0, 0}, {5, imax}, {1, 1}, 8);
+        check(!ov1.can_batch() && ov1.total_rows == 5 && ov1.n_unpacked == 1 &&
+                  ov1.unpacked_req_idx == std::vector<int>({1}),
+              "spec_batch_signed_overflow_B_max");
+
+        const auto ov2 = ik2::par_spec::plan_spec_batch({0, 1}, {0, 1}, {0, 0}, {imax, 2}, {1, 1}, imax);
+        check(!ov2.can_batch() && ov2.total_rows == imax && ov2.n_unpacked == 1 &&
+                  ov2.unpacked_req_idx == std::vector<int>({1}),
+              "spec_batch_signed_overflow_cap_max");
+
+        const auto ov3 = ik2::par_spec::plan_spec_batch({0, 1}, {0, 1}, {0, 0}, {3, 3}, {1, 1}, imin);
+        check(!ov3.can_batch() && ov3.total_rows == 0 && ov3.n_unpacked == 2,
+              "spec_batch_signed_overflow_cap_min");
+
+        const auto ov4 = ik2::par_spec::plan_spec_batch({0, 1}, {0, 1}, {0, 0}, {3, 3}, {1, 1}, 0);
+        check(!ov4.can_batch() && ov4.total_rows == 0 && ov4.n_unpacked == 2,
+              "spec_batch_zero_cap_routes_all_unpacked");
+    }
 
     // Rollback offset calculation.
     check(ik2::par_spec::spec_batch_rollback_offset(4, 4) == -1, "spec_rollback_full_accept");
     check(ik2::par_spec::spec_batch_rollback_offset(4, 2) == 2, "spec_rollback_partial_accept");
     check(ik2::par_spec::spec_batch_rollback_offset(4, 1) == 1, "spec_rollback_zero_drafts_accept");
+
+    // Per-slot BDONE 7-field accounting round-trip for dual-slot batched verify (one partial rollback, one full accept).
+    {
+        strata_frontend::MultiSlotRouter router(2);
+        check(router.try_admit(0, 601, 6), "bdone_router_admit_s0");
+        check(router.try_admit(1, 602, 5), "bdone_router_admit_s1");
+        const auto p55 = ik2::par_spec::plan_spec_batch({0, 1}, {0, 1}, {50, 80}, {5, 5}, {1, 2});
+        const int kept[2] = {3, 5};
+        int offered[2] = {0, 0}, accepted[2] = {0, 0}, vsteps[2] = {0, 0};
+        for (size_t i = 0; i < p55.slots.size(); ++i) {
+            const auto& bs = p55.slots[i];
+            offered[bs.slot] += bs.B - 1;
+            accepted[bs.slot] += kept[i] - 1;
+            ++vsteps[bs.slot];
+        }
+        check(ik2::par_spec::spec_batch_rollback_offset(5, 3) == 3, "bdone_s0_needs_rollback_3");
+        check(ik2::par_spec::spec_batch_rollback_offset(5, 5) == -1, "bdone_s1_full_accept_no_rollback");
+        std::string b0 = ik2::ms::format_bdone(0, 6, "length", 9.5, accepted[0], offered[0], vsteps[0]);
+        std::string b1 = ik2::ms::format_bdone(1, 5, "stop", 9.5, accepted[1], offered[1], vsteps[1]);
+        check(b0.find(" 2 4 1") != std::string::npos, "bdone_7field_s0_counts");
+        check(b1.find(" 4 4 1") != std::string::npos, "bdone_7field_s1_counts");
+        while (!b0.empty() && (b0.back() == '\n' || b0.back() == '\r')) b0.pop_back();
+        while (!b1.empty() && (b1.back() == '\n' || b1.back() == '\r')) b1.pop_back();
+        const auto e0 = router.route_line(b0);
+        const auto e1 = router.route_line(b1);
+        check(e0.kind == strata_frontend::MultiSlotEventKind::DONE && e0.produced == 6 &&
+                  e1.kind == strata_frontend::MultiSlotEventKind::DONE && e1.produced == 5,
+              "bdone_7field_router_parse_ok");
+    }
 }
 
 }  // namespace

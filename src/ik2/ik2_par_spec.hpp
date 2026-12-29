@@ -18,6 +18,8 @@
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_IGNORE_F_RNN_POS  allow DSpark propose() even when f_rnn_pos is stale
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_NO_INTERLEAVE_CAP ignore active decode writers when sizing prefill chunk
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALIAS_BATCH_ROWS  overlap row offsets in batched speculative verify plan
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_DROP_UNPACKED     silently drop overflow/duplicate slots instead of routing to unpacked
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALLOW_DUP_SLOT    allow duplicate slot IDs inside the same concurrent speculative batch
 #pragma once
 
 #include <algorithm>
@@ -30,6 +32,17 @@ namespace par_spec {
 
 /// Maximum speculative block width (matches ik2::draft::kBlock and kBlockMax).
 constexpr int kMaxBlock = 8;
+
+/// Maximum total verify rows packed into a single multi-slot batched speculative verify pass.
+/// Sized to match W.logits (16 * n_rows) so default SpecCtl::wmax = 5 dual-slot {5, 5} = 10 rows
+/// (and up to {8, 8} = 16 rows) batch cleanly in one forward pass.
+constexpr int kParSpecMaxBatchRows = 16;
+
+/// Effective row cap for batched speculative verify given Work::Tm scratch capacity.
+inline int spec_batch_row_cap(int work_tm, int max_cap = kParSpecMaxBatchRows) {
+    if (work_tm <= 0 || max_cap <= 0) return 0;
+    return std::min(work_tm, max_cap);
+}
 
 /// Computes per-slot global context cache sizing for ik2::draft::init_slots().
 /// When all n_slots slices of `slot_cap_out = min(ctx_s, d_cap)` fit in the existing global
@@ -263,9 +276,13 @@ struct SpecBatchSlot {
 };
 
 /// Contiguous row-packing plan for multi-slot batched speculative verify.
-/// Guarantees strictly non-overlapping `[row_offset, row_offset + B)` slices within `max_batch_rows`.
+/// Guarantees strictly non-overlapping `[row_offset, row_offset + B)` slices within `max_batch_rows`,
+/// distinct slot IDs across `slots[]`, and an exact partition of valid input requests across
+/// `slots[]` (batched) and `unpacked_req_idx[]` (serial fallback).
 struct SpecBatchPlan {
     std::vector<SpecBatchSlot> slots;
+    std::vector<int> unpacked_req_idx;
+    int n_unpacked = 0;
     int total_rows = 0;
     int max_rows = 0;
     bool can_batch() const { return slots.size() >= 2; }
@@ -276,20 +293,34 @@ inline SpecBatchPlan plan_spec_batch(const std::vector<int>& spec_req_idx,
                                      const std::vector<int>& req_pos0,
                                      const std::vector<int>& chosen_B,
                                      const std::vector<int>& chosen_src,
-                                     int max_batch_rows = kMaxBlock) {
+                                     int max_batch_rows = kParSpecMaxBatchRows) {
     SpecBatchPlan plan;
     plan.max_rows = max_batch_rows;
+    std::vector<int> seen_slots;
+    seen_slots.reserve(spec_req_idx.size());
     int off = 0;
     for (int ri : spec_req_idx) {
         if (ri < 0 || (size_t) ri >= chosen_B.size() || (size_t) ri >= req_slots.size() ||
             (size_t) ri >= req_pos0.size() || (size_t) ri >= chosen_src.size()) {
             continue;
         }
+        const int slot = req_slots[(size_t) ri];
         const int B = chosen_B[(size_t) ri];
-        if (B < 2 || off + B > max_batch_rows) continue;
+        bool dup_slot = false;
+#ifndef STRATA_NEGCTL_IK2_PAR_SPEC_ALLOW_DUP_SLOT
+        dup_slot = std::find(seen_slots.begin(), seen_slots.end(), slot) != seen_slots.end();
+#endif
+        // Signed-overflow-safe bounds check: 0 <= off <= max_batch_rows when max_batch_rows > 0.
+        if (slot < 0 || dup_slot || max_batch_rows <= 0 || B < 2 || B > max_batch_rows - off) {
+#ifndef STRATA_NEGCTL_IK2_PAR_SPEC_DROP_UNPACKED
+            plan.unpacked_req_idx.push_back(ri);
+#endif
+            continue;
+        }
+        seen_slots.push_back(slot);
         SpecBatchSlot s;
         s.req_idx = ri;
-        s.slot = req_slots[(size_t) ri];
+        s.slot = slot;
         s.pos0 = req_pos0[(size_t) ri];
         s.B = B;
         s.src = chosen_src[(size_t) ri];
@@ -301,6 +332,7 @@ inline SpecBatchPlan plan_spec_batch(const std::vector<int>& spec_req_idx,
         off += B;
         plan.slots.push_back(s);
     }
+    plan.n_unpacked = (int) plan.unpacked_req_idx.size();
     plan.total_rows = off;
     return plan;
 }

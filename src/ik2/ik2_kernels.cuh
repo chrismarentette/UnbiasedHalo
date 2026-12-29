@@ -570,7 +570,7 @@ void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq,
 
 // ---- the exact window: the one-token path's arithmetic for each of a window's tokens (drafting on = off)
 /// y [T][N] (rows y_ld apart) = W . x [T][K] (rows x_ld apart, F32) for a planar Q8_0 matrix: each token's row sums
-/// mv_q8p's to the bit (T <= 8), the matrix read once.
+/// mv_q8p's to the bit (T <= 16), the matrix read once.
 void mv_q8p_cols(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                  cudaStream_t s);
 /// experts_gate_up_swiglu / experts_down for group_route's groups: each member's h / y the one-token kernels' to the

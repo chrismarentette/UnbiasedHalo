@@ -3856,6 +3856,7 @@ struct SlotVisit {
     uint16_t *ksc4 = nullptr, *vsc4 = nullptr;
     uint16_t *kc = nullptr, *vc = nullptr;
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
+    float *rec_old[4] = {}, *rec_x[4] = {};   // per-slot verify-window conv records (slot 0 aliases M.V)
 };
 std::vector<std::vector<SlotVisit>> g_slots;   // [slot][visit]; slot 0: the visits' own buffers
 int g_par = 1;                                 // --parallel
@@ -3886,8 +3887,10 @@ void block_init(Model& M) {
         };
         const int cc[4] = {KD, KD, C, C};
         for (int i = 0; i < 4; ++i) {
-            if (!Vi.rec_old[i] || !Vi.rec_x[i]) die("the block path: the convs' records are not allocated");
-            recs.push_back({Vi.rec_old[i], Vi.rec_x[i], hist[i], cc[i]});
+            float* ro = g_slots.empty() ? Vi.rec_old[i] : g_slots[0][vi].rec_old[i];
+            float* rx = g_slots.empty() ? Vi.rec_x[i] : g_slots[0][vi].rec_x[i];
+            if (!ro || !rx) die("the block path: the convs' records are not allocated");
+            recs.push_back({ro, rx, hist[i], cc[i]});
         }
     }
     g_blk.n_recs = (int) recs.size();
@@ -4320,13 +4323,12 @@ k::ConvRec* block_slot_recs(Model& M, int slot) {
         std::vector<k::ConvRec> recs;
         recs.reserve(M.V.size() * 4);
         for (size_t vi = 0; vi < M.V.size(); ++vi) {
-            const Visit& Vi = M.V[vi];
             const SlotVisit& S = g_slots[(size_t) slot][vi];
             float* hist[4] = {S.h_k, S.h_v, S.h_attn, S.h_mlp};
             const int cc[4] = {KD, KD, C, C};
             for (int i = 0; i < 4; ++i) {
-                if (!Vi.rec_old[i] || !Vi.rec_x[i]) die("the block path: the convs' records are not allocated");
-                recs.push_back({Vi.rec_old[i], Vi.rec_x[i], hist[i], cc[i]});
+                if (!S.rec_old[i] || !S.rec_x[i]) die("the block path: the convs' records are not allocated");
+                recs.push_back({S.rec_old[i], S.rec_x[i], hist[i], cc[i]});
             }
         }
         k::ConvRec* d_recs = dalloc<k::ConvRec>(recs.size());
@@ -4393,7 +4395,10 @@ size_t slots_init(Model& M, int n, int ctx, int ctx_s) {
     g_slots.assign(n, std::vector<SlotVisit>(M.V.size()));
     for (size_t v = 0; v < M.V.size(); ++v) {
         Visit& Vi = M.V[v];
-        g_slots[0][v] = {Vi.kc8, Vi.vc8, Vi.kc4, Vi.vc4, Vi.ksc4, Vi.vsc4, Vi.kc, Vi.vc, Vi.h_k, Vi.h_v, Vi.h_attn, Vi.h_mlp};
+        g_slots[0][v] = {Vi.kc8, Vi.vc8, Vi.kc4, Vi.vc4, Vi.ksc4, Vi.vsc4, Vi.kc, Vi.vc, Vi.h_k, Vi.h_v, Vi.h_attn,
+                         Vi.h_mlp,
+                         {Vi.rec_old[0], Vi.rec_old[1], Vi.rec_old[2], Vi.rec_old[3]},
+                         {Vi.rec_x[0], Vi.rec_x[1], Vi.rec_x[2], Vi.rec_x[3]}};
         const Layer& Ly_v = M.L[Vi.l];
         const bool ring = Ly_v.sliding;   // (a sliding layer reads its ring modulo kv_cap: a ring a slot)
         use_dev(Ly_v.dev);
@@ -4419,6 +4424,15 @@ size_t slots_init(Model& M, int n, int ctx, int ctx_s) {
             CU(cudaMemset(x.h_attn, 0, 3 * (size_t) c.C * 4));
             CU(cudaMemset(x.h_mlp, 0, 3 * (size_t) c.C * 4));
             extra += (6 * KD + 6 * (size_t) c.C) * 4;
+            if (Vi.rec_old[0]) {
+                // Per-slot verify-window conv records so batched multi-slot speculative verify never aliases rollback state.
+                const size_t cc[4] = {KD, KD, (size_t) c.C, (size_t) c.C};
+                for (int i = 0; i < 4; ++i) {
+                    x.rec_old[i] = dalloc<float>(3 * cc[i]);
+                    x.rec_x[i] = dalloc<float>((size_t) kBlockMax * cc[i]);
+                    extra += (3 + (size_t) kBlockMax) * cc[i] * 4;
+                }
+            }
         }
     }
     (void) ctx;
@@ -4900,6 +4914,10 @@ bool g_lookup = false;   // the prompt lookup (src/spec/suffix_drafter): drafts 
 size_t draft_room(const std::string& path, int ctx, int chunk, const Config& c, int n_rows, int n_par = 1) {
     const size_t C = c.C, KD = (size_t) c.KV * c.D;
     size_t b = (size_t) c.n_visit * (2 * KD + 2 * C) * (3 + 8) * 4 + ((size_t) 16 << 20);
+    if (n_par > 1) {
+        // Per-slot verify-window conv records (slot 0 already counted above).
+        b += (size_t) (n_par - 1) * (size_t) c.n_visit * (2 * KD + 2 * C) * (3 + 8) * 4;
+    }
     if (path.empty()) return b;
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     const size_t file = f ? (size_t) f.tellg() : ((size_t) 640 << 20);
@@ -5019,6 +5037,475 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     if (drafter) {   // (its context for the kept positions, whichever drafted)
         ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, m, P);
         ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, m - 1);
+    }
+}
+
+// ---- Multi-slot batched speculative verify (unbiased-halo:79a2c1):
+// Packs >= 2 distinct speculating slots from SpecBatchPlan into a single shared multi-row forward pass
+// (total_rows = sum(B_i) <= min(W.Tm, kParSpecMaxBatchRows)) so dense projections, MoE router/experts,
+// and LM head read weights once across all active speculating slots, while keeping strict per-slot
+// isolation for conv histories (h_k/h_v/h_attn/h_mlp), verify-window rollback records (rec_old/rec_x),
+// KV cache rows & causal positions (pos0 + j), and g_taps slices [row_offset, row_offset + m).
+// Bypasses single-slot CUDA/HIP graph caches (g_bgraph / g_bgraph_par) so they are never corrupted.
+struct ParSpecBufs {
+    bool ready = false;
+    float* emb_h = nullptr;     // pinned [kParSpecMaxBatchRows][C]
+    int* pos_h = nullptr;       // pinned [kParSpecMaxBatchRows]
+    int *cand_d = nullptr, *cand_h = nullptr;   // [kParSpecMaxBatchRows][2 + 2 * kCandCap]
+    float* lp_msg = nullptr;    // looped core messages [n_core][4][kParSpecMaxBatchRows][C]
+};
+ParSpecBufs g_psb;
+
+void par_spec_init(Model& M) {
+    if (g_psb.ready) return;
+    const Config& c = M.c;
+    const int MR = ik2::par_spec::kParSpecMaxBatchRows;
+    CU(cudaHostAlloc(&g_psb.emb_h, (size_t) MR * c.C * 4, cudaHostAllocPortable));
+    CU(cudaHostAlloc(&g_psb.pos_h, (size_t) MR * 4, cudaHostAllocPortable));
+    CU(cudaHostAlloc(&g_psb.cand_h, (size_t) MR * (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));
+    g_psb.cand_d = dalloc<int>((size_t) MR * (2 + 2 * kCandCap));
+    if (c.n_pass > 1) g_psb.lp_msg = dalloc<float>((size_t) (c.core1 - c.core0) * 4 * MR * c.C);
+    g_psb.ready = true;
+}
+
+void par_spec_launches(Model& M, Work& W, const ik2::par_spec::SpecBatchPlan& plan,
+                       bool want_argmax, bool want_cand) {
+    const Config& c = M.c;
+    const int T = plan.total_rows;
+    const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
+    const size_t TC = (size_t) T * C, TCb = TC * 4;
+    const float qk_scale = 1.0f / std::sqrt((float) c.D);
+    const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f, v_scale = 32.0f;
+#ifdef STRATA_USE_HIP
+    static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
+#else
+    static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
+#endif
+    CU(cudaMemcpyAsync(W.tmp, g_psb.emb_h, TCb, cudaMemcpyHostToDevice, g_s));
+    k::rms(W.tmp, M.embd_norm, T, C, c.eps, W.h, g_s);
+    CU(cudaMemcpyAsync(W.pos, g_psb.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
+    auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
+    int nb = 0, nb_pre = 0, n_bank = 0;
+    for (int vis = 0; vis < c.n_visit; ++vis) {
+        const int l = M.V[vis].l;
+        Layer& Ly = bind_visit(M, vis);
+        const float* msg = nullptr;
+        if (c.n_pass > 1 && l == c.core0) {
+            if (M.V[vis].pass == 0) {
+                nb_pre = nb;
+                CU(cudaMemcpyAsync(W.lp_pre, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+            } else {
+                n_bank = 0;
+                for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
+                    CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * TC, blk(i), TCb, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * TC, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+                ++n_bank;
+                CU(cudaMemcpyAsync(W.h, W.lp_pre, TCb, cudaMemcpyDeviceToDevice, g_s));
+                nb = nb_pre;
+                k::ResStates st{};
+                for (int i = 0; i < n_bank; ++i) st.st[i] = W.lp_bank + (size_t) i * TC;
+                k::attn_res_jobs_block(st, n_bank, M.lp_query_all, 2, 2 * (c.core1 - c.core0), T, C, 1e-6f,
+                                       g_psb.lp_msg, g_s);
+            }
+        }
+        if (M.V[vis].pass > 0) msg = g_psb.lp_msg + (size_t) (l - c.core0) * 4 * TC;   // [4][T][C]: q, k, v, MoE
+        if (g_taps) {
+            const int tap = draft_tap(c, l, vis);
+            if (tap >= 0)
+                CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+        }
+        float* x3[3] = {W.xq, W.xk, W.xv};
+        uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
+        const float* nw[3] = {Ly.sliding ? Ly.attn_norm : Ly.q_in_norm, Ly.sliding ? Ly.attn_norm : Ly.k_in_norm,
+                              Ly.sliding ? Ly.attn_norm : Ly.v_in_norm};
+        bool sep = !Ly.sliding;
+        {
+            k::ResStates st{};
+            for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
+            st.st[nb] = W.h;
+            if (msg) {
+                k::attn_res(st, nb + 1, Ly.res_score, Ly.n_res_q, T, C, 1e-6f, W.lp_in, g_s);
+                if (use_loop_f16()) {
+                    k::LoopGate16 gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down16[j],
+                                 Ly.lp_forget16[j], Ly.lp_gain16[j], x3[j]};
+                    k::loop_gates16(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    k::LoopGate gt[3];
+                    for (int j = 0; j < 3; ++j)
+                        gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * TC, msg + (size_t) j * TC, Ly.lp_down[j],
+                                 Ly.lp_forget[j], Ly.lp_gain[j], x3[j]};
+                    k::loop_gates(gt, 3, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                }
+                k::RmsOuts outs{};
+                for (int j = 0; j < 3; ++j) outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = x3[j];
+                k::rms_multi_f16(x3, outs, 3, T, C, c.eps, g_s);
+                sep = true;
+            } else if (l > 0) {
+                k::RmsOuts outs{};
+                for (int j = 0; j < Ly.n_res_q; ++j) outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = x3[j];
+                k::attn_res_rms_f16(st, nb + 1, Ly.res_score, Ly.n_res_q, T, C, 1e-6f, c.eps, outs, g_s);
+            } else {
+                for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms_f16(W.h, nw[j], T, C, c.eps, y16[j], x3[j], g_s);
+            }
+        }
+        // Shared dense projections across all total_rows (single weight read per layer),
+        // followed by per-slot k/v short convs with each slot's own history and rollback records.
+        float *q_p, *r_p, *gate_p;
+        int q_ld, r_ld, gate_ld;
+        if (Ly.sliding) {
+            const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
+            const int N = m.N;
+            if (!sep) {
+                exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
+            } else {
+                exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
+                exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
+                exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
+                exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+            }
+            q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
+            q_ld = r_ld = gate_ld = N;
+            for (const auto& bs : plan.slots) {
+                const SlotVisit& SV = g_slots[(size_t) bs.slot][vis];
+                const int r0 = bs.row_offset, B = bs.B;
+                k::conv_block(W.qkv + (size_t) r0 * N + HD, N, SV.h_k, Ly.sc_k, nullptr, 0, 0, B, KD, nullptr, 0,
+                              W.kconv + (size_t) r0 * KD, KD, SV.rec_old[0], SV.rec_x[0], g_s);
+                k::conv_block(W.qkv + (size_t) r0 * N + HD + KD, N, SV.h_v, Ly.sc_v, nullptr, 0, 0, B, KD, nullptr, 0,
+                              W.vconv + (size_t) r0 * KD, KD, SV.rec_old[1], SV.rec_x[1], g_s);
+            }
+        } else {
+            const Mat& m = Ly.wqrg;     // q | r | gate
+            const int N = m.N;
+            exact_rows(m, 0, N, W.xq, C, T, W.qkv, N);
+            q_p = W.qkv, r_p = W.qkv + HD, gate_p = r_p + HR;
+            q_ld = r_ld = gate_ld = N;
+            const int DL = c.KV * 4;
+            float *kd = W.dyn, *vd = W.dyn + (size_t) T * DL;
+            k::mv_f16_rows(Ly.sc_k_dyn16, DL, C, W.xk, C, T, kd, DL, g_s);
+            k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, T, vd, DL, g_s);
+            exact_rows(Ly.wk, 0, KD, W.xk, C, T, W.kk, KD);
+            exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
+            for (const auto& bs : plan.slots) {
+                const SlotVisit& SV = g_slots[(size_t) bs.slot][vis];
+                const int r0 = bs.row_offset, B = bs.B;
+                k::conv_block(W.kk + (size_t) r0 * KD, KD, SV.h_k, Ly.sc_k, kd + (size_t) r0 * DL, DL, c.KV, B, KD,
+                              nullptr, 0, W.kconv + (size_t) r0 * KD, KD, SV.rec_old[0], SV.rec_x[0], g_s);
+                k::conv_block(W.vv + (size_t) r0 * KD, KD, SV.h_v, Ly.sc_v, vd + (size_t) r0 * DL, DL, c.KV, B, KD,
+                              nullptr, 0, W.vconv + (size_t) r0 * KD, KD, SV.rec_old[1], SV.rec_x[1], g_s);
+            }
+        }
+        // Per-slot KV writes & causal attention (0-ULP identical to fast_block_launches exact path).
+        const int extent = Ly.sliding ? c.extent_swa : c.extent;
+        const int window = Ly.sliding ? c.window : (1 << 30);
+        const int ring = Ly.sliding ? Ly.kv_cap : 0;
+        const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
+        const bool mma = g_attn_mma == 1 || (g_attn_mma == 2 && !Ly.sliding);
+        const int P = Ly.sliding ? std::min(128, std::max(1, (c.window + 63) / 64)) : 128;
+        for (const auto& bs : plan.slots) {
+            const SlotVisit& SV = g_slots[(size_t) bs.slot][vis];
+            for (int j = 0; j < bs.B; ++j) {
+                const int t = bs.row_offset + j;
+                float *qt = q_p + (size_t) t * q_ld, *rt = r_p + (size_t) t * r_ld, *ot = W.o + (size_t) t * HD;
+                const float* gt = gate_p + (size_t) t * gate_ld;
+                const int* pt = W.pos + t;
+                uint16_t* q16t = mma ? W.x16 + (size_t) t * HD : nullptr;
+                float* sk = W.sink + (size_t) t * c.H;
+                if (layer_kv_q4(Ly)) {
+                    k::prep_qkv_r_q4_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, SV.kc4, SV.ksc4,
+                                        W.vconv + (size_t) t * KD, SV.vc4, SV.vsc4, rt, Ly.r_clip, c.H, c.KV, c.D,
+                                        c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding, c.alpha, c.n_floor,
+                                        Ly.kv_cap, q16t, g_s, Ly.sink16, W.xq + (size_t) t * C, C, sk);
+                    if (mma)
+                        k::attn_decode_mma_q4(q16t, rt, sk, SV.kc4, SV.ksc4, SV.vc4, SV.vsc4, ring, c.H, c.KV, pt, 0,
+                                              ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
+                                              W.x16 + (size_t) t * HD, g_s);
+                    else
+                        k::attn_decode_q4_at(qt, rt, sk, SV.kc4, SV.ksc4, SV.vc4, SV.vsc4, ring, c.H, c.KV, pt, P,
+                                             qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
+                } else if (layer_kv_fp8(Ly)) {
+                    k::prep_qkv_r_fp8_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, SV.kc8, W.vconv + (size_t) t * KD,
+                                         SV.vc8, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps,
+                                         pt, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s,
+                                         Ly.sink16, W.xq + (size_t) t * C, C, sk);
+                    if (mma)
+                        k::attn_decode_mma_fp8(q16t, rt, sk, SV.kc8, SV.vc8, ring, c.H, c.KV, pt, 0, ns,
+                                               qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window,
+                                               W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s);
+                    else
+                        k::attn_decode_fp8_at(qt, rt, sk, SV.kc8, SV.vc8, ring, c.H, c.KV, pt, P,
+                                              qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window,
+                                              W.lg, ot, g_s);
+                } else {
+                    k::prep_qkv_r_f16_at(qt, Ly.q_clip, W.kconv + (size_t) t * KD, SV.kc, W.vconv + (size_t) t * KD,
+                                         SV.vc, rt, Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt,
+                                         !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16,
+                                         W.xq + (size_t) t * C, C, sk);
+                    if (mma)
+                        k::attn_decode_mma_f16(q16t, rt, sk, SV.kc, SV.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale,
+                                               Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
+                                               W.x16 + (size_t) t * HD, g_s);
+                    else
+                        k::attn_decode_f16_at(qt, rt, sk, SV.kc, SV.vc, ring, c.H, c.KV, pt, P, qk_scale, Ly.rel_proj,
+                                              c.d_rel, extent, window, W.lg, ot, g_s);
+                }
+                if (!mma) k::gate_mul_f16(ot, gt, (size_t) HD, W.x16 + (size_t) t * HD, true, g_s);
+            }
+        }
+        // Shared output projection, then per-slot attention short conv with isolated rollback records.
+        const bool first = l % c.block == 0;
+        if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+        exact_rows(Ly.wo, 0, C, W.o, HD, T, W.tmp, C);
+        for (const auto& bs : plan.slots) {
+            const SlotVisit& SV = g_slots[(size_t) bs.slot][vis];
+            const int r0 = bs.row_offset, B = bs.B;
+            k::conv_block(W.tmp + (size_t) r0 * C, C, SV.h_attn, Ly.sc_attn, nullptr, 0, 0, B, C,
+                          first ? nullptr : W.h + (size_t) r0 * C, C, W.r + (size_t) r0 * C, C,
+                          SV.rec_old[2], SV.rec_x[2], g_s);
+        }
+        if (first) ++nb;
+        // Shared MoE input norm, router, and grouped expert execution across all batched rows.
+        {
+            k::ResStates st{};
+            for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
+            st.st[nb] = W.r;
+            if (msg) {
+                k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
+                if (use_loop_f16()) {
+                    const k::LoopGate16 gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down16[3], Ly.lp_forget16[3], Ly.lp_gain16[3], W.xq};
+                    k::loop_gates16(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                } else {
+                    const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                    k::loop_gates(&gt, 1, T, C, c.rank, 1e-6f, W.lp_g, g_s);
+                }
+                k::rms(W.xq, Ly.ffn_norm, T, C, c.eps, W.xq, g_s);
+            } else {
+                k::RmsOuts outs{};
+                outs.w[0] = Ly.ffn_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+                k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
+            }
+        }
+        k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
+        const int S_all = T * c.K;
+        int* rtop = W.route_d;
+        float* rw = (float*) (W.route_d + S_all);
+        k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+        const bool use_tc = exp_mma && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        const bool use_iq_gu = exp_mma && !use_tc && k::experts_iq_gu_fits(Ly.ty[0], Ly.ty[1], C, c.F);
+        const bool use_iq_dn = exp_mma && !use_tc && k::experts_iq_down_fits(Ly.ty[2], C, c.F);
+        if (c.K <= 64) {
+            // group_route supports up to S <= 64 picks per launch; chunk rows at min(kBlockMax, 64/K) so
+            // rows from multiple slots share expert weight reads while reusing W.h16/W.y32 within 64 rows.
+            const int grp_rows = std::max(1, std::min(kBlockMax, 64 / c.K));
+            for (int r0 = 0; r0 < T; r0 += grp_rows) {
+                const int tc = std::min(grp_rows, T - r0);
+                const int Sc = tc * c.K;
+                const float* xq_c = W.xq + (size_t) r0 * C;
+                k::group_route(rtop + (size_t) r0 * c.K, rw + (size_t) r0 * c.K, Sc, c.K, Ly.tab_blob,
+                               Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob, g_blk.n, g_blk.tok, g_blk.row,
+                               g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
+                if (use_tc) {
+                    uint16_t* limbs = (uint16_t*) W.gu32;
+                    k::f16_limbs_rows(xq_c, tc, C, limbs, g_s);
+                    k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, Sc, tc, Ly.eb[0], C, c.F, limbs,
+                                        g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_block_down(g_blk.blob, g_blk.n, g_blk.row, Sc, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16,
+                                          W.y32, g_s);
+                } else if (use_iq_gu || use_iq_dn) {
+                    if (use_iq_gu) {
+                        uint16_t* limbs = (uint16_t*) W.gu32;
+                        k::f16_limbs_rows(xq_c, tc, C, limbs, g_s);
+                        k::experts_block_gu_iq(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, Sc, tc, Ly.ty[0], Ly.eb[0],
+                                               C, c.F, limbs, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
+                    } else {
+                        k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, Sc, Ly.ty[0],
+                                                      Ly.ty[1], Ly.eb[0], xq_c, C, c.F, g_blk.sg, g_blk.su,
+                                                      c.gate_cap, c.up_cap, W.h16, g_s);
+                    }
+                    if (use_iq_dn) {
+                        k::experts_block_down_iq(g_blk.blob, g_blk.n, g_blk.row, Sc, Ly.ty[2], Ly.eb[0] + Ly.eb[1],
+                                                 C, c.F, W.h16, W.y32, g_s);
+                    } else {
+                        k::experts_down_mem(g_blk.blob, g_blk.n, g_blk.row, Sc, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16,
+                                            C, c.F, W.y32, g_s);
+                    }
+                } else {
+                    k::experts_gate_up_swiglu_mem(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, Sc, Ly.ty[0], Ly.ty[1],
+                                                  Ly.eb[0], xq_c, C, c.F, g_blk.sg, g_blk.su, c.gate_cap, c.up_cap,
+                                                  W.h16, g_s);
+                    k::experts_down_mem(g_blk.blob, g_blk.n, g_blk.row, Sc, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C,
+                                        c.F, W.y32, g_s);
+                }
+                k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, tc, c.K, C, W.tmp + (size_t) r0 * C, false, g_s);
+            }
+        } else {
+            // Safe fallback if a model ever has top-K > 64.
+            for (int t = 0; t < T; ++t) {
+                float* xt = W.xq + (size_t) t * C;
+                k::route_token(W.rlog + (size_t) t * c.E, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_blob,
+                               Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su,
+                               W.wt, g_s, xt, C, (use_tc || use_iq_gu) ? (uint16_t*) W.gu32 : nullptr);
+                if (use_tc) {
+                    k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
+                                                  c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                } else {
+                    if (use_iq_gu)
+                        k::experts_gate_up_swiglu_iq_mma(W.blob, c.K, Ly.ty[0], Ly.eb[0], (const uint16_t*) W.gu32,
+                                                         C, c.F, W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s);
+                    else
+                        k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg,
+                                                  W.su, c.gate_cap, c.up_cap, W.h16, g_s);
+                    if (use_iq_dn)
+                        k::experts_down_iq_mma(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                    else
+                        k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                }
+                k::moe_combine_f32(W.y32, W.inv, W.wt, 1, c.K, C, W.tmp + (size_t) t * C, false, g_s);
+            }
+        }
+        // Per-slot MLP short conv with isolated rollback records.
+        for (const auto& bs : plan.slots) {
+            const SlotVisit& SV = g_slots[(size_t) bs.slot][vis];
+            const int r0 = bs.row_offset, B = bs.B;
+            k::conv_block(W.tmp + (size_t) r0 * C, C, SV.h_mlp, Ly.sc_mlp, nullptr, 0, 0, B, C,
+                          W.r + (size_t) r0 * C, C, W.h + (size_t) r0 * C, C, SV.rec_old[3], SV.rec_x[3], g_s);
+        }
+    }
+    {   // Shared LM head across all total_rows (single weight read per batched verify step).
+        const HeadView hv = head_view(M);
+        k::ResStates st{};
+        for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
+        st.st[nb] = W.h;
+        k::RmsOuts outs{};
+        outs.w[0] = M.out_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+        k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
+        if (g_taps)
+            CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
+        exact_rows(*hv.mat, 0, hv.rows, W.xq, C, T, W.logits, hv.rows);
+        if (want_argmax) {
+            // Raw-logit argmax BEFORE softcap so greedy slots stay 0-ULP identical to spec_step().
+            k::argmax_rows(W.logits, hv.rows, T, hv.scan, W.argmax_d, g_s);
+            CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
+        }
+        if (want_cand) {
+            const size_t cs = 2 + 2 * (size_t) kCandCap;
+            k::softcap(W.logits, (size_t) T * hv.rows, c.logit_cap, g_s);
+            for (int t = 0; t < T; ++t)
+                k::cand_topk(W.logits + (size_t) t * hv.rows, hv.scan, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
+                             W.cand_part, g_psb.cand_d + t * cs, g_s);
+            CU(cudaMemcpyAsync(g_psb.cand_h, g_psb.cand_d, (size_t) T * cs * 4, cudaMemcpyDeviceToHost, g_s));
+        }
+    }
+}
+
+void par_spec_step(Model& M, ik2::draft::Drafter* drafter, const ik2::par_spec::SpecBatchPlan& plan,
+                   const std::vector<int>& anchors, const std::vector<const int*>& given_ptrs,
+                   const std::vector<SampleCfg>& scs, const std::vector<int>& stops,
+                   std::vector<std::vector<int>>& nexts_out, double* t_draft = nullptr) {
+    const Config& c = M.c;
+    const size_t ns = plan.slots.size();
+    if (!plan.can_batch() || g_slots.empty()) die("par_spec_step: requires >= 2 batched slots with g_slots initialized");
+    if (anchors.size() != ns || given_ptrs.size() != ns || scs.size() != ns)
+        die("par_spec_step: input vector size mismatch");
+    if (!g_blk.ready) block_init(M);
+    if (!g_psb.ready) par_spec_init(M);
+    Work& W = dev_work(0);
+    const int T = plan.total_rows;
+    if (T < 2 || T > ik2::par_spec::kParSpecMaxBatchRows || T > W.Tm)
+        die("par_spec_step: invalid total_rows for Work::Tm / ParSpecBufs");
+    std::vector<std::vector<int>> drafts(ns);
+    bool want_argmax = false, want_cand = false;
+    for (size_t si = 0; si < ns; ++si) {
+        const auto& bs = plan.slots[si];
+        if (bs.slot < 0 || (size_t) bs.slot >= g_slots.size()) die("par_spec_step: slot out of range");
+        if (bs.B < 2 || bs.B > kBlockMax || bs.row_offset < 0 || bs.B > T - bs.row_offset)
+            die("par_spec_step: invalid slot row slice");
+        lend_check(M, bs.pos0 + bs.B, true);
+        bind_slot(M, bs.slot);
+        if (drafter) ik2::draft::bind_slot(drafter, bs.slot);
+        drafts[si].resize((size_t) bs.B - 1);
+        if (given_ptrs[si]) {
+            for (int j = 0; j + 1 < bs.B; ++j) drafts[si][(size_t) j] = given_ptrs[si][j];
+        } else {
+            const double t0 = now();
+            static float *raw = nullptr, *anchor_h = nullptr;
+            if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
+            embed_row(M, anchors[si], raw, anchor_h);
+            int d_rows, d_scan;
+            draft_head_dims(M, d_rows, d_scan);
+            ik2::draft::propose(drafter, anchors[si], anchor_h, bs.pos0, nullptr, d_rows, d_scan,
+                                drafts[si].data(), bs.B - 1);
+            if (t_draft) *t_draft += now() - t0;
+        }
+        embd_row(M, anchors[si], g_psb.emb_h + (size_t) bs.row_offset * c.C);
+        g_psb.pos_h[bs.row_offset] = bs.pos0;
+        for (int j = 1; j < bs.B; ++j) {
+            embd_row(M, drafts[si][(size_t) j - 1], g_psb.emb_h + (size_t) (bs.row_offset + j) * c.C);
+            g_psb.pos_h[bs.row_offset + j] = bs.pos0 + j;
+        }
+        if (scs[si].temp <= 0) want_argmax = true;
+        else want_cand = true;
+    }
+    // Single shared multi-row forward pass (bypasses single-slot CUDA/HIP graph cache safely).
+    par_spec_launches(M, W, plan, want_argmax, want_cand);
+    CU(cudaStreamSynchronize(g_s));
+    const HeadView hv = head_view(M);
+    nexts_out.assign(ns, {});
+    for (size_t si = 0; si < ns; ++si) {
+        const auto& bs = plan.slots[si];
+        const SampleCfg& sc = scs[si];
+        std::vector<int>& next = nexts_out[si];
+        bind_slot(M, bs.slot);
+        if (drafter) ik2::draft::bind_slot(drafter, bs.slot);
+        if (sc.temp <= 0) {
+            int target_am[kBlockMax];
+            for (int j = 0; j < bs.B; ++j) {
+                const int raw_am = W.argmax_h[bs.row_offset + j];
+                target_am[j] = hv.map ? hv.map[raw_am] : raw_am;
+            }
+            ik2::par_spec::verify_draft_window_greedy(drafts[si].data(), bs.B - 1, target_am, stops, next);
+        } else {
+            const size_t cs = 2 + 2 * (size_t) kCandCap;
+            for (int j = 0; j < bs.B; ++j) {
+                const int t = bs.row_offset + j;
+                const int* r = g_psb.cand_h + (size_t) t * cs;
+                std::vector<std::pair<float, int>> cd;
+                if (r[0] > kCandCap) {
+                    std::vector<float> row((size_t) hv.scan);
+                    CU(cudaMemcpy(row.data(), W.logits + (size_t) t * hv.rows, (size_t) hv.scan * 4,
+                                  cudaMemcpyDeviceToHost));
+                    cd.resize(hv.scan);
+                    for (int v = 0; v < hv.scan; ++v) cd[v] = {row[v], hv.map ? hv.map[v] : v};
+                } else {
+                    const int* idx = r + 2;
+                    const float* val = (const float*) (r + 2 + kCandCap);
+                    cd.resize(r[0]);
+                    for (int i = 0; i < r[0]; ++i) cd[i] = {val[i], hv.map ? hv.map[idx[i]] : idx[i]};
+                }
+                const auto dist = sample_dist(cd, sc);
+                if (j == bs.B - 1) {
+                    next.push_back(sample_from(dist, *sc.rng));
+                    break;
+                }
+                bool kept = false;
+                next.push_back(spec_pick(dist, drafts[si][(size_t) j], *sc.rng, kept));
+                if (!kept) break;
+            }
+            for (size_t j = 0; j + 1 < next.size(); ++j)
+                if (std::find(stops.begin(), stops.end(), next[j]) != stops.end()) {
+                    next.resize(j + 1);
+                    break;
+                }
+        }
+        const int m = (int) next.size();
+        const int rb = ik2::par_spec::spec_batch_rollback_offset(bs.B, m);
+        if (rb >= 0) block_rollback_slot(M, rb, bs.slot);
+        if (drafter) {
+            ik2::draft::write_context(drafter, g_taps, g_taps_ld, bs.row_offset, m, bs.pos0);
+            ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, bs.row_offset + m - 1);
+        }
     }
 }
 
@@ -7375,7 +7862,7 @@ int main(int argc, char** argv) {
         } else if (g_hv.on) {   // (an FP16 head: the drafter reads the subset's rows from here on)
             draft_head = g_hv.mat.f16;
         }
-        g_taps_ld = std::max({chunk, ik2::draft::kBlock, kParMax});
+        g_taps_ld = std::max({chunk, ik2::draft::kBlock, kParMax, ik2::par_spec::kParSpecMaxBatchRows});
         g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
         std::printf("drafter: %s, %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
                     ik2::draft::bytes(drafter) / 1073741824.0, now() - t0);
@@ -8778,64 +9265,106 @@ int main(int argc, char** argv) {
                         }
                         step_toks += T;
                     }
-                    for (int idx : spec_idx) {
-                        Req& r = *go[(size_t) idx];
-                        SlotH& S = sh[r.slot];
-                        const int B = chosen_B[(size_t) idx];
-                        const int src = chosen_src[(size_t) idx];
-                        const int P = (int) S.hist.size();
-                        int given[kBlockMax];
-                        if (src == 2) {
-                            for (int j = 0; j + 1 < B; ++j) given[j] = lk_drafts[(size_t) idx][(size_t) j];
-                        }
-                        SampleCfg sc;
-                        sc.temp = r.temp, sc.top_p = r.top_p, sc.top_k = r.top_k, sc.rng = &r.rng;
-                        std::vector<int> next;
-                        const double ts = now();
-                        beat("a speculative verify step (--parallel)");
-                        spec_step(M, drafter, r.tok, P, B, sc, eos_ids, next, src == 2 ? given : nullptr, nullptr,
-                                  r.slot);
-                        const double dt = now() - ts;
-                        const int m = (int) next.size();
-                        r.draft_offered += std::max(0, B - 1);
-                        r.draft_accepted += std::max(0, m - 1);
-                        ++r.verify_steps;
-                        if (src == 2) S.sctl.took_lookup(B, m - 1, dt);
-                        else S.sctl.took_spec(B, m - 1, dt);
-                        S.hist.push_back(r.tok);
-                        for (int j = 0; j + 1 < m; ++j) {
-                            S.hist.push_back(next[(size_t) j]);
-                            if (g_lookup) S.lk.append(next[(size_t) j]);
-                        }
-                        if (drafter) S.dstate.on_verify_commit(P, m);
-                        if (r.bgen) {
-                            const auto ep = ik2::par_spec::plan_spec_emit_bgen(next, eos_ids, r.cancel, r.n_out,
-                                                                               r.max_new, S.hist.size(), ctx_s);
-                            for (int j = 0; j < ep.emit_count; ++j) {
-                                ++r.n_out;
-                                const std::string btl = ik2::ms::format_bt(r.slot, next[(size_t) j]);
-                                std::fputs(btl.c_str(), stdout);
+                    if (!spec_idx.empty()) {
+                        auto finish_spec_req = [&](Req& r, SlotH& S, int P, int B, int src,
+                                                   const std::vector<int>& next, double dt_slot) {
+                            const int m = (int) next.size();
+                            r.draft_offered += std::max(0, B - 1);
+                            r.draft_accepted += std::max(0, m - 1);
+                            ++r.verify_steps;
+                            if (src == 2) S.sctl.took_lookup(B, m - 1, dt_slot);
+                            else S.sctl.took_spec(B, m - 1, dt_slot);
+                            S.hist.push_back(r.tok);
+                            for (int j = 0; j + 1 < m; ++j) {
+                                S.hist.push_back(next[(size_t) j]);
+                                if (g_lookup) S.lk.append(next[(size_t) j]);
                             }
-                            if (ep.finish) {
-                                const double tn = now();
-                                const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, ep.finish, (tn - r.t1) * 1e3,
-                                                                              r.draft_accepted, r.draft_offered,
-                                                                              r.verify_steps);
-                                std::fputs(bdl.c_str(), stdout);
-                                S.busy = false, S.used = tn;
-                                r.phase = 3;
+                            if (drafter) S.dstate.on_verify_commit(P, m);
+                            if (r.bgen) {
+                                const auto ep = ik2::par_spec::plan_spec_emit_bgen(next, eos_ids, r.cancel, r.n_out,
+                                                                                   r.max_new, S.hist.size(), ctx_s);
+                                for (int j = 0; j < ep.emit_count; ++j) {
+                                    ++r.n_out;
+                                    const std::string btl = ik2::ms::format_bt(r.slot, next[(size_t) j]);
+                                    std::fputs(btl.c_str(), stdout);
+                                }
+                                if (ep.finish) {
+                                    const double tn = now();
+                                    const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, ep.finish,
+                                                                                  (tn - r.t1) * 1e3, r.draft_accepted,
+                                                                                  r.draft_offered, r.verify_steps);
+                                    std::fputs(bdl.c_str(), stdout);
+                                    S.busy = false, S.used = tn;
+                                    r.phase = 3;
+                                } else {
+                                    r.tok = ep.next_tok;
+                                }
                             } else {
-                                r.tok = ep.next_tok;
+                                const int emit_now = ik2::par_spec::legacy_spec_emit_now_count(next.size());
+                                for (int j = 0; j < emit_now; ++j) {
+                                    ++r.n_out;
+                                    std::printf("T %d %d\n", r.rid, next[(size_t) j]);
+                                }
+                                r.tok = next.back();
                             }
-                        } else {
-                            const int emit_now = ik2::par_spec::legacy_spec_emit_now_count(next.size());
-                            for (int j = 0; j < emit_now; ++j) {
-                                ++r.n_out;
-                                std::printf("T %d %d\n", r.rid, next[(size_t) j]);
-                            }
-                            r.tok = next.back();
+                            step_toks += m;
+                        };
+                        std::vector<int> req_slots((size_t) n_go), req_pos0((size_t) n_go);
+                        for (int i = 0; i < n_go; ++i) {
+                            req_slots[(size_t) i] = go[(size_t) i]->slot;
+                            req_pos0[(size_t) i] = (int) sh[go[(size_t) i]->slot].hist.size();
                         }
-                        step_toks += m;
+                        const int max_batch_rows = ik2::par_spec::spec_batch_row_cap(dev_work(0).Tm);
+                        const auto plan = ik2::par_spec::plan_spec_batch(spec_idx, req_slots, req_pos0, chosen_B,
+                                                                         chosen_src, max_batch_rows);
+                        std::vector<int> serial_idx;
+                        if (plan.can_batch()) {
+                            const size_t nb_s = plan.slots.size();
+                            std::vector<int> anchors(nb_s);
+                            std::vector<const int*> given_ptrs(nb_s, nullptr);
+                            std::vector<SampleCfg> scs(nb_s);
+                            std::vector<std::vector<int>> nexts(nb_s);
+                            for (size_t si = 0; si < nb_s; ++si) {
+                                const auto& bs = plan.slots[si];
+                                Req& r = *go[(size_t) bs.req_idx];
+                                anchors[si] = r.tok;
+                                if (bs.src == 2) given_ptrs[si] = lk_drafts[(size_t) bs.req_idx].data();
+                                scs[si].temp = r.temp, scs[si].top_p = r.top_p, scs[si].top_k = r.top_k, scs[si].rng = &r.rng;
+                            }
+                            const double ts = now();
+                            beat("a batched speculative verify step (--parallel)");
+                            par_spec_step(M, drafter, plan, anchors, given_ptrs, scs, eos_ids, nexts);
+                            const double dt = now() - ts;
+                            for (size_t si = 0; si < nb_s; ++si) {
+                                const auto& bs = plan.slots[si];
+                                Req& r = *go[(size_t) bs.req_idx];
+                                const double dt_slot = dt * ((double) bs.B / (double) plan.total_rows);
+                                finish_spec_req(r, sh[r.slot], bs.pos0, bs.B, bs.src, nexts[si], dt_slot);
+                            }
+                            serial_idx = plan.unpacked_req_idx;
+                        } else {
+                            serial_idx = spec_idx;
+                        }
+                        for (int idx : serial_idx) {
+                            Req& r = *go[(size_t) idx];
+                            SlotH& S = sh[r.slot];
+                            const int B = chosen_B[(size_t) idx];
+                            const int src = chosen_src[(size_t) idx];
+                            const int P = (int) S.hist.size();
+                            int given[kBlockMax];
+                            if (src == 2) {
+                                for (int j = 0; j + 1 < B; ++j) given[j] = lk_drafts[(size_t) idx][(size_t) j];
+                            }
+                            SampleCfg sc;
+                            sc.temp = r.temp, sc.top_p = r.top_p, sc.top_k = r.top_k, sc.rng = &r.rng;
+                            std::vector<int> next;
+                            const double ts = now();
+                            beat("a speculative verify step (--parallel)");
+                            spec_step(M, drafter, r.tok, P, B, sc, eos_ids, next, src == 2 ? given : nullptr, nullptr,
+                                      r.slot);
+                            const double dt = now() - ts;
+                            finish_spec_req(r, S, P, B, src, next, dt);
+                        }
                     }
                     stat_tok += step_toks;
                     if (++steps % 16 == 0) {
