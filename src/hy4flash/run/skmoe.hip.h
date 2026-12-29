@@ -1843,17 +1843,25 @@ __device__ __forceinline__ void gguf_gu_grouped_fast(const GgufMoeLayerDev& laye
 // OCML_BASIC_ROUNDED_OPERATIONS, allowing hipcc to contract them into v_fma_f32.
 // Force strict IEEE-754 rounding without FMA contraction for 0-ULP M==1 vs M>1 parity.
 __device__ __forceinline__ float hy4_fadd_rn(float a, float b) {
-#if defined(__clang__)
+#if HY4_CUDA
+    return __fadd_rn(a, b);
+#elif defined(__clang__)
 #pragma clang fp contract(off)
-#endif
     return a + b;
+#else
+    return a + b;
+#endif
 }
 
 __device__ __forceinline__ float hy4_fmul_rn(float a, float b) {
-#if defined(__clang__)
+#if HY4_CUDA
+    return __fmul_rn(a, b);
+#elif defined(__clang__)
 #pragma clang fp contract(off)
-#endif
     return a * b;
+#else
+    return a * b;
+#endif
 }
 
 template <int TB, int RAW_U32, int MT>
