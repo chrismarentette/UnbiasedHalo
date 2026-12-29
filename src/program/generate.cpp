@@ -11574,6 +11574,8 @@ int main(int argc, char** argv) {
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
             int loop_passes = 1;           ///< loop_passes setting `ids` were read with
+            bool head_vocab_subset = false; ///< f7e966: the head this slot's request asked for (true: the compact
+                                           ///< --head-vocab rows); a batch window runs one head for all its rows
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -15966,6 +15968,33 @@ int main(int argc, char** argv) {
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
+                // f7e966 (batch_slot_mode.hpp): ONE captured graph bank runs every live slot's window, so its head
+                // and its loop-pass count are global to the batch.  A request that would silently retune the loop
+                // adapter's pass count under the co-resident slots, or that needs the full head when only the
+                // compact --head-vocab rows are resident, is refused the way a failed slot copy is (BADM <slot> 0)
+                // BEFORE the expensive copy.  It never joins the batch, so nothing here overwrites the global
+                // head_vocab_subset_ on behalf of the slots that are already live.
+                const bool slot_wants_subset = head_sub_p != nullptr && ver.head_vocab_rows() < (int64_t) n_vocab;
+                if (cont) {
+                    const bool has_full_head = head_sub_p == nullptr || ver.head_vocab_fallback();
+                    int active_lp = -1;   // the passes the live batch windows run (all co-resident slots share them)
+                    for (size_t b = 0; b < bs.size(); ++b)
+                        if (bs[b].active && (int) b != admit_slot) { active_lp = bs[b].loop_passes; break; }
+                    if (active_lp < 0)   // none live: the engine's own (boot or last request's) pass count
+                        active_lp = strata::kernels::loop_adapter().num_passes;
+                    const auto admit_why = strata::core::batch_admit_check(
+                        loop_passes_cached, active_lp, strata::kernels::loop_adapter().capable(),
+                        !slot_wants_subset, has_full_head);
+                    if (admit_why != strata::core::BatchAdmit::Ok) {
+                        std::fprintf(stderr, "strata batch: slot %d not admitted: %s\n", admit_slot,
+                                     admit_why == strata::core::BatchAdmit::LoopPassesMismatch
+                                         ? "loop_passes differs from the slots already in the batch windows (the loop "
+                                           "adapter's pass count is one global setting the windows share)"
+                                         : "the request needs the full head and only the compact --head-vocab rows are "
+                                           "resident (start with --head-vocab-fallback to let such a request batch)");
+                        cont = false;
+                    }
+                }
                 const auto tc0 = Clock::now();
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
@@ -15975,6 +16004,7 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
+                    ver.set_slot_head_vocab(admit_slot, slot_wants_subset);   // f7e966: its head, row by row
                     BSlot& sl = bs[(size_t) admit_slot];
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -15998,6 +16028,7 @@ int main(int argc, char** argv) {
                     }
                     sl.cvec = cvec_cached;
                     sl.loop_passes = loop_passes_cached;
+                    sl.head_vocab_subset = slot_wants_subset;   // f7e966: slot restore/bookkeeping
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)

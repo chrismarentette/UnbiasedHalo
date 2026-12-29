@@ -23,6 +23,7 @@
 
 #include <cstdio>
 
+#include "strata/core/batch_slot_mode.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/hip_graph_guard.hpp"
 #include "strata/core/layer.hpp"
@@ -333,6 +334,14 @@ public:
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+    /// f7e966: the head this slot's request asked for (true: the compact --head-vocab rows).  A batch window runs
+    /// ONE head bank for all its rows, so a mixed window takes the full head (batch_window_use_subset_head);
+    /// defaulting to the verifier's current mode.  Set on the first stage, it reaches the stage that holds the head.
+    void set_slot_head_vocab(int slot, bool use_subset) {
+        if (slot >= 0 && slot < (int) slot_head_subset_.size())
+            slot_head_subset_[(size_t) slot] = use_subset ? (uint8_t) 1 : (uint8_t) 0;
+        if (next_) next_->set_slot_head_vocab(slot, use_subset);
+    }
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -458,6 +467,16 @@ private:
     void map_head_sampling(strata::kernels::SamplerParams& sp) const;
     bool head_vocab_subset_ = false;        ///< which head the NEXT window runs (see HeadVocab)
     bool last_head_vocab_subset_ = false;   ///< ... and the one the window in flight/last launched ran
+    /// f7e966: per-slot head mode (1: the slot's request wants the compact subset head), sized by init_slots and
+    /// set at batch admission by set_slot_head_vocab.  batch_window_use_subset_head ANDs the modes of a window's
+    /// rows, so no slot's full-head rows (and no excluded token) can be corrupted by another slot's subset request.
+    std::vector<uint8_t> slot_head_subset_;
+    /// f7e966: the head slot bank of the batch window last staged/launched (-1: none yet), so its COMMIT graph
+    /// takes the same bkey() even after the window-scoped head mode was restored for an interleaved solo request.
+    int win_head_slot_ = -1;
+    /// f7e966: the head mode a batch window over `rows` (S rows) must run: true only when every active row's slot
+    /// wants the subset head; slots with no recorded mode and degenerate layouts fall back to head_vocab_subset_.
+    bool window_head_subset(const int* rows, int S) const;
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
@@ -473,7 +492,9 @@ private:
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
-        k.push_back(head_slot());   // the compact rows and the full ones are different graphs (head_vocab)
+        // the compact rows and the full ones are different graphs (head_vocab); f7e966: once a batch window is
+        // staged, its key carries the WINDOW's head slot, not the (per-request) global mode the flag holds again
+        k.push_back(win_head_slot_ >= 0 ? win_head_slot_ : head_slot());
         k.push_back(pass_slot());
         return k;
     }

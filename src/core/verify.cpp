@@ -708,6 +708,23 @@ void Verifier::map_head_sampling(strata::kernels::SamplerParams& sp) const {
     sp.id_vocab = (int) n_vocab_;
 }
 
+bool Verifier::window_head_subset(const int* rows, int S) const {
+    // f7e966: the head bank a batch window runs is the AND of its rows' per-slot modes (batch_slot_mode.hpp).
+    // Rows are indexed into a compact per-row table, so the helper's out-of-range fallback never fires here;
+    // a slot with no recorded mode (no admission yet, or the arrays were never sized) takes the verifier's
+    // current global mode - exactly the pre-f7e966 behaviour, so an all-same-mode window is bit-identical.
+    if (S <= 0 || S > strata::kernels::kVerifyMaxT) return head_vocab_subset_;
+    bool modes[strata::kernels::kVerifyMaxT];
+    int ids[strata::kernels::kVerifyMaxT];
+    for (int t = 0; t < S; ++t) {
+        const int s = rows[t];
+        modes[t] = (s >= 0 && s < (int) slot_head_subset_.size()) ? slot_head_subset_[(size_t) s] != 0
+                                                                  : head_vocab_subset_;
+        ids[t] = t;
+    }
+    return strata::core::batch_window_use_subset_head(modes, ids, S, S, head_vocab_subset_);
+}
+
 void Verifier::set_head_vocab_subset(bool on) {
     if (next_ != nullptr) { next_->set_head_vocab_subset(on); return; }
     // A compact-only head has no full rows to run INSTEAD: its logits arena is the subset's width, so a window
@@ -3795,6 +3812,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
+    slot_head_subset_.assign(slots.size(), head_vocab_subset_ ? (uint8_t) 1 : (uint8_t) 0);   // f7e966: until set_slot_head_vocab
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     return true;
@@ -4256,11 +4274,19 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_); if (!flush_deferred_commit(false, err)) return false;
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    // f7e966: the window's head is the AND of its rows' slot modes (any full-head slot forces the full bank, so a
+    // subset slot never runs over a vocabulary whose rows lost its request's excluded tokens and vice versa).  The
+    // mode is window-scoped: bkey()/stage_batch/capture take it, and the global flag is restored below so a solo
+    // request whose prompt read interleaves with these windows keeps the head its own request asked for.
+    const bool saved_head = head_vocab_subset_;
+    head_vocab_subset_ = window_head_subset(rows, S);
+    win_head_slot_ = head_slot();   // the bank this window and its commit graph key on
+    if (!stage_batch(rows, S, 0, tokens, pos, err)) { win_head_slot_ = -1; head_vocab_subset_ = saved_head; return false; }
     strata::core::GapTimer hg_gap(strata::core::kGapVerify);
     const cudaError_t le = exec_bm_[bkey(rows, S, 0)].launch(cs_);
     hg_gap.stop();
     last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows came out of
+    head_vocab_subset_ = saved_head;
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
@@ -4412,6 +4438,12 @@ bool Verifier::sample_rows(int S, std::string& err) {
     bool any = false;
     // The batch window's rows are as wide as its head's columns (the graph key carries the head slot, so the
     // layout this samples was captured with the same one).
+    // f7e966 INVARIANT (mixed full+subset window): when the window ran the FULL bank (last_head_vocab_subset_
+    // == false) map_head_sampling leaves every row's tables null, so full-vocabulary token ids come out for ALL
+    // rows - including a slot that wanted the subset.  That is correct ONLY because every slot's SamplerParams
+    // (logit_bias, stop/vocab ids) live in the FULL-vocabulary id space: request_head_vocab indexes the bias by
+    // vocabulary id (it rejects a positive weight on an EXCLUDED token by `sub->contains(id)`), and the subset
+    // mapping is carried by these tables, applied per row below - never baked into the stored params.  Keep it that way.
     const int64_t srows = last_head_vocab_rows();
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
@@ -4433,11 +4465,17 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     int rows[8] = {};
     for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    // f7e966: same window-scoped head mode as run_slot_rows (see the note there); this window's commit graph is
+    // launched with the same key right below, and batch_poll's sample_rows reads last_head_vocab_subset_.
+    const bool saved_head = head_vocab_subset_;
+    head_vocab_subset_ = window_head_subset(rows, S);
+    win_head_slot_ = head_slot();
+    if (!stage_batch(rows, S, base, tokens, pos, err)) { win_head_slot_ = -1; head_vocab_subset_ = saved_head; return false; }
     cudaError_t le = cudaSuccess;
     { const strata::core::GapTimer hg_gap(strata::core::kGapVerify);
       le = exec_bm_[bkey(rows, S, base)].launch(cs_); }
     last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows come out of
+    head_vocab_subset_ = saved_head;
     if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
         const strata::core::GapTimer hg_gapc(strata::core::kGapCommit);
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
