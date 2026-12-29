@@ -184,6 +184,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
 
+#include <strata/kernels/q8_packed_grouped.hpp>
+
+/// R3 grouped src1-sharing launch for 2 or 3 registered packed Q8_0 matrices (e.g. gate/up or Q/K/V,
+/// including unequal n_out for GQA) sharing the identical x_q8_1 input. Loads x_q8_1 once per block/column
+/// and preserves the bit-exact per-row dot-product reduction order of native_q8_0_packed_kernel.
+/// Returns false (nothing launched) if count is not 2 or 3, shapes are invalid, or any weight is not registered.
+bool native_mmvq_q8_packed_group(const MmvqPackedGroup& group, const void* x_q8_1,
+                                 int n_in, int ncols, void* stream);
+
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]
 // (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
