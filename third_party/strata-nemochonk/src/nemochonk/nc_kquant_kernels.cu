@@ -4,11 +4,8 @@
 #include "strata/kernels/dp4a.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 namespace strata::nemochonk {
 
@@ -418,53 +415,6 @@ __device__ __forceinline__ void warp_dot_q8_0(const uint8_t* const (&wr)[R], int
                 w1[r] = ld_u32_a2(q + 4);
                 w2[r] = ld_u32_a2(q + 8);
                 w3[r] = ld_u32_a2(q + 12);
-            }
-            #pragma unroll
-            for (int j = 0; j < NC; ++j) {
-                if (j < nc) {
-                    const uint8_t* xc = xb + (size_t)j * cs;
-                    const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xc + K + 4 * b));
-                    const int4 a4 = kq_ld_act<Smem>(reinterpret_cast<const int4*>(xc + 32 * b + 16 * hf));
-                    #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        int isum = STRATA_DP4A((int)w0[r], a4.x, 0);
-                        isum = STRATA_DP4A((int)w1[r], a4.y, isum);
-                        isum = STRATA_DP4A((int)w2[r], a4.z, isum);
-                        isum = STRATA_DP4A((int)w3[r], a4.w, isum);
-                        acc[r][j] = fmaf((float)isum, dw[r] * da, acc[r][j]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Q8_0 repacked qs/d planes (aligned 32-bit dword loads; 0-ULP identical to warp_dot_q8_0):
-// qs: row-major int8 [N, K] (32 B/block, 16 B/half aligned); d: row-major fp16 bits [N, K/32] (2 B/block).
-// Eliminates 8x 16-bit global loads + 4 OR + 4 SHL per row per block-half while keeping the exact
-// 4-deep STRATA_DP4A chain and fmaf accumulation order.
-template <int NC, int R, bool Smem = false>
-__device__ __forceinline__ void warp_dot_q8_0_packed(const uint8_t* const (&qr)[R],
-                                                     const uint16_t* const (&dr)[R],
-                                                     int nb,
-                                                     const uint8_t* xb, size_t cs, int K,
-                                                     int nc, int lane, float (&acc)[R][NC]) {
-    const int bl = lane >> 1;
-    const int hf = lane & 1;
-    #pragma unroll 1
-    for (int b0 = 0; b0 < nb; b0 += 16) {
-        const int b = b0 + bl;
-        if (b < nb) {
-            uint32_t w0[R], w1[R], w2[R], w3[R];
-            float dw[R];
-            #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                dw[r] = __half2float(__ushort_as_half(__ldg(dr[r] + b)));
-                const uint32_t* q = reinterpret_cast<const uint32_t*>(qr[r] + (size_t)32 * b + 16 * hf);
-                w0[r] = __ldg(q + 0);
-                w1[r] = __ldg(q + 1);
-                w2[r] = __ldg(q + 2);
-                w3[r] = __ldg(q + 3);
             }
             #pragma unroll
             for (int j = 0; j < NC; ++j) {
@@ -1424,132 +1374,6 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     }
 }
 
-template <int NC, int R, typename OutT, int WPB = 4>
-__global__ void __launch_bounds__(WPB * 32, 4)
-k_kquant_gemv_q8_0_packed(const uint8_t* __restrict__ qs,
-                          const uint16_t* __restrict__ dpl,
-                          const uint8_t* __restrict__ act_img,
-                          OutT* __restrict__ C,
-                          int M, int N, int K, size_t col_bytes, int out_stride = 0) {
-    const int warp_id = threadIdx.x >> 5;
-    const int lane    = threadIdx.x & 31;
-    const int row0    = (blockIdx.x * WPB + warp_id) * R;
-    if (row0 >= N) return;
-
-    const int nb = K >> 5;
-    const size_t row_qs = (size_t)K;
-    const size_t row_d  = (size_t)nb;
-    const uint8_t* qr[R];
-    const uint16_t* dr[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
-        qr[r] = qs + (size_t)rr * row_qs;
-        dr[r] = dpl + (size_t)rr * row_d;
-    }
-
-    float acc[R][NC];
-    #pragma unroll
-    for (int r = 0; r < R; ++r)
-        #pragma unroll
-        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
-
-    warp_dot_q8_0_packed<NC, R, false>(qr, dr, nb, act_img, col_bytes, K, M, lane, acc);
-
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        #pragma unroll
-        for (int j = 0; j < NC; ++j) {
-            if (j < M) acc[r][j] = kq_warp_sum(acc[r][j]);
-        }
-    }
-
-    if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const int row = row0 + r;
-            if (row < N) {
-                #pragma unroll
-                for (int j = 0; j < NC; ++j) {
-                    if (j < M) {
-                        const int ldc = (out_stride > 0) ? out_stride : N;
-                        if constexpr (sizeof(OutT) == 4) {
-                            C[(int64_t)j * ldc + row] = acc[r][j];
-                        } else {
-                            C[(int64_t)j * ldc + row] = kq_f32_to_bf16(acc[r][j]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct Q8PlaneEntry {
-    const uint8_t* qs = nullptr;
-    const uint16_t* d = nullptr;
-    int N = 0;
-    int K = 0;
-};
-
-std::mutex& q8_0_planes_mutex() {
-    static std::mutex m;
-    return m;
-}
-
-std::unordered_map<const uint8_t*, Q8PlaneEntry>& q8_0_planes_registry() {
-    static std::unordered_map<const uint8_t*, Q8PlaneEntry> reg;
-    return reg;
-}
-
-std::atomic<size_t>& q8_0_planes_count() {
-    static std::atomic<size_t> c{0};
-    return c;
-}
-
-bool q8_0_planes_lookup(const uint8_t* gguf_weights, int N, int K, Q8PlaneEntry& out) {
-    if (!gguf_weights || q8_0_planes_count().load(std::memory_order_acquire) == 0) return false;
-    std::lock_guard<std::mutex> lk(q8_0_planes_mutex());
-    const auto& reg = q8_0_planes_registry();
-    const auto it = reg.find(gguf_weights);
-    if (it == reg.end() || it->second.N != N || it->second.K != K) return false;
-    out = it->second;
-    return true;
-}
-
-template <typename OutT>
-bool launch_kquant_gemv_q8_0_packed(const uint8_t* W, const uint8_t* act_img, OutT* C,
-                                    int M, int N, int K, cudaStream_t stream, int out_stride = 0) {
-    if (M < 1 || M > 8 || N <= 0 || K <= 0 || (K & 31) != 0) return false;
-    Q8PlaneEntry entry{};
-    if (!q8_0_planes_lookup(W, N, K, entry)) return false;
-    const size_t cs = nc_act_img_col_bytes(K);
-    if (M == 1) {
-        if (N >= 1024) {
-            const int blocks = (N + 7) / 8;
-            k_kquant_gemv_q8_0_packed<1, 2, OutT, 4><<<blocks, 128, 0, stream>>>(
-                entry.qs, entry.d, act_img, C, 1, N, K, cs, out_stride);
-        } else {
-            const int blocks = (N + 1) / 2;
-            k_kquant_gemv_q8_0_packed<1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(
-                entry.qs, entry.d, act_img, C, 1, N, K, cs, out_stride);
-        }
-    } else if (M <= 4) {
-        const int blocks = (N + 3) / 4;
-        k_kquant_gemv_q8_0_packed<4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
-            entry.qs, entry.d, act_img, C, M, N, K, cs, out_stride);
-    } else if (M <= 6) {
-        const int blocks = (N + 3) / 4;
-        k_kquant_gemv_q8_0_packed<6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
-            entry.qs, entry.d, act_img, C, M, N, K, cs, out_stride);
-    } else {
-        const int blocks = (N + 3) / 4;
-        k_kquant_gemv_q8_0_packed<8, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
-            entry.qs, entry.d, act_img, C, M, N, K, cs, out_stride);
-    }
-    return true;
-}
-
 template <NcQuantType QT, typename OutT>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream, int out_stride = 0) {
@@ -1695,11 +1519,7 @@ void nc_kquant_linear(cublasHandle_t handle,
             case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q8_0:
-                if (!launch_kquant_gemv_q8_0_packed<__nv_bfloat16>(W.raw, img, C, M, N, K, stream)) {
-                    launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream);
-                }
-                break;
+            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
@@ -1830,11 +1650,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
-            case NcQuantType::Q8_0:
-                if (!launch_kquant_gemv_q8_0_packed<float>(W.raw, img, C, M, N, K, stream, out_stride)) {
-                    launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream, out_stride);
-                }
-                break;
+            case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             case NcQuantType::Q2_K:    launch_kquant_gemv_t<NcQuantType::Q2_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             case NcQuantType::Q4_0:    launch_kquant_gemv_t<NcQuantType::Q4_0, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             case NcQuantType::Q4_1:    launch_kquant_gemv_t<NcQuantType::Q4_1, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
@@ -2267,63 +2083,6 @@ void nc_repack_f32_to_q8_0(const float* src_f32, uint8_t* dst_q8_0, int64_t tota
     const int64_t n_blk = total_elems >> 5;
     const int blocks = (int)((n_blk + 7) / 8);
     k_repack_f32_to_q8_0<<<blocks, 256, 0, stream>>>(src_f32, dst_q8_0, n_blk);
-}
-
-// Lossless Q8_0 GGUF (34 B/block: [uint16 d, int8 qs[32]]) -> aligned planar (qs[N*K] | d[N*K/32]).
-// 1 warp (32 lanes) per block -> 8 blocks per 256-thread CTA; exact byte-copy, zero padding overhead.
-__global__ void __launch_bounds__(256) k_repack_q8_0_to_planes(
-    const uint8_t* __restrict__ src_q8_0,
-    uint8_t* __restrict__ dst_qs,
-    uint16_t* __restrict__ dst_d,
-    int64_t n_blk) {
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int64_t blk = (int64_t)blockIdx.x * 8 + (tid >> 5);
-    if (blk >= n_blk) return;
-    const uint8_t* p = src_q8_0 + blk * 34;
-    dst_qs[blk * 32 + lane] = __ldg(p + 2 + lane);
-    if (lane == 0) {
-        dst_d[blk] = ld_u16(p);
-    }
-}
-
-void nc_repack_q8_0_to_planes(const uint8_t* src_q8_0, uint8_t* dst_planes,
-                              int N, int K, cudaStream_t stream) {
-    if (!src_q8_0 || !dst_planes || N <= 0 || K <= 0 || (K & 31) != 0) return;
-    if ((reinterpret_cast<uintptr_t>(dst_planes) & 3u) != 0u) return;
-    const int64_t n_blk = (int64_t)N * (int64_t)(K >> 5);
-    uint8_t* dst_qs = dst_planes;
-    uint16_t* dst_d = reinterpret_cast<uint16_t*>(dst_planes + (size_t)n_blk * 32u);
-    const int blocks = (int)((n_blk + 7) / 8);
-    k_repack_q8_0_to_planes<<<blocks, 256, 0, stream>>>(src_q8_0, dst_qs, dst_d, n_blk);
-}
-
-void nc_q8_0_planes_register(const uint8_t* gguf_weights, const uint8_t* packed_planes,
-                             int N, int K) {
-    if (!gguf_weights || !packed_planes || N <= 0 || K <= 0 || (K & 31) != 0) return;
-    if ((reinterpret_cast<uintptr_t>(packed_planes) & 3u) != 0u) return;
-    const size_t qs_bytes = (size_t)N * (size_t)K;
-    const uint16_t* d_ptr = reinterpret_cast<const uint16_t*>(packed_planes + qs_bytes);
-    if ((reinterpret_cast<uintptr_t>(d_ptr) & 1u) != 0u) return;
-    std::lock_guard<std::mutex> lk(q8_0_planes_mutex());
-    auto& reg = q8_0_planes_registry();
-    reg[gguf_weights] = Q8PlaneEntry{packed_planes, d_ptr, N, K};
-    q8_0_planes_count().store(reg.size(), std::memory_order_release);
-}
-
-void nc_q8_0_planes_unregister(const uint8_t* gguf_weights) {
-    if (!gguf_weights || q8_0_planes_count().load(std::memory_order_acquire) == 0) return;
-    std::lock_guard<std::mutex> lk(q8_0_planes_mutex());
-    auto& reg = q8_0_planes_registry();
-    reg.erase(gguf_weights);
-    q8_0_planes_count().store(reg.size(), std::memory_order_release);
-}
-
-bool nc_q8_0_planes_registered(const uint8_t* gguf_weights) {
-    if (!gguf_weights || q8_0_planes_count().load(std::memory_order_acquire) == 0) return false;
-    std::lock_guard<std::mutex> lk(q8_0_planes_mutex());
-    const auto& reg = q8_0_planes_registry();
-    return reg.find(gguf_weights) != reg.end();
 }
 
 // Forward-declared from nc_kernels.cu (reuses d_fp8_e4m3_to_f32 / d_e8m0_to_f32).

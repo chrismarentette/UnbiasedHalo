@@ -161,23 +161,6 @@ bool nc_build_shortlist_head(const NcLinearWeight& full_w,
                              cudaStream_t stream,
                              std::string& err);
 
-// Pillar-C B3: Lossless load-time Q8_0 qs/d plane repack (exact byte copy, zero padding overhead).
-inline size_t nc_q8_0_plane_qs_bytes(int N, int K) noexcept {
-    return (N > 0 && K > 0 && (K & 31) == 0) ? (size_t)N * (size_t)K : 0u;
-}
-inline size_t nc_q8_0_plane_d_bytes(int N, int K) noexcept {
-    return (N > 0 && K > 0 && (K & 31) == 0) ? (size_t)N * (size_t)(K >> 5) * sizeof(uint16_t) : 0u;
-}
-inline size_t nc_q8_0_plane_bytes(int N, int K) noexcept {
-    return nc_q8_0_plane_qs_bytes(N, K) + nc_q8_0_plane_d_bytes(N, K);
-}
-void nc_repack_q8_0_to_planes(const uint8_t* src_q8_0, uint8_t* dst_planes,
-                              int N, int K, cudaStream_t stream);
-void nc_q8_0_planes_register(const uint8_t* gguf_weights, const uint8_t* packed_planes,
-                             int N, int K);
-void nc_q8_0_planes_unregister(const uint8_t* gguf_weights);
-bool nc_q8_0_planes_registered(const uint8_t* gguf_weights);
-
 void nc_project_shortlist_head_f32(cublasHandle_t handle,
                                    const __nv_bfloat16* A,
                                    const NcShortlistHead& sh,

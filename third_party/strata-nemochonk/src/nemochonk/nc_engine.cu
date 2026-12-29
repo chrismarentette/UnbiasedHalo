@@ -511,7 +511,6 @@ struct GpuCtx {
     }
     void dev_free(void* p) {
         if (!p) return;
-        nc_q8_0_planes_unregister(static_cast<const uint8_t*>(p));
         for (size_t i = 0; i < allocs.size(); ++i) {
             if (allocs[i] == p) {
                 allocs[i] = allocs.back();
@@ -574,10 +573,7 @@ struct GpuCtx {
             if (df.ev) cudaEventDestroy(df.ev);
         }
         deferred_frees.clear();
-        for (void* p : allocs) {
-            nc_q8_0_planes_unregister(static_cast<const uint8_t*>(p));
-            cudaFree(p);
-        }
+        for (void* p : allocs) cudaFree(p);
         allocs.clear();
         d_group_esc = nullptr;
         d_promo_ocp = nullptr; promo_ocp_cap = 0;
@@ -707,7 +703,6 @@ struct PeerCtx {
     }
     void dev_free(void* p) {
         if (!p) return;
-        nc_q8_0_planes_unregister(static_cast<const uint8_t*>(p));
         for (size_t i = 0; i < allocs.size(); ++i) {
             if (allocs[i] == p) {
                 allocs[i] = allocs.back();
@@ -5460,99 +5455,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 gl.output_w_tail = NcLinearWeight{};
             }
             gl.output_w_head_n = 0;
-        }
-    }
-
-    // ---- Pillar-C B3: Lossless load-time Q8_0 qs/d plane repack for aligned dword GEMV loads ----
-    // Runs AFTER BF16 prefill cache, dense_repack, and --head-vocab compact-only release so every
-    // surviving Q8_0 dense/MTP/output weight (incl. F32->Q8_0 repacked routers) gets a byte-exact
-    // planar side-copy while keeping w.raw intact for prefill WMMA, dequant, and shortlist gather.
-    // Zero new env switches; respects vram_reserve_gib headroom with graceful GGUF fallback.
-    for (int gi = 0; gi < n_gpus; ++gi) {
-        auto& g = impl_->gpus[(size_t)gi];
-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-        size_t fb = 0, tb = 0;
-        cudaMemGetInfo(&fb, &tb);
-        const size_t keep_b = std::max<size_t>(256ULL << 20, (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0));
-        size_t budget_b = (fb > keep_b) ? (fb - keep_b) : 0;
-        if (budget_b == 0) continue;
-        int packed_cnt = 0;
-        size_t packed_bytes = 0;
-        auto try_pack_q8_planes = [&](const NcLinearWeight& w) {
-            if (w.qtype != NcQuantType::Q8_0 || w.raw == nullptr) return;
-            if (w.N <= 0 || w.K <= 0 || (w.K & 31) != 0) return;
-            if (nc_q8_0_planes_registered(w.raw)) return;
-            const size_t bytes = nc_q8_0_plane_bytes(w.N, w.K);
-            if (bytes == 0 || bytes > budget_b) return;
-            std::string perr;
-            uint8_t* dst = g.dev_alloc<uint8_t>(bytes, perr);
-            if (!dst) { budget_b = 0; return; }
-            nc_repack_q8_0_to_planes(w.raw, dst, w.N, w.K, g.stream);
-            if (cudaStreamSynchronize(g.stream) != cudaSuccess) {
-                g.dev_free(dst);
-                return;
-            }
-            nc_q8_0_planes_register(w.raw, dst, w.N, w.K);
-            budget_b -= bytes;
-            packed_bytes += bytes;
-            packed_cnt++;
-        };
-        for (const auto& bw : impl_->blocks) {
-            if (bw.gpu_slot != gi) continue;
-            if (bw.spec.mixer == MixerKind::GDP) {
-                try_pack_q8_planes(bw.gdp.w_fused_in);
-                try_pack_q8_planes(bw.gdp.wq);
-                try_pack_q8_planes(bw.gdp.wk);
-                try_pack_q8_planes(bw.gdp.wv);
-                try_pack_q8_planes(bw.gdp.wo_gate);
-                try_pack_q8_planes(bw.gdp.w_decay);
-                try_pack_q8_planes(bw.gdp.w_beta);
-                try_pack_q8_planes(bw.gdp.wo);
-            } else {
-                try_pack_q8_planes(bw.dsa.w_fused_in);
-                try_pack_q8_planes(bw.dsa.wq);
-                try_pack_q8_planes(bw.dsa.wk);
-                try_pack_q8_planes(bw.dsa.wv);
-                try_pack_q8_planes(bw.dsa.wo);
-                try_pack_q8_planes(bw.dsa.idx_wq_b);
-                try_pack_q8_planes(bw.dsa.idx_wk);
-                try_pack_q8_planes(bw.dsa.idx_w_proj);
-            }
-            if (bw.spec.ffn == FfnKind::DENSE) {
-                try_pack_q8_planes(bw.dense.w1);
-                try_pack_q8_planes(bw.dense.w2);
-            } else {
-                try_pack_q8_planes(bw.moe.gate);
-                try_pack_q8_planes(bw.moe.down_proj);
-                try_pack_q8_planes(bw.moe.up_proj);
-                try_pack_q8_planes(bw.moe.shared_w1);
-                try_pack_q8_planes(bw.moe.shared_w2);
-            }
-        }
-        if (impl_->mtp.loaded && impl_->mtp.gpu_slot == gi) {
-            try_pack_q8_planes(impl_->mtp.linear);
-            try_pack_q8_planes(impl_->mtp.dsa.w_fused_in);
-            try_pack_q8_planes(impl_->mtp.dsa.wq);
-            try_pack_q8_planes(impl_->mtp.dsa.wk);
-            try_pack_q8_planes(impl_->mtp.dsa.wv);
-            try_pack_q8_planes(impl_->mtp.dsa.wo);
-            try_pack_q8_planes(impl_->mtp.dsa.idx_wq_b);
-            try_pack_q8_planes(impl_->mtp.dsa.idx_wk);
-            try_pack_q8_planes(impl_->mtp.dsa.idx_w_proj);
-            try_pack_q8_planes(impl_->mtp.moe.gate);
-            try_pack_q8_planes(impl_->mtp.moe.down_proj);
-            try_pack_q8_planes(impl_->mtp.moe.up_proj);
-            try_pack_q8_planes(impl_->mtp.moe.shared_w1);
-            try_pack_q8_planes(impl_->mtp.moe.shared_w2);
-        }
-        try_pack_q8_planes(g.output_w);
-        try_pack_q8_planes(g.output_w_tail);
-        if (packed_cnt > 0) {
-            placement_.dense_gib[(size_t)gi] += (double)packed_bytes / (1024.0 * 1024.0 * 1024.0);
-            if (!opts.quiet) {
-                std::fprintf(stderr, "[nc]   GPU %d: Q8_0 qs/d plane repack = %d weights (+%.2f GiB, 0-ULP)\n",
-                             g.dev_id, packed_cnt, (double)packed_bytes / (1024.0 * 1024.0 * 1024.0));
-            }
         }
     }
 
