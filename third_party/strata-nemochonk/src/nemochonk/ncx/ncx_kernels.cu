@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "ncx_hip_dpp.cuh"  // RDNA2/3/3.5/4: register-file lane exchanges (bit-identical)
 
 #include "ncx_split_half_helpers.h"
 
@@ -1560,6 +1561,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
+#include "ncx_topk_par.cuh"
 
 namespace ncx {
 
@@ -2037,6 +2039,11 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
     return dsapp::launch_dsa_indexer_scores_fast_impl(q_idx, w_idx, idx_k_cache, scores, pos_start, T, idx_heads, idx_dim, sm_ver, st);
+}
+
+bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
+                     uint32_t* scratch, size_t scratch_words, cudaStream_t st) {
+    return dsapp::launch_topk_par(scores, stride, topk_out, pos_start, T, topk, scratch, scratch_words, st);
 }
 
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
