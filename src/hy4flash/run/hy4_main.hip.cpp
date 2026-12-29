@@ -56,6 +56,12 @@ static int print_info(const std::string& file, const std::string& vision) {
         }
         if (gx.is_dfly) {
             const DflyCfg& d = gx.dfly_cfg;
+            if (d.is_b6) {
+                printf("arch=hy4flash-dfly2-b6 format=gguf layers=%d block_size=%d hidden=%d experts=%d top_k=%d tensors=%zu mask_id=%d mlp=%s attentive_correction=%d draft_kv=0\n",
+                       d.block_count, d.block_size, d.hidden, d.expert_count, d.expert_used_count,
+                       gx.tensors.size(), d.mask_token_id, d.draft_mlp_type.c_str(), d.attentive_correction ? 1 : 0);
+                return 0;
+            }
             printf("arch=hy4flash-dfly2 format=gguf layers=%d block_size=%d hidden=%d tensors=%zu mask_id=%d rope_layout=%s mtp_fusion=%s\n",
                    d.block_count, d.block_size, d.hidden, gx.tensors.size(), d.mask_token_id,
                    d.rope_layout.c_str(), d.mtp_fusion.c_str());
@@ -927,7 +933,7 @@ int main(int argc, char** argv) {
             int yy[9] = {};
             float cc[9] = {};
             df.rv = 256;
-            if (!df.draft(T0, next, 7, yy, cc)) fprintf(stderr, "dfly warm-up draft refused\n");
+            if (!df.draft(T0, next, df.kmax(), yy, cc)) fprintf(stderr, "dfly warm-up draft refused\n");
         }
         std::string gen_ids;
         double t1 = now_s();
