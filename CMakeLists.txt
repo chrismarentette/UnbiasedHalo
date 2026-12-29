@@ -373,6 +373,26 @@ if(STRATA_BUILD_TESTS)
   target_compile_definitions(test_ncx_hip_dpp_topk PRIVATE STRATA_USE_HIP=1 __HIP_DEVICE_COMPILE__=1 __gfx1151__=1 TEST_DPP_EXPECT_ACTIVE=1)
   add_test(NAME test_ncx_hip_dpp_topk COMMAND test_ncx_hip_dpp_topk)
   set_tests_properties(test_ncx_hip_dpp_topk PROPERTIES TIMEOUT 60)
+  # ff1b37 Slice #2: fast3k_grp, bf16_pair, launch_gdp_in_iq6_hip, k_quant_zb_hip, k_expert_iq_w1_hip_preq, k_wide_step_v4 prebaked (unbiased-halo:c16603)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    set(_c16603_gen_hpp "${CMAKE_CURRENT_BINARY_DIR}/ncx_hip_iq_preq_host_gen.hpp")
+    add_custom_command(
+      OUTPUT "${_c16603_gen_hpp}"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/gen_ncx_hip_iq_preq_host.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk/ncx" "${_c16603_gen_hpp}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gen_ncx_hip_iq_preq_host.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk/ncx/ncx_hip_iq.cuh"
+              "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk/ncx/ncx_kernels.cu"
+      VERBATIM)
+    add_executable(test_ncx_hip_iq_preq tests/test_ncx_hip_iq_preq.cpp "${_c16603_gen_hpp}")
+    target_include_directories(test_ncx_hip_iq_preq PRIVATE third_party/strata-nemochonk/src/nemochonk/ncx "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(test_ncx_hip_iq_preq PRIVATE NCX_HOST_GEN_HPP="${_c16603_gen_hpp}")
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_ncx_hip_iq_preq PRIVATE Threads::Threads)
+    add_test(NAME test_ncx_hip_iq_preq COMMAND test_ncx_hip_iq_preq)
+    set_tests_properties(test_ncx_hip_iq_preq PROPERTIES TIMEOUT 120)
+  endif()
 
   # ik2 hot-kernel __launch_bounds__ policy (id:6b9ddf): host-only, both default/CUDA and HIP branches
   add_executable(ik2_launch_policy_test tests/core/ik2_launch_policy_test.cpp)

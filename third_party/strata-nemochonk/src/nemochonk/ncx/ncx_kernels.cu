@@ -1,6 +1,7 @@
 // ncx_kernels.cu - NemoChonk-on-.strata kernels that the PR-derived library (ncpr/) does not have:
 // codec decode to BF16 (+ inverse FWHT128), embedding gather, and the codec-aware routed expert path.
 #include "ncx_kernels.hpp"
+#include "ncx_hip_dpp.cuh"  // RDNA2/3/3.5/4: register-file lane exchanges (bit-identical)
 
 #include "ncx_codec.cuh"
 #include "../nc_pdl.cuh"
@@ -15,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "ncx_hip_dpp.cuh"  // RDNA2/3/3.5/4: register-file lane exchanges (bit-identical)
 
 #include "ncx_split_half_helpers.h"
 
@@ -1634,28 +1634,28 @@ __global__ void __launch_bounds__(256) k_wide_step_v4(
     float max_forget,
     const float* __restrict__ rp0, const __nv_bfloat16* __restrict__ nw0, __nv_bfloat16* __restrict__ out0,
     const float* __restrict__ rp1, const __nv_bfloat16* __restrict__ nw1, __nv_bfloat16* __restrict__ out1,
-    int H, float eps) {
+    int H, float eps, bool prebaked) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int H4 = H >> 2;
 
     float w0 = 0.f, w1 = 0.f, w2 = 0.f, r0 = 1.f, r1 = 1.f, r2 = 1.f;
     if constexpr (DO_WRITE) {
-        w0 = 2.0f * gdppp::fm_sigmoid(write_param[0]);
-        w1 = 2.0f * gdppp::fm_sigmoid(write_param[1]);
-        w2 = 2.0f * gdppp::fm_sigmoid(write_param[2]);
-        r0 = 1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[0]);
-        r1 = 1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[1]);
-        r2 = 1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[2]);
+        w0 = prebaked ? write_param[0] : (2.0f * gdppp::fm_sigmoid(write_param[0]));
+        w1 = prebaked ? write_param[1] : (2.0f * gdppp::fm_sigmoid(write_param[1]));
+        w2 = prebaked ? write_param[2] : (2.0f * gdppp::fm_sigmoid(write_param[2]));
+        r0 = prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[0]));
+        r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[1]));
+        r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[2]));
     }
     float f0a = 0.f, f0b = 0.f, f0c = 0.f;
     float f1a = 0.f, f1b = 0.f, f1c = 0.f;
     uint2 wreg0[K4];
     uint2 wreg1[NREADS >= 2 ? K4 : 1];
     if constexpr (NREADS >= 1) {
-        f0a = gdppp::fm_sigmoid(rp0[0]);
-        f0b = gdppp::fm_sigmoid(rp0[1]);
-        f0c = gdppp::fm_sigmoid(rp0[2]);
+        f0a = prebaked ? rp0[0] : gdppp::fm_sigmoid(rp0[0]);
+        f0b = prebaked ? rp0[1] : gdppp::fm_sigmoid(rp0[1]);
+        f0c = prebaked ? rp0[2] : gdppp::fm_sigmoid(rp0[2]);
         const uint2* p0 = reinterpret_cast<const uint2*>(nw0);
         #pragma unroll
         for (int k = 0; k < K4; ++k) {
@@ -1664,9 +1664,9 @@ __global__ void __launch_bounds__(256) k_wide_step_v4(
         }
     }
     if constexpr (NREADS >= 2) {
-        f1a = gdppp::fm_sigmoid(rp1[0]);
-        f1b = gdppp::fm_sigmoid(rp1[1]);
-        f1c = gdppp::fm_sigmoid(rp1[2]);
+        f1a = prebaked ? rp1[0] : gdppp::fm_sigmoid(rp1[0]);
+        f1b = prebaked ? rp1[1] : gdppp::fm_sigmoid(rp1[1]);
+        f1c = prebaked ? rp1[2] : gdppp::fm_sigmoid(rp1[2]);
         const uint2* p1 = reinterpret_cast<const uint2*>(nw1);
         #pragma unroll
         for (int k = 0; k < K4; ++k) {
@@ -1814,7 +1814,7 @@ __global__ void __launch_bounds__(192) k_wide_step_c4(
     float max_forget,
     const float* __restrict__ rp0, const __nv_bfloat16* __restrict__ nw0, __nv_bfloat16* __restrict__ out0,
     const float* __restrict__ rp1, const __nv_bfloat16* __restrict__ nw1, __nv_bfloat16* __restrict__ out1,
-    int H, float eps) {
+    int H, float eps, bool prebaked) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     namespace cg = cooperative_groups;
     cg::cluster_group cl = cg::this_cluster();
@@ -1826,26 +1826,26 @@ __global__ void __launch_bounds__(192) k_wide_step_c4(
 
     float w0 = 0.f, w1 = 0.f, w2 = 0.f, r0 = 1.f, r1 = 1.f, r2 = 1.f;
     if constexpr (DO_WRITE) {
-        w0 = 2.0f * gdppp::fm_sigmoid(write_param[0]);
-        w1 = 2.0f * gdppp::fm_sigmoid(write_param[1]);
-        w2 = 2.0f * gdppp::fm_sigmoid(write_param[2]);
-        r0 = 1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[0]);
-        r1 = 1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[1]);
-        r2 = 1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[2]);
+        w0 = prebaked ? write_param[0] : (2.0f * gdppp::fm_sigmoid(write_param[0]));
+        w1 = prebaked ? write_param[1] : (2.0f * gdppp::fm_sigmoid(write_param[1]));
+        w2 = prebaked ? write_param[2] : (2.0f * gdppp::fm_sigmoid(write_param[2]));
+        r0 = prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[0]));
+        r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[1]));
+        r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[2]));
     }
     float f0a = 0.f, f0b = 0.f, f0c = 0.f;
     float f1a = 0.f, f1b = 0.f, f1c = 0.f;
     uint2 wreg0 = make_uint2(0u, 0u), wreg1 = make_uint2(0u, 0u);
     if constexpr (NREADS >= 1) {
-        f0a = gdppp::fm_sigmoid(rp0[0]);
-        f0b = gdppp::fm_sigmoid(rp0[1]);
-        f0c = gdppp::fm_sigmoid(rp0[2]);
+        f0a = prebaked ? rp0[0] : gdppp::fm_sigmoid(rp0[0]);
+        f0b = prebaked ? rp0[1] : gdppp::fm_sigmoid(rp0[1]);
+        f0c = prebaked ? rp0[2] : gdppp::fm_sigmoid(rp0[2]);
         wreg0 = reinterpret_cast<const uint2*>(nw0)[i];
     }
     if constexpr (NREADS >= 2) {
-        f1a = gdppp::fm_sigmoid(rp1[0]);
-        f1b = gdppp::fm_sigmoid(rp1[1]);
-        f1c = gdppp::fm_sigmoid(rp1[2]);
+        f1a = prebaked ? rp1[0] : gdppp::fm_sigmoid(rp1[0]);
+        f1b = prebaked ? rp1[1] : gdppp::fm_sigmoid(rp1[1]);
+        f1c = prebaked ? rp1[2] : gdppp::fm_sigmoid(rp1[2]);
         wreg1 = reinterpret_cast<const uint2*>(nw1)[i];
     }
 
@@ -1990,7 +1990,7 @@ void launch_wide_step(float* streams,
                       const float* write_param, const float* ret_param, float max_forget,
                       const float* read_param0, const __nv_bfloat16* norm_w0, __nv_bfloat16* out0,
                       const float* read_param1, const __nv_bfloat16* norm_w1, __nv_bfloat16* out1,
-                      int T, int H, float eps, cudaStream_t st) {
+                      int T, int H, float eps, cudaStream_t st, bool prebaked) {
     if (T <= 0) return;
     const bool dw = (update != nullptr && write_param != nullptr && ret_param != nullptr);
     const int nr = (out0 != nullptr ? 1 : 0) + (out1 != nullptr ? 1 : 0);
@@ -2004,33 +2004,33 @@ void launch_wide_step(float* streams,
     }();
     if (use_c4 && H == 3072) {
         if (dw) {
-            if (nr == 2) launch_c4(k_wide_step_c4<2, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else if (nr == 1) launch_c4(k_wide_step_c4<1, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else launch_c4(k_wide_step_c4<0, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
+            if (nr == 2) launch_c4(k_wide_step_c4<2, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else if (nr == 1) launch_c4(k_wide_step_c4<1, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else launch_c4(k_wide_step_c4<0, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
         } else {
-            if (nr == 2) launch_c4(k_wide_step_c4<2, false>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else if (nr == 1) launch_c4(k_wide_step_c4<1, false>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
+            if (nr == 2) launch_c4(k_wide_step_c4<2, false>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else if (nr == 1) launch_c4(k_wide_step_c4<1, false>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
         }
         return;
     }
 #endif
     if (H <= 3072) {
         if (dw) {
-            if (nr == 2) ncpdl::launch(k_wide_step_v4<3, 2, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else if (nr == 1) ncpdl::launch(k_wide_step_v4<3, 1, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else ncpdl::launch(k_wide_step_v4<3, 0, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
+            if (nr == 2) ncpdl::launch(k_wide_step_v4<3, 2, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else if (nr == 1) ncpdl::launch(k_wide_step_v4<3, 1, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else ncpdl::launch(k_wide_step_v4<3, 0, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
         } else {
-            if (nr == 2) ncpdl::launch(k_wide_step_v4<3, 2, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else if (nr == 1) ncpdl::launch(k_wide_step_v4<3, 1, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
+            if (nr == 2) ncpdl::launch(k_wide_step_v4<3, 2, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else if (nr == 1) ncpdl::launch(k_wide_step_v4<3, 1, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
         }
     } else {
         if (dw) {
-            if (nr == 2) ncpdl::launch(k_wide_step_v4<6, 2, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else if (nr == 1) ncpdl::launch(k_wide_step_v4<6, 1, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else ncpdl::launch(k_wide_step_v4<6, 0, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
+            if (nr == 2) ncpdl::launch(k_wide_step_v4<6, 2, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else if (nr == 1) ncpdl::launch(k_wide_step_v4<6, 1, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else ncpdl::launch(k_wide_step_v4<6, 0, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
         } else {
-            if (nr == 2) ncpdl::launch(k_wide_step_v4<6, 2, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
-            else if (nr == 1) ncpdl::launch(k_wide_step_v4<6, 1, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps);
+            if (nr == 2) ncpdl::launch(k_wide_step_v4<6, 2, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
+            else if (nr == 1) ncpdl::launch(k_wide_step_v4<6, 1, false>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
         }
     }
 }
@@ -2209,13 +2209,15 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
     k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
 }
 
-#if !defined(STRATA_USE_HIP)
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
+#else
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
-}
 #endif
+}
 
 __global__ void k_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                               const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
