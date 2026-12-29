@@ -345,12 +345,15 @@ inline bool should_save_early_snap(int p0, int cached, int prompt_n, bool last_c
 #endif
 }
 
-/// Selects a victim snapshot index using per-slot ring partitioning and anchor retention.
+/// Selects a victim snapshot index using per-slot ring partitioning and stateless
+/// oldest-non-anchor eviction.
 /// Partitions `snaps` evenly across `g_par` slots when `g_par > 1 && cap >= g_par`.
 /// Within the slot's partition `[lo, hi)`:
-///   1. Reuses any free/foreign entry (`pos < 0 || snap.slot != slot`) first.
+///   1. Reuses any empty (`pos < 0`) entry first; when partitioned, also reuses
+///      any foreign (`snap.slot != slot`) entry inside `[lo, hi)`.
 ///   2. Retains the earliest valid snapshot (smallest `pos`, the anchor) whenever `hi - lo >= 2`.
-///   3. Round-robins among the remaining non-anchor entries using `snap_next`.
+///   3. Evicts the oldest non-anchor entry (smallest `pos` with `i != anchor`),
+///      breaking ties by smallest index. Stateless — no shared `snap_next` coupling.
 template <class SnapT>
 inline int select_snap_victim(const std::vector<SnapT>& snaps, int slot, int g_par, int& snap_next) {
     const int cap = (int) snaps.size();
@@ -362,15 +365,17 @@ inline int select_snap_victim(const std::vector<SnapT>& snaps, int slot, int g_p
     snap_next = (idx + 1) % cap;
     return idx;
 #else
+    (void) snap_next;
     int lo = 0;
     int hi = cap;
-    if (g_par > 1 && cap >= g_par && slot >= 0 && slot < g_par) {
+    const bool partitioned = (g_par > 1 && cap >= g_par && slot >= 0 && slot < g_par);
+    if (partitioned) {
         const int per = cap / g_par;
         lo = slot * per;
         hi = (slot == g_par - 1) ? cap : (lo + per);
     }
     for (int i = lo; i < hi; ++i) {
-        if (snaps[i].pos < 0 || snaps[i].slot != slot) return i;
+        if (snaps[i].pos < 0 || (partitioned && snaps[i].slot != slot)) return i;
     }
     const int span = hi - lo;
     if (span <= 1) return lo;
@@ -378,13 +383,12 @@ inline int select_snap_victim(const std::vector<SnapT>& snaps, int slot, int g_p
     for (int i = lo + 1; i < hi; ++i) {
         if (snaps[i].pos < snaps[anchor].pos) anchor = i;
     }
-    const int start = lo + (((snap_next % span) + span) % span);
-    snap_next = (snap_next + 1) % span;
-    for (int off = 0; off < span; ++off) {
-        const int idx = lo + ((start - lo + off) % span);
-        if (idx != anchor) return idx;
+    int victim = -1;
+    for (int i = lo; i < hi; ++i) {
+        if (i == anchor) continue;
+        if (victim < 0 || snaps[i].pos < snaps[victim].pos) victim = i;
     }
-    return anchor;
+    return (victim >= 0) ? victim : anchor;
 #endif
 }
 

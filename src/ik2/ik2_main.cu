@@ -8604,7 +8604,10 @@ int main(int argc, char** argv) {
                 for (auto& r : act) {
                     if (r.phase != 1) continue;
                     bind_slot(M, r.slot);
-                    const int n = (int) std::min<size_t>(chunk, r.ids.size() - r.p0);
+                    const size_t rem = r.ids.size() - r.p0;
+                    size_t lim = (size_t) chunk;
+                    if (r.cached == 0 && !r.early_snap && rem > 512 && lim > 512) lim = 512;
+                    const int n = (int) std::min(lim, rem);
                     const bool last_c = r.p0 + n == r.ids.size();
                     std::vector<float> lo;
                     beat("a prompt pass (--parallel)");
