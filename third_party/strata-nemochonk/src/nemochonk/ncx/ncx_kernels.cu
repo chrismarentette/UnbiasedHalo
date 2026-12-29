@@ -1212,7 +1212,7 @@ void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16
 // Ampere class: 1..8 rows with dp4a (ncx_sm86_trunk.cuh); the same arithmetic for every row count (K = 1536 / 3072 / 4096 / 6144)
 // sp-trunk: plane scratch of the dp4a trunk GEMV, one slot for `main_st` and one for `second_st` (the mixer branch); called once at load
 void dm_set_global(bool on) { sm86q::g_dm_global = on; }
-void dm_init_slots(cudaStream_t second_st) {
+void dm_init_slots(cudaStream_t second_st, cudaStream_t main_st, cudaStream_t third_st) {
     if (sm86q::dm_slots_ready()) return;
     for (int i = 0; i < 2; ++i) {
         sm86q::DmSlot& s = sm86q::g_dm_slot[i];
@@ -1226,8 +1226,14 @@ void dm_init_slots(cudaStream_t second_st) {
 #endif
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
+    (void)hipiq::init_act_buf(main_st, second_st, third_st);
 #endif
     (void)0;
+}
+void dm_free_slots() {
+#if defined(STRATA_USE_HIP)
+    hipiq::free_act_buf();
+#endif
 }
 bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144 || K == 12288); }
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
@@ -1568,7 +1574,8 @@ void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __n
 }
 
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                          int8_t* xq_out, float* xsc_out) {
 #if defined(STRATA_USE_HIP)
     (void)d_o;
     const int dq = H * 128, dk = H * 3 * 128;
@@ -1579,9 +1586,9 @@ void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm
         desc.v_conv, desc.conv_w + (size_t)(dq + dk) * 4,
         desc.A_log, desc.dt_bias, desc.ssm,
         o_norm_w, d_onorm, H, decay_lower_bound, eps,
-        nullptr, nullptr, nullptr, nullptr);
+        nullptr, nullptr, nullptr, nullptr, xq_out, xsc_out);
 #else
-    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
+    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st, xq_out, xsc_out);
 #endif
 }
 
@@ -2148,15 +2155,28 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
     }
 }
 
+void hip_act_buf_ptrs(int8_t** xq_out, float** xsc_out, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    hipiq::HipActBuf* ab = hipiq::act_buf_for(st);
+    if (xq_out) *xq_out = ab ? ab->xq : nullptr;
+    if (xsc_out) *xsc_out = ab ? ab->xsc : nullptr;
+#else
+    (void)st;
+    if (xq_out) *xq_out = nullptr;
+    if (xsc_out) *xsc_out = nullptr;
+#endif
+}
+
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
-                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
     if (hip_iq_on) {
-        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
-                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
+        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)
+                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)) return;
     }
 #else
+    (void)x_prequant;
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);

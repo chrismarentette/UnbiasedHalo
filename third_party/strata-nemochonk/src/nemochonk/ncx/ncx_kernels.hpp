@@ -70,7 +70,8 @@ void launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
                       const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
                       int n_heads, float decay_lower_bound, float eps,
                       __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
-                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st);
+                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st,
+                      int8_t* xq_out = nullptr, float* xsc_out = nullptr);
 bool gemv_dm_supported(int K);
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
@@ -89,7 +90,8 @@ struct WrArgs {
     float mf = 0.f;              // max_forget
 };
 void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, const WrArgs& wr, cudaStream_t st);
-void dm_init_slots(cudaStream_t second_st);  // sp-trunk: plane scratch of the dp4a trunk GEMV
+void dm_init_slots(cudaStream_t second_st, cudaStream_t main_st = nullptr, cudaStream_t third_st = nullptr);  // sp-trunk: plane scratch of the dp4a trunk GEMV
+void dm_free_slots();
 void dm_set_global(bool on);                 // arch table dm_global / NCX_DM_SMEM=1: false keeps the shared-memory kernel
 // sp-pp-trunk: INT8 tensor-core prefill GEMM of the S8_K trunk (M >= 32 rows, sm_80+). Needs pp_trunk_init once (plane scratch for max_rows x max_k).
 bool pp_trunk_init(int max_rows, int max_k, int x16);
@@ -157,7 +159,8 @@ struct GdpCommitDesc {
     float* ssm;
 };
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st);
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                          int8_t* xq_out = nullptr, float* xsc_out = nullptr);
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st);
 // Fused wide-residual write + 0/1/2 wide-read+RMSNorm in one PDL-overlapped launch (R=3, H%4==0, bit-exact with nc_wide_write + nc_wide_read_rmsnorm)
 void launch_wide_step(float* streams,
@@ -241,7 +244,8 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
 #endif
-void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
+void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant = false);
+void hip_act_buf_ptrs(int8_t** xq_out, float** xsc_out, cudaStream_t st = nullptr);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
 #if !defined(STRATA_USE_HIP)
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
