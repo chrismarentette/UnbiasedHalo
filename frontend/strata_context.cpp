@@ -261,6 +261,9 @@ struct strata_context_impl {
     int vram_wait_s = 300;                        // --vram-wait-s: the busy wait a 409 follows (docs/VRAM_ELASTIC.md)
 
     Slot slot;
+    // Concurrent batch decode slot router (--batch N when engine INFO advertises batch_slots > 1).
+    // When batch_slots <= 1, solo `slot` / `GEN` remains 100% untouched.
+    MultiSlotRouter multislot_router{1};
 
     struct TelemetrySnap {
         bool     is_processing             = false;
@@ -329,7 +332,8 @@ struct strata_context_impl {
         std::lock_guard<std::mutex> lk(telemetry_mtx);
         MetricsSnap out;
         out.metrics      = metrics;
-        out.n_processing = telemetry.is_processing ? 1 : 0;
+        const int active_batch = multislot_router.enabled() ? multislot_router.active_count() : 0;
+        out.n_processing = active_batch > 0 ? active_batch : (telemetry.is_processing ? 1 : 0);
         if (reset_bucket) {
             metrics.reset_bucket();
         }
@@ -372,6 +376,15 @@ struct strata_context_impl {
                 return true;
 
             case SERVER_TASK_TYPE_CANCEL:
+                if (multislot_router.enabled()) {
+                    const int bs = multislot_router.find_slot_by_task(task.id_target);
+                    if (bs >= 0) {
+                        std::lock_guard<std::mutex> io(engine_io_mtx);
+                        engine.bstop(bs);
+                        multislot_router.mark_stop_sent(bs);
+                        return true;
+                    }
+                }
                 if (slot.active() && slot.task->id == task.id_target) {
                     cancel_current();
                 }
@@ -383,7 +396,8 @@ struct strata_context_impl {
             case SERVER_TASK_TYPE_METRICS: {
                 auto res = std::make_unique<server_task_result_metrics>();
                 res->id = task.id;
-                res->n_processing_slots = slot.active() ? 1 : 0;
+                const int active_batch = multislot_router.enabled() ? multislot_router.active_count() : 0;
+                res->n_processing_slots = active_batch > 0 ? active_batch : (slot.active() ? 1 : 0);
                 res->n_tasks_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
                 res->metrics            = metrics;
                 queue_results.send(std::move(res));
@@ -2163,7 +2177,7 @@ void strata_context::init_routes(server_http_context & http) {
         }
         // llama.cpp's shape ("status") plus the fields upstream PolyStrata clients (tools/strata_bench.py,
         // its is_strata / wait_ready) look for: "service" and "loaded". The engine only serves once loaded.
-        res->ok({{"status", "ok"}, {"busy", I->slot.active()},
+        res->ok({{"status", "ok"}, {"busy", I->slot.active() || I->multislot_router.any_active()},
                  {"service", "strata"}, {"loaded", true},
                  {"model", I->model_name}, {"max_context", I->n_ctx}});
         return res;
@@ -2171,6 +2185,21 @@ void strata_context::init_routes(server_http_context & http) {
 
     auto get_slots = [I](const server_http_req &) {
         auto res = I->create_response();
+        if (I->multislot_router.enabled()) {
+            json arr = json::array();
+            for (const auto & e : I->multislot_router.entries()) {
+                arr.push_back({
+                    {"id", e.id},
+                    {"id_task", e.task_id},
+                    {"n_ctx", I->n_ctx},
+                    {"is_processing", e.active()},
+                    {"n_generated_tokens", e.produced},
+                    {"stop_sent", e.stop_sent},
+                });
+            }
+            res->ok(arr);
+            return res;
+        }
         res->ok(json::array({ I->snapshot_slot_json() }));
         return res;
     };

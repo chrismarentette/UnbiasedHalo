@@ -1,0 +1,158 @@
+// Pure-host unit test for frontend/multislot_router.hpp (card 91e5f5).
+// Directly #includes the production header — zero shadow copy.
+// Supports planted negative controls via -DNEGCTL_1 and -DNEGCTL_2 (both must fail RED rc=1).
+
+#include "../multislot_router.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+using strata_frontend::MultiSlotEvent;
+using strata_frontend::MultiSlotEventKind;
+using strata_frontend::MultiSlotRouter;
+using strata_frontend::MultiSlotState;
+
+static int g_fails = 0;
+
+#define CHECK(cond, msg)                                                                 \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));       \
+            ++g_fails;                                                                   \
+        }                                                                                \
+    } while (0)
+
+static void test_admission_and_slots_accounting() {
+    MultiSlotRouter r(4);
+    CHECK(r.enabled(), "capacity=4 must enable multi-slot router");
+    CHECK(r.capacity() == 4, "capacity must be 4");
+    CHECK(r.active_count() == 0, "initially 0 active slots");
+    CHECK(!r.any_active(), "initially no active slots");
+
+    CHECK(r.find_free_slot() == 0, "first free slot must be 0");
+    CHECK(r.try_admit(0, 100, 64), "admit slot 0");
+    CHECK(r.try_admit(1, 101, 64), "admit slot 1");
+    CHECK(r.try_admit(2, 102, 64), "admit slot 2");
+    CHECK(r.try_admit(3, 103, 64), "admit slot 3");
+    CHECK(r.active_count() == 4, "4 active slots after admitting 0..3");
+    CHECK(r.find_free_slot() == -1, "no free slot when full");
+
+    // Double-admit on an already active slot must be rejected.
+#ifdef NEGCTL_1
+    CHECK(r.try_admit(1, 999, 64), "NEGCTL_1: intentionally expects double-admit to succeed");
+#else
+    CHECK(!r.try_admit(1, 999, 64), "double-admit on active slot 1 must fail");
+#endif
+
+    CHECK(r.find_slot_by_task(102) == 2, "find_slot_by_task(102) == 2");
+    CHECK(r.find_slot_by_task(999) == -1, "unknown task returns -1");
+
+    r.release(1);
+    CHECK(r.active_count() == 3, "active_count == 3 after releasing slot 1");
+    CHECK(r.find_free_slot() == 1, "re-opened free slot must be 1");
+    CHECK(r.try_admit(1, 104, 32), "re-admit slot 1");
+    CHECK(r.active_count() == 4, "active_count == 4 after re-admit");
+}
+
+static void test_badm_refusal_and_confirm() {
+    MultiSlotRouter r(2);
+    CHECK(r.try_admit(0, 200, 16), "admit slot 0");
+    CHECK(r.get(0)->state == MultiSlotState::ADMITTING, "slot 0 starts ADMITTING");
+
+    MultiSlotEvent ev_refuse = r.route_line("BADM 0 0");
+    CHECK(ev_refuse.kind == MultiSlotEventKind::ADM_REFUSED, "BADM 0 0 -> ADM_REFUSED");
+    CHECK(ev_refuse.slot == 0, "BADM 0 0 slot == 0");
+#ifdef NEGCTL_2
+    CHECK(r.active_count() == 1, "NEGCTL_2: intentionally expects refused slot to stay active");
+#else
+    CHECK(r.active_count() == 0, "BADM 0 0 must release slot back to FREE");
+#endif
+    CHECK(r.get(0)->state == MultiSlotState::FREE, "slot 0 is FREE after refusal");
+
+    CHECK(r.try_admit(0, 201, 16), "re-admit slot 0 after refusal");
+    MultiSlotEvent ev_ok = r.route_line("BADM 0 1");
+    CHECK(ev_ok.kind == MultiSlotEventKind::ADM_OK, "BADM 0 1 -> ADM_OK");
+    CHECK(r.get(0)->state == MultiSlotState::ACTIVE, "slot 0 transitions to ACTIVE");
+}
+
+static void test_multiplexed_bt_bdone_and_0ulp_identity() {
+    MultiSlotRouter r(3);
+    CHECK(r.try_admit(0, 300, 8), "admit slot 0");
+    CHECK(r.try_admit(2, 302, 8), "admit slot 2");
+    r.route_line("BADM 0 1");
+    r.route_line("BADM 2 1");
+
+    // Interleaved token stream: integer token IDs must route verbatim (0-ULP identity).
+    const std::vector<int32_t> expected0 = { 42, 1337, 99999 };
+    const std::vector<int32_t> expected2 = { 7, 888 };
+    std::vector<int32_t> got0, got2;
+
+    const char * lines[] = {
+        "BT 0 42",
+        "BT 2 7",
+        "BT 0 1337",
+        "BT 2 888",
+        "BT 0 99999",
+        "BDONE 2 2 stop 12.5",
+        "BDONE 0 3 length 19.0",
+    };
+    for (const char * ln : lines) {
+        MultiSlotEvent ev = r.route_line(ln);
+        if (ev.kind == MultiSlotEventKind::TOKEN) {
+            if (ev.slot == 0) got0.push_back(ev.token);
+            else if (ev.slot == 2) got2.push_back(ev.token);
+        } else if (ev.kind == MultiSlotEventKind::DONE) {
+            if (ev.slot == 2) {
+                CHECK(ev.produced == 2, "slot 2 BDONE produced == 2");
+                CHECK(ev.finish == "stop", "slot 2 finish == stop");
+            } else if (ev.slot == 0) {
+                CHECK(ev.produced == 3, "slot 0 BDONE produced == 3");
+                CHECK(ev.finish == "length", "slot 0 finish == length");
+            }
+        }
+    }
+
+    CHECK(got0 == expected0, "slot 0 token sequence must be bit-exact");
+    CHECK(got2 == expected2, "slot 2 token sequence must be bit-exact");
+    CHECK(r.active_count() == 0, "all slots free after BDONE");
+}
+
+static void test_bstop_and_formatters() {
+    MultiSlotRouter r(2);
+    CHECK(r.try_admit(1, 401, 32), "admit slot 1");
+    r.route_line("BADM 1 1");
+
+    const std::string bstop = MultiSlotRouter::format_bstop(1);
+    CHECK(bstop == "BSTOP 1\n", "format_bstop(1) exact wire format");
+    CHECK(r.mark_stop_sent(1), "mark_stop_sent(1) succeeds");
+    CHECK(r.get(1)->state == MultiSlotState::STOPPING, "slot 1 enters STOPPING");
+    CHECK(r.get(1)->stop_sent, "slot 1 stop_sent flag set");
+
+    MultiSlotEvent done = r.route_line("BDONE 1 0 cancel 3.1");
+    CHECK(done.kind == MultiSlotEventKind::DONE, "BDONE cancel parsed");
+    CHECK(done.finish == "cancel", "finish == cancel");
+    CHECK(r.active_count() == 0, "slot 1 released after cancel");
+
+    const std::vector<int32_t> ids = { 1, 2, 3 };
+    CHECK(MultiSlotRouter::format_bgen(2, "GEN 64 temp=0.0", ids) == "BGEN 2 64 temp=0.0 1,2,3\n",
+          "format_bgen for GEN header");
+    CHECK(MultiSlotRouter::format_bgen(0, "GENI 32 img.bin", ids) == "BGENI 0 32 img.bin 1,2,3\n",
+          "format_bgen for GENI header");
+}
+
+int main() {
+    test_admission_and_slots_accounting();
+    test_badm_refusal_and_confirm();
+    test_multiplexed_bt_bdone_and_0ulp_identity();
+    test_bstop_and_formatters();
+
+    if (g_fails != 0) {
+        std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);
+        return 1;
+    }
+    std::printf("frontend_multislot_test: PASS (all checks)\n");
+    return 0;
+}
