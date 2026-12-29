@@ -403,6 +403,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(test_nc_q8_plane_repack_0ulp tests/test_nc_q8_plane_repack_0ulp.cpp)
   add_test(NAME test_nc_q8_plane_repack_0ulp COMMAND test_nc_q8_plane_repack_0ulp)
   set_tests_properties(test_nc_q8_plane_repack_0ulp PROPERTIES TIMEOUT 60)
+  # Pillar C B2 NemoChonk Q6_K bias32_bytes 2-op SWAR 64^4 0-ULP parity test (unbiased-halo:c09c13)
+  add_executable(test_nc_q6k_bias32_swar_0ulp tests/test_nc_q6k_bias32_swar_0ulp.cpp)
+  add_test(NAME test_nc_q6k_bias32_swar_0ulp COMMAND test_nc_q6k_bias32_swar_0ulp)
+  set_tests_properties(test_nc_q6k_bias32_swar_0ulp PROPERTIES TIMEOUT 60)
 
   # ik2 hot-kernel __launch_bounds__ policy (id:6b9ddf): host-only, both default/CUDA and HIP branches
   add_executable(ik2_launch_policy_test tests/core/ik2_launch_policy_test.cpp)
