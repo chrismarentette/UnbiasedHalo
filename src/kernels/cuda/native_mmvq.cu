@@ -2369,31 +2369,27 @@ __global__ void native_q8_0_packed_grouped_kernel(Q8PackedGroupArgs<NMAT> args,
 
 template<int NCOLS, int NMAT>
 void q8_packed_grouped_launch(const Q8PackedGroupArgs<NMAT>& args, const Q81Block* x, int n_in, cudaStream_t s) {
-    const bool persist = n_in <= Q8P_PERSIST_MAX_IN;
-    const int grid = persist ? (std::min)(args.max_n_out, q8p_grid()) : args.max_n_out;
+    const Q8PackedGroupTilePlan plan = q8_packed_group_grid(args.max_n_out, Q8P_PERSIST_MAX_IN, q8p_grid(), n_in);
     if (s26_tsum_on())
-        native_q8_0_packed_grouped_kernel<NCOLS, NMAT, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
-            args, x, n_in, persist ? grid : args.max_n_out);
+        native_q8_0_packed_grouped_kernel<NCOLS, NMAT, true><<<unsigned(plan.grid), dim3(WARP, WARPS), 0, s>>>(
+            args, x, n_in, plan.row_step);
     else
-        native_q8_0_packed_grouped_kernel<NCOLS, NMAT><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
-            args, x, n_in, persist ? grid : args.max_n_out);
+        native_q8_0_packed_grouped_kernel<NCOLS, NMAT><<<unsigned(plan.grid), dim3(WARP, WARPS), 0, s>>>(
+            args, x, n_in, plan.row_step);
 }
 
 bool native_mmvq_q8_packed_group(const MmvqPackedGroup& group, const void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
-    if (registry.empty() || (group.count != 2 && group.count != 3) || (ncols > 1 && !g_multi_exact) ||
-        ncols < 1 || ncols > 8 || n_in <= 0 || n_in % 32 != 0 || !x_q8_1 || !stream)
+    if (registry.empty() || !q8_packed_group_eligible(group, n_in, ncols, g_multi_exact, x_q8_1 != nullptr, stream != nullptr))
         return false;
-    int max_n_out = 0;
     const Q8Packed* found[3] = {};
     for (int m = 0; m < group.count; ++m) {
-        if (!group.w[m] || !group.y[m] || group.n_out[m] <= 0) return false;
         const auto it = registry.find(group.w[m]);
         if (it == registry.end() || it->second.n_in != n_in || it->second.n_out != group.n_out[m]) return false;
         found[m] = &it->second;
-        if (group.n_out[m] > max_n_out) max_n_out = group.n_out[m];
     }
+    const int max_n_out = q8_packed_group_max_n_out(group);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if (group.count == 2) {
@@ -3254,9 +3250,8 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
-    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
-    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
-        n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
+    if (ggml_type != 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+        !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto& reg = q8_packed_registry();
     const bool r1 = reg.count(w1) != 0, r2 = reg.count(w2) != 0;
@@ -3265,6 +3260,9 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return native_mmvq_q8_packed_group(group, x_q8_1, n_in, ncols, stream);
     }
     if (r1 || r2) return false;
+    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
+    if (!g_multi_exact || ncols < 2 || ncols > 8 || n_in / F::DIV < F::BPI)
+        return false;
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
