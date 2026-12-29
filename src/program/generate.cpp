@@ -68,6 +68,7 @@
 #include "strata/core/head_subset.hpp"   // --head-vocab: the compact row subset a NativeHead applies (S27)
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/batch_mtp_budget.hpp"
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
@@ -5457,6 +5458,7 @@ int main(int argc, char** argv) {
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
+    int batch_mtp_D = 0;   ///< per-slot draft depth budget for --batch-mtp (0 when not active)
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
@@ -5491,7 +5493,11 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(1);   // the first candidate verifies one proposal per slot
+                // dynamic depth budget: D = min(req_drafts, per_slot_rows - 1) so slots*(1+D) <= kVerifyMaxT
+                const int mtp_req_t = o.mtp_max_t > 0 ? o.mtp_max_t : o.spec;
+                const int slot_D = strata::core::batch_mtp_max_drafts(mtp_req_t, o.batch, strata::kernels::kVerifyMaxT);
+                batch_mtp_D = slot_D > 0 ? slot_D : 1;   // fall back to 1 when budget cannot fit more
+                d->set_max_drafts(batch_mtp_D);
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }
@@ -11563,8 +11569,9 @@ int main(int argc, char** argv) {
         struct BSlot {
             bool active = false, stop = false;
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
-            std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP proposal
+            std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP proposals (up to batch_mtp_D)
             bool draft_ready = false;
+            int n_drafts = 0;              ///< actual number of draft tokens produced by slot_mtp
             int64_t p = 0;                 ///< its position
             // the request's repetition-penalty window (0: none).  The batch sampler dropped penalties until bfeafd;
             // with it the slot keeps its request's penalty_last_n so batch_step can stage the row histories.
@@ -11784,28 +11791,42 @@ int main(int argc, char** argv) {
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
             int64_t pos[strata::kernels::kVerifyMaxT] = {};
             int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
+            int n_d_arr[strata::kernels::kVerifyMaxT] = {};   // drafts placed per active slot (batch_mtp)
             static size_t next_slot = 0;
-            // Each MTP slot uses two rows; rotate slots when more than four are active.
+            // dynamic depth: each MTP slot uses 1 + n_d rows; rotate slots when the window is full.
             int A = 0;
-            for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxT; ++offset) {
+            for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
-                if (bs[(size_t) b].active) {
-                    first[A] = S;
-                    active[A++] = b;
-                    rows[S] = b;
-                    tok[S] = bs[(size_t) b].x;
-                    pos[S] = bs[(size_t) b].p;
-                    ++S;
-                    if (batch_mtp) {
-                        rows[S] = b;
-                        if (!bs[(size_t) b].draft_ready) {
-                            err = "batch MTP: a live slot has no draft";
-                            return false;
-                        }
-                        tok[S] = bs[(size_t) b].draft[0];
-                        pos[S] = bs[(size_t) b].p + 1;
-                        ++S;
+                if (!bs[(size_t) b].active) continue;
+                BSlot& sl = bs[(size_t) b];
+                // compute how many draft rows this slot may place
+                int draft_rows = 0;
+                if (batch_mtp) {
+                    if (!sl.draft_ready) {
+                        err = "batch MTP: a live slot has no draft";
+                        return false;
                     }
+                    const int remaining_gen = (int)(sl.max_new - sl.produced);
+                    const int remaining_window = strata::kernels::kVerifyMaxT - S;
+                    draft_rows = strata::core::batch_mtp_step_drafts(sl.n_drafts, remaining_gen, batch_mtp_D, remaining_window);
+                }
+                // check if base row + draft rows fit in the window
+                if (S + 1 + draft_rows > strata::kernels::kVerifyMaxT) break;
+                first[A] = S;
+                active[A] = b;
+                n_d_arr[A] = draft_rows;
+                ++A;
+                // base row
+                rows[S] = b;
+                tok[S] = sl.x;
+                pos[S] = sl.p;
+                ++S;
+                // draft rows
+                for (int j = 0; j < draft_rows; ++j) {
+                    rows[S] = b;
+                    tok[S] = sl.draft[j];
+                    pos[S] = sl.p + 1 + j;
+                    ++S;
                 }
             }
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
@@ -11874,14 +11895,21 @@ int main(int argc, char** argv) {
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
-            // Accept the proposal only when the target picked it and there is room to emit both tokens.
+            // Accept the longest matching prefix; cap by EOS/stop/max_new/max_context.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
                 const int b = active[a], i = first[a];
-                const BSlot& sl = bs[(size_t) b];
+                const int n_d = n_d_arr[a];
+                BSlot& sl = bs[(size_t) b];
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
-                          sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
+                keep[b] = 1;   // default: base token only
+                if (batch_mtp && n_d > 0 && !eos && !sl.stop) {
+                    int prefix_keep = strata::core::batch_mtp_accept_prefix(outb + i, sl.draft.data(), n_d, 0);
+                    // cap by max_new and max_context (must not reduce below 1)
+                    if (sl.produced + prefix_keep <= sl.max_new &&
+                        sl.p + prefix_keep + 1 <= o.max_context)
+                        keep[b] = prefix_keep;
+                }
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -11900,7 +11928,8 @@ int main(int argc, char** argv) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                const int slot_rows = batch_mtp ? 1 + n_d_arr[t] : 1;
+                for (int r = first[t]; r < first[t] + slot_rows; ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -11934,7 +11963,7 @@ int main(int argc, char** argv) {
                     sl.p += 1;
                 }
                 if (batch_mtp && sl.active) {
-                    // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
+                    // The slot's residual rows (the final residuals of the last stage: ver.final_R_all() follows the
                     // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
                     // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
@@ -11944,12 +11973,13 @@ int main(int argc, char** argv) {
                     if (sl.penalty_last_n > 0)
                         slot_mtp[(size_t) b]->set_draft_history(sl.ids.data(), (int64_t) sl.ids.size(), sl.x);
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                    const int slot_rows = 1 + n_d_arr[t];
                     if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                         ver.final_R_all() + (size_t) first[t] * stride,
-                                        2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                        (size_t) slot_rows * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                    sl.draft.data(), err)) {
+                        !slot_mtp[(size_t) b]->draft(slot_rows, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                    sl.draft.data(), err, nullptr, 0.0f, &sl.n_drafts)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
                     }
@@ -16114,7 +16144,8 @@ int main(int argc, char** argv) {
                         if (req_sp.penalty_last_n > 0)
                             slot_mtp[(size_t) admit_slot]->set_draft_history(live.data(), (int64_t) live.size(), x);
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
-                                                                        sl.p - 1, sl.draft.data(), err)) {
+                                                                        sl.p - 1, sl.draft.data(), err,
+                                                                        nullptr, 0.0f, &sl.n_drafts)) {
                             std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n",
                                          admit_slot, err.c_str());
                             return 1;
