@@ -1,5 +1,6 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -366,6 +367,26 @@ uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
 
 namespace {
 bool clear_error() { (void) cudaGetLastError(); return true; }
+
+// f7ab8eb4 analog: GPU-mapped pinned host memory counts against the Linux TTM page pool, and running past
+// ttm/pages_limit thrashes instead of failing (hip_ttm_budget.hpp).  An arena reports what it registered to
+// the process ledger (released in the destructor), and asks the ledger for a cap when nothing else set one.
+inline void ttm_charge_arena(PinnedArena& a) {
+    a.ttm_charged = a.registered_bytes;
+    if (a.ttm_charged) strata::core::ttm::budget_charge(a.ttm_charged);
+}
+inline uint64_t ttm_pin_cap(uint64_t bytes) {
+#ifdef _WIN32
+    (void) bytes;
+    return 0;   // WDDM has its own shared-segment budget; there is no TTM here
+#else
+    const strata::core::ttm::PinnedBudget& b = strata::core::ttm::PinnedBudget::instance();
+    const strata::core::ttm::TtmCap tc = b.cap();
+    if (!tc.limited) return 0;   // no amdgpu/ttm, or the module says "no cap": pass through
+    const uint64_t room = strata::core::ttm::admit(tc.bytes, strata::core::ttm::kTtmHeadroomBytes, b.used(), bytes);
+    return room < bytes ? room : 0;   // 0 = the TTM pool does not constrain this request
+#endif
+}
 }  // namespace
 
 int arena_pin_cap_gib() {
@@ -443,6 +464,13 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         if (cap == 0 && env_gib > 0) {
             cap = (uint64_t) env_gib << 30;
             cap_why = "by STRATA_ARENA_PIN_GIB";
+        }
+        if (cap == 0) {   // f7ab8eb4 analog: an explicit TTM pages_limit caps the pin before it thrashes
+            const uint64_t ttm_cap = ttm_pin_cap(bytes);
+            if (ttm_cap > 0) {
+                cap = ttm_cap;
+                cap_why = "by the TTM pages_limit budget (Linux pinned-memory guard)";
+            }
         }
         const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
         const cudaError_t e = capped ? cudaSuccess :
@@ -532,6 +560,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                 note = "arena lock disabled (STRATA_ARENA_LOCK=0); " + note;
             }
         }
+        ttm_charge_arena(*this);   // what DID get registered counts against the TTM ledger
     }
 }
 
@@ -551,6 +580,10 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     const int env_gib = arena_pin_cap_gib();
     uint64_t cap = max_pinned_bytes;
     if (cap == 0 && env_gib > 0) cap = (uint64_t) env_gib << 30;
+    if (cap == 0) {   // f7ab8eb4 analog: the TTM pages_limit budget caps the pin before it thrashes
+        const uint64_t ttm_cap = ttm_pin_cap(bytes);
+        if (ttm_cap > 0) cap = ttm_cap;
+    }
 #ifdef _WIN32
     // WDDM: the pin must leave margin (the budget is ~RAM/2 and later cudaMallocs need room).  Unset: 29 GiB;
     // "auto" (-2): the sliced pin's shared-memory-budget limit (29 GiB when it cannot be worked out);
@@ -620,6 +653,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         // a partial lock is unlocked region by region in the destructor; what it did not reach was never locked
         // (VirtualUnlock/munlock of an unlocked page is harmless), so the list is kept whole
     }
+    ttm_charge_arena(*this);   // the registered ranges count against the TTM ledger
 }
 
 PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, Deferred)
@@ -666,9 +700,14 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
         }
     }
     ready.store(INT_MAX, std::memory_order_release);   // every slice done (or given up on)
+    ttm_charge_arena(*this);   // the deferred registration counts against the TTM ledger
 }
 
 PinnedArena::~PinnedArena() {
+    if (ttm_charged) {   // hand the registered bytes back to the TTM ledger before anything else
+        strata::core::ttm::budget_release(ttm_charged);
+        ttm_charged = 0;
+    }
     if (base && by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) cudaHostUnregister((uint8_t*) base + r.first);

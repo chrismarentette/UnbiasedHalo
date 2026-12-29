@@ -38,6 +38,9 @@ struct PinnedArena {
     /// Plan v0.3 P5: when the whole arena cannot be registered, it is registered in `slice`-byte pieces from the
     /// start; this is the pinned prefix (a copy that stays inside one slice can then DMA straight from the arena).
     uint64_t registered_bytes = 0;
+    /// f7ab8eb4 analog: the registered bytes charged against the Linux TTM pinned-memory budget
+    /// (strata/core/hip_ttm_budget.hpp); released in the destructor. 0 = nothing charged.
+    uint64_t ttm_charged = 0;
     uint64_t slice_bytes = 0;
     int registered_slices = 0;
 
