@@ -106,7 +106,11 @@ bool test_wiring_guard_decisions() {
 }
 
 bool test_ncx_main_source_wiring() {
+#ifdef NCX_MAIN_CU_PATH
+    const char* path = NCX_MAIN_CU_PATH;
+#else
     const char* path = "third_party/strata-nemochonk/src/nemochonk/ncx/ncx_main.cu";
+#endif
     std::string src;
     if (!read_file(path, &src)) {
         std::fprintf(stderr, "FAIL: cannot open %s\n", path);
@@ -139,6 +143,28 @@ bool test_ncx_main_source_wiring() {
         std::fprintf(stderr, "FAIL: launch_gdp_in_iq6 is still guarded by !defined(STRATA_USE_HIP)\n");
         return false;
     }
+
+    // 3. wide_step must be enabled for pack.is_gguf and pass prebaked=pack.is_gguf at both callsites.
+#ifdef NEGCTL_WIRE_WIDE_STEP_PREBAKED
+    const bool wstep_enabled = src.find("const bool use_wstep = !pack.is_gguf &&") != std::string::npos;
+    if (!wstep_enabled) {
+        std::fprintf(stderr, "NEGCTL FAIL: use_wstep is no longer gated out by !pack.is_gguf\n");
+        return false;
+    }
+#else
+    if (src.find("const bool use_wstep = wstep_env &&") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: use_wstep must not be gated out by !pack.is_gguf\n");
+        return false;
+    }
+    if (src.find("rp0, nw0, out0, rp1, nw1, out1, T, H, EPS, st, pack.is_gguf);") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: flush_wstep launch_wide_step missing prebaked=pack.is_gguf\n");
+        return false;
+    }
+    if (src.find("l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st, pack.is_gguf);") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: mixer_body launch_wide_step missing prebaked=pack.is_gguf\n");
+        return false;
+    }
+#endif
 
     return true;
 }

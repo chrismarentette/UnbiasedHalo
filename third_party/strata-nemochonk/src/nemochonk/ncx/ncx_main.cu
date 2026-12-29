@@ -4645,7 +4645,7 @@ void Engine::forward(const int* ids, int T) {
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const bool wstep_env = !std::getenv("NCX_WIDE_STEP") || std::atoi(std::getenv("NCX_WIDE_STEP")) != 0;
-    const bool use_wstep = !pack.is_gguf && wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
+    const bool use_wstep = wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -4661,7 +4661,7 @@ void Engine::forward(const int* ids, int T) {
     auto flush_wstep = [&](const float* rp0, const bf16* nw0, bf16* out0,
                            const float* rp1, const bf16* nw1, bf16* out1) {
         ncx::launch_wide_step(d_streams, pw.u0, pw.u1, pw.wp, pw.rp, MAX_FORGET,
-                              rp0, nw0, out0, rp1, nw1, out1, T, H, EPS, st);
+                              rp0, nw0, out0, rp1, nw1, out1, T, H, EPS, st, pack.is_gguf);
         pw = {};
     };
     bool rd_wait = false;
@@ -4679,7 +4679,7 @@ void Engine::forward(const int* ids, int T) {
         if (use_wstep && fuse_ffn_read) {
             qlin(wo, m_in, T, d_mixer, wo_pq);
             ncx::launch_wide_step(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET,
-                                  l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st);
+                                  l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st, pack.is_gguf);
             ffn_in_ready = true;
         } else if (use_wstep && l.ffn == 0) {
             qlin(wo, m_in, T, d_mixer, wo_pq);
