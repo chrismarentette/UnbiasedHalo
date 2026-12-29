@@ -5496,7 +5496,14 @@ int main(int argc, char** argv) {
                                          "per window; capping to %d slots\n", o.batch, (int) strata::kernels::kVerifyMaxT, n);
                     for (auto& v : bslot_ss) v.resize((size_t) n);
                     o.batch = n;
-                    if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
+                }
+                resolve_groups_auto();
+                if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) {
+                    o.batch_groups = 1;
+                    if (o.batch > strata::kernels::kVerifyMaxT) {
+                        for (auto& v : bslot_ss) v.resize((size_t) strata::kernels::kVerifyMaxT);
+                        o.batch = strata::kernels::kVerifyMaxT;
+                    }
                 }
             } else {
                 batch_mtp_D = slot_D;
