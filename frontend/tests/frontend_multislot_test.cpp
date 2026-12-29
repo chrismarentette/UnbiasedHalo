@@ -220,6 +220,51 @@ static void test_longest_prefix_slot_routing() {
     CHECK(r.select_free_slot_for_prompt(q_b) == 0, "reset() must clear cached prefix history");
 }
 
+static void test_bdone_mtp_stats_and_2slot_overlap() {
+    // 7-field BDONE carries drafts_accepted, drafts_offered, verify_steps.
+    MultiSlotEvent ev7 = MultiSlotRouter::parse_line("BDONE 1 12 stop 45.6 7 9 4");
+    CHECK(ev7.kind == MultiSlotEventKind::DONE, "7-field BDONE parsed");
+    CHECK(ev7.slot == 1 && ev7.produced == 12 && ev7.finish == "stop", "7-field BDONE core fields");
+#ifdef NEGCTL_BDONE_STATS
+    CHECK(ev7.draft_accepted == 0 && ev7.draft_offered == 0 && ev7.verify_steps == 0,
+          "NEGCTL_BDONE_STATS: intentionally expects zeroed MTP stats");
+#else
+    CHECK(ev7.draft_accepted == 7, "7-field BDONE draft_accepted == 7");
+    CHECK(ev7.draft_offered == 9, "7-field BDONE draft_offered == 9");
+    CHECK(ev7.verify_steps == 4, "7-field BDONE verify_steps == 4");
+    CHECK(ev7.has_verify_steps, "7-field BDONE sets has_verify_steps");
+#endif
+
+    // 6-field BDONE parses drafts_accepted/drafts_offered without verify_steps.
+    MultiSlotEvent ev6 = MultiSlotRouter::parse_line("BDONE 0 8 length 22.0 3 5");
+    CHECK(ev6.kind == MultiSlotEventKind::DONE, "6-field BDONE parsed");
+    CHECK(ev6.draft_accepted == 3 && ev6.draft_offered == 5, "6-field BDONE draft counts");
+    CHECK(!ev6.has_verify_steps && ev6.verify_steps == 0, "6-field BDONE omits verify_steps");
+
+    // 4-field legacy BDONE stays backwards-compatible with zeroed MTP fields.
+    MultiSlotEvent ev4 = MultiSlotRouter::parse_line("BDONE 0 5 stop 10.0");
+    CHECK(ev4.kind == MultiSlotEventKind::DONE, "4-field BDONE parsed");
+    CHECK(ev4.draft_accepted == 0 && ev4.draft_offered == 0, "4-field BDONE zero drafts");
+    CHECK(!ev4.has_verify_steps && ev4.verify_steps == 0, "4-field BDONE has_verify_steps == false");
+
+    // 2-slot QFN overlap: once slot 0 receives BADM 0 1, a concurrent request must pick slot 1
+    // (try_admit never serializes slot 1 behind an ACTIVE slot 0).
+    MultiSlotRouter r(2);
+    const std::vector<int32_t> p0 = { 1, 2, 3 };
+    const std::vector<int32_t> p1 = { 4, 5, 6 };
+    CHECK(r.select_free_slot_for_prompt(p0) == 0, "first request selects slot 0");
+    CHECK(r.try_admit(0, 900, 16), "admit slot 0");
+    r.record_prompt_prefix(0, p0);
+    CHECK(r.route_line("BADM 0 1").kind == MultiSlotEventKind::ADM_OK, "BADM 0 1 activates slot 0");
+    CHECK(r.select_free_slot_for_prompt(p1) == 1, "concurrent request selects slot 1 while slot 0 ACTIVE");
+    CHECK(r.try_admit(1, 901, 16), "admit slot 1 concurrently with ACTIVE slot 0");
+    CHECK(r.active_count() == 2, "both slots active concurrently");
+    CHECK(r.route_line("BADM 1 1").kind == MultiSlotEventKind::ADM_OK, "BADM 1 1 activates slot 1");
+    CHECK(r.route_line("BDONE 0 6 stop 12.0 3 4 2").has_verify_steps, "slot 0 BDONE 7-field");
+    CHECK(r.route_line("BDONE 1 5 length 11.0 2 3 2").has_verify_steps, "slot 1 BDONE 7-field");
+    CHECK(r.active_count() == 0, "both slots freed after BDONE");
+}
+
 int main() {
     test_admission_and_slots_accounting();
     test_badm_refusal_and_confirm();
@@ -229,6 +274,7 @@ int main() {
     test_record_token_includes_token0();
     test_badm_ok_preserves_stop_sent();
     test_longest_prefix_slot_routing();
+    test_bdone_mtp_stats_and_2slot_overlap();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);

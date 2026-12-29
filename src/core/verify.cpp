@@ -4381,6 +4381,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
+        ar_hits += (int64_t) S * ss_->k * (le_ - lb_);
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
         if (!sample_rows(S, err)) return false;
@@ -4693,6 +4694,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
     }
+    if (ar_on()) ar_hits += (int64_t) S * ss_->k * (le_ - lb_);
     ++windows;
     b_running_ = false;
     progress_beat();
@@ -5099,8 +5101,10 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
 void Verifier::absorb_stats(Verifier& o) {
     ms_wait += o.ms_wait; ms_pool += o.ms_pool; ms_host += o.ms_host; ms_commit += o.ms_commit;
     windows += o.windows;
+    ar_hits += o.ar_hits;
     o.ms_wait = o.ms_pool = o.ms_host = o.ms_commit = 0;
     o.windows = 0;
+    o.ar_hits = 0;
     for (int k = 0; k < 2; ++k)
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }
     prof_windows_ += o.prof_windows_;

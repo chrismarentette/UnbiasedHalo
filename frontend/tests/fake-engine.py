@@ -80,6 +80,13 @@ pending = []  # lines read while checking for STOP that are not STOP/QUIT
 batch_cap = int(env("FAKE_BATCH_SLOTS", "0") or 0)
 batch_active = {}  # slot -> {"tokens": [...], "produced": int, "max_new": int, "stop": bool, "t0": float}
 eos_id = int(env("FAKE_EOS_ID")) if env("FAKE_EOS_ID") else None
+bdone_mtp_suffix = ""
+if env("FAKE_BDONE_MTP"):
+    _mp = [int(x) for x in env("FAKE_BDONE_MTP").split(",")]
+    if len(_mp) == 3:
+        bdone_mtp_suffix = " %d %d %d" % (_mp[0], _mp[1], _mp[2])
+pp_reused = int(env("FAKE_PP_REUSED")) if env("FAKE_PP_REUSED") else None
+omit_resume = env("FAKE_OMIT_RESUME") == "1"
 
 
 def log_gen(text):
@@ -106,25 +113,25 @@ def batch_tick():
         sl = batch_active[s]
         ms = (time.monotonic() - sl["t0"]) * 1000.0
         if sl["stop"]:
-            say("BDONE %d %d cancel %.1f" % (s, sl["produced"], ms))
+            say("BDONE %d %d cancel %.1f%s" % (s, sl["produced"], ms, bdone_mtp_suffix))
             del batch_active[s]
             continue
         if sl["produced"] >= sl["max_new"] or not sl["tokens"]:
             fin = "length" if sl["produced"] >= sl["max_new"] else "stop"
-            say("BDONE %d %d %s %.1f" % (s, sl["produced"], fin, ms))
+            say("BDONE %d %d %s %.1f%s" % (s, sl["produced"], fin, ms, bdone_mtp_suffix))
             del batch_active[s]
             continue
         tok = sl["tokens"].pop(0)
         say("BT %d %d" % (s, tok))
         sl["produced"] += 1
         if eos_id is not None and tok == eos_id:
-            say("BDONE %d %d stop %.1f" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0))
+            say("BDONE %d %d stop %.1f%s" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0, bdone_mtp_suffix))
             del batch_active[s]
         elif sl["produced"] >= sl["max_new"]:
-            say("BDONE %d %d length %.1f" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0))
+            say("BDONE %d %d length %.1f%s" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0, bdone_mtp_suffix))
             del batch_active[s]
         elif not sl["tokens"]:
-            say("BDONE %d %d stop %.1f" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0))
+            say("BDONE %d %d stop %.1f%s" % (s, sl["produced"], (time.monotonic() - sl["t0"]) * 1000.0, bdone_mtp_suffix))
             del batch_active[s]
 
 
@@ -196,8 +203,12 @@ while True:
         # Interleave active batch ticks before admitting so concurrent traffic is visible on the wire.
         if batch_active:
             batch_tick()
-        say("RESUME 0")
-        say("PP %d %d 1 1000" % (prompt_n, prompt_n))
+        if not omit_resume:
+            say("RESUME %d" % (pp_reused if pp_reused is not None else 0))
+        if pp_reused is not None:
+            say("PP %d %d 1 1000 %d" % (prompt_n, prompt_n, pp_reused))
+        else:
+            say("PP %d %d 1 1000" % (prompt_n, prompt_n))
         tokens = make_tokens(prompt)
         t0 = time.monotonic()
         first_tok = tokens.pop(0)
@@ -215,7 +226,7 @@ while True:
         else:
             fin = "length"
             cont = True
-        say("DONE %d %s 12.5 %.1f %s 0 0 0" % (produced, env("FAKE_PROMPT_N", str(prompt_n)), (time.monotonic() - t0) * 1000.0, fin))
+        say("DONE %d %s 12.5 %.1f %s 0 0 %d" % (produced, env("FAKE_PROMPT_N", str(prompt_n)), (time.monotonic() - t0) * 1000.0, fin, pp_reused if pp_reused is not None else 0))
         if cont:
             batch_active[bslot] = {
                 "tokens": tokens,
@@ -309,8 +320,12 @@ while True:
                          '"cpu":0,"cpu_share":0.0,"pcie_mib":0.0,"pcie_mib_s":0.0},"critical":0}\n'
                          % (requests_done, prompt_n))
         sys.stderr.flush()
-    say("RESUME 0")
-    say("PP %d %d 1 1000" % (prompt_n, prompt_n))
+    if not omit_resume:
+        say("RESUME %d" % (pp_reused if pp_reused is not None else 0))
+    if pp_reused is not None:
+        say("PP %d %d 1 1000 %d" % (prompt_n, prompt_n, pp_reused))
+    else:
+        say("PP %d %d 1 1000" % (prompt_n, prompt_n))
     if env("FAKE_N_TOKENS"):
         tokens = [int(env("FAKE_TOKEN_ID", "100"))] * int(env("FAKE_N_TOKENS"))
     elif env("FAKE_TOKENS"):
@@ -338,4 +353,4 @@ while True:
     # DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>
     if n_slots:
         slot_prompts[pick] = prompt   # (what this conversation now is: its prompt plus the answer, held as a prompt)
-    say("DONE %d %s 12.5 %.1f %s 0 0 0" % (produced, env("FAKE_PROMPT_N", str(prompt_n)), produced * 10.0, finish))
+    say("DONE %d %s 12.5 %.1f %s 0 0 %d" % (produced, env("FAKE_PROMPT_N", str(prompt_n)), produced * 10.0, finish, pp_reused if pp_reused is not None else 0))

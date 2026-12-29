@@ -189,11 +189,48 @@ wait "$PHOLD" 2>/dev/null || true
 check "$(! grep -q 'prompt size mismatch' "$LOG1" "$LOG2" "$LOG3" && echo 0 || echo 1)" \
     "no prompt size mismatch errors across all BGEN servers"
 
+# --- Server 4: BDONE 7-field MTP stats + PP field-5 reused (RESUME omitted) -> /metrics ---
+PORT4=$((PORT + 3))
+URL4="http://127.0.0.1:$PORT4"
+LOG4="$TMP/s4.log"
+FAKE_BATCH_SLOTS=2 FAKE_TOKENS=9707,11,1879,0,9707,11,1879 FAKE_DELAY_MS=5 \
+    FAKE_BDONE_MTP=6,8,3 FAKE_PP_REUSED=4 FAKE_OMIT_RESUME=1 \
+    "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$PORT4" \
+    --alias fake -- --max-context 4096 > "$LOG4" 2>&1 &
+PID4=$!; PIDS+=("$PID4")
+wait_health "$URL4" "$PID4" "$LOG4" || exit 1
+
+r4m=$(curl -s -w '\n%{http_code}' "$URL4/v1/chat/completions" -H 'content-type: application/json' \
+    -d '{"model":"fake","messages":[{"role":"user","content":"hello world test prompt"}],"max_tokens":32,"temperature":0}')
+code4m=$(echo "$r4m" | tail -n1)
+check "$([ "$code4m" = 200 ] && echo 0 || echo 1)" "server4 BGEN MTP request returned 200 (code=$code4m)"
+
+metrics4=$(curl -s "$URL4/metrics")
+metric_val() {
+    local name=$1
+    echo "$metrics4" | awk -v k="llamacpp:${name}" '$1 == k {print int($2)}'
+}
+prompt_n4=$(echo "$r4m" | sed '$d' | j 'd["usage"]["prompt_tokens"]')
+m_prompt=$(metric_val prompt_tokens_total)
+m_draft_tok=$(metric_val spec_decode_num_draft_tokens_total)
+m_draft_acc=$(metric_val spec_decode_num_accepted_tokens_total)
+m_draft_steps=$(metric_val spec_decode_num_drafts_total)
+m_decode=$(metric_val n_decode_total)
+m_pred=$(metric_val tokens_predicted_total)
+check "$([ "$m_draft_tok" = 8 ] && [ "$m_draft_acc" = 6 ] && [ "$m_draft_steps" = 3 ] && echo 0 || echo 1)" \
+    "/metrics spec_decode totals match BDONE (tok=$m_draft_tok acc=$m_draft_acc steps=$m_draft_steps)"
+check "$([ "$m_decode" = 3 ] && [ "$m_pred" = 7 ] && echo 0 || echo 1)" \
+    "/metrics n_decode_total=3 verify steps != tokens_predicted_total=7 (decode=$m_decode pred=$m_pred)"
+expected_fresh=$((prompt_n4 - 4))
+check "$([ "$m_prompt" = "$expected_fresh" ] && echo 0 || echo 1)" \
+    "/metrics prompt_tokens_total excludes PP field-5 reused=4 (got=$m_prompt expect=$expected_fresh total=$prompt_n4)"
+
 if [ "$fail" != 0 ]; then
     echo "bgen_multislot_e2e.sh: FAILED"
     echo "--- s1.log tail ---"; tail -n 30 "$LOG1"
     echo "--- s2.log tail ---"; tail -n 20 "$LOG2"
     echo "--- s3.log tail ---"; tail -n 30 "$LOG3"
+    echo "--- s4.log tail ---"; tail -n 30 "$LOG4"
     exit 1
 fi
 echo "bgen_multislot_e2e.sh: PASS"

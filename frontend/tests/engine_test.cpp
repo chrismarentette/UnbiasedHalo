@@ -30,8 +30,8 @@ static int failures = 0;
 
 struct Run {
     std::vector<int32_t> tokens;
-    EngineLine done, slot;
-    bool got_done = false, got_err = false, got_eof = false, got_slot = false;
+    EngineLine done, slot, pp;
+    bool got_done = false, got_err = false, got_eof = false, got_slot = false, got_pp = false;
     std::string err;
 };
 
@@ -48,6 +48,7 @@ static Run run(Engine & e, int cancel_after = -1, int timeout_ms = 5000) {
                 r.tokens.push_back(line.token);
                 if (cancel_after >= 0 && (int) r.tokens.size() == cancel_after) e.stop();
                 break;
+            case EngineLine::PP:    r.pp = line; r.got_pp = true; break;
             case EngineLine::SLOT:  r.slot = line; r.got_slot = true; break;
             case EngineLine::DONE: r.done = line; r.got_done = true; return r;
             case EngineLine::ERR:  r.err = line.message; r.got_err = true; return r;
@@ -263,7 +264,51 @@ int main(int argc, char ** argv) {
         CHECK(!e.busy());
         e.quit();
     }
+    // 14: PP field 5 (reused) parsed when RESUME is omitted (strata-ik2 / strata-dsv41),
+    //     and absent on 4-field PP (strata / strata-poly).
+    {
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_PP_REUSED", "2"}, {"FAKE_OMIT_RESUME", "1"}}));
+        CHECK(e.send_request("GEN 2", {5, 6, 7}));
+        Run r = run(e);
+        CHECK(r.got_done && r.got_pp);
+        CHECK(r.pp.pp_done == 3 && r.pp.pp_total == 3);
+#ifdef NEGCTL_PP_REUSED
+        CHECK(!r.pp.pp_has_reused);
+#else
+        CHECK(r.pp.pp_has_reused && r.pp.pp_reused == 2);
+#endif
+        e.quit();
+    }
+    {
+        Engine e;
+        CHECK(start(e, script, {}));
+        CHECK(e.send_request("GEN 2", {5, 6, 7}));
+        Run r = run(e);
+        CHECK(r.got_done && r.got_pp);
+        CHECK(!r.pp.pp_has_reused && r.pp.pp_reused == 0);
+        e.quit();
+    }
+    // 15: BDONE 7-field MTP stats propagated through EngineLine.
+    {
+        Engine e;
+        CHECK(start(e, script, {{"FAKE_BATCH_SLOTS", "2"}, {"FAKE_TOKENS", "10,11,12,13"}, {"FAKE_BDONE_MTP", "2,3,2"}}));
+        CHECK(e.send_bgen(0, "GEN 8", {1, 2}));
+        EngineLine line;
+        bool got_bdone = false;
+        EngineLine bdone;
+        const int64_t deadline = Engine::now_ms() + 5000;
+        while (Engine::now_ms() < deadline && !got_bdone) {
+            if (!e.next_line(line, 50)) continue;
+            if (line.kind == EngineLine::BDONE) { bdone = line; got_bdone = true; }
+        }
+        CHECK(got_bdone);
+        CHECK(bdone.bslot == 0 && bdone.produced == 4 && bdone.finish == "stop");
+        CHECK(bdone.draft_accepted == 2 && bdone.draft_offered == 3);
+        CHECK(bdone.has_verify_steps && bdone.verify_steps == 2);
+        e.quit();
+    }
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
-    std::printf("engine_test: 13 cases passed\n");
+    std::printf("engine_test: 15 cases passed\n");
     return 0;
 }

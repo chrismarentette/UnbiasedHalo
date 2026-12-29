@@ -44,11 +44,15 @@ enum class MultiSlotEventKind {
 };
 
 struct MultiSlotEvent {
-    MultiSlotEventKind kind      = MultiSlotEventKind::NONE;
-    int                slot      = -1;
-    int32_t            token     = -1;
-    long long          produced  = 0;
-    double             decode_ms = 0.0;
+    MultiSlotEventKind kind             = MultiSlotEventKind::NONE;
+    int                slot             = -1;
+    int32_t            token            = -1;
+    long long          produced         = 0;
+    double             decode_ms        = 0.0;
+    long long          draft_accepted   = 0;
+    long long          draft_offered    = 0;
+    long long          verify_steps     = 0;
+    bool               has_verify_steps = false;
     std::string        finish;
     std::string        message;
 };
@@ -263,7 +267,7 @@ public:
 
     // Parses engine batch protocol lines:
     //   BT <slot> <token>
-    //   BDONE <slot> <produced> <finish> <decode_ms>
+    //   BDONE <slot> <produced> <finish> <decode_ms> [<drafts_accepted> <drafts_offered> <verify_steps>]
     //   BADM <slot> <0|1>
     //   ERR ...
     static MultiSlotEvent parse_line(const std::string & line) {
@@ -285,13 +289,23 @@ public:
             long long prod = 0;
             char fin[32] = {0};
             double ms = 0.0;
-            const int got = std::sscanf(line.c_str() + 6, "%d %lld %31s %lf", &s, &prod, fin, &ms);
+            long long d_acc = 0, d_off = 0, v_steps = 0;
+            const int got = std::sscanf(line.c_str() + 6, "%d %lld %31s %lf %lld %lld %lld",
+                                        &s, &prod, fin, &ms, &d_acc, &d_off, &v_steps);
             if (got >= 3 && s >= 0) {
                 ev.kind      = MultiSlotEventKind::DONE;
                 ev.slot      = s;
                 ev.produced  = prod;
                 ev.finish    = fin;
                 ev.decode_ms = (got >= 4) ? ms : 0.0;
+                if (got >= 6) {
+                    ev.draft_accepted = d_acc;
+                    ev.draft_offered  = d_off;
+                }
+                if (got >= 7) {
+                    ev.verify_steps     = v_steps;
+                    ev.has_verify_steps = true;
+                }
             } else {
                 ev.kind = MultiSlotEventKind::IGNORED;
             }

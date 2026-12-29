@@ -59,11 +59,12 @@ struct EngineLine {
     enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, SLOT, BTOKEN, BDONE, BADM, OTHER, EOF_ } kind = NONE;
     std::string raw;
     int32_t token = -1;
-    // Batch protocol (--batch N): BT <slot> <tok>, BDONE <slot> <produced> <finish> <decode_ms>, BADM <slot> <0|1>
+    // Batch protocol (--batch N): BT <slot> <tok>, BDONE <slot> <produced> <finish> <decode_ms> [<d_acc> <d_off> <verify_steps>], BADM <slot> <0|1>
     int bslot = -1;
     int badm_ok = 0;
-    // PP <done> <total> [<ms> <tok/s>]
-    long long pp_done = 0, pp_total = 0;
+    // PP <done> <total> [<ms> <tok/s> [<reused>]]
+    long long pp_done = 0, pp_total = 0, pp_reused = 0;
+    bool pp_has_reused = false;
     // RESUME <n> / REUSED <n>
     long long n = 0;
     // SLOT <slot> <n_slots> <held> <prompt_tokens>: the conversation this request went on with (--slots;
@@ -71,7 +72,9 @@ struct EngineLine {
     // which is this process's stderr: the front end passes it through by not touching it (docs/BACKENDS.md).
     long long slot = -1, slot_n = 0, slot_held = 0, slot_prompt_n = 0;
     // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> [<drafts_accepted> <drafts_offered> <reused> ...]
-    long long produced = 0, prompt_n = 0, draft_accepted = 0, draft_offered = 0, reused = 0;
+    // BDONE <slot> <produced> <finish> <decode_ms> [<drafts_accepted> <drafts_offered> <verify_steps>]
+    long long produced = 0, prompt_n = 0, draft_accepted = 0, draft_offered = 0, reused = 0, verify_steps = 0;
+    bool has_verify_steps = false;
     double prompt_ms = 0, decode_ms = 0;
     std::string finish;   // stop | length | cancel | nonfinite
     std::string message;  // ERR text
@@ -429,7 +432,14 @@ private:
             out.finish = got >= 5 ? finish : "stop";
         } else if (line.rfind("PP ", 0) == 0) {
             out.kind = EngineLine::PP;
-            std::sscanf(line.c_str(), "PP %lld %lld", &out.pp_done, &out.pp_total);
+            double pp_ms = 0.0, pp_tps = 0.0;
+            long long reused = 0;
+            const int got = std::sscanf(line.c_str(), "PP %lld %lld %lf %lf %lld",
+                                        &out.pp_done, &out.pp_total, &pp_ms, &pp_tps, &reused);
+            if (got >= 5 && reused >= 0) {
+                out.pp_reused     = reused;
+                out.pp_has_reused = true;
+            }
         } else if (line.rfind("RESUME ", 0) == 0) {
             out.kind = EngineLine::RESUME;
             out.n = std::atoll(line.c_str() + 7);
@@ -451,11 +461,15 @@ private:
         } else if (line.rfind("BDONE ", 0) == 0) {
             const MultiSlotEvent ev = MultiSlotRouter::parse_line(line);
             if (ev.kind == MultiSlotEventKind::DONE) {
-                out.kind      = EngineLine::BDONE;
-                out.bslot     = ev.slot;
-                out.produced  = ev.produced;
-                out.finish    = ev.finish;
-                out.decode_ms = ev.decode_ms;
+                out.kind             = EngineLine::BDONE;
+                out.bslot            = ev.slot;
+                out.produced         = ev.produced;
+                out.finish           = ev.finish;
+                out.decode_ms        = ev.decode_ms;
+                out.draft_accepted   = ev.draft_accepted;
+                out.draft_offered    = ev.draft_offered;
+                out.verify_steps     = ev.verify_steps;
+                out.has_verify_steps = ev.has_verify_steps;
             } else {
                 out.kind = EngineLine::OTHER;
             }

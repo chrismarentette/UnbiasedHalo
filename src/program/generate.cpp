@@ -11660,6 +11660,7 @@ int main(int argc, char** argv) {
             // with it the slot keeps its request's penalty_last_n so batch_step can stage the row histories.
             int penalty_last_n = 0;
             int64_t produced = 0, max_new = 0;
+            int64_t draft_accepted = 0, draft_offered = 0, verify_steps = 0;
             Clock::time_point t0;
             // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
             // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -11693,6 +11694,7 @@ int main(int argc, char** argv) {
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
         std::vector<double> bt_stage_wait0, bt_stage_pool0;
+        std::vector<int64_t> bt_stage_ar0;
         int64_t bt_cpu_ent0 = 0, bt_off_ent0 = 0;
         // the adaptive VRAM tier in batch windows: windows seen since the engine started (--adapt-every counts them), and,
         // since the last timing line, its rounds, the experts it swapped in and the ms a window waited for it
@@ -12337,9 +12339,11 @@ int main(int argc, char** argv) {
                 bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
                 bt_stage_wait0.assign(stages.size() + 1, 0.0);
                 bt_stage_pool0.assign(stages.size() + 1, 0.0);
+                bt_stage_ar0.assign(stages.size() + 1, 0);
                 for (size_t k = 0; k <= stages.size(); ++k) {
                     bt_stage_wait0[k] = stage_verifier((int) k).ms_wait;
                     bt_stage_pool0[k] = stage_verifier((int) k).ms_pool;
+                    bt_stage_ar0[k] = stage_verifier((int) k).ar_hits;
                 }
                 bt_cpu_ent0 = drive.d.multi_entries; bt_off_ent0 = drive.d.offload_entries;
                 bt_a_rounds0 = a_rounds; bt_a_swapped0 = a_swapped;
@@ -12415,7 +12419,9 @@ int main(int argc, char** argv) {
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    std::printf("BDONE %d %lld nonfinite %.1f %lld %lld %lld\n", b, (long long) sl.produced, ms,
+                                (long long) sl.draft_accepted, (long long) sl.draft_offered,
+                                (long long) sl.verify_steps);
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
@@ -12426,6 +12432,9 @@ int main(int argc, char** argv) {
                     nan_flush = true;
                     continue;
                 }
+                sl.draft_accepted += keep[b] - 1;
+                sl.draft_offered += n_d_arr[t];
+                sl.verify_steps += 1;
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
@@ -12436,7 +12445,9 @@ int main(int argc, char** argv) {
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+                        std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
+                                    (long long) sl.draft_accepted, (long long) sl.draft_offered,
+                                    (long long) sl.verify_steps);
                         sl.active = false;
                         ver.set_slot_head_vocab(b, true);   // f7e966: neutral for conservative AND once idle
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
@@ -12515,7 +12526,12 @@ int main(int argc, char** argv) {
             if (!batch_on() && bt_windows > 0) {
                 const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());
                 const double L = (double) g.n_layers;
-                const double e_vram = (double) (drive.d.cache_hits - bt_hits0), e_pcie = (double) (drive.d.offload_entries - bt_off_ent0),
+                int64_t ar_vram = 0;
+                for (size_t k = 0; k <= stages.size(); ++k) {
+                    ar_vram += stage_verifier((int) k).ar_hits - bt_stage_ar0[k];
+                }
+                const double e_vram = (double) ((drive.d.cache_hits - bt_hits0) + ar_vram),
+                             e_pcie = (double) (drive.d.offload_entries - bt_off_ent0),
                              e_cpu = (double) (drive.d.multi_entries - bt_cpu_ent0);
                 const double e_all = std::max(e_vram + e_pcie + e_cpu, 1.0);
                 std::string per_stage;   // every stage's own host wait for its GPU and its pool time (run_slot_rows recurses)
@@ -12542,7 +12558,7 @@ int main(int argc, char** argv) {
                              (long long) bt_windows, bt_rows / w, (bt_run + bt_commit + bt_emit + bt_adapt_wait) / w, bt_run / w,
                              (ver.ms_wait - bt_wait0) / w, (ver.ms_pool - bt_pool0) / w, bt_commit / w, bt_emit / w,
                              bt_adapt_wait / w, per_stage.c_str(),
-                             (drive.d.multi_misses - bt_miss0) / (w * L), (drive.d.cache_hits - bt_hits0) / (w * L),
+                             (drive.d.multi_misses - bt_miss0) / (w * L), e_vram / (w * L),
                              (drive.d.pcie_experts - bt_pcie0) / (w * L), e_vram / w, 100.0 * e_vram / e_all, e_pcie / w,
                              100.0 * e_pcie / e_all, e_cpu / w, 100.0 * e_cpu / e_all, adapt_txt,
                              1000.0 * bt_rows / std::max(wall, 1e-9), wall);
@@ -12631,7 +12647,9 @@ int main(int argc, char** argv) {
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
+                        std::printf("BDONE %d %lld nonfinite %.1f %lld %lld %lld\n", gi * GS + t,
+                                    (long long) sl.produced, ms, (long long) sl.draft_accepted,
+                                    (long long) sl.draft_offered, (long long) sl.verify_steps);
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
@@ -12639,6 +12657,7 @@ int main(int argc, char** argv) {
                         nan_flush = true;
                         continue;
                     }
+                    ++sl.verify_steps;
                     const int32_t y = outb[t];
                     std::printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
@@ -12650,7 +12669,9 @@ int main(int argc, char** argv) {
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
+                        std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", gi * GS + t, (long long) sl.produced,
+                                    fin, ms, (long long) sl.draft_accepted, (long long) sl.draft_offered,
+                                    (long long) sl.verify_steps);
                         sl.active = false;
                         ver.set_slot_head_vocab(gi * GS + t, true);   // f7e966: neutral for conservative AND once idle
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its

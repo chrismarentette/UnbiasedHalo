@@ -98,6 +98,8 @@ struct Slot {
     int     bslot     = -1;    // >= 0 when this Slot belongs to multislot BGEN/BT/BDONE/BADM/BSTOP
     bool    admit_done = false; // BGEN: DONE arrived; awaiting BADM <slot> <0|1>
     std::string admit_finish;   // BGEN: finish string from DONE
+    bool    batch_has_verify_steps = false; // BDONE carried field 7 (verify_steps)
+    uint64_t batch_verify_steps    = 0;     // real per-slot batch verify/decode steps
     std::string head_vocab; // auto|subset|full, for head_vocab= on the GEN line (frontend-only)
     int loop_passes = 0;    // 0 = engine default, 1..3 = loop_passes= on the GEN line
 
@@ -1267,6 +1269,25 @@ struct strata_context_impl {
                     {
                         std::lock_guard<std::mutex> lk(telemetry_mtx);
                         const int64_t now_us = ggml_time_us();
+                        if (line.pp_has_reused) {
+                            uint64_t cached = (uint64_t) std::max<long long>(0, line.pp_reused);
+                            if (telemetry.n_prompt_tokens > 0 && cached > telemetry.n_prompt_tokens) {
+                                cached = telemetry.n_prompt_tokens;
+                            }
+                            if (cached > telemetry.n_prompt_tokens_cache) {
+                                telemetry.n_prompt_tokens_cache = cached;
+                            }
+                            if (cached > cur_admit->stats.n_prompt_cached) {
+                                cur_admit->stats.n_prompt_cached = cached;
+                            }
+                            if (cached > telemetry.n_prompt_tokens_processed) {
+                                telemetry.n_prompt_tokens_processed = cached;
+                            }
+                            if (cached > telemetry.prompt_cached_accounted) {
+                                metrics.add_prompt_cached(cached - telemetry.prompt_cached_accounted);
+                                telemetry.prompt_cached_accounted = cached;
+                            }
+                        }
                         uint64_t done = (uint64_t) std::max<long long>(0, line.pp_done);
                         if (telemetry.n_prompt_tokens > 0 && done > telemetry.n_prompt_tokens) {
                             done = telemetry.n_prompt_tokens;
@@ -1485,8 +1506,6 @@ struct strata_context_impl {
                 const uint64_t dus = (uint64_t) std::max<int64_t>(1, now_us - ref);
                 metrics.predict.add(1, 1, dus);
                 metrics.predict_bucket.add(1, 1, dus);
-                metrics.n_decode++;
-                metrics.n_busy_slots++;
             } else {
                 // Flush any remaining fresh prompt tokens into /metrics on first generated token
                 const uint64_t fresh_total = telemetry.n_prompt_tokens > telemetry.n_prompt_tokens_cache
@@ -1685,6 +1704,16 @@ struct strata_context_impl {
             s.stats.n_prompt_processed = (uint64_t) std::max<long long>(0, d.prompt_n - (long long) s.stats.n_prompt_cached);
             s.stats.n_draft_tokens     = (uint64_t) d.draft_offered;
             s.stats.n_draft_accepted   = (uint64_t) d.draft_accepted;
+        } else {
+            if (d.draft_offered > 0 || d.draft_accepted > 0) {
+                s.stats.n_draft_tokens      += (uint64_t) std::max<long long>(0, d.draft_offered);
+                s.stats.n_draft_accepted    += (uint64_t) std::max<long long>(0, d.draft_accepted);
+                s.stats.n_draft_verif_steps += (uint64_t) std::max<long long>(0, d.verify_steps);
+            }
+            if (d.has_verify_steps) {
+                s.batch_has_verify_steps = true;
+                s.batch_verify_steps     = (uint64_t) std::max<long long>(0, d.verify_steps);
+            }
         }
         if (s.stats.t_prompt_last == 0) {
             s.stats.update_prompt_last();
@@ -1850,11 +1879,16 @@ struct strata_context_impl {
                     telemetry.gen_metrics_accounted = s.stats.n_gen;
                 }
             }
+            if (s.bslot >= 0) {
+                const uint64_t decode_steps = s.batch_has_verify_steps ? s.batch_verify_steps : s.stats.n_gen;
+                metrics.n_decode     += decode_steps;
+                metrics.n_busy_slots += decode_steps;
+            }
             metrics.n_tokens_max = std::max<uint64_t>(metrics.n_tokens_max, (uint64_t) t.n_tokens() + s.stats.n_gen);
             metrics.n_draft_tokens   += s.stats.n_draft_tokens;
             metrics.n_draft_accepted += s.stats.n_draft_accepted;
             if (s.stats.n_draft_tokens > 0) {
-                metrics.n_draft_verif_steps++;
+                metrics.n_draft_verif_steps += s.stats.n_draft_verif_steps > 0 ? s.stats.n_draft_verif_steps : 1;
             }
         }
 

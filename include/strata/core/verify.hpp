@@ -470,6 +470,7 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
+    int64_t ar_hits = 0;   ///< routed (token, expert) entries served on-device by all-resident zero-doorbell graphs
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
