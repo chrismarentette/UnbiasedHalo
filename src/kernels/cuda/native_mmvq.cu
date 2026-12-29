@@ -2378,8 +2378,8 @@ void q8_packed_grouped_launch(const Q8PackedGroupArgs<NMAT>& args, const Q81Bloc
             args, x, n_in, plan.row_step);
 }
 
-bool native_mmvq_q8_packed_group(const MmvqPackedGroup& group, const void* x_q8_1,
-                                 int n_in, int ncols, void* stream) {
+bool q8_packed_group_dispatch(const MmvqPackedGroup& group, const void* x_q8_1,
+                              int n_in, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
     if (registry.empty() || !q8_packed_group_eligible(group, n_in, ncols, g_multi_exact, x_q8_1 != nullptr, stream != nullptr))
         return false;
@@ -3223,6 +3223,11 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     else
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+}
+
+bool native_mmvq_q8_packed_group(const MmvqPackedGroup& group, const void* x_q8_1,
+                                 int n_in, int ncols, void* stream) {
+    return q8_packed_group_dispatch(group, x_q8_1, n_in, ncols, stream);
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
