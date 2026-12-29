@@ -43,6 +43,14 @@ inline bool hipk_arch_supported(const char* gcn_arch_name) {
     return strata::kernels::gfx_arch_is_gfx11_wmma(gcn_arch_name) || strata::kernels::gfx_arch_is_gfx12_wmma(gcn_arch_name);
 }
 
+/// Whether a ggml IQ type is supported by the gfx11 WMMA register-weights kernel (runr).
+/// kIQ4_NL (20) and kIQ4_XS (23) are excluded on gfx11 because their decode path is not hi-independent;
+/// launch() returns false for them on gfx11 so ds4_iq.cu falls back to its exact non-WMMA reference kernel.
+constexpr inline bool hipk_type_supported_gfx11(int ggml_type) {
+    return ggml_type == 16 || ggml_type == 17 || ggml_type == 18 || ggml_type == 19 ||
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+}
+
 /// The D-matrix row a WMMA fragment element `q` (0..7) of a lane with `hi` (lane >> 4) writes to, for one 16-row
 /// tile: the gfx11 wave32 WMMA lays D's rows 2 * q + hi out over the lane, the gfx12 one 8 * hi + q (the same
 /// mapping as ds4_gguf.cu's set_wmma_row / wmma_gemm.cu's store).  Bijective over rows 0..15 for either mapping

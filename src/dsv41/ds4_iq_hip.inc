@@ -29,6 +29,13 @@ __device__ __forceinline__ h16v frag16(const _Float16* p) {
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(h16v, w);
 }
+__device__ __forceinline__ fv8 wmma16(hv8 a, hv8 b, fv8 c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    return c;
+#endif
+}
 __device__ __forceinline__ fv8 wmma16(h16v a, h16v b, fv8 c) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using h8 = _Float16 __attribute__((ext_vector_type(8)));
@@ -270,6 +277,24 @@ inline int ok_device_mode() {   // the hipk mode for the current device (0 off, 
 
 inline bool ok_device() { return ok_device_mode() != 0; }
 
+inline bool device_is_gfx11() {   // true when the current device is a gfx11 wave32 WMMA part (not gfx12), cached per device
+    static std::atomic<int> state[16];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) return false;
+    int v = state[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp prop{};
+        const bool ok = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
+        const char* gcn = ok ? prop.gcnArchName : nullptr;
+        const bool is_gfx11 = strata::kernels::gfx_arch_is_gfx11_wmma(gcn);
+        const bool is_gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(gcn);
+        v = (is_gfx11 && !is_gfx12) ? 2 : 1;
+        state[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+}
+
 template <int T, bool GU, int BM, int BN, int WM, int WN>
 inline bool run(const SetArgs& a, cudaStream_t s) {
     const int N = GU ? a.n_ff : a.n_embd;
@@ -285,6 +310,7 @@ inline bool launch(const SetArgs& a, cudaStream_t s) {
         return false;
     } else {
         if (!ok_device() || a.max_rows <= 16) return false;
+        if (device_is_gfx11() && !hp::hipk_type_supported_gfx11(T)) return false;
         const int K = GU ? a.n_embd : a.n_ff, N = GU ? a.n_ff : a.n_embd;
         if (K % 256 != 0 || N % 64 != 0 || a.ldx % 8 != 0 || a.ldo % 2 != 0) return false;
         if (((uintptr_t) (GU ? (const void*) a.xf : (const void*) a.xh) & 15) != 0) return false;

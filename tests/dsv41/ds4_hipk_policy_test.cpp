@@ -162,6 +162,21 @@ void test_matrix_parity() {
     }
 }
 
+// 6. hipk_type_supported_gfx11: kIQ4_NL (20) and kIQ4_XS (23) excluded on gfx11; the 7 hi-independent IQ types allowed.
+void test_type_supported_gfx11() {
+    CHECK(hipk_type_supported_gfx11(16));    // kIQ2_XXS
+    CHECK(hipk_type_supported_gfx11(17));    // kIQ2_XS
+    CHECK(hipk_type_supported_gfx11(18));    // kIQ3_XXS
+    CHECK(hipk_type_supported_gfx11(19));    // kIQ1_S
+    CHECK(hipk_type_supported_gfx11(21));    // kIQ3_S
+    CHECK(hipk_type_supported_gfx11(22));    // kIQ2_S
+    CHECK(hipk_type_supported_gfx11(29));    // kIQ1_M
+    CHECK(!hipk_type_supported_gfx11(20));   // kIQ4_NL
+    CHECK(!hipk_type_supported_gfx11(23));   // kIQ4_XS
+    CHECK(!hipk_type_supported_gfx11(0));
+    CHECK(!hipk_type_supported_gfx11(12));   // kQ4_K
+}
+
 }  // namespace
 
 int main() {
@@ -170,6 +185,7 @@ int main() {
     test_lds();
     test_d_row();
     test_matrix_parity();
+    test_type_supported_gfx11();
     std::printf("ds4_hipk_policy_test: OK\n");
     return 0;
 }
