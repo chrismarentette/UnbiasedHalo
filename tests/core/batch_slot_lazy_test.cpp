@@ -217,22 +217,63 @@ void test_lru_cached_victim_and_cache_restore() {
     expect(r1.should_grow_cache && r1.target_cache_bytes == 1280 * kMiB,
            "restore limited by free headroom above reserve");
 
+    // Must NOT grow past total_borrowed_bytes_ (e.g. if an explicit VRAM shrink also reduced the cache).
     auto r2 = st.plan_cache_restore(8 * kGiB, 512 * kMiB, 1 * kGiB, 2 * kGiB);
-    expect(r2.should_grow_cache && r2.target_cache_bytes == 2 * kGiB,
+    expect(r2.should_grow_cache && r2.target_cache_bytes == 1536 * kMiB,
+           "restore capped at total_borrowed_bytes");
+
+    // When total_borrowed_bytes_ covers the full gap, restore is capped at cache_full_bytes.
+    st.record_borrow(1 * kGiB);
+    expect(st.total_borrowed_bytes() == 1536 * kMiB, "cumulative borrow tracked");
+    auto r3 = st.plan_cache_restore(8 * kGiB, 512 * kMiB, 1 * kGiB, 2 * kGiB);
+    expect(r3.should_grow_cache && r3.target_cache_bytes == 2 * kGiB,
            "restore capped at cache_full_bytes");
 
     expect(!st.plan_cache_restore(512 * kMiB, 512 * kMiB, 1 * kGiB, 2 * kGiB).should_grow_cache,
            "no restore when free <= reserve");
 
     st.record_return(256 * kMiB);
-    expect(st.total_borrowed_bytes() == 256 * kMiB, "partial return tracked");
-    st.record_return(1 * kGiB);
+    expect(st.total_borrowed_bytes() == 1280 * kMiB, "partial return tracked");
+    st.record_return(2 * kGiB);
     expect(st.total_borrowed_bytes() == 0, "return saturates at zero");
 
     // Saturating borrow
     st.record_borrow(std::numeric_limits<uint64_t>::max() - 1);
     st.record_borrow(100);
     expect(st.total_borrowed_bytes() == std::numeric_limits<uint64_t>::max(), "borrow saturates at UINT64_MAX");
+}
+
+void test_post_borrow_recheck_fallback() {
+    BatchSlotLazyState st;
+    st.configure(true, 4, 512 * kMiB);
+    st.mark_allocated(0);
+    st.mark_cached(0, true);
+
+    // First pass: elastic cache has 256 MiB above floor -> borrow from cache first.
+    BatchSlotBudgetInput in;
+    in.free_bytes = 768 * kMiB;
+    in.reserve_bytes = 512 * kMiB; // need = 1024 MiB, deficit = 256 MiB
+    in.cache_elastic = true;
+    in.cache_mapped_bytes = 1024 * kMiB;
+    in.cache_floor_bytes = 768 * kMiB;
+    in.cache_segment_bytes = 256 * kMiB;
+    auto p1 = st.plan_admit(1, in);
+    expect(p1.action == BatchSlotAdmitAction::BorrowFromCache && p1.borrow_bytes == 256 * kMiB,
+           "first pass borrows 256 MiB down to floor");
+
+    // Simulated post-borrow recheck where free VRAM only increased by 128 MiB (fragmentation/other alloc).
+    in.cache_mapped_bytes = p1.keep_cache_bytes; // now at floor
+    in.free_bytes = 896 * kMiB;                  // still 128 MiB short of need
+    auto p2 = st.plan_admit(1, in);
+    expect(p2.action == BatchSlotAdmitAction::ReclaimAndRetry && p2.reclaim_slot == 0,
+           "post-borrow recheck falls back to reclaiming cached idle slot when still short");
+
+    // After reclaiming slot 0, recheck converges to AllocateDirect.
+    st.mark_reclaimed(0);
+    in.free_bytes = 1408 * kMiB;
+    auto p3 = st.plan_admit(1, in);
+    expect(p3.action == BatchSlotAdmitAction::AllocateDirect,
+           "recheck converges to AllocateDirect once free VRAM covers slot + reserve");
 }
 
 }  // namespace
@@ -243,6 +284,7 @@ int main() {
     test_borrow_and_floor_enforcement();
     test_reclaim_priority_and_active_protection();
     test_lru_cached_victim_and_cache_restore();
+    test_post_borrow_recheck_fallback();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_slot_lazy_test: %d FAILED\n", g_fail);
         return 1;

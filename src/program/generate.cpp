@@ -5411,14 +5411,24 @@ int main(int argc, char** argv) {
                 if (bslot_bytes[k] == 0) ok_bytes = false;
             }
             size_t fb = 0, tb = 0;
-            {
-                const strata::core::OnDevice on_0(0);
+            bool fit2 = ok_bytes;
+            int fail_dev = 0;
+            uint64_t fail_sb = 0, fail_tb = 0;
+            for (size_t k = 0; fit2 && k < bslot_ss.size(); ++k) {
+                const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+                const strata::core::OnDevice on_k(dev);
                 cudaMemGetInfo(&fb, &tb);
+                if (tb > 0 && bslot_bytes[k] > tb / 2) {
+                    fit2 = false;
+                    fail_dev = dev;
+                    fail_sb = bslot_bytes[k];
+                    fail_tb = (uint64_t) tb;
+                }
             }
-            if (!ok_bytes || (tb > 0 && bslot_bytes[0] > tb / 2)) {
-                std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit in GPU "
-                                     "memory (%.2f GiB each, %.2f GiB total)\n",
-                             (double) bslot_bytes[0] / 1073741824.0, (double) tb / 1073741824.0);
+            if (!fit2) {
+                std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit on CUDA%d "
+                                     "(%.2f GiB each, %.2f GiB total)\n",
+                             fail_dev, (double) fail_sb / 1073741824.0, (double) fail_tb / 1073741824.0);
                 bslot_ss.clear();
                 bslot_buf.clear();
                 bslot_bytes.clear();
@@ -11583,6 +11593,9 @@ int main(int argc, char** argv) {
                 std::string gerr;
                 if (mapped < xcache.full_bytes() &&
                     !xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
+                const int64_t mapped_after = xcache.mapped_bytes();
+                if (bslot_lazy.enabled() && mapped_after > mapped)
+                    bslot_lazy.record_return((uint64_t) (mapped_after - mapped));
                 const int64_t live = xcache.slots();
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
@@ -11708,7 +11721,361 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_SLOT_COPY_DIRECT");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
+        auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
+        auto slot_all_stages_allocated = [&](int b) -> bool {
+            if (b < 0) return false;
+            for (size_t k = 0; k < bslot_ss.size(); ++k)
+                if ((size_t) b >= bslot_ss[k].size() || !bslot_ss[k][(size_t) b]) return false;
+            return true;
+        };
+        auto reclaim_batch_slot = [&](int b, std::string& e) -> bool {
+            if (!bslot_lazy.enabled() || b < 0 || b >= (int) bs.size()) return true;
+            if (!bslot_lazy.is_allocated(b)) return true;
+            if (bs[(size_t) b].active) {
+                e = "lazy slot " + std::to_string(b) + " is still active";
+                return false;
+            }
+            // Phase 1: refuse before mutating anything if any stage is inside stream capture.
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                if (stage_verifier((int) k).stream_capturing()) {
+                    e = "lazy slot reclaim refused during stream capture";
+                    return false;
+                }
+            }
+            // Phase 2: sync and evict captured batch graphs on EVERY stage before detaching or freeing any stage.
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    e = std::string("lazy slot reclaim sync failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (!stage_verifier((int) k).evict_batch_graphs_for_slot(b, e)) return false;
+            }
+            // Phase 3: commit teardown across all stages without leaving b marked cached/allocated on partial failure.
+            BSlot& sl = bs[(size_t) b];
+            sl.cached = false;
+            sl.partial = false;
+            if (ckpt_pool.on())
+                for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+            sl.checks.clear();
+            sl.ids.clear();
+            bool all_ok = true;
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                std::string serr;
+                if (!stage_verifier((int) k).set_slot_session(b, nullptr, serr)) {
+                    if (e.empty()) e = serr;
+                    all_ok = false;
+                    continue;
+                }
+                if (bslot_ss[k][(size_t) b]) {
+                    strata::core::session_free(*bslot_ss[k][(size_t) b]);
+                    bslot_ss[k][(size_t) b].reset();
+                }
+                if (bslot_buf[k][(size_t) b] != nullptr) {
+                    cudaFree(bslot_buf[k][(size_t) b]);
+                    bslot_buf[k][(size_t) b] = nullptr;
+                }
+            }
+            bslot_lazy.mark_reclaimed(b);
+            std::fprintf(stderr, "strata batch: lazy slot %d reclaimed (%d/%d allocated, %llu reclaimed total)\n",
+                         b, bslot_lazy.allocated_count(), bslot_lazy.max_slots(),
+                         (unsigned long long) bslot_lazy.reclaim_count());
+            return all_ok;
+        };
+        auto try_restore_cache_after_reclaim = [&]() {
+            if (!bslot_lazy.enabled() || !xcache.segmented() || bslot_lazy.total_borrowed_bytes() == 0 ||
+                src.complement_ready() || peer.valid())
+                return;
+            for (const PfPart& p : pf_parts)
+                if (!p.lent.empty()) return;
+            if (ver.stream_capturing()) return;
+            std::string ferr;
+            if (!ver.wait_commit(ferr)) return;
+            adapt_quiesce();
+            const strata::core::OnDevice on_0(0);
+            if (cudaDeviceSynchronize() != cudaSuccess) { (void) cudaGetLastError(); return; }
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return; }
+            const uint64_t reserve_b = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
+            const uint64_t mapped_before = (uint64_t) std::max<int64_t>(0, xcache.mapped_bytes());
+            const auto rplan = bslot_lazy.plan_cache_restore(free_b, reserve_b, mapped_before,
+                                                             (uint64_t) std::max<int64_t>(0, xcache.full_bytes()));
+            if (!rplan.should_grow_cache) return;
+            std::string gerr;
+            (void) xcache.grow((int64_t) rplan.target_cache_bytes, gerr);
+            const uint64_t mapped_after = (uint64_t) std::max<int64_t>(0, xcache.mapped_bytes());
+            if (mapped_after <= mapped_before) return;
+            const int64_t live_slots = xcache.slots();
+            std::vector<std::pair<int32_t, int32_t>> keep_out;
+            auto next_res = host_res;
+            bool queued = false;
+            bool refill_ok = true;
+            for (const auto& [i, slot] : vram_evicted) {
+                if (slot >= live_slots) { keep_out.emplace_back(i, slot); continue; }
+                if (srcp == nullptr) { refill_ok = false; ferr = "no expert source"; break; }
+                const int64_t layer = i / g.n_expert;
+                const int64_t pick = strata::core::refill_detail::pick_refill_expert(
+                    i, layer, g.n_expert, host_res, next_res,
+                    [&](size_t j) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[j]; });
+                if (pick < 0) continue;
+                const uint8_t* blob = srcp->blob_stable(layer, pick % g.n_expert);
+                if (blob == nullptr || !xcache.fill_slot_queued(slot, blob, ferr,
+                        (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                    std::string derr;
+                    if (strata::core::refill_detail::refill_needs_drain(queued))
+                        (void) xcache.drain_after_failed_refill(derr);
+                    refill_ok = false;
+                    break;
+                }
+                srcp->note_async_read(blob, nullptr);
+                next_res[(size_t) pick] = slot;
+                queued = true;
+            }
+            if (!refill_ok) {
+                std::fprintf(stderr, "strata batch: lazy slot restore refill incomplete: %s\n", ferr.c_str());
+            } else {
+                const bool synced = xcache.sync_queued(ferr, /*drain_on_failure=*/true);
+                if (strata::core::refill_detail::commit_refill_if_synced(synced, [&] {
+                        if (next_res.size() == host_res.size())
+                            std::copy(next_res.begin(), next_res.end(), host_res.begin());
+                        vram_evicted.swap(keep_out);
+                    })) {
+                    res_upload();
+                } else {
+                    std::fprintf(stderr, "strata batch: lazy slot restore sync failed: %s\n", ferr.c_str());
+                }
+            }
+            relend();
+            bslot_lazy.record_return(mapped_after - mapped_before);
+            std::fprintf(stderr, "strata batch: lazy slot restore grew expert cache %.2f -> %.2f GiB "
+                                 "(%lld/%lld slots, %.2f GiB still borrowed)\n",
+                         (double) mapped_before / 1073741824.0, (double) mapped_after / 1073741824.0,
+                         (long long) xcache.slots(), (long long) xcache.full_slots(),
+                         (double) bslot_lazy.total_borrowed_bytes() / 1073741824.0);
+        };
+        auto ensure_batch_slot_allocated = [&](int b, std::string& e) -> bool {
+            if (!bslot_lazy.enabled()) return true;
+            if (b < 0 || b >= bslot_lazy.max_slots()) {
+                e = "lazy slot index out of range";
+                return false;
+            }
+            if (bslot_lazy.is_allocated(b) && slot_all_stages_allocated(b)) return true;
+            const bool any_cap = [&] {
+                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                    if (stage_verifier((int) k).stream_capturing()) return true;
+                return false;
+            }();
+            if (any_cap) {
+                e = "lazy slot allocation refused during active stream capture";
+                return false;
+            }
+            const uint64_t reserve_b = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
+            bool cache_can_shrink = bslot_ss.size() == 1 && xcache.segmented() && !src.complement_ready() && !peer.valid();
+            for (const PfPart& p : pf_parts)
+                if (!p.lent.empty()) cache_can_shrink = false;
+            const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
+                128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
+            const uint64_t floor_b = (uint64_t) std::max<int64_t>(0, xcache.bytes_of(floor_slots));
+            bool borrowed_this_call = false;
+            auto restore_on_fail = [&]() {
+                if ((borrowed_this_call || !batch_on()) && bslot_lazy.total_borrowed_bytes() > 0)
+                    try_restore_cache_after_reclaim();
+            };
+            bool ready_to_alloc = false;
+            const int max_iters = bslot_lazy.max_slots() * 2 + 16;
+            for (int iter = 0; iter < max_iters; ++iter) {
+                // Multi-GPU: verify secondary stages can fit before touching CUDA0's cache or allocating stage 0.
+                bool secondary_short = false;
+                for (size_t k = 1; k < bslot_ss.size(); ++k) {
+                    const int dev_k = stages[k - 1]->dev;
+                    size_t free_k = 0, total_k = 0;
+                    {
+                        const strata::core::OnDevice on_k(dev_k);
+                        if (cudaMemGetInfo(&free_k, &total_k) != cudaSuccess) {
+                            restore_on_fail();
+                            e = std::string("lazy slot budget query failed on CUDA") + std::to_string(dev_k) + ": " +
+                                cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                    }
+                    if ((uint64_t) free_k < bslot_bytes[k]) {
+                        int victim = bslot_lazy.pick_idle_reclaim_victim(b, /*include_cached=*/false);
+                        if (victim < 0) victim = bslot_lazy.pick_idle_reclaim_victim(b, /*include_cached=*/true);
+                        if (victim >= 0) {
+                            if (!reclaim_batch_slot(victim, e)) {
+                                restore_on_fail();
+                                return false;
+                            }
+                            secondary_short = true;
+                            break;
+                        }
+                        restore_on_fail();
+                        e = "lazy slot " + std::to_string(b) + " refused: insufficient VRAM on CUDA" +
+                            std::to_string(dev_k) + " (need " +
+                            std::to_string((unsigned long long) (bslot_bytes[k] >> 20)) + " MiB, free " +
+                            std::to_string((unsigned long long) ((uint64_t) free_k >> 20)) + " MiB)";
+                        return false;
+                    }
+                }
+                if (secondary_short) continue;
+                size_t free_b = 0, total_b = 0;
+                {
+                    const strata::core::OnDevice on_0(0);
+                    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                        restore_on_fail();
+                        e = std::string("lazy slot budget query failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                }
+                strata::core::BatchSlotBudgetInput bin;
+                bin.free_bytes = (uint64_t) free_b;
+                bin.reserve_bytes = reserve_b;
+                bin.cache_mapped_bytes = (uint64_t) std::max<int64_t>(0, xcache.mapped_bytes());
+                bin.cache_floor_bytes = floor_b;
+                bin.cache_segment_bytes = (uint64_t) std::max<int64_t>(0, xcache.segment_bytes());
+                bin.cache_elastic = cache_can_shrink;
+                bin.in_graph_capture = any_cap;
+                const auto plan = bslot_lazy.plan_admit(b, bin);
+                if (plan.action == strata::core::BatchSlotAdmitAction::ReuseAllocated) {
+                    if (slot_all_stages_allocated(b)) return true;
+                    restore_on_fail();
+                    e = "lazy slot " + std::to_string(b) + " is partially allocated; refusing reuse";
+                    return false;
+                }
+                if (plan.action == strata::core::BatchSlotAdmitAction::AllocateDirect) {
+                    ready_to_alloc = true;
+                    break;
+                }
+                if (plan.action == strata::core::BatchSlotAdmitAction::ReclaimAndRetry) {
+                    if (!reclaim_batch_slot(plan.reclaim_slot, e)) {
+                        restore_on_fail();
+                        return false;
+                    }
+                    continue;
+                }
+                if (plan.action == strata::core::BatchSlotAdmitAction::BorrowFromCache) {
+                    if (!ver.wait_commit(e)) {
+                        restore_on_fail();
+                        return false;
+                    }
+                    adapt_quiesce();
+                    {
+                        const strata::core::OnDevice on_0(0);
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            restore_on_fail();
+                            e = std::string("lazy slot borrow sync failed: ") + cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                    }
+                    const uint64_t mapped_before = (uint64_t) std::max<int64_t>(0, xcache.mapped_bytes());
+                    const bool shrink_ok = xcache.shrink((int64_t) plan.keep_cache_bytes, e);
+                    const int64_t live_slots = xcache.slots();
+                    const uint64_t mapped_after = (uint64_t) std::max<int64_t>(0, xcache.mapped_bytes());
+                    if (mapped_after < mapped_before) {
+                        for (size_t i = 0; i < host_res.size(); ++i)
+                            if (host_res[i] >= live_slots) {
+                                vram_evicted.emplace_back((int32_t) i, host_res[i]);
+                                host_res[i] = strata::core::kNotResident;
+                            }
+                        res_upload();
+                        relend();
+                        bslot_lazy.record_borrow(mapped_before - mapped_after);
+                        borrowed_this_call = true;
+                    }
+                    if (!shrink_ok) {
+                        restore_on_fail();
+                        return false;
+                    }
+                    if (mapped_after >= mapped_before) cache_can_shrink = false;
+                    std::fprintf(stderr, "strata batch: lazy slot %d borrowed %.2f GiB from expert cache "
+                                         "(%.2f -> %.2f GiB, %lld/%lld slots)\n",
+                                 b, (double) (mapped_before > mapped_after ? mapped_before - mapped_after : 0) / 1073741824.0,
+                                 (double) mapped_before / 1073741824.0, (double) mapped_after / 1073741824.0,
+                                 (long long) live_slots, (long long) xcache.full_slots());
+                    // Re-query live free VRAM and re-run plan_admit before allocating.
+                    continue;
+                }
+                restore_on_fail();
+                e = "lazy slot " + std::to_string(b) + " refused: insufficient VRAM budget (short " +
+                    std::to_string((unsigned long long) (plan.deficit_bytes >> 20)) + " MiB)";
+                return false;
+            }
+            if (!ready_to_alloc) {
+                restore_on_fail();
+                e = "lazy slot " + std::to_string(b) + " refused: budget negotiation did not converge";
+                return false;
+            }
+            size_t done_stages = 0;
+            auto rollback = [&] {
+                for (size_t j = done_stages; j-- > 0;) {
+                    const strata::core::OnDevice on_j(j == 0 ? 0 : stages[j - 1]->dev);
+                    std::string rerr;
+                    (void) stage_verifier((int) j).set_slot_session(b, nullptr, rerr);
+                    if (bslot_ss[j][(size_t) b]) {
+                        strata::core::session_free(*bslot_ss[j][(size_t) b]);
+                        bslot_ss[j][(size_t) b].reset();
+                    }
+                    if (bslot_buf[j][(size_t) b] != nullptr) {
+                        cudaFree(bslot_buf[j][(size_t) b]);
+                        bslot_buf[j][(size_t) b] = nullptr;
+                    }
+                }
+            };
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+                const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+                const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+                const uint64_t bytes = bslot_bytes[k];
+                const strata::core::OnDevice on_k(dev);
+                const strata::core::SessionState& main_ss = k == 0 ? ss : stages[k - 1]->ss;
+                const strata::core::QsaState* share_rope =
+                    (main_ss.qsa_states != nullptr && main_ss.qsa_alloc > 0 && main_ss.qsa_ord0 >= 0)
+                        ? &main_ss.qsa_states[main_ss.qsa_ord0]
+                        : nullptr;
+                auto u = std::make_unique<strata::core::SessionState>();
+                void* buf = nullptr;
+                if (cudaMalloc(&buf, bytes) != cudaSuccess ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, share_rope) == 0) {
+                    cudaGetLastError();
+                    if (buf != nullptr) {
+                        strata::core::session_free(*u);
+                        cudaFree(buf);
+                    }
+                    rollback();
+                    restore_on_fail();
+                    e = "lazy slot " + std::to_string(b) + " allocation failed on CUDA" + std::to_string(dev);
+                    return false;
+                }
+                strata::core::session_zero(*u, g, nullptr, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess ||
+                    !stage_verifier((int) k).set_slot_session(b, u.get(), e)) {
+                    cudaGetLastError();
+                    strata::core::session_free(*u);
+                    cudaFree(buf);
+                    rollback();
+                    restore_on_fail();
+                    if (e.empty()) e = "lazy slot " + std::to_string(b) + " init failed on CUDA" + std::to_string(dev);
+                    return false;
+                }
+                bslot_ss[k][(size_t) b] = std::move(u);
+                bslot_buf[k][(size_t) b] = buf;
+                done_stages = k + 1;
+            }
+            bslot_lazy.mark_allocated(b);
+            std::fprintf(stderr, "strata batch: lazy slot %d allocated (%d/%d live, %.2f GiB each, "
+                                 "%llu allocs total, %.2f GiB borrowed)\n",
+                         b, bslot_lazy.allocated_count(), bslot_lazy.max_slots(),
+                         (double) bslot_lazy.slot_bytes() / 1073741824.0,
+                         (unsigned long long) bslot_lazy.alloc_count(),
+                         (double) bslot_lazy.total_borrowed_bytes() / 1073741824.0);
+            return true;
+        };
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+            if (!slot_all_stages_allocated(b)) {
+                e = "batch slot " + std::to_string(b) + " is not allocated on every stage";
+                return false;
+            }
             const int64_t upto = (int64_t) ids.size();
             auto sync_all = [&]() {
                 bool ok = true;
@@ -11741,6 +12108,10 @@ int main(int argc, char** argv) {
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             if (!ensure_batch_slot_allocated(b, e)) return false;
+            if (!slot_all_stages_allocated(b)) {
+                e = "lazy slot " + std::to_string(b) + " is not allocated on every stage";
+                return false;
+            }
             const int64_t upto = (int64_t) ids.size();
             if (slot_copy_direct) {
                 if (!direct_slot_copy(true, b, ids, e)) return false;
@@ -11785,7 +12156,7 @@ int main(int argc, char** argv) {
         // conversation an idle slot holds reads on from there.  Every stage, the same calls.
         // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
         auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
-            if (bslot_lazy.enabled() && !bslot_lazy.is_allocated(b)) {
+            if (bslot_lazy.enabled() && (!bslot_lazy.is_allocated(b) || !slot_all_stages_allocated(b))) {
                 e = "lazy slot " + std::to_string(b) + " is not allocated";
                 return false;
             }
@@ -11831,256 +12202,6 @@ int main(int argc, char** argv) {
                     return false;
                 mtp.set_prompt_len(upto);
             }
-            return true;
-        };
-        auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
-        auto reclaim_batch_slot = [&](int b, std::string& e) -> bool {
-            if (!bslot_lazy.enabled() || b < 0 || b >= (int) bs.size()) return true;
-            if (!bslot_lazy.is_allocated(b)) return true;
-            if (bs[(size_t) b].active) {
-                e = "lazy slot " + std::to_string(b) + " is still active";
-                return false;
-            }
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                if (stage_verifier((int) k).stream_capturing()) {
-                    e = "lazy slot reclaim refused during stream capture";
-                    return false;
-                }
-            }
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) {
-                    e = std::string("lazy slot reclaim sync failed: ") + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
-                strata::core::Verifier& vk = stage_verifier((int) k);
-                if (!vk.evict_batch_graphs_for_slot(b, e) || !vk.set_slot_session(b, nullptr, e)) return false;
-                if (bslot_ss[k][(size_t) b]) {
-                    strata::core::session_free(*bslot_ss[k][(size_t) b]);
-                    bslot_ss[k][(size_t) b].reset();
-                }
-                if (bslot_buf[k][(size_t) b] != nullptr) {
-                    cudaFree(bslot_buf[k][(size_t) b]);
-                    bslot_buf[k][(size_t) b] = nullptr;
-                }
-            }
-            BSlot& sl = bs[(size_t) b];
-            sl.cached = false;
-            sl.partial = false;
-            if (ckpt_pool.on())
-                for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
-            sl.checks.clear();
-            sl.ids.clear();
-            bslot_lazy.mark_reclaimed(b);
-            std::fprintf(stderr, "strata batch: lazy slot %d reclaimed (%d/%d allocated, %llu reclaimed total)\n",
-                         b, bslot_lazy.allocated_count(), bslot_lazy.max_slots(),
-                         (unsigned long long) bslot_lazy.reclaim_count());
-            return true;
-        };
-        auto try_restore_cache_after_reclaim = [&]() {
-            if (!bslot_lazy.enabled() || !xcache.segmented() || bslot_lazy.total_borrowed_bytes() == 0 ||
-                src.complement_ready() || peer.valid())
-                return;
-            for (const PfPart& p : pf_parts)
-                if (!p.lent.empty()) return;
-            std::string ferr;
-            if (!ver.wait_commit(ferr)) return;
-            adapt_quiesce();
-            const strata::core::OnDevice on_0(0);
-            if (cudaDeviceSynchronize() != cudaSuccess) { (void) cudaGetLastError(); return; }
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return; }
-            const uint64_t reserve_b = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
-            const uint64_t mapped_before = (uint64_t) xcache.mapped_bytes();
-            const auto rplan = bslot_lazy.plan_cache_restore(free_b, reserve_b, mapped_before,
-                                                             (uint64_t) xcache.full_bytes());
-            if (!rplan.should_grow_cache) return;
-            std::string gerr;
-            (void) xcache.grow((int64_t) rplan.target_cache_bytes, gerr);
-            const uint64_t mapped_after = (uint64_t) xcache.mapped_bytes();
-            if (mapped_after <= mapped_before) return;
-            const int64_t live_slots = xcache.slots();
-            std::vector<std::pair<int32_t, int32_t>> keep_out;
-            auto next_res = host_res;
-            bool queued = false;
-            bool refill_ok = true;
-            for (const auto& [i, slot] : vram_evicted) {
-                if (slot >= live_slots) { keep_out.emplace_back(i, slot); continue; }
-                if (srcp == nullptr) { refill_ok = false; break; }
-                const int64_t layer = i / g.n_expert;
-                const int64_t pick = strata::core::refill_detail::pick_refill_expert(
-                    i, layer, g.n_expert, host_res, next_res,
-                    [&](size_t j) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[j]; });
-                if (pick < 0) continue;
-                const uint8_t* blob = srcp->blob_stable(layer, pick % g.n_expert);
-                if (blob == nullptr || !xcache.fill_slot_queued(slot, blob, ferr,
-                        (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
-                    std::string derr;
-                    if (strata::core::refill_detail::refill_needs_drain(queued))
-                        (void) xcache.drain_after_failed_refill(derr);
-                    refill_ok = false;
-                    break;
-                }
-                srcp->note_async_read(blob, nullptr);
-                next_res[(size_t) pick] = slot;
-                queued = true;
-            }
-            if (refill_ok) {
-                const bool synced = xcache.sync_queued(ferr, /*drain_on_failure=*/true);
-                if (strata::core::refill_detail::commit_refill_if_synced(synced, [&] {
-                        if (next_res.size() == host_res.size())
-                            std::copy(next_res.begin(), next_res.end(), host_res.begin());
-                        vram_evicted.swap(keep_out);
-                    })) {
-                    res_upload();
-                }
-            }
-            relend();
-            bslot_lazy.record_return(mapped_after - mapped_before);
-            std::fprintf(stderr, "strata batch: lazy slot restore grew expert cache %.2f -> %.2f GiB "
-                                 "(%lld/%lld slots, %.2f GiB still borrowed)\n",
-                         (double) mapped_before / 1073741824.0, (double) mapped_after / 1073741824.0,
-                         (long long) xcache.slots(), (long long) xcache.full_slots(),
-                         (double) bslot_lazy.total_borrowed_bytes() / 1073741824.0);
-        };
-        auto ensure_batch_slot_allocated = [&](int b, std::string& e) -> bool {
-            if (!bslot_lazy.enabled()) return true;
-            if (b < 0 || b >= bslot_lazy.max_slots()) {
-                e = "lazy slot index out of range";
-                return false;
-            }
-            if (bslot_lazy.is_allocated(b)) return true;
-            const bool any_cap = [&] {
-                for (size_t k = 0; k < bslot_ss.size(); ++k)
-                    if (stage_verifier((int) k).stream_capturing()) return true;
-                return false;
-            }();
-            const uint64_t reserve_b = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
-            bool cache_can_shrink = xcache.segmented() && !src.complement_ready() && !peer.valid();
-            for (const PfPart& p : pf_parts)
-                if (!p.lent.empty()) cache_can_shrink = false;
-            const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-                128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
-            const uint64_t floor_b = (uint64_t) std::max<int64_t>(0, xcache.bytes_of(floor_slots));
-            for (int iter = 0; iter <= bslot_lazy.max_slots(); ++iter) {
-                size_t free_b = 0, total_b = 0;
-                {
-                    const strata::core::OnDevice on_0(0);
-                    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-                        e = std::string("lazy slot budget query failed: ") + cudaGetErrorString(cudaGetLastError());
-                        return false;
-                    }
-                }
-                strata::core::BatchSlotBudgetInput bin;
-                bin.free_bytes = (uint64_t) free_b;
-                bin.reserve_bytes = reserve_b;
-                bin.cache_mapped_bytes = (uint64_t) std::max<int64_t>(0, xcache.mapped_bytes());
-                bin.cache_floor_bytes = floor_b;
-                bin.cache_segment_bytes = (uint64_t) std::max<int64_t>(0, xcache.segment_bytes());
-                bin.cache_elastic = cache_can_shrink;
-                bin.in_graph_capture = any_cap;
-                const auto plan = bslot_lazy.plan_admit(b, bin);
-                if (plan.action == strata::core::BatchSlotAdmitAction::ReuseAllocated) return true;
-                if (plan.action == strata::core::BatchSlotAdmitAction::AllocateDirect) break;
-                if (plan.action == strata::core::BatchSlotAdmitAction::ReclaimAndRetry) {
-                    if (!reclaim_batch_slot(plan.reclaim_slot, e)) return false;
-                    continue;
-                }
-                if (plan.action == strata::core::BatchSlotAdmitAction::BorrowFromCache) {
-                    if (!ver.wait_commit(e)) return false;
-                    adapt_quiesce();
-                    {
-                        const strata::core::OnDevice on_0(0);
-                        if (cudaDeviceSynchronize() != cudaSuccess) {
-                            e = std::string("lazy slot borrow sync failed: ") + cudaGetErrorString(cudaGetLastError());
-                            return false;
-                        }
-                    }
-                    const uint64_t mapped_before = (uint64_t) xcache.mapped_bytes();
-                    if (!xcache.shrink((int64_t) plan.keep_cache_bytes, e)) return false;
-                    const int64_t live_slots = xcache.slots();
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= live_slots) {
-                            vram_evicted.emplace_back((int32_t) i, host_res[i]);
-                            host_res[i] = strata::core::kNotResident;
-                        }
-                    res_upload();
-                    relend();
-                    const uint64_t mapped_after = (uint64_t) xcache.mapped_bytes();
-                    if (mapped_before > mapped_after)
-                        bslot_lazy.record_borrow(mapped_before - mapped_after);
-                    std::fprintf(stderr, "strata batch: lazy slot %d borrowed %.2f GiB from expert cache "
-                                         "(%.2f -> %.2f GiB, %lld/%lld slots)\n",
-                                 b, (double) (mapped_before > mapped_after ? mapped_before - mapped_after : 0) / 1073741824.0,
-                                 (double) mapped_before / 1073741824.0, (double) mapped_after / 1073741824.0,
-                                 (long long) live_slots, (long long) xcache.full_slots());
-                    break;
-                }
-                e = any_cap ? "lazy slot allocation refused during active stream capture"
-                            : "lazy slot " + std::to_string(b) + " refused: insufficient VRAM budget (short " +
-                                  std::to_string((unsigned long long) (plan.deficit_bytes >> 20)) + " MiB)";
-                return false;
-            }
-            size_t done_stages = 0;
-            auto rollback = [&] {
-                for (size_t j = done_stages; j-- > 0;) {
-                    const strata::core::OnDevice on_j(j == 0 ? 0 : stages[j - 1]->dev);
-                    std::string rerr;
-                    (void) stage_verifier((int) j).set_slot_session(b, nullptr, rerr);
-                    if (bslot_ss[j][(size_t) b]) {
-                        strata::core::session_free(*bslot_ss[j][(size_t) b]);
-                        bslot_ss[j][(size_t) b].reset();
-                    }
-                    if (bslot_buf[j][(size_t) b] != nullptr) {
-                        cudaFree(bslot_buf[j][(size_t) b]);
-                        bslot_buf[j][(size_t) b] = nullptr;
-                    }
-                }
-            };
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                const int dev = k == 0 ? 0 : stages[k - 1]->dev;
-                const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
-                const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
-                const uint64_t bytes = bslot_bytes[k];
-                const strata::core::OnDevice on_k(dev);
-                auto u = std::make_unique<strata::core::SessionState>();
-                void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess ||
-                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
-                    cudaGetLastError();
-                    if (buf != nullptr) {
-                        strata::core::session_free(*u);
-                        cudaFree(buf);
-                    }
-                    rollback();
-                    if (!batch_on() && bslot_lazy.total_borrowed_bytes() > 0)
-                        try_restore_cache_after_reclaim();
-                    e = "lazy slot " + std::to_string(b) + " allocation failed on CUDA" + std::to_string(dev);
-                    return false;
-                }
-                strata::core::session_zero(*u, g, nullptr, nullptr);
-                if (cudaDeviceSynchronize() != cudaSuccess ||
-                    !stage_verifier((int) k).set_slot_session(b, u.get(), e)) {
-                    cudaGetLastError();
-                    strata::core::session_free(*u);
-                    cudaFree(buf);
-                    rollback();
-                    if (!batch_on() && bslot_lazy.total_borrowed_bytes() > 0)
-                        try_restore_cache_after_reclaim();
-                    if (e.empty()) e = "lazy slot " + std::to_string(b) + " init failed on CUDA" + std::to_string(dev);
-                    return false;
-                }
-                bslot_ss[k][(size_t) b] = std::move(u);
-                bslot_buf[k][(size_t) b] = buf;
-                done_stages = k + 1;
-            }
-            bslot_lazy.mark_allocated(b);
-            std::fprintf(stderr, "strata batch: lazy slot %d allocated (%d/%d live, %.2f GiB each, "
-                                 "%llu allocs total, %.2f GiB borrowed)\n",
-                         b, bslot_lazy.allocated_count(), bslot_lazy.max_slots(),
-                         (double) bslot_lazy.slot_bytes() / 1073741824.0,
-                         (unsigned long long) bslot_lazy.alloc_count(),
-                         (double) bslot_lazy.total_borrowed_bytes() / 1073741824.0);
             return true;
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
@@ -14553,7 +14674,15 @@ int main(int argc, char** argv) {
                     }
                     if (can) {
                         bs[(size_t) ys].cached = false;   // half written
+                        bs[(size_t) ys].partial = false;
                         bslot_lazy.mark_cached(ys, false);
+                        if (bslot_lazy.enabled() && !bs[(size_t) ys].active &&
+                            bslot_lazy.is_allocated(ys)) {
+                            std::string rerr;
+                            (void) reclaim_batch_slot(ys, rerr);
+                            if (!batch_on() && bslot_lazy.total_borrowed_bytes() > 0)
+                                try_restore_cache_after_reclaim();
+                        }
                     }
                     std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());

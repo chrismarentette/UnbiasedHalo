@@ -77,7 +77,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, const QsaState* share_rope) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -120,7 +120,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j],
+                           j == 0 ? share_rope : &s.qsa_states[s.qsa_ord0]) == 0)
             return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
@@ -136,20 +137,25 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+    if (s.qsa_states == nullptr || s.qsa_ord0 < 0) return;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (q.owns_rope) {
+            strata::kernels::rope_table_release(q.cos_tab);
+            q.owns_rope = false;
         }
+    }
 }
 
 void session_free(SessionState& s) {
     session_release(s);
     if (s.qsa_states != nullptr) {
-        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
-            QsaState& q = s.qsa_states[s.qsa_ord0 + j];
-            if (q.host_step != nullptr) { cudaFreeHost(q.host_step); q.host_step = nullptr; }
-            if (q.host_pos != nullptr) { cudaFreeHost(q.host_pos); q.host_pos = nullptr; }
+        if (s.qsa_ord0 >= 0) {
+            for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+                QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+                if (q.host_step != nullptr) { cudaFreeHost(q.host_step); q.host_step = nullptr; }
+                if (q.host_pos != nullptr) { cudaFreeHost(q.host_pos); q.host_pos = nullptr; }
+            }
         }
         delete[] s.qsa_states;
         s.qsa_states = nullptr;

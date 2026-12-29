@@ -233,8 +233,10 @@ public:
             return plan;
         const uint64_t headroom = free_bytes - reserve_bytes;
         const uint64_t missing = cache_full_bytes - cache_mapped_bytes;
+        const uint64_t recoverable = std::min({headroom, missing, total_borrowed_bytes_});
+        if (recoverable == 0) return plan;
         plan.should_grow_cache = true;
-        plan.target_cache_bytes = cache_mapped_bytes + std::min(headroom, missing);
+        plan.target_cache_bytes = cache_mapped_bytes + recoverable;
         return plan;
     }
 
