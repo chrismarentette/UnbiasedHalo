@@ -9,6 +9,7 @@
 //   -DSTRATA_NEGCTL_HY4_GGUF_PERF_BAD_BIAS     (corrupts fp16 magic bias 1152/1032/1040)
 //   -DSTRATA_NEGCTL_HY4_GGUF_PERF_GRID_Y       (breaks R3 gridDim.x = P / <= 65535 invariant)
 //   -DSTRATA_NEGCTL_HY4_GGUF_BAD_SCALE         (corrupts UE4M3 scale exponent bias in hy4_gguf_quants.h)
+//   -DSTRATA_NEGCTL_HY4_GGUF_PERF_NONDET_REDUCE (reverses slot reduction order, breaking M==1 vs M>1 0-ULP parity)
 
 #include <atomic>
 #include <cmath>
@@ -659,9 +660,8 @@ static void test_k_moe_gguf_grouped_and_tsan() {
     }
     CHECK(gu_expert_loads.load() == active.size());
 
-    // Stage 2: grouped down + atomic float accumulate (exercised concurrently under TSan!)
-    std::vector<std::atomic<float>> z_out((size_t)M * D);
-    for (auto& a : z_out) a.store(0.0f, std::memory_order_relaxed);
+    // Stage 2: grouped down writing disjoint per-pair outputs pair_out[pid * D + row] (zero atomicAdd, TSan-clean!)
+    std::vector<float> pair_out((size_t)P * D, 0.0f);
     std::atomic<size_t> dn_expert_loads{0};
     {
         std::vector<std::thread> threads;
@@ -694,12 +694,7 @@ static void test_k_moe_gguf_grouped_and_tsan() {
                         }
                         for (int mm = 0; mm < mcnt; ++mm) {
                             const int pid = pairs[base + m0 + mm];
-                            const int tok = pid / TOPK;
-                            const float contrib = topk_w[pid] * (acc[mm] * ds[e]);
-                            // CAS atomicAdd matching GPU atomicAdd(float*, float)
-                            auto& dst = z_out[(size_t)tok * D + row];
-                            float old = dst.load(std::memory_order_relaxed);
-                            while (!dst.compare_exchange_weak(old, old + contrib, std::memory_order_relaxed)) {}
+                            pair_out[(size_t)pid * D + row] = topk_w[pid] * (acc[mm] * ds[e]);
                         }
                     }
                 }
@@ -708,6 +703,59 @@ static void test_k_moe_gguf_grouped_and_tsan() {
         for (auto& th : threads) th.join();
     }
     CHECK(dn_expert_loads.load() == active.size());
+
+    // Deterministic fixed slot-order reduction (mirrors k_moe_gguf_reduce_pairs)
+    std::vector<float> z_out((size_t)M * D, 0.0f);
+    for (int t = 0; t < M; ++t) {
+        for (int row = 0; row < D; ++row) {
+            float acc = 0.0f;
+#ifdef STRATA_NEGCTL_HY4_GGUF_PERF_NONDET_REDUCE
+            for (int s = TOPK - 1; s >= 0; --s) {
+#else
+            for (int s = 0; s < TOPK; ++s) {
+#endif
+                const int p = t * TOPK + s;
+                const int e = topk_idx[p];
+                if ((unsigned)e >= (unsigned)E_TEST) continue;
+                acc += pair_out[(size_t)p * D + row];
+            }
+            z_out[(size_t)t * D + row] = acc;
+        }
+    }
+
+    // M==1 vs M>1 bit-exact (0-ULP) parity check: sequential per-token k_moe_gguf_dn_reduce order
+    for (int t = 0; t < M; ++t) {
+        for (int row = 0; row < D; ++row) {
+            float acc_m1 = 0.0f;
+            for (int s = 0; s < TOPK; ++s) {
+                const int p = t * TOPK + s;
+                const int e = topk_idx[p];
+                if ((unsigned)e >= (unsigned)E_TEST) continue;
+                const uint8_t* dp = Wd.data() + ((size_t)e * D + (size_t)row) * d_rb;
+                float sum = 0.0f;
+                for (int ib = 0; ib < nb; ++ib) {
+                    std::vector<uint32_t> wd_buf;
+                    const uint32_t md = (uint32_t)((uintptr_t)(dp + (size_t)ib * d_bb) & 15u);
+                    stage_chunk_aligned(dp + (size_t)ib * d_bb, d_bb, md, wd_buf);
+                    for (int sub = 0; sub < 4; ++sub) {
+                        float wf[8];
+                        float dd = 0.0f;
+                        unpack_8_f32_host(fmt_d, wd_buf.data(), md, sub, wf, dd);
+                        const float* hp = h_out.data() + (size_t)p * D + ib * 32 + sub * 8;
+                        float pr = 0.0f;
+                        for (int j = 0; j < 8; ++j) pr += wf[j] * hp[j];
+                        sum += dd * pr;
+                    }
+                }
+                acc_m1 += topk_w[p] * (sum * ds[e]);
+            }
+            const float got = z_out[(size_t)t * D + row];
+            uint32_t b_got = 0, b_m1 = 0;
+            std::memcpy(&b_got, &got, 4);
+            std::memcpy(&b_m1, &acc_m1, 4);
+            CHECK(b_got == b_m1);
+        }
+    }
 
     // Reference check via gguf_moe_eval_pair_ref from hy4_gguf_quants.h
     float worst_err = 0.0f;
@@ -724,13 +772,13 @@ static void test_k_moe_gguf_grouped_and_tsan() {
                 D, e, zf.data() + (size_t)t * D, topk_w[p], ref.data(), swiglu_lim));
         }
         for (int r = 0; r < D; ++r) {
-            const float got = z_out[(size_t)t * D + r].load(std::memory_order_relaxed);
+            const float got = z_out[(size_t)t * D + r];
             const float err = std::fabs(got - ref[r]);
             if (err > worst_err) worst_err = err;
             CHECK(err <= 1e-4f);
         }
     }
-    std::printf("k_moe_gguf_grouped parity (mixed 101/Q4_0/103 + TSan): worst_abs_err=%.3e (limit 1.000e-4)\n", worst_err);
+    std::printf("k_moe_gguf_grouped parity (mixed 101/Q4_0/103 + TSan + 0-ULP M==1 vs M>1): worst_abs_err=%.3e (limit 1.000e-4)\n", worst_err);
 }
 
 // 4. Verify R3 gridDim.x = P and gridDim.y <= 65535 safety invariants (including P > 65535).
