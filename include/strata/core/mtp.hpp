@@ -79,6 +79,11 @@ public:
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
+    /// Direct event-ordered async D2D copy of draft K/V prefix [0, upto) from `src` onto this drafter's stream
+    /// (unbiased-halo:203db9).  Copies the exact same bytes as conversation_kv_save + conversation_kv_restore
+    /// (include_index = false) without host staging or cudaDeviceSynchronize(), ordering dst after src (RAW) and
+    /// src after dst (WAR) via per-drafter events.
+    bool copy_kv_from(MtpDrafter& src, int64_t upto, std::string& err);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
     /// `head_sub` (S27) is the head's compact vocab when one is applied: the reservation shrinks with the
@@ -317,6 +322,7 @@ private:
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     cudaEvent_t ev_chain_ = nullptr;
     cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
+    cudaEvent_t ev_kv_copy_ = nullptr;                  ///< lazy cross-stream RAW/WAR fence for copy_kv_from()
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};

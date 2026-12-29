@@ -346,6 +346,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(batch_mtp_plan_test PRIVATE include)
   add_test(NAME batch_mtp_plan_test COMMAND batch_mtp_plan_test)
   set_tests_properties(batch_mtp_plan_test PROPERTIES TIMEOUT 60)
+  # unbiased-halo:203db9: pure-host layout, validation, and extent planner for direct D2D async MTP KV copy
+  # (include/strata/core/mtp_kv_copy.hpp, no GPU, no CUDA runtime - header-only, zero shadow copies)
+  add_executable(mtp_kv_copy_test tests/core/mtp_kv_copy_test.cpp)
+  target_include_directories(mtp_kv_copy_test PRIVATE include)
+  add_test(NAME mtp_kv_copy_test COMMAND mtp_kv_copy_test)
+  set_tests_properties(mtp_kv_copy_test PROPERTIES TIMEOUT 60)
   # strata-poly's STPK v1 sparse logit records: the double-precision logsumexp/tail mass, the Top-K order and the
   # byte format, against a float64 reference (PolyStrata v0.2.20-poly.9; src/poly/sparse_logits.hpp, no GPU, no model)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
