@@ -28,6 +28,12 @@ __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg
     const int K = GU ? a.n_embd : a.n_ff;
     const size_t rb = row_bytes_t<T>(K);
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr bool kGfx11 = true;   // gfx11 wave32 WMMA: the D row mapping is 2 * q + hi
+#else
+    constexpr bool kGfx11 = false;  // gfx12 (and anything else): the D row mapping is 8 * hi + q
+#endif
     for (int i = tid; i < BM; i += NTH) srow[i] = GU ? a.idx[r0 + min(i, nr - 1)] : r0 + min(i, nr - 1);
     __syncthreads();
     const int nst = K / kKC;
@@ -109,6 +115,42 @@ __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg
             fetchx(s + 1, R);
             load_stage(nxt, s + 1);
         }
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+        // gfx11 wave32 WMMA: both operands are full 16-half fragments.  The B operand decodes BOTH halves of the
+        // k-group (p = 2*ks and p = 2*ks+1) so the fragment holds the lane's 16 K values; the A operand is the
+        // lane's 16 halves of the row.  (gfx12 keeps the 8-half split below, unchanged.)
+        h16v bf[NM][NTW];
+        auto step = [&](auto tt) {
+            constexpr int t = decltype(tt)::value;
+            constexpr int sub = t >> 1, ks = t & 1;
+#pragma unroll
+            for (int m = 0; m < NM; ++m)
+#pragma unroll
+                for (int j = 0; j < NTW; ++j) {
+                    int c0_0, c1_0, c0_1, c1_1;
+                    float sc0, sc1;
+                    step_dec<T, t>(cur[m][j], s, 0, tab, c0_0, c1_0, sc0);
+                    step_dec<T, t>(cur[m][j], s, 1, tab, c0_1, c1_1, sc1);
+                    const hv2 h0 = {(_Float16) sc0, (_Float16) sc0}, h1 = {(_Float16) sc1, (_Float16) sc1};
+                    const uint2 u00 = codes4(c0_0, h0), u01 = codes4(c1_0, h0);
+                    const uint2 u10 = codes4(c0_1, h1), u11 = codes4(c1_1, h1);
+                    const uint32_t w[8] = {u00.x, u00.y, u01.x, u01.y, u10.x, u10.y, u11.x, u11.y};
+                    bf[m][j] = __builtin_bit_cast(h16v, w);
+                }
+            const int kcol = sub * 32 + ks * 16;
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                if (i * 16 < nr) {   // (a tile past the rows: skipped, uniform)
+                    const h16v af = frag16(&xs[b][i * 16 + l16][kcol]);
+#pragma unroll
+                    for (int m = 0; m < NM; ++m)
+#pragma unroll
+                        for (int j = 0; j < NTW; ++j) acc[m][i][j] = wmma16(af, bf[m][j], acc[m][i][j]);
+                }
+            }
+        };
+#else
         hv8 bf[NM][NTW];
         auto step = [&](auto tt) {
             constexpr int t = decltype(tt)::value;
@@ -136,6 +178,7 @@ __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg
                 }
             }
         };
+#endif
         step(std::integral_constant<int, 0>{});
         step(std::integral_constant<int, 1>{});
         step(std::integral_constant<int, 2>{});
@@ -145,6 +188,9 @@ __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg
     };
     load_stage(sr0, 0);
     __syncthreads();
+    // gfx11: do not unroll the step loop - keeps LLVM from holding every step's WMMA fragments and their shared-memory
+    // loads live at once, which would spill VGPRs on gfx1151 (the same guard as the attn block loop, ds4_kernels.cu).
+#pragma unroll 1
     for (int s = 0; s < nst; s += 2) {   // (nst is a multiple of 4)
         do_stage(s, sr0, sr1);
         do_stage(s + 1, sr1, sr0);
@@ -153,7 +199,7 @@ __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg
     for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
-            const int row = i * 16 + 8 * hi + q;
+            const int row = i * 16 + hp::hipk_wmma_d_row(kGfx11, hi, q);
             if (row >= nr) continue;
             const size_t lr = (size_t) (r0 + row);
 #pragma unroll
