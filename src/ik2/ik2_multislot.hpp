@@ -336,5 +336,97 @@ inline BatchParityResult compare_batch_tokens(const std::vector<std::vector<int>
     return res;
 }
 
+/// Decides whether the prefill loop should save an early-prefix or periodic snapshot
+/// into the `snaps` ring before `prompt_done()` runs on the final chunk.
+/// Saves on the first non-final chunk that advances past `cached`, and periodically
+/// whenever progress since `last_snap_pos` reaches `snap_period`.
+/// Guards `p0 > 0 && cached >= 0` so invalid offsets never trigger a save.
+inline bool should_save_early_snap(int p0, int cached, int prompt_n, bool last_c, bool has_early_snap,
+                                   int last_snap_pos = -1, int snap_period = 1024) {
+#ifdef STRATA_NEGCTL_IK2_EARLY_SNAP_DISABLE
+    (void) p0;
+    (void) cached;
+    (void) prompt_n;
+    (void) last_c;
+    (void) has_early_snap;
+    (void) last_snap_pos;
+    (void) snap_period;
+    return false;
+#else
+    if (last_c || p0 <= 0 || cached < 0 || p0 <= cached || p0 >= prompt_n) return false;
+    if (!has_early_snap) return true;
+    return last_snap_pos >= 0 && snap_period > 0 && (p0 - last_snap_pos) >= snap_period;
+#endif
+}
+
+/// Selects a victim snapshot index using per-slot ring partitioning and stateless
+/// oldest-non-anchor eviction.
+/// Partitions `snaps` evenly across `g_par` slots when `g_par > 1 && cap >= g_par`.
+/// Within the slot's partition `[lo, hi)`:
+///   1. Reuses any empty (`pos < 0`) entry first; when partitioned, also reuses
+///      any foreign (`snap.slot != slot`) entry inside `[lo, hi)`.
+///   2. Retains the earliest valid snapshot (smallest `pos`, the anchor) whenever `hi - lo >= 2`.
+///   3. Evicts the oldest non-anchor entry (smallest `pos` with `i != anchor`),
+///      breaking ties by smallest index. Stateless — no shared `snap_next` coupling.
+template <class SnapT>
+inline int select_snap_victim(const std::vector<SnapT>& snaps, int slot, int g_par, int& snap_next) {
+    const int cap = (int) snaps.size();
+    if (cap <= 0) return -1;
+#ifdef STRATA_NEGCTL_IK2_SNAP_GLOBAL_FIFO
+    (void) slot;
+    (void) g_par;
+    const int idx = ((snap_next % cap) + cap) % cap;
+    snap_next = (idx + 1) % cap;
+    return idx;
+#else
+    (void) snap_next;
+    int lo = 0;
+    int hi = cap;
+    const bool partitioned = (g_par > 1 && cap >= g_par && slot >= 0 && slot < g_par);
+    if (partitioned) {
+        const int per = cap / g_par;
+        lo = slot * per;
+        hi = (slot == g_par - 1) ? cap : (lo + per);
+    }
+    for (int i = lo; i < hi; ++i) {
+        if (snaps[i].pos < 0 || (partitioned && snaps[i].slot != slot)) return i;
+    }
+    const int span = hi - lo;
+    if (span <= 1) return lo;
+    int anchor = lo;
+    for (int i = lo + 1; i < hi; ++i) {
+        if (snaps[i].pos < snaps[anchor].pos) anchor = i;
+    }
+    int victim = -1;
+    for (int i = lo; i < hi; ++i) {
+        if (i == anchor) continue;
+        if (victim < 0 || snaps[i].pos < snaps[victim].pos) victim = i;
+    }
+    return (victim >= 0) ? victim : anchor;
+#endif
+}
+
+/// Selects the latest valid snapshot for `slot` whose `pos <= L` and `pos < prompt_n`.
+/// Returns the index in `snaps`, or `-1` if no snapshot can be restored (forcing reset).
+template <class SnapT>
+inline int select_best_snap(const std::vector<SnapT>& snaps, int slot, size_t L, size_t prompt_n) {
+#ifdef STRATA_NEGCTL_IK2_SNAP_IGNORE_EARLY
+    (void) snaps;
+    (void) slot;
+    (void) L;
+    (void) prompt_n;
+    return -1;
+#else
+    int best = -1;
+    for (int i = 0; i < (int) snaps.size(); ++i) {
+        if (snaps[i].slot == slot && snaps[i].pos >= 0 && snaps[i].pos <= (int) L &&
+            snaps[i].pos < (int) prompt_n && (best < 0 || snaps[i].pos > snaps[best].pos)) {
+            best = i;
+        }
+    }
+    return best;
+#endif
+}
+
 }   // namespace ms
 }   // namespace ik2
