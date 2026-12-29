@@ -25,6 +25,7 @@
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_head_vocab.hpp"   // (the path gates' head term, and the guard that a head mode may not move it)
+#include "ik2_multislot.hpp"    // (bind_slot Q4 KV fix, BGEN protocol adapter, --check-batch comparator)
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -4330,8 +4331,7 @@ void bind_slot(Model& M, int s) {
     for (size_t v = 0; v < M.V.size(); ++v) {
         Visit& Vi = M.V[v];
         const SlotVisit& x = g_slots[s][v];
-        Vi.kc8 = x.kc8, Vi.vc8 = x.vc8, Vi.kc = x.kc, Vi.vc = x.vc;
-        Vi.h_k = x.h_k, Vi.h_v = x.h_v, Vi.h_attn = x.h_attn, Vi.h_mlp = x.h_mlp;
+        ik2::ms::bind_slot_visit(Vi, x);
     }
     g_slot_cur = s;
 }
@@ -6079,7 +6079,7 @@ int main(int argc, char** argv) {
     strata::platform::ensure_thread_stack_covers_tls();   // 7d8f78: glibc static TLS lives inside every thread stack
     std::string model, toks, dump, draft_path, drafting, head_vocab_path;
     bool head_vocab_fallback = false; int kv_cli = -1;   // (--head-vocab-fallback: keep full head)
-    int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
+    int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1, check_batch_k = 0;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
@@ -6130,6 +6130,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--kv-resident") g_kv_resident = std::max(0, std::atoi(next().c_str()));
         else if (a == "--parallel") g_par = std::clamp(std::atoi(next().c_str()), 1, kParMax);
+        else if (a == "--check-batch") {
+            check_batch_k = std::atoi(next().c_str());
+            if (check_batch_k < 1 || check_batch_k > kParMax) die("--check-batch: expected 1 .. 8");
+            g_par = std::max(g_par, check_batch_k);
+        }
         else if (a == "--dump") dump = next();
         else if (a == "--drafting") {   // (auto: measured once on this PC; on: the drafter and the prompt lookup; off)
             drafting = next();
@@ -6143,7 +6148,7 @@ int main(int argc, char** argv) {
     if (drafting.empty()) drafting = draft_path.empty() ? "off" : "on";   // (--draft alone: as before, drafting on)
     if (drafting == "off") draft_path.clear();
     g_lookup = drafting != "off" && !(getenv("IK2_LOOKUP") && !std::atoi(getenv("IK2_LOOKUP")));
-    if (g_par > 1 && serve && (!draft_path.empty() || g_lookup)) {   // (a drafter's state is one conversation's)
+    if (g_par > 1 && (serve || check_batch_k > 0) && (!draft_path.empty() || g_lookup)) {   // (a drafter's state is one conversation's)
         std::printf("NOTE maya-ik2: drafting off with --parallel %d (several conversations decode together)\n", g_par);
         draft_path.clear(), g_lookup = false, drafting = "off";
     }
@@ -8050,10 +8055,11 @@ int main(int argc, char** argv) {
             const bool sp = (drafter || g_lookup) && g_fast && g_block;
             const char* wd = getenv("IK2_WATCHDOG_S");
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
-                        "drafting=%s experts=%d parallel=%d slots=%d watchdog_s=%d path=%s head_vocab=%d "
+                        "drafting=%s experts=%d parallel=%d slots=%d batch_slots=%d watchdog_s=%d path=%s head_vocab=%d "
                         "head_vocab_fallback=%d head_vocab_full_head_requests=%lld\n", g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"), ctx,
                         g_two.on ? 2 : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
-                        c.n_layer * c.E, g_par, g_n_seq, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
+                        c.n_layer * c.E, g_par, g_n_seq, ik2::ms::info_batch_slots(g_par),
+                        wd && *wd ? std::max(0, std::atoi(wd)) : 600,
                         g_fast ? "resident" : g_off ? "offload" : "cache",
                         g_hv.on ? g_hv.set.size() : 0,
                         // 0 here: seeded so /metrics reads the counter rather than nothing before the first promote
@@ -8165,12 +8171,13 @@ int main(int argc, char** argv) {
         };
         if (serve_maya) watchdog_start();
         if (g_par > 1) {
-            // ---- --parallel N: requests tagged rid=<id> ("T <rid> <id>", "PP <rid> ...", "DONE <rid> ...", "ERR <rid>
-            // ..."), "STOP <rid>" ends one.  Arrival order: a request takes a free conversation as it comes (the one
-            // whose kept tokens it shares the most of, else the longest unused); each turn the earliest one still
-            // reading its prompt runs one pass of it (the same passes as alone), then every writing one's next token
-            // in one step.  Drafting is off (a drafter's state is one conversation's).
+            // ---- --parallel N: supports both unbiased-strata's BGEN/BGENI/T/DONE/BADM/BT/BDONE/BSTOP/BYIELD
+            // protocol (INFO batch_slots=N) and legacy rid= (GEN/GENI/T <rid>/PP <rid>/DONE <rid>/STOP <rid>).
+            // Arrival order: each turn the earliest reader runs one prompt pass, then every writing slot's next
+            // token runs together in one par_step().  Drafting is off (a drafter's state is one conversation's).
             struct Req {
+                bool bgen = false;
+                int bgen_slot = -1;
                 int rid = 0;
                 std::vector<int> ids;
                 std::vector<uint64_t> sig;
@@ -8178,7 +8185,7 @@ int main(int argc, char** argv) {
                 int max_new = 0, top_k = 0;
                 double temp = 0, top_p = 1;
                 std::mt19937_64 rng;
-                int slot = -1, phase = 0;   // 1: reading its prompt, 2: writing
+                int slot = -1, phase = 0;   // 1: reading its prompt, 2: writing, 3: done
                 size_t p0 = 0;
                 int cached = 0, n_out = 0, tok = -1;
                 double t0 = 0, t1 = 0;
@@ -8255,6 +8262,16 @@ int main(int argc, char** argv) {
                             r.cached, picks, picks);
                 if (r.slot >= 0) sh[r.slot].busy = false, sh[r.slot].used = tn;
             };
+            auto bgen_fail_admit = [&](Req& r, const char* reason) {
+                const double ms = (now() - r.t0) * 1e3;
+                const std::string dl = ik2::ms::format_bgen_done(0, r.ids.size(), ms, 0.0, reason, r.cached, 0, 0);
+                const std::string al = ik2::ms::format_badm(r.slot, false);
+                std::fputs(dl.c_str(), stdout);
+                std::fputs(al.c_str(), stdout);
+                std::fflush(stdout);
+                if (r.slot >= 0) sh[r.slot].busy = false, sh[r.slot].used = now();
+                r.phase = 3;
+            };
             // the prompt read: its kept state saved (the conversation's next turn goes back to it), its first token
             auto prompt_done = [&](Req& r) {
                 SlotH& S = sh[r.slot];
@@ -8269,23 +8286,58 @@ int main(int argc, char** argv) {
                 r.t1 = now();
                 r.phase = 2;
                 r.tok = pick_last(r, S.last);
+                if (r.bgen) {
+                    if (r.cancel) {
+                        bgen_fail_admit(r, "cancel");
+                        return;
+                    }
+                    const bool is_eos = std::find(eos_ids.begin(), eos_ids.end(), r.tok) != eos_ids.end();
+                    const auto dec = ik2::ms::decide_bgen_admit(is_eos, false, r.max_new, r.ids.size(), ctx_s);
+                    r.n_out = 1;
+                    const unsigned long long picks = (unsigned long long) r.n_out * c.n_visit * c.K;
+                    const std::string tl = ik2::ms::format_bgen_first_token(r.tok);
+                    const std::string dl = ik2::ms::format_bgen_done(1, r.ids.size(), (r.t1 - r.t0) * 1e3, 0.0,
+                                                                     dec.finish, r.cached, picks, picks);
+                    const std::string al = ik2::ms::format_badm(r.slot, dec.goes_on);
+                    std::fputs(tl.c_str(), stdout);
+                    std::fputs(dl.c_str(), stdout);
+                    std::fputs(al.c_str(), stdout);
+                    std::fflush(stdout);
+                    if (!dec.goes_on) {
+                        sh[r.slot].busy = false, sh[r.slot].used = r.t1;
+                        r.phase = 3;
+                    }
+                }
             };
             auto admit = [&](Req&& rq) {
                 int s = -1;
                 size_t bestL = 0;
-                for (int i = 0; i < g_par; ++i) {
-                    if (sh[i].busy) continue;
-                    size_t L = 0;
-                    const auto& H = sh[i].hist;
-                    while (L < H.size() && L < rq.ids.size() && H[L] == rq.ids[L] &&
-                           (L < sh[i].sig.size() ? sh[i].sig[L] : 0) == rq.sig[L])
-                        ++L;
-                    if (s < 0 || L > bestL || (L == bestL && sh[i].used < sh[s].used)) s = i, bestL = L;
+                if (rq.bgen) {
+                    s = rq.bgen_slot;
+                    const auto& H = sh[s].hist;
+                    while (bestL < H.size() && bestL < rq.ids.size() && H[bestL] == rq.ids[bestL] &&
+                           (bestL < sh[s].sig.size() ? sh[s].sig[bestL] : 0) == rq.sig[bestL])
+                        ++bestL;
+                } else {
+                    for (int i = 0; i < g_par; ++i) {
+                        if (sh[i].busy) continue;
+                        size_t L = 0;
+                        const auto& H = sh[i].hist;
+                        while (L < H.size() && L < rq.ids.size() && H[L] == rq.ids[L] &&
+                               (L < sh[i].sig.size() ? sh[i].sig[L] : 0) == rq.sig[L])
+                            ++L;
+                        if (s < 0 || L > bestL || (L == bestL && sh[i].used < sh[s].used)) s = i, bestL = L;
+                    }
                 }
                 act.push_back(std::move(rq));
                 Req& r = act.back();
                 r.slot = s;
+                r.t0 = now();
                 sh[s].busy = true;
+                if (r.bgen && r.cancel) {
+                    bgen_fail_admit(r, "cancel");
+                    return;
+                }
                 bind_slot(M, s);
                 SlotH& S = sh[s];
                 size_t L = bestL;
@@ -8314,68 +8366,80 @@ int main(int argc, char** argv) {
                 if (L == r.ids.size()) prompt_done(r);
             };
             auto take = [&](const std::string& l) {   // one input line
-                std::istringstream in(l);
-                std::string cmd;
-                in >> cmd;
-                if (cmd == "QUIT") {
+                uint32_t busy_mask = 0;
+                for (int i = 0; i < g_par && i < 32; ++i)
+                    if (sh[i].busy) busy_mask |= (1u << i);
+                for (const auto& wr : waiting)
+                    if (wr.bgen && wr.bgen_slot >= 0 && wr.bgen_slot < 32) busy_mask |= (1u << wr.bgen_slot);
+                ik2::ms::ParCommand pc;
+                if (!ik2::ms::parse_par_command(l, g_par, busy_mask, pc)) {
+                    std::printf("ERR %s\n", pc.err.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                if (pc.kind == ik2::ms::ParCmdKind::QUIT) {
                     quit = true;
                     return;
                 }
-                if (cmd == "STOP") {   // "STOP <rid>": that request; "STOP": every one
-                    std::string w;
-                    const bool all = !(in >> w);
-                    const int rid = all ? -1 : std::atoi(w.c_str());
+                if (pc.kind == ik2::ms::ParCmdKind::BYIELD || pc.kind == ik2::ms::ParCmdKind::IGNORE) {
+                    return;
+                }
+                if (pc.kind == ik2::ms::ParCmdKind::BSTOP) {
                     for (auto& r : act)
-                        if (all || r.rid == rid) r.cancel = true;
-                    for (auto it = waiting.begin(); it != waiting.end();)
-                        if (all || it->rid == rid) {
+                        if (r.bgen && r.bgen_slot == pc.slot) r.cancel = true;
+                    for (auto& wr : waiting)
+                        if (wr.bgen && wr.bgen_slot == pc.slot) wr.cancel = true;
+                    return;
+                }
+                if (pc.kind == ik2::ms::ParCmdKind::STOP) {   // "STOP <rid>": that request; "STOP": active reader / all legacy
+                    for (auto& r : act)
+                        if (pc.stop_all ? (!r.bgen || r.phase == 1) : (!r.bgen && r.rid == pc.rid)) r.cancel = true;
+                    for (auto it = waiting.begin(); it != waiting.end();) {
+                        if (!it->bgen && (pc.stop_all || it->rid == pc.rid)) {
                             std::printf("DONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", it->rid, it->ids.size());
                             it = waiting.erase(it);
                         } else {
+                            if (pc.stop_all && it->bgen) it->cancel = true;
                             ++it;
                         }
-                    return;
-                }
-                const bool geni = cmd == "GENI";
-                if (cmd != "GEN" && !geni) return;
-                Req r;
-                std::string w, ids_s, emb_path;
-                long long seed = -1;
-                int hv_req = -1;   // (--head-vocab: -1 auto / 0 subset / 1 full; --parallel pins one head for all)
-                in >> r.max_new;
-                while (in >> w) {
-                    const size_t eq = w.find('=');
-                    if (eq == std::string::npos) {
-                        if (geni && emb_path.empty() && ids_s.empty() && w.find_first_not_of("0123456789,-") != std::string::npos)
-                            emb_path = w;
-                        else
-                            ids_s = w;
-                        continue;
                     }
-                    const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
-                    if (k == "temperature") r.temp = std::atof(v.c_str());
-                    else if (k == "top_p") r.top_p = std::atof(v.c_str());
-                    else if (k == "top_k") r.top_k = std::atoi(v.c_str());
-                    else if (k == "seed") seed = std::atoll(v.c_str());
-                    else if (k == "rid") r.rid = std::atoi(v.c_str());
-                    else if (k == "head_vocab")   // (--head-vocab: docs/HEAD_VOCAB.md - only the errors it cannot honor)
-                        hv_req = v == "full" ? 1 : v == "subset" ? 0 : v == "auto" ? -1 : 2;
-                }
-                r.ids = parse_ints(ids_s);
-                r.rng.seed(seed >= 0 ? (uint64_t) seed : rng_g());
-                if (r.ids.empty() || (int) r.ids.size() + r.max_new > ctx_s) {
-                    std::printf("ERR %d %s\nDONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", r.rid,
-                                r.ids.empty() ? "an empty prompt" :
-                                    ("the prompt and max_tokens pass the context (" + std::to_string(ctx_s) + ")").c_str(),
-                                r.rid, r.ids.size());
                     return;
                 }
-                if (g_hv.on && (hv_req == 2 || (hv_req == 1 && !g_hv.keep_full))) {
-                    std::printf("ERR %d %s\nDONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", r.rid,
-                                hv_req == 2 ? "head_vocab: expected auto, subset or full"
-                                            : "head_vocab=full: the full rows were released for the subset (start "
-                                              "with --head-vocab-fallback to keep them)",
-                                r.rid, r.ids.size());
+                Req r;
+                r.bgen = pc.bgen;
+                r.bgen_slot = pc.slot;
+                r.rid = pc.rid;
+                r.max_new = pc.max_new;
+                r.temp = pc.temp;
+                r.top_p = pc.top_p;
+                r.top_k = pc.top_k;
+                r.ids = parse_ints(pc.ids_str);
+                r.rng.seed(pc.seed >= 0 ? (uint64_t) pc.seed : rng_g());
+                auto emit_req_err = [&](const std::string& msg) {
+                    if (r.bgen) {
+                        std::printf("ERR %s\n", msg.c_str());
+                        std::fflush(stdout);
+                    } else {
+                        std::printf("ERR %d %s\nDONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", r.rid, msg.c_str(), r.rid,
+                                    r.ids.size());
+                    }
+                };
+                bool bad_tok = false;
+                for (int id : r.ids)
+                    if (id < 0 || id >= c.n_vocab) { bad_tok = true; break; }
+                if (bad_tok) {
+                    emit_req_err("token id out of range [0, " + std::to_string(c.n_vocab) + ")");
+                    return;
+                }
+                if (r.ids.empty() || (int) r.ids.size() + r.max_new > ctx_s) {
+                    emit_req_err(r.ids.empty() ? "an empty prompt" :
+                                 ("the prompt and max_tokens pass the context (" + std::to_string(ctx_s) + ")"));
+                    return;
+                }
+                if (g_hv.on && (pc.hv_req == 2 || (pc.hv_req == 1 && !g_hv.keep_full))) {
+                    emit_req_err(pc.hv_req == 2 ? "head_vocab: expected auto, subset or full"
+                                                : "head_vocab=full: the full rows were released for the subset (start "
+                                                  "with --head-vocab-fallback to keep them)");
                     return;
                 }
                 if (g_hv.on) {   // (the census line, as the single-request path's: --parallel keeps its startup head)
@@ -8389,11 +8453,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 r.sig.assign(r.ids.size(), 0);
-                if (!emb_path.empty()) {
-                    const std::string err = load_pictures(emb_path, r.ids, image_token, c.C, r.img, r.sig);
+                if (!pc.emb_path.empty()) {
+                    const std::string err = load_pictures(pc.emb_path, r.ids, image_token, c.C, r.img, r.sig);
                     if (!err.empty()) {
-                        std::printf("ERR %d %s\nDONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", r.rid, err.c_str(), r.rid,
-                                    r.ids.size());
+                        emit_req_err(err);
                         return;
                     }
                 }
@@ -8423,8 +8486,9 @@ int main(int argc, char** argv) {
                     Req r = std::move(waiting.front());
                     waiting.pop_front();
                     admit(std::move(r));
-                    ++n_busy;
+                    if (act.back().phase != 3) ++n_busy;
                 }
+                act.remove_if([](const Req& r) { return r.phase == 3; });
                 g_wd_busy = !act.empty();
                 if (act.empty()) {
                     std::fflush(stdout);
@@ -8434,7 +8498,8 @@ int main(int argc, char** argv) {
                 for (auto it = act.begin(); it != act.end();) {
                     if (it->phase == 1 && it->cancel) {
                         slot_reset(it->slot);
-                        done_line(*it, "cancel");
+                        if (it->bgen) bgen_fail_admit(*it, "cancel");
+                        else done_line(*it, "cancel");
                         it = act.erase(it);
                     } else {
                         ++it;
@@ -8455,8 +8520,14 @@ int main(int argc, char** argv) {
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
                     const double ms = (now() - r.t0) * 1e3;
-                    std::printf("PP %d %zu %zu %.0f %.1f %d\n", r.rid, r.p0, r.ids.size(), ms,
-                                (r.p0 - r.cached) / std::max(1e-3, ms / 1e3), r.cached);
+                    const double tps = (r.p0 - r.cached) / std::max(1e-3, ms / 1e3);
+                    if (r.bgen) {
+                        const std::string ppl = ik2::ms::format_bgen_pp(r.p0, r.ids.size(), ms, tps, r.cached);
+                        std::fputs(ppl.c_str(), stdout);
+                        std::fflush(stdout);
+                    } else {
+                        std::printf("PP %d %zu %zu %.0f %.1f %d\n", r.rid, r.p0, r.ids.size(), ms, tps, r.cached);
+                    }
                     if (last_c) prompt_done(r);
                     break;
                 }
@@ -8467,6 +8538,18 @@ int main(int argc, char** argv) {
                 std::sort(rows.begin(), rows.end(), [](const Req* a, const Req* b) { return a->slot < b->slot; });
                 std::vector<Req*> go;
                 for (Req* r : rows) {
+                    if (r->bgen) {
+                        if (r->cancel) {
+                            const double tn = now();
+                            const std::string bdl = ik2::ms::format_bdone(r->slot, r->n_out, "cancel", (tn - r->t1) * 1e3);
+                            std::fputs(bdl.c_str(), stdout);
+                            sh[r->slot].busy = false, sh[r->slot].used = tn;
+                            r->phase = 3;
+                        } else {
+                            go.push_back(r);
+                        }
+                        continue;
+                    }
                     if (r->cancel || r->max_new <= 0) {
                         done_line(*r, r->cancel ? "cancel" : "length");
                         r->phase = 3;
@@ -8497,12 +8580,29 @@ int main(int argc, char** argv) {
                     for (int t = 0; t < T; ++t) {
                         Req& r = *go[t];
                         sh[r.slot].hist.push_back(r.tok);
+                        int next_tok = 0;
                         if (r.temp <= 0) {
-                            r.tok = am[t];
+                            next_tok = am[t];
                         } else {
                             std::vector<std::pair<float, int>> cd;
                             par_cands(M, t, cd);
-                            r.tok = sample(r, cd);
+                            next_tok = sample(r, cd);
+                        }
+                        r.tok = next_tok;
+                        if (r.bgen) {
+                            ++r.n_out;
+                            const std::string btl = ik2::ms::format_bt(r.slot, next_tok);
+                            std::fputs(btl.c_str(), stdout);
+                            const bool is_eos = std::find(eos_ids.begin(), eos_ids.end(), next_tok) != eos_ids.end();
+                            const char* fin = ik2::ms::decide_bgen_step_finish(is_eos, r.cancel, r.n_out, r.max_new,
+                                                                               sh[r.slot].hist.size(), ctx_s);
+                            if (fin) {
+                                const double tn = now();
+                                const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, fin, (tn - r.t1) * 1e3);
+                                std::fputs(bdl.c_str(), stdout);
+                                sh[r.slot].busy = false, sh[r.slot].used = tn;
+                                r.phase = 3;
+                            }
                         }
                     }
                     stat_tok += T;
@@ -9042,6 +9142,89 @@ int main(int argc, char** argv) {
                                                               : covered ? "prompt in the subset"
                                                                         : "prompt outside the subset");
         std::fflush(stdout);
+    }
+    if (check_batch_k > 0) {
+        if (!(g_fast && !g_off && n_gpu == 1 && !g_two.on && !g_kv_streaming && !g_tp))
+            die("--check-batch requires the resident single-GPU path");
+        const int cb_ctx_s = ctx / check_batch_k;
+        if (gen < 1) die("--check-batch: --gen must be >= 1");
+        if ((int) prompt.size() < check_batch_k)
+            die("--check-batch: need at least K prompt tokens for distinct-length prompts");
+        if ((int) prompt.size() + gen > cb_ctx_s)
+            die("--check-batch: prompt + gen exceeds ctx / K (" + std::to_string(cb_ctx_s) + ")");
+        slots_init(M, check_batch_k, ctx, cb_ctx_s);
+        const size_t cb_KD = (size_t) c.KV * c.D, cb_C = (size_t) c.C;
+        const auto prompts = ik2::ms::make_check_batch_prompts(prompt, check_batch_k);
+        const HeadView hv = head_view(M);
+        auto argmax_hv = [&](const std::vector<float>& lo) -> int {
+            const int v = (int) (std::max_element(lo.begin(), lo.begin() + hv.scan) - lo.begin());
+            return hv.map ? hv.map[v] : v;
+        };
+        auto read_slot_prompt = [&](int slot, const std::vector<int>& p, std::vector<float>& lo) {
+            bind_slot(M, slot);
+            for (int vis = 0; vis < (int) M.V.size(); ++vis) {
+                Layer& Ly = bind_visit(M, vis);
+                use_dev(Ly.dev);
+                CU(cudaMemsetAsync(Ly.h_k, 0, 3 * cb_KD * 4, g_s));
+                CU(cudaMemsetAsync(Ly.h_v, 0, 3 * cb_KD * 4, g_s));
+                CU(cudaMemsetAsync(Ly.h_attn, 0, 3 * cb_C * 4, g_s));
+                CU(cudaMemsetAsync(Ly.h_mlp, 0, 3 * cb_C * 4, g_s));
+            }
+            double t_exp_cb = 0;
+            for (size_t p0 = 0; p0 < p.size(); p0 += (size_t) chunk) {
+                const int n = (int) std::min<size_t>((size_t) chunk, p.size() - p0);
+                const bool last_c = p0 + (size_t) n == p.size();
+                lo.clear();
+                forward(M, p.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
+                        std::string(), lo, nullptr, t_exp_cb);
+            }
+        };
+        std::vector<std::vector<int>> want((size_t) check_batch_k), got((size_t) check_batch_k);
+        std::vector<float> lo;
+        std::vector<int> ag;
+        for (int j = 0; j < check_batch_k; ++j) {
+            read_slot_prompt(0, prompts[(size_t) j], lo);
+            int tok = argmax_hv(lo);
+            want[(size_t) j].push_back(tok);
+            for (int n = 1; n < gen; ++n) {
+                fast_token(M, tok, (int) prompts[(size_t) j].size() + n - 1, OutMode::kArgmax, lo, &ag);
+                tok = ag[0];
+                want[(size_t) j].push_back(tok);
+            }
+        }
+        std::vector<int> tk((size_t) check_batch_k), ps((size_t) check_batch_k),
+            sl((size_t) check_batch_k), am((size_t) check_batch_k);
+        for (int j = 0; j < check_batch_k; ++j) {
+            read_slot_prompt(j, prompts[(size_t) j], lo);
+            tk[(size_t) j] = argmax_hv(lo);
+            ps[(size_t) j] = (int) prompts[(size_t) j].size();
+            sl[(size_t) j] = j;
+            got[(size_t) j].push_back(tk[(size_t) j]);
+        }
+        for (int n = 1; n < gen; ++n) {
+            par_step(M, check_batch_k, tk.data(), ps.data(), sl.data(), false, am.data());
+            for (int j = 0; j < check_batch_k; ++j) {
+                tk[(size_t) j] = am[(size_t) j];
+                ps[(size_t) j] += 1;
+                got[(size_t) j].push_back(tk[(size_t) j]);
+            }
+        }
+        const auto res = ik2::ms::compare_batch_tokens(want, got, gen);
+        for (int j = 0; j < check_batch_k; ++j) {
+            std::fprintf(stderr, "check-batch (kv=%s): slot %d: the first %zu of %d tokens as on its own\n",
+                         g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"), j, res.matched[(size_t) j], gen);
+        }
+        if (!res.ok) {
+            std::fprintf(stderr, "check-batch: FAIL (first divergence slot=%d pos=%zu)\n",
+                         res.first_bad_slot, res.first_bad_pos);
+        } else {
+            std::fprintf(stderr, "check-batch: PASS (%d slots x %d tokens, kv=%s, 0-ULP greedy parity)\n",
+                         check_batch_k, gen, g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"));
+        }
+        std::fflush(stdout);
+        std::fflush(stderr);
+        g_offs.lane.reset();
+        return res.ok ? 0 : 1;
     }
     if (g_depth + (int) prompt.size() + gen > ctx) die("prompt + gen past --ctx");
     if (g_depth > 0 && (serve || drafter || g_lookup || g_dev[0].W.T_sup > 0)) die("IK2_DEPTH: the CLI's plain path only (no drafting)");

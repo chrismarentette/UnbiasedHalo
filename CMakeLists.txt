@@ -384,6 +384,14 @@ if(STRATA_BUILD_TESTS)
   target_compile_definitions(ik2_launch_policy_hip_test PRIVATE STRATA_USE_HIP=1)
   add_test(NAME ik2_launch_policy_hip_test COMMAND ik2_launch_policy_hip_test)
   set_tests_properties(ik2_launch_policy_hip_test PROPERTIES TIMEOUT 60)
+
+  # ik2 multi-slot Q4 KV bind_slot() + BGEN protocol + check-batch comparator (unbiased-halo:ac313a)
+  add_executable(ik2_multislot_test tests/core/ik2_multislot_test.cpp)
+  target_include_directories(ik2_multislot_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2"
+    "${CMAKE_CURRENT_SOURCE_DIR}/frontend")
+  add_test(NAME ik2_multislot_test COMMAND ik2_multislot_test)
+  set_tests_properties(ik2_multislot_test PROPERTIES TIMEOUT 60)
   # the same container read from the other side: tools/kld_bench.py (which scores the A/B arms) writes STPK with its
   # own struct layout, and this requires the two encoders to produce the SAME BYTES.  A width or order drift between
   # them parses fine and scores the wrong row, so value equality would not be enough.  Needs python3 + numpy.
