@@ -29,6 +29,28 @@ IK2_LAUNCH_POLICY_HD constexpr int ik2_gu_iq_min_blocks(int split) { return spli
 IK2_LAUNCH_POLICY_HD constexpr int ik2_gu_iq_min_blocks(int split) { return split == 9 ? 4 : (split == 6 ? 6 : 12); }
 #endif
 
+/// experts_block_gu_iq_kernel's __launch_bounds__ minBlocksPerCU hint (id:968258).  The grouped verify-window
+/// sibling of experts_gu_iq_mma_kernel above carried NO minBlocksPerCU policy at all (__launch_bounds__
+/// (SPLIT * 32)); the 7f7ed7 Wave-4 fatbin triage measured 252-279 spill dwords per lane on gfx1151 across
+/// <29/22/21, SPLIT 3/6/9, NT 1> (the iq_superblock_mma dequant + NT-limb live sets blew past any tighter
+/// cap).  On HIP/RDNA3.5 the hint is 1 for every SPLIT: the full 256-VGPR ceiling covers the live set once
+/// the kernel's 8-iteration superblock ib loops stop being fully unrolled (ik2_kernels.cu, HIP-only
+/// `#pragma unroll 1`), so occupancy pressure no longer forces scratch.  The CUDA branch exists so the
+/// symbol maps on both platforms but is NEVER referenced there (the kernel keeps the bare
+/// __launch_bounds__(SPLIT * 32) there, byte-for-byte - NVIDIA occupancy unchanged).
+/// Planted negative control (tests only - never defined in an engine build; prove the test goes RED):
+///   g++/clang++ -DSTRATA_USE_HIP=1 -DSTRATA_NEGCTL_IK2_BLOCK_GU_CAP  caps min_blocks at 8 (too high: the
+///   allocator would clamp below the live set and re-spill; tests/core/ik2_launch_policy_test.cpp must fail).
+#ifdef STRATA_USE_HIP
+#ifdef STRATA_NEGCTL_IK2_BLOCK_GU_CAP
+IK2_LAUNCH_POLICY_HD constexpr int ik2_block_gu_iq_min_blocks(int split) { (void) split; return 8; }   // PLANTED NEGATIVE CONTROL: never define outside the gate build
+#else
+IK2_LAUNCH_POLICY_HD constexpr int ik2_block_gu_iq_min_blocks(int split) { (void) split; return 1; }
+#endif
+#else
+IK2_LAUNCH_POLICY_HD constexpr int ik2_block_gu_iq_min_blocks(int split) { (void) split; return 1; }
+#endif
+
 /// attn_block_mma_kernel's __launch_bounds__ minBlocksPerCU hint (id:6b9ddf Pillar C C2).  NT 2/3 spilled
 /// 288-480 dwords per lane at the 256-VGPR ceiling on the hot verify/block path; the NT >= 2 floor relaxes
 /// 2 -> 1 on HIP/RDNA3.5 (NT 1 keeps 4, untouched).  The kernel's per-step query-fragment reload (the QK
