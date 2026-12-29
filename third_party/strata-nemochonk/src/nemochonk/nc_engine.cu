@@ -6235,7 +6235,7 @@ bool NcEngine::verify_slot_isolation(std::string& err) const {
     return true;
 }
 
-bool NcEngine::compute_slot_state_sha256(int slot_id, std::string& out_hex, std::string& err) const {
+bool NcEngine::capture_slot_state_snapshot(int slot_id, NcSlotStateSnapshot& out, std::string& err) const {
     if (!validate_slot_id(slot_id, err)) return false;
     const auto& sl = impl_->slot_cref(slot_id);
     const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
@@ -6246,12 +6246,27 @@ bool NcEngine::compute_slot_state_sha256(int slot_id, std::string& out_hex, std:
     const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * sizeof(__nv_bfloat16);
     const size_t dsa_k_bytes = (size_t)std::max(0, sl.cur_pos) * kv_row_b;
     const size_t dsa_idx_bytes = (size_t)std::max(0, sl.cur_pos) * idx_row_b;
+    const NcStateBufFormat kv_fmt =
+        (opts_.kv_type == NcKvType::BF16) ? NcStateBufFormat::BF16 : NcStateBufFormat::BYTES;
 
-    struct HostDsa { std::vector<uint8_t> k, v, idx; };
-    struct HostGdp { std::vector<uint8_t> q, k, v, s; };
-    std::vector<HostDsa> h_dsa((size_t)cfg_.num_dsa_layers);
-    std::vector<HostGdp> h_gdp((size_t)cfg_.num_gdp_layers);
-    HostDsa h_mtp;
+    out = NcSlotStateSnapshot{};
+    out.cur_pos = sl.cur_pos;
+    out.mtp_loaded = impl_->mtp.loaded;
+    const int mtp_pos = impl_->mtp.loaded ? impl_->slot_mtp_pos_get(sl) : 0;
+    out.mtp_pos = mtp_pos;
+    out.dsa.resize((size_t)cfg_.num_dsa_layers);
+    for (auto& d : out.dsa) {
+        d.kv_row_bytes = kv_row_b;
+        d.idx_row_bytes = idx_row_b;
+        d.kv_fmt = kv_fmt;
+    }
+    out.gdp.resize((size_t)cfg_.num_gdp_layers);
+    out.has_mtp_kv = impl_->mtp.loaded;
+    if (out.has_mtp_kv) {
+        out.mtp_kv.kv_row_bytes = kv_row_b;
+        out.mtp_kv.idx_row_bytes = idx_row_b;
+        out.mtp_kv.kv_fmt = kv_fmt;
+    }
 
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
@@ -6260,59 +6275,74 @@ bool NcEngine::compute_slot_state_sha256(int slot_id, std::string& out_hex, std:
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         if (bw.spec.mixer == MixerKind::GDP) {
             const auto& gs = sl.gdp_states[(size_t)bw.spec.gdp_idx];
-            auto& hd = h_gdp[(size_t)bw.spec.gdp_idx];
-            hd.q.resize(q_bytes); hd.k.resize(k_bytes); hd.v.resize(v_bytes); hd.s.resize(s_bytes);
-            NC_CUDA_CHECK(cudaMemcpyAsync(hd.q.data(), gs.q_conv, q_bytes, cudaMemcpyDeviceToHost, strm));
-            NC_CUDA_CHECK(cudaMemcpyAsync(hd.k.data(), gs.k_conv, k_bytes, cudaMemcpyDeviceToHost, strm));
-            NC_CUDA_CHECK(cudaMemcpyAsync(hd.v.data(), gs.v_conv, v_bytes, cudaMemcpyDeviceToHost, strm));
-            NC_CUDA_CHECK(cudaMemcpyAsync(hd.s.data(), gs.ssm,    s_bytes, cudaMemcpyDeviceToHost, strm));
+            auto& hd = out.gdp[(size_t)bw.spec.gdp_idx];
+            hd.q_conv.resize(q_bytes); hd.k_conv.resize(k_bytes);
+            hd.v_conv.resize(v_bytes); hd.ssm.resize(s_bytes);
+            NC_CUDA_CHECK(cudaMemcpyAsync(hd.q_conv.data(), gs.q_conv, q_bytes, cudaMemcpyDeviceToHost, strm));
+            NC_CUDA_CHECK(cudaMemcpyAsync(hd.k_conv.data(), gs.k_conv, k_bytes, cudaMemcpyDeviceToHost, strm));
+            NC_CUDA_CHECK(cudaMemcpyAsync(hd.v_conv.data(), gs.v_conv, v_bytes, cudaMemcpyDeviceToHost, strm));
+            NC_CUDA_CHECK(cudaMemcpyAsync(hd.ssm.data(),    gs.ssm,    s_bytes, cudaMemcpyDeviceToHost, strm));
         } else if (dsa_k_bytes > 0) {
             const auto& dc = sl.dsa_caches[(size_t)bw.spec.dsa_idx];
-            auto& hd = h_dsa[(size_t)bw.spec.dsa_idx];
-            hd.k.resize(dsa_k_bytes); hd.v.resize(dsa_k_bytes); hd.idx.resize(dsa_idx_bytes);
-            NC_CUDA_CHECK(cudaMemcpyAsync(hd.k.data(),   dc.k_cache,     dsa_k_bytes,   cudaMemcpyDeviceToHost, strm));
-            NC_CUDA_CHECK(cudaMemcpyAsync(hd.v.data(),   dc.v_cache,     dsa_k_bytes,   cudaMemcpyDeviceToHost, strm));
-            NC_CUDA_CHECK(cudaMemcpyAsync(hd.idx.data(), dc.idx_k_cache, dsa_idx_bytes, cudaMemcpyDeviceToHost, strm));
+            auto& hd = out.dsa[(size_t)bw.spec.dsa_idx];
+            hd.k.resize(dsa_k_bytes); hd.v.resize(dsa_k_bytes); hd.idx_k.resize(dsa_idx_bytes);
+            NC_CUDA_CHECK(cudaMemcpyAsync(hd.k.data(),     dc.k_cache,     dsa_k_bytes,   cudaMemcpyDeviceToHost, strm));
+            NC_CUDA_CHECK(cudaMemcpyAsync(hd.v.data(),     dc.v_cache,     dsa_k_bytes,   cudaMemcpyDeviceToHost, strm));
+            NC_CUDA_CHECK(cudaMemcpyAsync(hd.idx_k.data(), dc.idx_k_cache, dsa_idx_bytes, cudaMemcpyDeviceToHost, strm));
         }
     }
-    const int mtp_pos = impl_->mtp.loaded ? impl_->slot_mtp_pos_get(sl) : 0;
     if (impl_->mtp.loaded && mtp_pos > 0) {
         auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
         cudaStream_t mstrm = impl_->exec_stream(impl_->mtp.gpu_slot, sl);
         NC_CUDA_CHECK(cudaSetDevice(gm.dev_id));
         const size_t mk_bytes = (size_t)mtp_pos * kv_row_b;
         const size_t mi_bytes = (size_t)mtp_pos * idx_row_b;
-        h_mtp.k.resize(mk_bytes); h_mtp.v.resize(mk_bytes); h_mtp.idx.resize(mi_bytes);
-        NC_CUDA_CHECK(cudaMemcpyAsync(h_mtp.k.data(),   sl.mtp_seq.cache.k_cache,     mk_bytes, cudaMemcpyDeviceToHost, mstrm));
-        NC_CUDA_CHECK(cudaMemcpyAsync(h_mtp.v.data(),   sl.mtp_seq.cache.v_cache,     mk_bytes, cudaMemcpyDeviceToHost, mstrm));
-        NC_CUDA_CHECK(cudaMemcpyAsync(h_mtp.idx.data(), sl.mtp_seq.cache.idx_k_cache, mi_bytes, cudaMemcpyDeviceToHost, mstrm));
+        out.mtp_kv.k.resize(mk_bytes); out.mtp_kv.v.resize(mk_bytes); out.mtp_kv.idx_k.resize(mi_bytes);
+        NC_CUDA_CHECK(cudaMemcpyAsync(out.mtp_kv.k.data(),     sl.mtp_seq.cache.k_cache,     mk_bytes, cudaMemcpyDeviceToHost, mstrm));
+        NC_CUDA_CHECK(cudaMemcpyAsync(out.mtp_kv.v.data(),     sl.mtp_seq.cache.v_cache,     mk_bytes, cudaMemcpyDeviceToHost, mstrm));
+        NC_CUDA_CHECK(cudaMemcpyAsync(out.mtp_kv.idx_k.data(), sl.mtp_seq.cache.idx_k_cache, mi_bytes, cudaMemcpyDeviceToHost, mstrm));
     }
     for (int gi = 0; gi < (int)impl_->gpus.size(); ++gi) {
         NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)gi].dev_id));
         NC_CUDA_CHECK(cudaStreamSynchronize(impl_->exec_stream(gi, sl)));
     }
 
+    out.checkpoints.reserve(sl.checkpoints.size());
+    for (const auto& cp : sl.checkpoints) {
+        NcSlotCheckpointData cpd;
+        cpd.pos = cp.pos;
+        cpd.mtp_pos = cp.mtp_pos;
+        cpd.tokens = cp.tokens;
+        out.checkpoints.push_back(std::move(cpd));
+    }
+    return true;
+}
+
+bool NcEngine::compute_slot_state_sha256(int slot_id, std::string& out_hex, std::string& err) const {
+    NcSlotStateSnapshot snap;
+    if (!capture_slot_state_snapshot(slot_id, snap, err)) return false;
+
     std::vector<NcSlotDsaBytes> dsa_views;
-    dsa_views.reserve(h_dsa.size());
-    for (const auto& hd : h_dsa) {
-        dsa_views.push_back({hd.k.data(), hd.k.size(), hd.v.data(), hd.v.size(), hd.idx.data(), hd.idx.size()});
+    dsa_views.reserve(snap.dsa.size());
+    for (const auto& hd : snap.dsa) {
+        dsa_views.push_back({hd.k.data(), hd.k.size(), hd.v.data(), hd.v.size(), hd.idx_k.data(), hd.idx_k.size()});
     }
     std::vector<NcSlotGdpBytes> gdp_views;
-    gdp_views.reserve(h_gdp.size());
-    for (const auto& hg : h_gdp) {
-        gdp_views.push_back({hg.q.data(), hg.q.size(), hg.k.data(), hg.k.size(),
-                             hg.v.data(), hg.v.size(), hg.s.data(), hg.s.size()});
+    gdp_views.reserve(snap.gdp.size());
+    for (const auto& hg : snap.gdp) {
+        gdp_views.push_back({hg.q_conv.data(), hg.q_conv.size(), hg.k_conv.data(), hg.k_conv.size(),
+                             hg.v_conv.data(), hg.v_conv.size(), hg.ssm.data(), hg.ssm.size()});
     }
-    NcSlotDsaBytes mtp_view{h_mtp.k.data(), h_mtp.k.size(), h_mtp.v.data(), h_mtp.v.size(),
-                            h_mtp.idx.data(), h_mtp.idx.size()};
+    NcSlotDsaBytes mtp_view{snap.mtp_kv.k.data(), snap.mtp_kv.k.size(), snap.mtp_kv.v.data(), snap.mtp_kv.v.size(),
+                            snap.mtp_kv.idx_k.data(), snap.mtp_kv.idx_k.size()};
     std::vector<NcSlotCheckpointTag> cp_tags;
-    cp_tags.reserve(sl.checkpoints.size());
-    for (const auto& cp : sl.checkpoints) {
+    cp_tags.reserve(snap.checkpoints.size());
+    for (const auto& cp : snap.checkpoints) {
         cp_tags.push_back({cp.pos, cp.mtp_pos, cp.tokens.data(), cp.tokens.size()});
     }
-    out_hex = nc_hash_slot_state_sha256(sl.cur_pos, impl_->mtp.loaded, mtp_pos,
+    out_hex = nc_hash_slot_state_sha256(snap.cur_pos, snap.mtp_loaded, snap.mtp_pos,
                                         dsa_views, gdp_views,
-                                        impl_->mtp.loaded ? &mtp_view : nullptr, cp_tags);
+                                        snap.has_mtp_kv ? &mtp_view : nullptr, cp_tags);
     return true;
 }
 

@@ -18,6 +18,8 @@
 //   -DSTRATA_NEGCTL_NC_CONV_GUARD_ORDER     unlock conv_mu before ConvTelemGuard refresh runs (P0-2)
 //   -DSTRATA_NEGCTL_NC_ALLOW_ELASTIC_BATCH  allow --elastic combined with --batch > 1 (P0-3)
 //   -DSTRATA_NEGCTL_NC_HEAD_Q8_IGNORE_SKIP_MTP omit skip_mtp_update from head_q8 gate (cc22bd)
+//   -DSTRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_ULP bypass per-buffer ULP threshold in --check-batch (abff7e)
+//   -DSTRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_EXACT bypass exact token/pos/mtp_pos/ckpt checks in --check-batch (abff7e)
 #pragma once
 
 #include <algorithm>
@@ -440,6 +442,467 @@ inline std::string nc_hash_slot_state_sha256(int cur_pos,
         for (size_t i = 0; i < cp.n_tokens; ++i) h.update_i32_le(cp.tokens[i]);
     }
     return h.finalize_hex();
+}
+
+// ---- Per-buffer ULP-tolerant float verification for --check-batch (unbiased-halo:abff7e) ----
+// Pure internal constants (NEVER STRATA_* env vars):
+//   bf16 (7 mantissa bits): 4 ULPs (~2 low mantissa bits, handles unordered 10-expert f32 atomicAdd noise)
+//   f32  (23 mantissa bits): 1024 ULPs (~10 low mantissa bits, ~1.2e-4 relative tolerance)
+inline constexpr uint64_t kNcCheckBatchBf16MaxUlp = 4u;
+inline constexpr uint64_t kNcCheckBatchF32MaxUlp = 1024u;
+
+enum class NcStateBufFormat : uint8_t {
+    BF16 = 0,
+    F32 = 1,
+    BYTES = 2,
+};
+
+inline const char* nc_state_buf_format_name(NcStateBufFormat fmt) {
+    switch (fmt) {
+        case NcStateBufFormat::BF16:  return "bf16";
+        case NcStateBufFormat::F32:   return "f32";
+        case NcStateBufFormat::BYTES: return "bytes";
+    }
+    return "unknown";
+}
+
+inline uint16_t nc_bf16_ordered(uint16_t bits) {
+    return (bits & 0x8000u) ? static_cast<uint16_t>(0xFFFFu - bits)
+                            : static_cast<uint16_t>(bits | 0x8000u);
+}
+
+inline uint32_t nc_f32_ordered(uint32_t bits) {
+    return (bits & 0x80000000u) ? (0xFFFFFFFFu - bits)
+                                : (bits | 0x80000000u);
+}
+
+inline bool nc_bf16_is_finite(uint16_t bits) {
+    return (bits & 0x7F80u) != 0x7F80u;
+}
+
+inline bool nc_f32_is_finite(uint32_t bits) {
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+struct NcSlotDsaSnapshot {
+    std::vector<uint8_t> k;
+    std::vector<uint8_t> v;
+    std::vector<uint8_t> idx_k;
+    size_t kv_row_bytes = 0;
+    size_t idx_row_bytes = 0;
+    NcStateBufFormat kv_fmt = NcStateBufFormat::BF16;
+};
+
+struct NcSlotGdpSnapshot {
+    std::vector<uint8_t> q_conv;
+    std::vector<uint8_t> k_conv;
+    std::vector<uint8_t> v_conv;
+    std::vector<uint8_t> ssm;
+};
+
+struct NcSlotCheckpointData {
+    int pos = 0;
+    int mtp_pos = 0;
+    std::vector<int> tokens;
+};
+
+struct NcSlotStateSnapshot {
+    int cur_pos = 0;
+    bool mtp_loaded = false;
+    int mtp_pos = 0;
+    std::vector<NcSlotDsaSnapshot> dsa;
+    std::vector<NcSlotGdpSnapshot> gdp;
+    bool has_mtp_kv = false;
+    NcSlotDsaSnapshot mtp_kv;
+    std::vector<NcSlotCheckpointData> checkpoints;
+};
+
+struct NcBatchStateRunResult {
+    std::vector<int> tokens;
+    NcSlotStateSnapshot state;
+};
+
+struct NcBufferUlpStat {
+    std::string name;
+    NcStateBufFormat fmt = NcStateBufFormat::BF16;
+    size_t n_elems = 0;
+    size_t n_diff_elems = 0;
+    size_t n_over_tol = 0;
+    uint64_t tol_ulp = 0;
+    uint64_t max_abs_ulp = 0;
+    int64_t first_diff_elem = -1;
+    int64_t first_diff_row = -1;
+    int64_t first_over_tol_elem = -1;
+    int64_t first_over_tol_row = -1;
+    size_t row_elems = 0;
+    size_t solo_bytes = 0;
+    size_t multi_bytes = 0;
+    bool has_nonfinite = false;
+    bool size_mismatch = false;
+    bool ok = true;
+};
+
+inline std::string nc_format_diff_region(const std::string& buf_name,
+                                         int64_t elem,
+                                         size_t row_elems,
+                                         bool size_mismatch,
+                                         size_t solo_bytes,
+                                         size_t multi_bytes) {
+    std::ostringstream oss;
+    oss << buf_name;
+    if (size_mismatch) {
+        oss << ":size=" << multi_bytes << "/" << solo_bytes;
+    } else if (elem >= 0) {
+        if (row_elems > 0) {
+            oss << ":row=" << (static_cast<size_t>(elem) / row_elems) << ",elem=" << elem;
+        } else {
+            oss << ":elem=" << elem;
+        }
+    }
+    return oss.str();
+}
+
+inline NcBufferUlpStat nc_compare_buffer_ulp(const std::string& name,
+                                             const std::vector<uint8_t>& solo,
+                                             const std::vector<uint8_t>& multi,
+                                             NcStateBufFormat fmt,
+                                             size_t row_bytes,
+                                             uint64_t bf16_tol = kNcCheckBatchBf16MaxUlp,
+                                             uint64_t f32_tol = kNcCheckBatchF32MaxUlp) {
+    NcBufferUlpStat st;
+    st.name = name;
+    st.fmt = fmt;
+    st.solo_bytes = solo.size();
+    st.multi_bytes = multi.size();
+
+    size_t elem_size = 1;
+    if (fmt == NcStateBufFormat::BF16) {
+        elem_size = 2;
+        st.tol_ulp = bf16_tol;
+    } else if (fmt == NcStateBufFormat::F32) {
+        elem_size = 4;
+        st.tol_ulp = f32_tol;
+    } else {
+        elem_size = 1;
+        st.tol_ulp = 0u;
+    }
+    st.row_elems = (row_bytes > 0 && (row_bytes % elem_size) == 0) ? (row_bytes / elem_size) : 0u;
+
+    if (solo.size() != multi.size() || (solo.size() % elem_size) != 0) {
+        st.size_mismatch = true;
+        st.max_abs_ulp = UINT64_MAX;
+        st.n_elems = std::min(solo.size(), multi.size()) / elem_size;
+        st.first_diff_elem = static_cast<int64_t>(st.n_elems);
+        st.first_over_tol_elem = st.first_diff_elem;
+        if (st.row_elems > 0) {
+            st.first_diff_row = static_cast<int64_t>(st.n_elems / st.row_elems);
+            st.first_over_tol_row = st.first_diff_row;
+        }
+        st.ok = false;
+        return st;
+    }
+
+    const size_t n = solo.size() / elem_size;
+    st.n_elems = n;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t ulp = 0;
+        bool nonfinite = false;
+        if (fmt == NcStateBufFormat::BF16) {
+            uint16_t a = 0, b = 0;
+            std::memcpy(&a, solo.data() + i * 2, 2);
+            std::memcpy(&b, multi.data() + i * 2, 2);
+            if (!nc_bf16_is_finite(a) || !nc_bf16_is_finite(b)) {
+                nonfinite = true;
+                ulp = UINT64_MAX;
+            } else {
+                const uint16_t oa = nc_bf16_ordered(a);
+                const uint16_t ob = nc_bf16_ordered(b);
+                ulp = (oa >= ob) ? static_cast<uint64_t>(oa - ob)
+                                 : static_cast<uint64_t>(ob - oa);
+            }
+        } else if (fmt == NcStateBufFormat::F32) {
+            uint32_t a = 0, b = 0;
+            std::memcpy(&a, solo.data() + i * 4, 4);
+            std::memcpy(&b, multi.data() + i * 4, 4);
+            if (!nc_f32_is_finite(a) || !nc_f32_is_finite(b)) {
+                nonfinite = true;
+                ulp = UINT64_MAX;
+            } else {
+                const uint32_t oa = nc_f32_ordered(a);
+                const uint32_t ob = nc_f32_ordered(b);
+                ulp = (oa >= ob) ? static_cast<uint64_t>(oa - ob)
+                                 : static_cast<uint64_t>(ob - oa);
+            }
+        } else {
+            const uint8_t a = solo[i];
+            const uint8_t b = multi[i];
+            ulp = (a >= b) ? static_cast<uint64_t>(a - b)
+                           : static_cast<uint64_t>(b - a);
+        }
+
+        if (nonfinite) st.has_nonfinite = true;
+        if (ulp > 0 || nonfinite) {
+            ++st.n_diff_elems;
+            if (st.first_diff_elem < 0) {
+                st.first_diff_elem = static_cast<int64_t>(i);
+                if (st.row_elems > 0) st.first_diff_row = static_cast<int64_t>(i / st.row_elems);
+            }
+        }
+        if (ulp > st.max_abs_ulp) st.max_abs_ulp = ulp;
+        if (nonfinite || ulp > st.tol_ulp) {
+            ++st.n_over_tol;
+            if (st.first_over_tol_elem < 0) {
+                st.first_over_tol_elem = static_cast<int64_t>(i);
+                if (st.row_elems > 0) st.first_over_tol_row = static_cast<int64_t>(i / st.row_elems);
+            }
+        }
+    }
+    st.ok = !st.has_nonfinite && !st.size_mismatch && (st.n_over_tol == 0);
+    return st;
+}
+
+struct NcSlotStateVerifyVerdict {
+    bool ok = false;
+    bool tokens_exact = false;
+    bool pos_exact = false;
+    bool mtp_loaded_exact = false;
+    bool mtp_pos_exact = false;
+    bool ckpts_exact = false;
+    bool state_layout_exact = false;
+    bool buffers_ok = false;
+    int first_diff_token_idx = -1;
+    int first_diff_ckpt_idx = -1;
+    uint64_t bf16_tol_ulp = kNcCheckBatchBf16MaxUlp;
+    uint64_t f32_tol_ulp = kNcCheckBatchF32MaxUlp;
+    uint64_t max_abs_ulp_bf16 = 0;
+    uint64_t max_abs_ulp_f32 = 0;
+    uint64_t max_abs_ulp_bytes = 0;
+    size_t n_buffers_checked = 0;
+    size_t n_buffers_diff = 0;
+    size_t n_buffers_failed = 0;
+    std::string first_diff_region;
+    std::string first_fail_region;
+    std::string max_bf16_region;
+    std::string max_f32_region;
+    std::string max_bytes_region;
+    std::vector<NcBufferUlpStat> buffers;
+    std::string detail;
+    std::vector<std::string> buffer_lines;
+};
+
+inline NcSlotStateVerifyVerdict nc_verify_batch_state_ulp(const char* label,
+                                                          const NcBatchStateRunResult& solo,
+                                                          const NcBatchStateRunResult& multi,
+                                                          uint64_t bf16_tol = kNcCheckBatchBf16MaxUlp,
+                                                          uint64_t f32_tol = kNcCheckBatchF32MaxUlp) {
+    NcSlotStateVerifyVerdict v;
+    v.bf16_tol_ulp = bf16_tol;
+    v.f32_tol_ulp = f32_tol;
+    const std::string lbl = label ? label : "seq";
+
+    // Strict bit-exact checks for tokens, cur_pos, mtp_loaded, mtp_pos, and checkpoints.
+    v.tokens_exact = (solo.tokens == multi.tokens);
+    if (!v.tokens_exact) {
+        const size_t n = std::min(solo.tokens.size(), multi.tokens.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (solo.tokens[i] != multi.tokens[i]) {
+                v.first_diff_token_idx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (v.first_diff_token_idx < 0) v.first_diff_token_idx = static_cast<int>(n);
+    }
+    v.pos_exact = (solo.state.cur_pos == multi.state.cur_pos);
+    v.mtp_loaded_exact = (solo.state.mtp_loaded == multi.state.mtp_loaded);
+    v.mtp_pos_exact = (!solo.state.mtp_loaded && !multi.state.mtp_loaded) ||
+                      (solo.state.mtp_pos == multi.state.mtp_pos);
+
+    v.ckpts_exact = (solo.state.checkpoints.size() == multi.state.checkpoints.size());
+    if (v.ckpts_exact) {
+        for (size_t i = 0; i < solo.state.checkpoints.size(); ++i) {
+            const auto& a = solo.state.checkpoints[i];
+            const auto& b = multi.state.checkpoints[i];
+            if (a.pos != b.pos || a.mtp_pos != b.mtp_pos || a.tokens != b.tokens) {
+                v.ckpts_exact = false;
+                v.first_diff_ckpt_idx = static_cast<int>(i);
+                break;
+            }
+        }
+    } else {
+        v.first_diff_ckpt_idx = static_cast<int>(
+            std::min(solo.state.checkpoints.size(), multi.state.checkpoints.size()));
+    }
+
+    // Structural layout checks.
+    v.state_layout_exact = true;
+    auto record_layout_fail = [&](const char* region) {
+        v.state_layout_exact = false;
+        if (v.first_diff_region.empty()) v.first_diff_region = region;
+        if (v.first_fail_region.empty()) v.first_fail_region = region;
+    };
+    if (solo.state.dsa.size() != multi.state.dsa.size()) {
+        record_layout_fail("layout.dsa_layers");
+    }
+    if (solo.state.gdp.size() != multi.state.gdp.size()) {
+        record_layout_fail("layout.gdp_layers");
+    }
+    if (solo.state.has_mtp_kv != multi.state.has_mtp_kv) {
+        record_layout_fail("layout.mtp_kv");
+    }
+
+    auto compare_and_record = [&](const std::string& name,
+                                  const std::vector<uint8_t>& sb,
+                                  const std::vector<uint8_t>& mb,
+                                  NcStateBufFormat fmt,
+                                  size_t row_bytes) {
+        NcBufferUlpStat st = nc_compare_buffer_ulp(name, sb, mb, fmt, row_bytes, bf16_tol, f32_tol);
+        ++v.n_buffers_checked;
+        if (st.n_diff_elems > 0 || st.size_mismatch || st.has_nonfinite) {
+            ++v.n_buffers_diff;
+            if (v.first_diff_region.empty()) {
+                v.first_diff_region = nc_format_diff_region(
+                    st.name, st.first_diff_elem, st.row_elems,
+                    st.size_mismatch, st.solo_bytes, st.multi_bytes);
+            }
+        }
+        if (!st.ok) {
+            ++v.n_buffers_failed;
+            if (v.first_fail_region.empty()) {
+                v.first_fail_region = nc_format_diff_region(
+                    st.name, st.first_over_tol_elem, st.row_elems,
+                    st.size_mismatch, st.solo_bytes, st.multi_bytes);
+            }
+        }
+        if (st.fmt == NcStateBufFormat::BF16) {
+            if (st.max_abs_ulp > v.max_abs_ulp_bf16 ||
+                (v.max_bf16_region.empty() && st.max_abs_ulp > 0)) {
+                v.max_abs_ulp_bf16 = st.max_abs_ulp;
+                v.max_bf16_region = st.name;
+            }
+        } else if (st.fmt == NcStateBufFormat::F32) {
+            if (st.max_abs_ulp > v.max_abs_ulp_f32 ||
+                (v.max_f32_region.empty() && st.max_abs_ulp > 0)) {
+                v.max_abs_ulp_f32 = st.max_abs_ulp;
+                v.max_f32_region = st.name;
+            }
+        } else {
+            if (st.max_abs_ulp > v.max_abs_ulp_bytes ||
+                (v.max_bytes_region.empty() && st.max_abs_ulp > 0)) {
+                v.max_abs_ulp_bytes = st.max_abs_ulp;
+                v.max_bytes_region = st.name;
+            }
+        }
+
+        if (st.n_diff_elems > 0 || !st.ok) {
+            std::ostringstream bs;
+            bs << lbl << " buf=" << st.name
+               << " fmt=" << nc_state_buf_format_name(st.fmt)
+               << " max_abs_ulp=";
+            if (st.has_nonfinite || st.size_mismatch) {
+                bs << (st.has_nonfinite ? "NONFINITE" : "SIZE_MISMATCH");
+            } else {
+                bs << st.max_abs_ulp;
+            }
+            bs << "/" << st.tol_ulp
+               << " diff=" << st.n_diff_elems << "/" << st.n_elems
+               << " over_tol=" << st.n_over_tol
+               << " first_diff_region=" << nc_format_diff_region(
+                      st.name, st.first_diff_elem, st.row_elems,
+                      st.size_mismatch, st.solo_bytes, st.multi_bytes);
+            if (!st.ok) {
+                bs << " status=FAIL";
+            }
+            v.buffer_lines.push_back(bs.str());
+        }
+        v.buffers.push_back(std::move(st));
+    };
+
+    const size_t n_dsa = std::min(solo.state.dsa.size(), multi.state.dsa.size());
+    for (size_t i = 0; i < n_dsa; ++i) {
+        const auto& sd = solo.state.dsa[i];
+        const auto& md = multi.state.dsa[i];
+        const NcStateBufFormat kv_fmt = (sd.kv_fmt == md.kv_fmt) ? sd.kv_fmt : NcStateBufFormat::BYTES;
+        const size_t kv_rb = (sd.kv_row_bytes == md.kv_row_bytes) ? sd.kv_row_bytes : 0u;
+        const size_t idx_rb = (sd.idx_row_bytes == md.idx_row_bytes) ? sd.idx_row_bytes : 0u;
+        const std::string pfx = "dsa[" + std::to_string(i) + "]";
+        compare_and_record(pfx + ".k", sd.k, md.k, kv_fmt, kv_rb);
+        compare_and_record(pfx + ".v", sd.v, md.v, kv_fmt, kv_rb);
+        compare_and_record(pfx + ".idx_k", sd.idx_k, md.idx_k, NcStateBufFormat::BF16, idx_rb);
+    }
+
+    const size_t n_gdp = std::min(solo.state.gdp.size(), multi.state.gdp.size());
+    for (size_t i = 0; i < n_gdp; ++i) {
+        const auto& sg = solo.state.gdp[i];
+        const auto& mg = multi.state.gdp[i];
+        const std::string pfx = "gdp[" + std::to_string(i) + "]";
+        compare_and_record(pfx + ".q_conv", sg.q_conv, mg.q_conv, NcStateBufFormat::BF16, 0u);
+        compare_and_record(pfx + ".k_conv", sg.k_conv, mg.k_conv, NcStateBufFormat::BF16, 0u);
+        compare_and_record(pfx + ".v_conv", sg.v_conv, mg.v_conv, NcStateBufFormat::BF16, 0u);
+        compare_and_record(pfx + ".ssm",    sg.ssm,    mg.ssm,    NcStateBufFormat::F32,  0u);
+    }
+
+    if (solo.state.has_mtp_kv && multi.state.has_mtp_kv) {
+        const auto& sm = solo.state.mtp_kv;
+        const auto& mm = multi.state.mtp_kv;
+        const NcStateBufFormat kv_fmt = (sm.kv_fmt == mm.kv_fmt) ? sm.kv_fmt : NcStateBufFormat::BYTES;
+        const size_t kv_rb = (sm.kv_row_bytes == mm.kv_row_bytes) ? sm.kv_row_bytes : 0u;
+        const size_t idx_rb = (sm.idx_row_bytes == mm.idx_row_bytes) ? sm.idx_row_bytes : 0u;
+        compare_and_record("mtp.k",     sm.k,     mm.k,     kv_fmt,                 kv_rb);
+        compare_and_record("mtp.v",     sm.v,     mm.v,     kv_fmt,                 kv_rb);
+        compare_and_record("mtp.idx_k", sm.idx_k, mm.idx_k, NcStateBufFormat::BF16, idx_rb);
+    }
+
+#ifdef STRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_ULP
+    v.buffers_ok = true;
+#else
+    v.buffers_ok = v.state_layout_exact && (v.n_buffers_failed == 0);
+#endif
+#ifdef STRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_EXACT
+    v.ok = v.buffers_ok;
+#else
+    v.ok = v.tokens_exact && v.pos_exact && v.mtp_loaded_exact && v.mtp_pos_exact &&
+           v.ckpts_exact && v.state_layout_exact && v.buffers_ok;
+#endif
+
+    std::ostringstream oss;
+    oss << lbl << ": " << (v.ok ? "PASS" : "FAIL")
+        << " tokens=" << (v.tokens_exact ? "EXACT" : "DIFF")
+        << "(" << multi.tokens.size() << "/" << solo.tokens.size() << ")"
+        << " pos=" << multi.state.cur_pos << "/" << solo.state.cur_pos
+        << " mtp_loaded=" << (multi.state.mtp_loaded ? 1 : 0) << "/" << (solo.state.mtp_loaded ? 1 : 0)
+        << " mtp_pos=" << multi.state.mtp_pos << "/" << solo.state.mtp_pos
+        << " ckpts=" << (v.ckpts_exact ? "EXACT" : "DIFF")
+        << "(" << multi.state.checkpoints.size() << "/" << solo.state.checkpoints.size() << ")"
+        << " buffers=" << (v.buffers_ok ? "PASS" : "FAIL")
+        << "(" << (v.n_buffers_checked - v.n_buffers_failed) << "/" << v.n_buffers_checked << ")"
+        << " bf16_max_ulp=";
+    if (v.max_abs_ulp_bf16 == UINT64_MAX) oss << "INF";
+    else oss << v.max_abs_ulp_bf16;
+    oss << "/" << v.bf16_tol_ulp
+        << "(" << (v.max_bf16_region.empty() ? "none" : v.max_bf16_region) << ")"
+        << " f32_max_ulp=";
+    if (v.max_abs_ulp_f32 == UINT64_MAX) oss << "INF";
+    else oss << v.max_abs_ulp_f32;
+    oss << "/" << v.f32_tol_ulp
+        << "(" << (v.max_f32_region.empty() ? "none" : v.max_f32_region) << ")";
+    if (v.max_abs_ulp_bytes > 0 || !v.max_bytes_region.empty()) {
+        oss << " bytes_max_ulp=";
+        if (v.max_abs_ulp_bytes == UINT64_MAX) oss << "INF";
+        else oss << v.max_abs_ulp_bytes;
+        oss << "/0(" << (v.max_bytes_region.empty() ? "none" : v.max_bytes_region) << ")";
+    }
+    oss << " first_diff_region=" << (v.first_diff_region.empty() ? "none" : v.first_diff_region);
+    if (!v.first_fail_region.empty()) {
+        oss << " first_fail_region=" << v.first_fail_region;
+    }
+    if (v.first_diff_token_idx >= 0) {
+        oss << " first_diff_token_idx=" << v.first_diff_token_idx;
+    }
+    if (v.first_diff_ckpt_idx >= 0) {
+        oss << " first_diff_ckpt_idx=" << v.first_diff_ckpt_idx;
+    }
+    v.detail = oss.str();
+    return v;
 }
 
 // ---- Phase 1 sticky slot selection & HTTP JSON helpers ----

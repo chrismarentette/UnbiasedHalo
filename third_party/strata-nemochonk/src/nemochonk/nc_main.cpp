@@ -164,7 +164,7 @@ void print_usage() {
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --batch N              Isolated per-slot sequence states for /props and /slots (default: 1)\n"
-        "  --check-batch N        Run 0-ULP token + KV/GDP SHA-256 solo-vs-interleaved parity test on N slots\n"
+        "  --check-batch N        Run exact token/pos/ckpt + per-buffer ULP KV/GDP parity test on N slots\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
         "  --conversation-cache-mib N       RAM budget for parked conversations in MiB (default: 0 = off)\n"
         "  --conversation-cache-slots N     Max parked conversations in RAM (default: 4)\n"
@@ -777,7 +777,7 @@ int run_check_batch(NcEngine& eng, const NcEngineOpts& opts, int check_n, int ge
     const std::vector<std::vector<int>> prompts =
         nc_make_check_batch_prompts(check_n, eng.config().vocab_size, opts.max_ctx, TekkenTokenizer::ID_BOS);
     const int n_seqs = (int)prompts.size();
-    std::vector<NcBatchRunResult> solo((size_t)n_seqs), multi((size_t)n_seqs);
+    std::vector<NcBatchStateRunResult> solo((size_t)n_seqs), multi((size_t)n_seqs);
 
     auto run_step = [&](int sid, int tok, std::vector<int>& out_toks) -> bool {
         out_toks.clear();
@@ -819,10 +819,8 @@ int run_check_batch(NcEngine& eng, const NcEngineOpts& opts, int check_n, int ge
                 break;
             }
         }
-        solo[(size_t)k].final_pos = eng.slot_cur_pos(0);
-        solo[(size_t)k].final_mtp_pos = eng.slot_mtp_pos(0);
-        if (!eng.compute_slot_state_sha256(0, solo[(size_t)k].state_sha256, err)) {
-            std::fprintf(stderr, "[check-batch] FAIL solo sha256 seq=%d: %s\n", k, err.c_str());
+        if (!eng.capture_slot_state_snapshot(0, solo[(size_t)k].state, err)) {
+            std::fprintf(stderr, "[check-batch] FAIL solo snapshot seq=%d: %s\n", k, err.c_str());
             return 1;
         }
     }
@@ -863,15 +861,16 @@ int run_check_batch(NcEngine& eng, const NcEngineOpts& opts, int check_n, int ge
     }
     bool all_ok = true;
     for (int k = 0; k < n_seqs; ++k) {
-        multi[(size_t)k].final_pos = eng.slot_cur_pos(k);
-        multi[(size_t)k].final_mtp_pos = eng.slot_mtp_pos(k);
-        if (!eng.compute_slot_state_sha256(k, multi[(size_t)k].state_sha256, err)) {
-            std::fprintf(stderr, "[check-batch] FAIL multi sha256 slot=%d: %s\n", k, err.c_str());
+        if (!eng.capture_slot_state_snapshot(k, multi[(size_t)k].state, err)) {
+            std::fprintf(stderr, "[check-batch] FAIL multi snapshot slot=%d: %s\n", k, err.c_str());
             return 1;
         }
         const std::string lbl = "slot" + std::to_string(k);
-        const auto v = nc_verify_batch_parity(lbl.c_str(), solo[(size_t)k], multi[(size_t)k]);
+        const auto v = nc_verify_batch_state_ulp(lbl.c_str(), solo[(size_t)k], multi[(size_t)k]);
         std::fprintf(stderr, "[check-batch] %s\n", v.detail.c_str());
+        for (const auto& line : v.buffer_lines) {
+            std::fprintf(stderr, "[check-batch]   %s\n", line.c_str());
+        }
         if (!v.ok) all_ok = false;
     }
     std::fprintf(stderr, "[check-batch] %s (%d slots, %d steps)\n", all_ok ? "PASS" : "FAIL", n_seqs, max_steps);

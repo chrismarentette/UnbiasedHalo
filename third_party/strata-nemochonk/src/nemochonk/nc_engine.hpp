@@ -368,6 +368,7 @@ public:
     int active_slot() const { return active_slot_; }
     bool select_slot(int slot_id, std::string& err);
     bool verify_slot_isolation(std::string& err) const;
+    bool capture_slot_state_snapshot(int slot_id, NcSlotStateSnapshot& out, std::string& err) const;
     bool compute_slot_state_sha256(int slot_id, std::string& out_hex, std::string& err) const;
     const NcStats& slot_stats(int slot_id) const;
     void reset_slot_stats(int slot_id);
