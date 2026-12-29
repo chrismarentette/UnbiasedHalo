@@ -64,6 +64,10 @@ wait_health "$URL1" "$PID1" "$LOG1" || exit 1
 slots=$(curl -s "$URL1/slots")
 check "$([ "$(echo "$slots" | j 'len(d)')" = 2 ] && echo 0 || echo 1)" "/slots reports 2 batch slots: $slots"
 
+# /props total_slots must match multislot_router.capacity() (2 for batch=2)
+props1=$(curl -s "$URL1/props")
+check "$([ "$(echo "$props1" | j 'd["total_slots"]')" = 2 ] && echo 0 || echo 1)" "/props total_slots == 2: $(echo "$props1" | j 'd["total_slots"]')"
+
 # 1. Single multi-token BGEN -> T -> DONE -> BADM 1 -> BT -> BDONE
 r1=$(curl -s -w '\n%{http_code}' "$URL1/v1/chat/completions" -H 'content-type: application/json' \
     -d '{"model":"fake","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"temperature":0}')

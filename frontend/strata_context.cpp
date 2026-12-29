@@ -1214,6 +1214,10 @@ struct strata_context_impl {
         switch (line.kind) {
             case EngineLine::TOKEN:
                 if (cur_admit && !cur_admit->cancelled && cur_admit->has_next_token) {
+                    if (batch_mode() && cur_admit->bslot >= 0) {
+                        std::lock_guard<std::mutex> mlk(multislot_mtx);
+                        multislot_router.record_token(cur_admit->bslot);
+                    }
                     on_token(*cur_admit, line.token);
                 }
                 break;
@@ -1394,13 +1398,23 @@ struct strata_context_impl {
                     admit_bslot = -1;
                 }
                 if (!bs) {
+                    if (line.badm_ok) {
+                        // Desync guard: stop an orphaned slot if the engine confirms admission.
+                        engine.bstop(line.bslot);
+                    }
                     queue_tasks.pop_deferred_task(-1);
                     break;
                 }
                 if (line.badm_ok) {
                     // Handoff succeeded: the admitting lane is now free for the next BGEN while this slot decodes.
-                    // If CANCEL arrived during prefill/handoff, re-send BSTOP because engines reset per-slot flags on BADM 1.
-                    if (bs->cancelled) {
+                    // If CANCEL/BSTOP arrived during prefill/handoff, re-send BSTOP because engines reset per-slot flags on BADM 1.
+                    bool stop_sent = false;
+                    {
+                        std::lock_guard<std::mutex> mlk(multislot_mtx);
+                        const auto * e = multislot_router.get(bs->bslot);
+                        stop_sent = e && e->stop_sent;
+                    }
+                    if (bs->cancelled || stop_sent) {
                         {
                             std::lock_guard<std::mutex> mlk(multislot_mtx);
                             multislot_router.mark_stop_sent(bs->bslot);
@@ -1595,7 +1609,11 @@ struct strata_context_impl {
             if (!s.cancelled) {
                 send_error(t, "engine response prompt size mismatch", ERROR_TYPE_SERVER);
             }
-            finish_slot(s);
+            // Wait for BADM <slot> <0|1> before tearing down the slot so slot state stays synchronized.
+            // BADM 0 releases cleanly; BADM 1 sees cancelled=true and issues BSTOP.
+            s.cancelled    = true;
+            s.admit_done   = true;
+            s.admit_finish = "prompt_mismatch";
             return;
         }
 
@@ -2666,9 +2684,14 @@ void strata_context::init_routes(server_http_context & http) {
         for (const auto & kv : I->chat_caps) {
             caps[kv.first] = kv.second;
         }
+        int total_slots = 1;
+        {
+            std::lock_guard<std::mutex> mlk(I->multislot_mtx);
+            total_slots = I->multislot_router.capacity();
+        }
         json out = json {
             {"default_generation_settings", {{"n_ctx", I->n_ctx}}},
-            {"total_slots", 1},
+            {"total_slots", total_slots},
             {"model_path", I->model_path},
             {"model_alias", I->model_name},
             {"modalities", {{"vision", I->chat_params.allow_image}, {"audio", false}}},
