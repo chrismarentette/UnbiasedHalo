@@ -143,6 +143,28 @@ void session_release(SessionState& s) {
         }
 }
 
+void session_free(SessionState& s) {
+    session_release(s);
+    if (s.qsa_states != nullptr) {
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+            if (q.host_step != nullptr) { cudaFreeHost(q.host_step); q.host_step = nullptr; }
+            if (q.host_pos != nullptr) { cudaFreeHost(q.host_pos); q.host_pos = nullptr; }
+        }
+        delete[] s.qsa_states;
+        s.qsa_states = nullptr;
+    }
+    s.qsa_alloc = 0;
+    s.gdn_alloc = 0;
+    s.gdn_state = nullptr;
+    s.qsa_state_arena = nullptr;
+    s.qsa_buf_arena = nullptr;
+    s.moe_arena = nullptr;
+    s.block_arena = nullptr;
+    s.ple_hist = nullptr;
+    s.R = nullptr;
+}
+
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the

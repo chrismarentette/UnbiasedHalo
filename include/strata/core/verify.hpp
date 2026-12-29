@@ -293,7 +293,14 @@ public:
     //
     // Greedy only, no drafts (MTP) in a batch window.  `init_slots` once after `init` (S <= max_t); a layer
     // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
-    bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+    bool init_slots(const std::vector<SessionState*>& slots, std::string& err, bool allow_null = false);
+    /// Lazy slot activation/reclamation (batch_slot_lazy.hpp): attach or detach slot `slot`'s session pointer
+    /// strictly outside stream capture.  Caller must call `evict_batch_graphs_for_slot(slot)` before detaching.
+    bool set_slot_session(int slot, SessionState* s, std::string& err);
+    /// Destroy every captured batch/commit graph whose row layout references `slot` (syncs `cs_` if any matched).
+    bool evict_batch_graphs_for_slot(int slot, std::string& err);
+    /// True when the verifier's CUDA/HIP stream is currently inside stream capture.
+    bool stream_capturing() const;
     int n_slots() const { return (int) slots_.size(); }
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,

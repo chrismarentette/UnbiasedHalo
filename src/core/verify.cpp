@@ -3771,7 +3771,7 @@ bool Verifier::wait_commit(std::string& err) {
 
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
-bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
+bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err, bool allow_null) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
     if (slots.empty()) {
@@ -3779,7 +3779,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     for (SessionState* x : slots) {
-        if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
+        if (x == nullptr) {
+            if (allow_null) continue;
+            err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
+            return false;
+        }
+        if (x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
             x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
             err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
             return false;
@@ -3806,6 +3811,68 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_head_subset_.assign(slots.size(), (uint8_t) 1);   // f7e966: neutral for conservative AND until set_slot_head_vocab
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
+    return true;
+}
+
+bool Verifier::stream_capturing() const {
+    const OnDevice on_device(device_);
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cs_ != nullptr && cudaStreamIsCapturing(cs_, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+}
+
+bool Verifier::set_slot_session(int slot, SessionState* s, std::string& err) {
+    if (g_ == nullptr || ss_ == nullptr) { err = "verify: set_slot_session before init"; return false; }
+    if (slot < 0 || slot >= (int) slots_.size()) { err = "verify: slot index out of range"; return false; }
+    if (stream_capturing()) { err = "verify: set_slot_session refused during stream capture"; return false; }
+    if (s != nullptr && (s->layer_lo != ss_->layer_lo || s->layer_hi != ss_->layer_hi ||
+                         s->max_cells != ss_->max_cells || s->gdn_ord0 != ss_->gdn_ord0 ||
+                         s->qsa_ord0 != ss_->qsa_ord0)) {
+        err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
+        return false;
+    }
+    slots_[(size_t) slot] = s;
+    return true;
+}
+
+bool Verifier::evict_batch_graphs_for_slot(int slot, std::string& err) {
+    const OnDevice on_device(device_);
+    if (stream_capturing()) { err = "verify: evict_batch_graphs_for_slot refused during stream capture"; return false; }
+    auto key_uses_slot = [slot](const std::vector<int>& key) {
+        // bkey layout: [hbase, rows[0..S-1], ar_off, head_slot, pass_slot]
+        if (key.size() <= 4) return false;
+        for (size_t i = 1; i + 3 < key.size(); ++i)
+            if (key[i] == slot) return true;
+        return false;
+    };
+    bool any = false;
+    for (const auto& kv : exec_bm_)
+        if (key_uses_slot(kv.first)) { any = true; break; }
+    if (!any) {
+        for (const auto& kv : commit_bm_)
+            if (key_uses_slot(kv.first)) { any = true; break; }
+    }
+    if (!any) return true;
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify: synchronizing before lazy slot graph eviction failed";
+        return false;
+    }
+    for (auto it = exec_bm_.begin(); it != exec_bm_.end();) {
+        if (key_uses_slot(it->first)) {
+            bm_used_.erase(it->first);
+            it->second.destroy();
+            it = exec_bm_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = commit_bm_.begin(); it != commit_bm_.end();) {
+        if (key_uses_slot(it->first)) {
+            if (it->second) cudaGraphExecDestroy(it->second);
+            it = commit_bm_.erase(it);
+        } else {
+            ++it;
+        }
+    }
     return true;
 }
 
@@ -4187,11 +4254,16 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
-    for (int t = 0; t < S; ++t)
+    for (int t = 0; t < S; ++t) {
+        if (slots_[(size_t) rows[t]] == nullptr) {
+            err = "verify: slot " + std::to_string(rows[t]) + " is not allocated";
+            return false;
+        }
         if (pos[t] < 0 || pos[t] + 1 > slots_[(size_t) rows[t]]->max_cells) {
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+    }
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
