@@ -11975,6 +11975,10 @@ int main(int argc, char** argv) {
                     sl.checks.clear();
                     ver.set_slot_head_vocab(b, true);   // f7e966: neutral for conservative AND once idle
                     nan_flush = true;
+                    if (!ver.flush_deferred_batch_commit(true, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return false;
+                    }
                     continue;
                 }
                 for (int j = 0; j < keep[b]; ++j) {
@@ -11991,6 +11995,10 @@ int main(int argc, char** argv) {
                         sl.active = false;
                         ver.set_slot_head_vocab(b, true);   // f7e966: neutral for conservative AND once idle
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        if (!ver.flush_deferred_batch_commit(true, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
                         break;
                     }
                     sl.x = y;

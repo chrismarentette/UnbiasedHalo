@@ -23,6 +23,7 @@
 
 #include <cstdio>
 
+#include "strata/core/batch_fused_commit.hpp"
 #include "strata/core/batch_slot_mode.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/hip_graph_guard.hpp"
@@ -307,6 +308,10 @@ public:
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err);
+    /// Flush any deferred batch commit queued by commit_slot_prefixes (sync=true waits on cs_).
+    /// Fail-closed: must be called before BDONE/BSTOP/BYIELD, slot reuse, solo interleave, admission, or KV save/restore.
+    bool flush_deferred_batch_commit(bool sync, std::string& err);
+    bool has_deferred_batch_commit() const noexcept { return deferred_bcommit_.pending; }
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
 
@@ -727,6 +732,13 @@ private:
     int64_t deferred_commit_pos0_ = 0;
     bool protect_all_passes_ = false;
     bool flush_deferred_commit(bool sync, std::string& err);
+    BatchDeferState deferred_bcommit_;
+    int deferred_bcommit_rows_[strata::kernels::kVerifyMaxT] = {};
+    int deferred_bcommit_keep_[8] = {};
+    int64_t deferred_bcommit_pos_[strata::kernels::kVerifyMaxT] = {};
+    int32_t deferred_bcommit_tok_[strata::kernels::kVerifyMaxT] = {};
+    std::map<uint64_t, cudaGraphExec_t> exec_bdc_;
+    static constexpr size_t kMaxBatchDcGraphs = 16;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };
     FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)

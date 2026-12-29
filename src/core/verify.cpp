@@ -1630,18 +1630,22 @@ bool Verifier::record_window_range(int T, size_t sidx_begin, size_t sidx_end, bo
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
                         float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        void* xq_slot = g_qfuse()
+                            ? (void*) (xq_ + strata::core::gdn_qfuse_q8_1_offset_bytes(first, tb, (size_t) ZV))
+                            : nullptr;
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
-                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
+                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0, xq_slot);
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                // STRATA_QFUSE: done above by gdn_step_norm_multi (solo and per-slot batch_rec_); only the
+                // STRATA_BATCH_GDN_GROUPS path passes no q8_1 destination and quantizes here.
+                const bool gdn_qfused = g_qfuse() && !(batch_rec_ && gdn_groups_on && te - tb <= 8);
+                if (!gdn_qfused) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
@@ -3758,6 +3762,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
 }
 
 bool Verifier::wait_commit(std::string& err) {
+    if (!flush_deferred_batch_commit(true, err)) return false;
     if (!flush_deferred_commit(true, err)) return false; if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
@@ -4263,6 +4268,17 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                              void* user, int32_t* out, std::string& err) {
     using namespace strata::kernels;
     const OnDevice on_device(device_); if (!flush_deferred_commit(false, err)) return false;
+    if (deferred_bcommit_.pending) {
+        const auto act = strata::core::on_next_batch_window(
+            deferred_bcommit_, 0, ar_on(), pass_slot(), win_head_slot_,
+            exec_bdc_.size() < kMaxBatchDcGraphs);
+        if (act == strata::core::BatchCommitAction::FlushAsync ||
+            act == strata::core::BatchCommitAction::Fuse) {
+            // Queue the previous window's commit_bm_ asynchronously on cs_ right before the next window's
+            // exec_bm_ launch: zero intermediate cudaStreamSynchronize between windows, exact kernel order.
+            if (!flush_deferred_batch_commit(false, err)) return false;
+        }
+    }
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     // f7e966: the window's head is the AND of its rows' slot modes (any full-head slot forces the full bank, so a
@@ -4408,12 +4424,26 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        strata::core::GapTimer hg_gap(strata::core::kGapCommit);
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
-        hg_gap.stop();
-        if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        const auto act = strata::core::on_batch_commit_ready(
+            defer_commit_enabled(), ar_on(), /*any_slot_done=*/false, /*nan_flush=*/false,
+            strata::kernels::loop_adapter().loaded());
+        if (act == strata::core::BatchCommitAction::Defer) {
+            deferred_bcommit_.record(0, S, pass_slot(), win_head_slot_);
+            for (int t = 0; t < S; ++t) {
+                deferred_bcommit_rows_[t] = last_rows_[t];
+                deferred_bcommit_pos_[t] = last_pos_b_[t];
+                deferred_bcommit_tok_[t] = last_tokens_[t];
+            }
+            for (size_t s = 0; s < slots_.size() && s < 8; ++s)
+                deferred_bcommit_keep_[s] = keep[s];
+        } else {
+            strata::core::GapTimer hg_gap(strata::core::kGapCommit);
+            const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+            hg_gap.stop();
+            if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        }
     }
     if (ple_stage())
         for (int t = 0; t < S;) {
@@ -4468,7 +4498,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; } if (!flush_deferred_commit(false, err)) return false;
+    if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; } if (!flush_deferred_batch_commit(true, err)) return false; if (!flush_deferred_commit(false, err)) return false;
     int rows[8] = {};
     for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
@@ -4732,6 +4762,7 @@ bool Verifier::capture_all(std::string& err) {
             }
         }
     } restore_passes{orig_passes, la.capable()};
+    if (deferred_bcommit_.pending && !flush_deferred_batch_commit(true, err)) return false;
     if (deferred_commit_n_ > 0 && !flush_deferred_commit(true, err)) return false;
     struct ProtectAllPasses {
         bool& flag;
@@ -4799,7 +4830,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
-    if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; } if (!flush_deferred_commit(false, err)) return false;
+    if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; } if (!flush_deferred_batch_commit(true, err)) return false; if (!flush_deferred_commit(false, err)) return false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
@@ -5088,6 +5119,39 @@ bool Verifier::flush_deferred_commit(bool sync, std::string& err) {
         commit_pending_ = true;
     }
     return true;
+}
+
+bool Verifier::flush_deferred_batch_commit(bool sync, std::string& err) {
+    if (!deferred_bcommit_.pending) return true;
+    const OnDevice on_device(device_);
+    const int S = deferred_bcommit_.prev_rows;
+    const int saved_head = win_head_slot_;
+    win_head_slot_ = deferred_bcommit_.prev_head_slot;
+    const int64_t CB = 2 + max_t_;
+    for (int t = 0; t < S;) {
+        const int first = t;
+        while (t < S && deferred_bcommit_rows_[t] == deferred_bcommit_rows_[first]) ++t;
+        const int slot = deferred_bcommit_rows_[first];
+        const int n = deferred_bcommit_keep_[slot];
+        int32_t* c = h_commitb_ + (size_t) slot * CB;
+        c[0] = n;
+        c[1] = n - 1;
+        for (int j = 0; j < max_t_; ++j)
+            c[2 + j] = j < n ? (int32_t) deferred_bcommit_pos_[first + j] : -1;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const auto bkey_val = bkey(deferred_bcommit_rows_, S, row_base_);
+    win_head_slot_ = saved_head;
+    deferred_bcommit_.clear();
+    strata::core::GapTimer hg_gap(strata::core::kGapCommit);
+    const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey_val], cs_);
+    hg_gap.stop();
+    if (le != cudaSuccess) { err = std::string("verify: deferred batch commit launch: ") + cudaGetErrorString(le); return false; }
+    if (sync) {
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify: deferred batch commit: ") + cudaGetErrorString(se); return false; }
+    }
+    return next_ == nullptr || next_->flush_deferred_batch_commit(sync, err);
 }
 
 }  // namespace strata::core
