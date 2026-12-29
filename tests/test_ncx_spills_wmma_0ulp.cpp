@@ -158,7 +158,8 @@ static bool test_c5b_split_k_helpers() {
     if (ncx::ncx_split_k_parts(12, 4, false) != 2) return false;
     if (ncx::ncx_split_k_max_part(12, 4) != 3) return false;
     if (ncx::ncx_split_k_parts(12, 2, true) != 2) return false;  // rw=2 falls back to P=2
-    if (ncx::ncx_split_k_parts(6, 4, true) != 2) return false;
+    if (ncx::ncx_split_k_parts(8, 4, true) != 1) return false;   // K=4096 stays P=1 (0 spills, avoids split overhead)
+    if (ncx::ncx_split_k_parts(6, 4, true) != 1) return false;   // K=3072 stays P=1 (0 spills)
     if (ncx::ncx_split_k_parts(3, 4, true) != 1) return false;
     if (ncx::ncx_split_k_parts(4, 1, false) != 1) return false;
 

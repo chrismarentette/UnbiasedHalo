@@ -36,8 +36,9 @@ NCX_SH_HD constexpr int ncx_split_half_base(int half_idx, int c, int nc_h0, int 
 // the 53-dword spill), P=2 when nc >= 6 (reproduces the 1d6874 6+6 behavior for X16=false),
 // else P=1 (single part == whole-row streaming). Pure constexpr: zero CUDA/HIP runtime deps.
 NCX_SH_HD constexpr int ncx_split_k_parts(int nc, int rw, bool x16) {
-    if (nc >= 8 && rw >= 3 && x16) return 4;
-    if (nc >= 6) return 2;
+    // Only K>=6144 (nc>=12) spills on gfx1151; keeping nc<12 (K=3072/4096) at P=1 avoids -34%..-52% split overhead.
+    if (nc >= 12 && rw >= 3 && x16) return 4;
+    if (nc >= 12) return 2;
     return 1;
 }
 
