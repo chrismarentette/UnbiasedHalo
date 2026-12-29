@@ -3623,14 +3623,16 @@ constexpr bool kExpLds16 = true;  // IQ2_XXS gate/up in LDS too
 #endif
 static inline bool hip_is_gfx1151() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    static int per_dev[64] = {};   // 0 unknown, 1 false, 2 true
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+    const int cached = __atomic_load_n(&per_dev[dev], __ATOMIC_RELAXED);
+    if (cached != 0) return cached == 2;
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-    cached = strata::kernels::iq_lds::is_gfx1151_arch_name(prop.gcnArchName) ? 1 : 0;
-    return cached != 0;
+    const int val = strata::kernels::iq_lds::is_gfx1151_arch_name(prop.gcnArchName) ? 2 : 1;
+    __atomic_store_n(&per_dev[dev], val, __ATOMIC_RELAXED);
+    return val == 2;
 #else
     return false;
 #endif
@@ -4397,10 +4399,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type)) ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_USE_HIP)
     const int em0 = exp_mode();
-#elif defined(STRATA_USE_HIP)
-    const int em0 = hip_is_gfx1151() ? exp_mode() : 0;
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
