@@ -8,6 +8,16 @@
 // fixed-size open-addressing table, so memory is bounded (~20 bytes per history token) and appends are O(1).
 // A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
+//
+// EDIT CARRY (plan v0.3 P6 extension; clean-room take on Wallawalla47/Infernix@9f77f2cf's concept, MIT, zero
+// Apache code copied): on agentic file-edit turns the same block streams past the drafter twice - the original
+// from the prompt, then the model's EDITED rewrite (a rename, a substituted call). At the next occurrence of
+// the block, the longest exact match is usually the ORIGINAL, so a pure suffix copy proposes the STALE token
+// run. When a strictly more recent candidate's continuation is a BOUNDED EDIT of the winner's continuation -
+// a shared prefix, one substitution run of at most `kMaxCarrySubst` tokens on each side (the 12-for-12 window),
+// then a re-alignment of at least `min_match` equal tokens - the newer occurrence IS the applied edit, and the
+// proposal carries it: it streams from the edited copy instead. A drafter only ever proposes; the verifier
+// still pins every token against the target model, so a wrong carry costs a rejected draft and zero parity.
 #pragma once
 
 #include <cstddef>
@@ -19,6 +29,8 @@ namespace strata::spec {
 class SuffixDrafter {
 public:
     static constexpr int WAYS = 4;
+    /// The edit-carry window: each side of the one substitution run an edited copy may carry, in tokens.
+    static constexpr int kMaxCarrySubst = 12;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
@@ -48,6 +60,12 @@ private:
     };
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
+    /// Is the forward continuation at `p_new` a bounded edit of the one at `p_old` (shared prefix, one run of
+    /// 1..kMaxCarrySubst substituted tokens per side, then >= min_match_ re-aligned tokens)? The OLD side may
+    /// not read into the newer occurrence (indices < p_new - past that the "old text" IS the new text), and
+    /// the NEW side may not read into the current suffix's matched region (indices < size - new_len), so a
+    /// re-alignment can never be self-overlap of one repeating block reading itself.
+    bool edited_copy_of(size_t p_old, size_t p_new, size_t new_len) const;
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;

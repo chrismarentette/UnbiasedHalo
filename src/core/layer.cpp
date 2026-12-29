@@ -1,6 +1,7 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -529,6 +530,20 @@ uint64_t g_kv_host_bytes = 0;
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
 uint8_t* kv_host_alloc(uint64_t bytes) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__))
+    // f7ab8eb4 analog: host KV is GPU-mapped PINNED memory and counts against the Linux TTM page pool
+    // (strata/core/hip_ttm_budget.hpp); the expert arena already charged its registered prefix to the same
+    // ledger.  Pinning past ttm/pages_limit does not fail - it swaps a 128k-1M context into thrash and a
+    // 60 s watchdog OOM - so ask BEFORE pinning: a refusal here takes the caller's polite "lower the
+    // context" path instead.  No TTM cap (no amdgpu, CI, Windows): pass-through, unchanged behaviour.
+    if (!strata::core::ttm::budget_reserve_pinned(bytes)) {
+        std::fprintf(stderr, "strata: KV streaming: the TTM pinned-memory budget (%.1f GiB cap) has no room "
+                     "for %.2f GiB more of pinned host KV - not pinning it (lower the context).\n",
+                     (double)strata::core::ttm::PinnedBudget::instance().cap().bytes / 1073741824.0,
+                     (double)bytes / 1073741824.0);
+        return nullptr;
+    }
+#endif
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (cudaHostAlloc((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
@@ -558,12 +573,19 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         }
         return (uint8_t*) m;
     };
+    uint8_t* p = nullptr;
     if (register_first) {
-        if (uint8_t* m = register_anon(bytes)) return m;
-        return host_alloc(bytes);
+        p = register_anon(bytes);
+        if (p == nullptr) p = host_alloc(bytes);
+    } else {
+        p = host_alloc(bytes);
+        if (p == nullptr) p = register_anon(bytes);
     }
-    if (uint8_t* h = host_alloc(bytes)) return h;
-    return register_anon(bytes);
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__))
+    // both methods were refused AFTER all: the reserved TTM budget is never spent, hand it back
+    if (p == nullptr) strata::core::ttm::budget_release(bytes);
+#endif
+    return p;
 #endif
 }
 

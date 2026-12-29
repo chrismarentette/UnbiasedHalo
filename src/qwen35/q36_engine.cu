@@ -18,6 +18,7 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/sampler_topk.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -3026,17 +3027,20 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
     }
     if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
     const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    idx.resize((size_t) kk);
-    std::vector<double> p(idx.size());
-    const double mx = lg[(size_t) idx[0]];
+    // Direct-logit top-k extraction (llama.cpp@fd36a77c port): the old path allocated an n_vocab index vector
+    // and partial_sorted it EVERY token; this runs one bounded pass over the logits instead. The canonical
+    // order (logit desc, id asc) equals the head of a full sort, so the draw below is unchanged except that
+    // TIES ARE NOW DETERMINISTIC (the old comparator left their order to the algorithm).
+    std::vector<strata::core::TopKPick> pick((size_t) kk);
+    const int km = strata::core::top_k_extract(lg.data(), (int) lg.size(), kk, pick.data());
+    pick.resize((size_t) km);
+    std::vector<double> p(pick.size());
+    const double mx = pick[0].logit;
     double sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
-    size_t keep = idx.size();
+    for (size_t i = 0; i < pick.size(); ++i) sum += (p[i] = std::exp(((double) pick[i].logit - mx) / s.temperature));
+    size_t keep = pick.size();
     double cum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) {
+    for (size_t i = 0; i < pick.size(); ++i) {
         if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
         cum += p[i] / sum;
         if (cum >= s.top_p) { keep = i + 1; break; }
@@ -3047,9 +3051,9 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
     std::uniform_real_distribution<double> u(0.0, tot);
     double r = u(rng);
     for (size_t i = 0; i < keep; ++i) {
-        if ((r -= p[i]) <= 0) return idx[i];
+        if ((r -= p[i]) <= 0) return pick[i].id;
     }
-    return idx[keep - 1];
+    return pick[keep - 1].id;
 }
 
 std::vector<int32_t> parse_ids(const char* s) {
