@@ -2197,7 +2197,15 @@ bool MtpDrafter::record_batch_greedy_body(int T, const QsaState* const* slot_sta
                 err = "mtp batch: q split failed";
                 return false;
             }
-            norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos_, cs);
+            native_qsa_rms_norm_weighted(qcur_, f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH), EPS, cs);
+            for (int t = 0; t < T; ++t) {
+                float* qc = qcur_ + (size_t) t * NH * HD;
+                if (native_rope_enabled())
+                    native_rope_apply(qc, qc, (int) NH, (int) HD, (int) s.n_rot, rope_scaling(), pos_ + t * NH, cs);
+                else
+                    rope_neox_apply(qc, qc, (int) NH, (int) HD, (int) s.n_rot, slot_states[t]->cos_tab,
+                                    slot_states[t]->sin_tab, pos_ + t * NH, cs);
+            }
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
         if (window_ > 0) window_ids(step_, T, (int) window_, ident_, cap_, cs);
@@ -2289,7 +2297,20 @@ bool MtpDrafter::record_batch_greedy_body(int T, const QsaState* const* slot_sta
         gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
 
         // ---- Shared final mixer + head (weights read once for all T slots)
-        {
+        static const bool fuse_head_gr = [] {
+            const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool head_mix_multi_on = [] {
+#if defined(STRATA_USE_HIP)
+            const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1)
+            return v != nullptr && std::atoi(v) != 0;
+#else
+            const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
+            return v == nullptr || std::atoi(v) != 0;
+#endif
+        }();
+        if (fuse_head_gr || head_mix_multi_on) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HCN; fa[t].R_out = R_ + (size_t) t * HCN; fa[t].apply = false;
@@ -2300,6 +2321,12 @@ bool MtpDrafter::record_batch_greedy_body(int T, const QsaState* const* slot_sta
                 fa[t].mixed = sample_ + t * N;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
+        } else {
+            for (int t = 0; t < T; ++t)
+                gr_read(R_ + (size_t) t * HCN, f32("hyper_connection_mixer.hc_norm.weight"),
+                        bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
+                        bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
+                        sample_ + t * N, dummy_inj_, cs);
         }
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
@@ -2349,7 +2376,8 @@ bool MtpDrafter::capture_batch_greedy_step(int T, uint64_t gkey, const QsaState*
                 e.k_scale[t] != sst.k_scale || e.v_scale[t] != sst.v_scale ||
                 e.k_q4[t] != sst.k_q4 || e.v_q4[t] != sst.v_q4 ||
                 e.page_table[t] != sst.page_table ||
-                e.cos_tab[t] != sst.cos_tab || e.sin_tab[t] != sst.sin_tab) {
+                e.cos_tab[t] != sst.cos_tab || e.sin_tab[t] != sst.sin_tab ||
+                e.host[t] != &sst.host) {
                 return false;
             }
         }
@@ -2413,6 +2441,7 @@ bool MtpDrafter::capture_batch_greedy_step(int T, uint64_t gkey, const QsaState*
         e.k_q4[t] = sst.k_q4; e.v_q4[t] = sst.v_q4;
         e.page_table[t] = sst.page_table;
         e.cos_tab[t] = sst.cos_tab; e.sin_tab[t] = sst.sin_tab;
+        e.host[t] = &sst.host;
     }
     out_exec = e.exec;
     return true;
@@ -2503,12 +2532,15 @@ bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& 
             const MtpDrafter* dr = d.drafter;
             if (!d.src_R || d.slot_rows < 1 || d.slot_rows > dr->max_t_) return false;
             if (dr->chain_live_ || dr->force_on_ || dr->device_ != device_) return false;
-            if (dr->dense_ != dense_ || dr->dense4_ != dense4_ || dr->experts_ != experts_ ||
+            if (dr->max_t_ != max_t_ ||
+                dr->dense_ != dense_ || dr->dense4_ != dense4_ || dr->experts_ != experts_ ||
                 dr->dhead_ != dhead_ || dr->dhead_type_ != dhead_type_ ||
+                dr->dvocab_ != dvocab_ || dr->fused_nb_ != fused_nb_ || dr->dhead_q4p_ != dhead_q4p_ ||
                 dr->n_dvocab_ != n_dvocab_ || dr->n_vocab_ != n_vocab_ ||
                 dr->g_ != g_ || dr->head_ != head_ || dr->wt_ != wt_ ||
                 dr->hnorm_stream_ != hnorm_stream_ || dr->native_exp_ != native_exp_ ||
                 dr->rr_res_ != rr_res_ || dr->rr_margin_ != rr_margin_ ||
+                dr->rr_lo_ != rr_lo_ || dr->rr_hi_ != rr_hi_ ||
                 dr->cap_ != cap_ || dr->window_ != window_ ||
                 dr->st_.kv_q4 != st_.kv_q4 || dr->st_.kv_int8 != st_.kv_int8 || dr->st_.kv_rot != st_.kv_rot) {
                 return false;

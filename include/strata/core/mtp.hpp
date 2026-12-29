@@ -234,6 +234,7 @@ private:
         const void* page_table[8] = {};
         const void* cos_tab[8] = {};
         const void* sin_tab[8] = {};
+        const void* host[8] = {};
     };
     static constexpr int kBatchStepGraphCacheCap = 16;
     BatchStepGraphEntry batch_graph_cache_[kBatchStepGraphCacheCap] = {};
