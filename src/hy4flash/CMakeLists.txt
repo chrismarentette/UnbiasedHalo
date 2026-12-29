@@ -5,8 +5,26 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 get_filename_component(strata_root "../.." ABSOLUTE)
 set(reader ../artifact/strata_reader.cpp run/hy4_engram.cpp)
-find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
-find_library(ZSTD_LIBRARY zstd REQUIRED)
+# Vendored ZSTD decompressor (zero external libzstd-dev dependency on node2/node3)
+set(_hy4_zstd_dir "${strata_root}/third_party/strata-nemochonk/third_party/zstd-dec")
+if(NOT TARGET strata_zstd_dec)
+    enable_language(C)
+    add_library(strata_zstd_dec STATIC
+        ${_hy4_zstd_dir}/common/debug.c
+        ${_hy4_zstd_dir}/common/entropy_common.c
+        ${_hy4_zstd_dir}/common/error_private.c
+        ${_hy4_zstd_dir}/common/fse_decompress.c
+        ${_hy4_zstd_dir}/common/xxhash.c
+        ${_hy4_zstd_dir}/common/zstd_common.c
+        ${_hy4_zstd_dir}/decompress/huf_decompress.c
+        ${_hy4_zstd_dir}/decompress/zstd_ddict.c
+        ${_hy4_zstd_dir}/decompress/zstd_decompress.c
+        ${_hy4_zstd_dir}/decompress/zstd_decompress_block.c
+    )
+    target_include_directories(strata_zstd_dec PUBLIC "${_hy4_zstd_dir}" "${_hy4_zstd_dir}/common" "${_hy4_zstd_dir}/decompress")
+    target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+    set_target_properties(strata_zstd_dec PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 find_package(Threads REQUIRED)
 option(STRATA_USE_HIP "Build strata-hy4 with AMD ROCm HIP instead of CUDA" OFF)
 set(gpu_sources run/hy4_main.hip.cpp run/mla_attn.hip.cpp)
@@ -40,5 +58,5 @@ else()
     target_link_libraries(strata-hy4 PRIVATE CUDA::cublas)
 endif()
 
-target_include_directories(strata-hy4 PRIVATE run "${strata_root}/include" "${strata_root}/third_party/llama.cpp/vendor/stb" "${ZSTD_INCLUDE_DIR}")
-target_link_libraries(strata-hy4 PRIVATE "${ZSTD_LIBRARY}" Threads::Threads)
+target_include_directories(strata-hy4 PRIVATE run "${strata_root}/include" "${strata_root}/third_party/llama.cpp/vendor/stb")
+target_link_libraries(strata-hy4 PRIVATE strata_zstd_dec Threads::Threads)

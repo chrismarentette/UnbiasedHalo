@@ -70,6 +70,56 @@ __global__ void k_split_kvb(const uint8_t* __restrict__ W, __half* __restrict__ 
     for (int k = threadIdx.x; k < 512; k += blockDim.x) dst[k] = __float2half(skd::sk_weight<FMT>(rp + (size_t)(k >> 8) * SB, k & 255));
 }
 
+// Dequant split GGUF attn_k_b [NH][512][192] -> wk_layer (HIP: [NH][512][192], CUDA: transposed [NH][192][512])
+__global__ void k_dequant_gguf_wkb(int fmt, const uint8_t* __restrict__ W, __half* __restrict__ wk_out, int NH, float scale, bool transpose_out) {
+    const int r = blockIdx.x;  // [0, NH * 512)
+    const int h = r >> 9, c = r & 511;
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    const int be = gguf_block_elems_for_fmt(fmt);
+    if (h >= NH || bb <= 0) return;
+    const size_t rb = (size_t)(192 / be) * (size_t)bb;
+    const uint8_t* rp = W + (size_t)r * rb;
+    if (be == 32) {
+        for (int ib = threadIdx.x; ib < 6; ib += blockDim.x) {
+            float w[32];
+            gguf_dequant_block32(fmt, rp + (size_t)ib * (size_t)bb, w);
+            for (int j = 0; j < 32; ++j) {
+                const int i = (ib << 5) + j;
+                const __half hv = __float2half(w[j] * scale);
+                if (transpose_out) wk_out[((size_t)h * 192 + (size_t)i) * 512 + (size_t)c] = hv;
+                else wk_out[((size_t)h * 512 + (size_t)c) * 192 + (size_t)i] = hv;
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < 192; i += blockDim.x) {
+            const __half hv = __float2half(gguf_decode_weight_elem(fmt, rp, i, scale));
+            if (transpose_out) wk_out[((size_t)h * 192 + (size_t)i) * 512 + (size_t)c] = hv;
+            else wk_out[((size_t)h * 512 + (size_t)c) * 192 + (size_t)i] = hv;
+        }
+    }
+}
+
+// Dequant split GGUF attn_v_b [NH][256][512] -> wv_layer [NH][256][512]
+__global__ void k_dequant_gguf_wv(int fmt, const uint8_t* __restrict__ W, __half* __restrict__ wv_out, int NH, float scale) {
+    const int r = blockIdx.x;  // [0, NH * 256)
+    const int h = r >> 8, j = r & 255;
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    const int be = gguf_block_elems_for_fmt(fmt);
+    if (h >= NH || bb <= 0) return;
+    const size_t rb = (size_t)(512 / be) * (size_t)bb;
+    const uint8_t* rp = W + (size_t)r * rb;
+    __half* dst = wv_out + ((size_t)h * 256 + (size_t)j) * 512;
+    if (be == 32) {
+        for (int ib = threadIdx.x; ib < 16; ib += blockDim.x) {
+            float w[32];
+            gguf_dequant_block32(fmt, rp + (size_t)ib * (size_t)bb, w);
+            for (int k = 0; k < 32; ++k) dst[(ib << 5) + k] = __float2half(w[k] * scale);
+        }
+    } else {
+        for (int k = threadIdx.x; k < 512; k += blockDim.x) dst[k] = __float2half(gguf_decode_weight_elem(fmt, rp, k, scale));
+    }
+}
+
 static void save_npy_f32(const std::string& path, const float* d, const std::vector<int64_t>& shape) {
     std::string sh = "(";
     for (size_t i = 0; i < shape.size(); ++i) sh += std::to_string(shape[i]) + (shape.size() == 1 || i + 1 < shape.size() ? "," : "");
@@ -197,6 +247,7 @@ public:
     EngramIO eio;
     std::vector<uint8_t> h_eraw, h_evalid;
     bool engram_ready = false;
+    bool no_engram = false;
     // stats
     double t_engram_cpu = 0;
     bool dump = false;
@@ -1115,14 +1166,14 @@ public:
 #if HY4_MMA && !HY4_CUDA
         static const bool allow_w16 = !getenv("HY4_NO_W16") && skd::is_gfx12_device();
         // On RDNA4 (gfx12), dequant S_K -> FP16 once when the FP16 weight fits in the 64 MB Infinity Cache (<= 48 MiB)
-        if (allow_w16 && w16 && M >= 256 && t.fmt != FMT_Q8ROW && skd::int8_wmma_mode() == 0 && (size_t)t.rows() * t.cols() * 2 <= (48ull << 20)) {
+        if (allow_w16 && w16 && M >= 256 && t.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(t.fmt) && skd::int8_wmma_mode() == 0 && (size_t)t.rows() * t.cols() * 2 <= (48ull << 20)) {
             linear_h_dequant_f16(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M, w16);
             return;
         }
 #else
         (void)w16;
 #endif
-        linear_h(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M);
+        linear_h(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M, t.tensor_scale);
     }
 
     // ---- HY4-TUNE decode path (one token / T <= 4). HY4_TUNE = bitmask (default TUNE_DEFAULT), read once; every bit is an exact restructuring (same numbers bit for bit):
@@ -1151,7 +1202,7 @@ public:
         if (tune == 0) return;
         slot_rec = dalloc<ExpertDev>(16);
         HCK(hipMemset(moe_ws_dec, 0, moe_ws_bytes(8)));  // the one-token expert kernels keep their column tickets in the (otherwise unused) `fill` table of the workspace
-        if (engram_ready && emeta.layers.size() >= 4) {
+        if (engram_ready && !g.is_gguf && emeta.layers.size() >= 4) {
             for (int mo = 0; mo < 4; ++mo) {
                 const std::string p = L(emeta.layers[mo]) + ".engram_layer";
                 const void* W[5];
@@ -1163,7 +1214,7 @@ public:
                     const std::string nm = j < 4 ? p + ".key_projs." + std::to_string(j) + ".weight" : p + ".value_proj.weight";
                     const TInfo& t = ti(nm);
                     if (j == 0) { fmt = t.fmt; K = (int)t.cols(); }
-                    ok = ok && t.fmt == fmt && (int)t.cols() == K && t.fmt != FMT_Q8ROW;
+                    ok = ok && t.fmt == fmt && (int)t.cols() == K && t.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(t.fmt);
                     W[j] = tw(nm);
                     Y[j] = kv_f + (size_t)j * HID;
                     N[j] = (int)t.rows();
@@ -1181,7 +1232,7 @@ public:
             for (int j = 0; j < 3; ++j) {
                 const TInfo& t = ti(nms[j]);
                 if (j == 0) { fmt = t.fmt; K = (int)t.cols(); }
-                ok = ok && t.fmt == fmt && (int)t.cols() == K && t.fmt != FMT_Q8ROW;
+                ok = ok && t.fmt == fmt && (int)t.cols() == K && t.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(t.fmt);
                 W[j] = tw(nms[j]); N[j] = (int)t.rows();
             }
             if (ok) lm_attn[il] = linear_multi_build(fmt, K, 3, W, Y, N);
@@ -1191,7 +1242,7 @@ public:
             const std::string pm = L(il) + ".mlp";
             const TInfo& t0 = ti(pm + ".shared_experts.gate_proj.weight");
             const TInfo& t1 = ti(pm + ".shared_experts.up_proj.weight");
-            if (t0.fmt == t1.fmt && t0.cols() == t1.cols() && t0.fmt != FMT_Q8ROW) {
+            if (t0.fmt == t1.fmt && t0.cols() == t1.cols() && t0.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(t0.fmt)) {
                 const void* W[2] = {tw(pm + ".shared_experts.gate_proj.weight"), tw(pm + ".shared_experts.up_proj.weight")};
                 float* Y[2] = {F1, F3_dec};
                 int N[2] = {(int)t0.rows(), (int)t1.rows()};
@@ -1202,7 +1253,7 @@ public:
             const std::string pm0 = L(0) + ".mlp";
             const TInfo& t0 = ti(pm0 + ".gate_proj.weight");
             const TInfo& t1 = ti(pm0 + ".up_proj.weight");
-            if (t0.fmt == t1.fmt && t0.cols() == t1.cols() && t0.fmt != FMT_Q8ROW) {
+            if (t0.fmt == t1.fmt && t0.cols() == t1.cols() && t0.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(t0.fmt)) {
                 const void* W[2] = {tw(pm0 + ".gate_proj.weight"), tw(pm0 + ".up_proj.weight")};
                 float* Y[2] = {F1, F2};
                 int N[2] = {(int)t0.rows(), (int)t1.rows()};
@@ -1409,13 +1460,22 @@ public:
             wv_layer = dalloc<__half>((size_t)max_NH * 256 * 512);
         }
         // engram
-        if (!load_engram_meta_file(g.path, emeta, err)) return false;
-        if (!engram_path.empty()) {
-            // seed bound to the shard: pass the Section 2 bytes
-            if (!eio.open(engram_path, g.seed.data(), g.seed.size(), ENGRAM_DEFAULT_LRU_ROWS, 16, 8, err)) return false;
-            engram_ready = true;
+        if (g.is_gguf) {
+            if (g.gguf.has_engram_meta) emeta = g.gguf.engram_meta;
+            if (!no_engram && g.gguf.has_engram_table && g.gguf.has_engram_meta) {
+                const std::string& e_shard = g.gguf.shard_paths[g.gguf.engram_table_shard_idx];
+                if (!eio.open_gguf(e_shard, g.gguf.engram_table_file_offset, g.gguf.engram_table_rows, ENGRAM_DEFAULT_LRU_ROWS, 16, 8, err)) return false;
+                engram_ready = true;
+            }
+        } else {
+            if (!load_engram_meta_file(g.path, emeta, err)) return false;
+            if (!engram_path.empty()) {
+                // seed bound to the shard: pass the Section 2 bytes
+                if (!eio.open(engram_path, g.seed.data(), g.seed.size(), ENGRAM_DEFAULT_LRU_ROWS, 16, 8, err)) return false;
+                engram_ready = true;
+            }
         }
-        for (int mo = 0; mo < 4; ++mo) {
+        for (int mo = 0; mo < (g.is_gguf && !g.gguf.has_engram_meta ? 0 : 4); ++mo) {
             int il = emeta.layers[mo];
             std::string p = L(il) + ".engram_layer";
             EngramDev& e = eng_dev[mo];
@@ -1424,20 +1484,28 @@ public:
             e.egate = dalloc<float>(4 * HID);
             e.pre_gamma = dalloc<float>(HID);
             e.hcs = dalloc<float>(4 * HID);
-            for (int ch = 0; ch < 16; ++ch)
-                HCK(hipMemcpy(e.lnw + ch * 96, tw(p + ".lookup_per_head_norms." + std::to_string(ch) + ".weight"), 96 * 4, hipMemcpyDeviceToDevice));
-            for (int j = 0; j < 4; ++j) {
-                HCK(hipMemcpy(e.kvb + j * HID, tw(p + ".key_projs." + std::to_string(j) + ".bias"), HID * 4, hipMemcpyDeviceToDevice));
-                HCK(hipMemcpy(e.hcs + j * HID, tw(p + ".unified_per_hc_scales." + std::to_string(j)), HID * 4, hipMemcpyDeviceToDevice));
-                // egate = norm_key * norm_query: computed on host
-                std::vector<float> nk(HID), nq(HID), gg(HID);
-                HCK(hipMemcpy(nk.data(), tw(p + ".norm_key." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
-                HCK(hipMemcpy(nq.data(), tw(p + ".norm_query." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
-                for (int d = 0; d < HID; ++d) gg[d] = nk[d] * nq[d];
-                HCK(hipMemcpy(e.egate + j * HID, gg.data(), HID * 4, hipMemcpyHostToDevice));
+            if (g.is_gguf) {
+                HCK(hipMemcpy(e.lnw, tw(p + ".lookup_per_head_norms.weight"), 16 * 96 * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.kvb, tw(p + ".kv_proj.bias"), 5 * HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.hcs, tw(p + ".unified_per_hc_scales"), 4 * HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.egate, tw(p + ".egate"), 4 * HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
+            } else {
+                for (int ch = 0; ch < 16; ++ch)
+                    HCK(hipMemcpy(e.lnw + ch * 96, tw(p + ".lookup_per_head_norms." + std::to_string(ch) + ".weight"), 96 * 4, hipMemcpyDeviceToDevice));
+                for (int j = 0; j < 4; ++j) {
+                    HCK(hipMemcpy(e.kvb + j * HID, tw(p + ".key_projs." + std::to_string(j) + ".bias"), HID * 4, hipMemcpyDeviceToDevice));
+                    HCK(hipMemcpy(e.hcs + j * HID, tw(p + ".unified_per_hc_scales." + std::to_string(j)), HID * 4, hipMemcpyDeviceToDevice));
+                    // egate = norm_key * norm_query: computed on host
+                    std::vector<float> nk(HID), nq(HID), gg(HID);
+                    HCK(hipMemcpy(nk.data(), tw(p + ".norm_key." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
+                    HCK(hipMemcpy(nq.data(), tw(p + ".norm_query." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
+                    for (int d = 0; d < HID; ++d) gg[d] = nk[d] * nq[d];
+                    HCK(hipMemcpy(e.egate + j * HID, gg.data(), HID * 4, hipMemcpyHostToDevice));
+                }
+                HCK(hipMemcpy(e.kvb + 4 * HID, tw(p + ".value_proj.bias"), HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
             }
-            HCK(hipMemcpy(e.kvb + 4 * HID, tw(p + ".value_proj.bias"), HID * 4, hipMemcpyDeviceToDevice));
-            HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
             d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * 100);
             d_evalid[mo] = dalloc<uint8_t>((size_t)Tc * 16);
         }
@@ -1659,13 +1727,24 @@ public:
         const std::string p = L(il) + ".engram_layer";
         EngramDev& e = eng_dev[mo];
         hipLaunchKernelGGL(k_engram_rows, dim3(T), dim3(512), 0, st, d_eraw[mo], e.lnw, d_evalid[mo], er_h);
-        if (T == 1 && (tune & TN_ENG) && lm_eng[mo].d_jobs) {  // the 5 projections of one token in ONE launch (outputs at kv_f + j * HID, as below)
+        if (g.is_gguf) {
+            const TInfo& t = ti(p + ".kv_proj.weight");
+            const uint8_t* base = (const uint8_t*)tw(p + ".kv_proj.weight");
+            const int K = (int)t.cols();
+            const int bb = gguf_block_bytes_for_fmt(t.fmt);
+            const int be = gguf_block_elems_for_fmt(t.fmt);
+            const size_t rb = (be > 0) ? (size_t)(K / be) * (size_t)bb : 0;
+            for (int j = 0; j < 5; ++j) {
+                linear_h(st, t.fmt, base + (size_t)j * HID * rb, HID, K, er_h, kv_f + (size_t)j * T * HID, T, t.tensor_scale);
+            }
+        } else if (T == 1 && (tune & TN_ENG) && lm_eng[mo].d_jobs) {  // the 5 projections of one token in ONE launch (outputs at kv_f + j * HID, as below)
             linear_h_multi(st, lm_eng[mo], er_h, 1);
-        } else
-        for (int j = 0; j < 5; ++j) {
-            std::string nm = j < 4 ? p + ".key_projs." + std::to_string(j) + ".weight" : p + ".value_proj.weight";
-            const TInfo& t = ti(nm);
-            linear_h(st, t.fmt, tw(nm), (int)t.rows(), (int)t.cols(), er_h, kv_f + (size_t)j * T * HID, T);
+        } else {
+            for (int j = 0; j < 5; ++j) {
+                std::string nm = j < 4 ? p + ".key_projs." + std::to_string(j) + ".weight" : p + ".value_proj.weight";
+                const TInfo& t = ti(nm);
+                linear_h(st, t.fmt, tw(nm), (int)t.rows(), (int)t.cols(), er_h, kv_f + (size_t)j * T * HID, T, t.tensor_scale);
+            }
         }
         hipLaunchKernelGGL(k_engram_apply, dim3(T, 4), dim3(256), 0, st, x, kv_f, e.kvb, e.egate, e.pre_gamma, e.hcs, d_evalid[mo], T);
     }
@@ -1761,6 +1840,15 @@ public:
 
     void dequant_kvb_layer(int il) {
         const int NH = heads(il);
+        if (g.is_gguf) {
+            const std::string pa = L(il) + ".self_attn";
+            const TInfo& tk = ti(pa + ".k_b_proj.weight");
+            const TInfo& tv = ti(pa + ".v_b_proj.weight");
+            const bool transpose_k = (HY4_CUDA != 0);
+            hipLaunchKernelGGL(k_dequant_gguf_wkb, dim3(NH * 512), dim3(128), 0, st, tk.fmt, (const uint8_t*)tw(pa + ".k_b_proj.weight"), wk_layer, NH, tk.tensor_scale, transpose_k);
+            hipLaunchKernelGGL(k_dequant_gguf_wv, dim3(NH * 256), dim3(128), 0, st, tv.fmt, (const uint8_t*)tw(pa + ".v_b_proj.weight"), wv_layer, NH, tv.tensor_scale);
+            return;
+        }
         const std::string nm = L(il) + ".self_attn.kv_b_proj.weight";
         const TInfo& t = ti(nm);
         const uint8_t* W = (const uint8_t*)tw(nm);
@@ -1820,12 +1908,17 @@ public:
           if (p0d) mla_write_kv_d(st, kv_a_out, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0d, swa ? ring : 0, (float)theta(il), c.rms_eps, tpd);
           else mla_write_kv(st, kv_a_out, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0, swa ? ring : 0, (float)theta(il), c.rms_eps, tp); }
         const bool dec = T <= 8;
-        const int kvfmt = ti(pa + ".kv_b_proj.weight").fmt;
         if (!dec) { PS _q(this, "dequant_kvb"); dequant_kvb_layer(il); }
         { PS _q(this, "mla_prep_q");
           if (dec) {
-              if (p0d) mla_prep_q_dec_d(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0d, (float)theta(il), tpd);
-              else mla_prep_q_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0, (float)theta(il), tp);
+              if (g.is_gguf) {
+                  const TInfo& tk = ti(pa + ".k_b_proj.weight");
+                  mla_prep_q_dec_gguf(st, tk.fmt, tw(pa + ".k_b_proj.weight"), tk.tensor_scale, F2, qa_h, T, NH, p0, (float)theta(il), tp, p0d, tpd);
+              } else {
+                  const int kvfmt = ti(pa + ".kv_b_proj.weight").fmt;
+                  if (p0d) mla_prep_q_dec_d(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0d, (float)theta(il), tpd);
+                  else mla_prep_q_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0, (float)theta(il), tp);
+              }
           } else {
 #if !HY4_CUDA
               mla_prep_q_t(st, F2, wk_layer, qa_h, T, NH, p0, (float)theta(il));
@@ -1879,7 +1972,13 @@ public:
         if (!capturing) ensure_mla_ws(mla_workspace_bytes(a));
         if (dec) {
             { PS _q(this, "mla_attend"); mla_attend(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), (__half*)ctx_ws, a, mla_ws, mla_ws_bytes); }
-            { PS _q(this, "mla_vup"); mla_vup_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), (const __half*)ctx_ws, gate_buf, o_h, T, NH); }
+            if (g.is_gguf) {
+                const TInfo& tv = ti(pa + ".v_b_proj.weight");
+                PS _q(this, "mla_vup"); mla_vup_dec_gguf(st, tv.fmt, tw(pa + ".v_b_proj.weight"), tv.tensor_scale, (const __half*)ctx_ws, gate_buf, o_h, T, NH);
+            } else {
+                const int kvfmt = ti(pa + ".kv_b_proj.weight").fmt;
+                PS _q(this, "mla_vup"); mla_vup_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), (const __half*)ctx_ws, gate_buf, o_h, T, NH);
+            }
             if (dump && il == dump_layer) {
                 dump_half("in_cur_h", cur_h, (size_t)T * HID, T);
                 maybe_dump("in_qb", T, NH * 256, F2);
@@ -2169,7 +2268,21 @@ public:
             }
             size_t nz = (size_t)T * 1536;
             lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1536]
-            if (hyb) { moe_hybrid_tail(il, T, pm); } else {
+            if (g.is_gguf) {
+                void* mws = T <= 8 ? moe_ws_dec : moe_ws;
+                { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
+                const GgufExpertLayer& le = g.gguf_moe[(size_t)(il - 1)];
+                GgufMoeLayerDev ld{le.gate, le.up, le.down, le.gate_scale, le.up_scale, le.dn_scale, le.fmt_gate, le.fmt_up, le.fmt_down, c.swiglu_limit};
+                { PS _q(this, "moe_experts_gguf"); moe_experts_gguf(st, ld, z_h, moe_idx, moe_w, zout_f, T, mws); }
+                { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz); }
+                lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, w16_ok ? (__half*)F1 : nullptr);
+                float* F3m = dump ? F3 : (F1 + (size_t)T * 1536);
+                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
+                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
+                { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3m, H1, nz); }
+                lin(pm + ".shared_experts.down_proj.weight", H1, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
+                { PS _q(this, "combine_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3m, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps); }
+            } else if (hyb) { moe_hybrid_tail(il, T, pm); } else {
             void* mws = T <= 8 ? moe_ws_dec : moe_ws;
             const bool nof = T <= 4 && (tune & TN_NOF2H) && peer_runs.empty();  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
             if (nof) { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, nullptr, moe_idx, moe_w, zout_f, T, mws, z_f, z_h, route_now ? slot_rec : nullptr); }
@@ -2516,7 +2629,8 @@ public:
             if (!hyb && peer_runs.empty()) {
                 if (!engram_ready) {
                     ent->g_l0 = cg_capture_one([&] {
-                        hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                        const TInfo& emb = ti("model.embed_tokens.weight");
+                        embed_hc(st, emb.fmt, tw("model.embed_tokens.weight"), d_ids, x, T, emb.tensor_scale);
                         for (int il = 0; il < c.n_layers; ++il) {
                             attention_layer(il, p0, T, tree);
                             mlp_layer(il, T);
@@ -2525,7 +2639,8 @@ public:
                 } else {
                     const int l_mid = emeta.layers[1];
                     ent->g_l0 = cg_capture_one([&] {
-                        hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                        const TInfo& emb = ti("model.embed_tokens.weight");
+                        embed_hc(st, emb.fmt, tw("model.embed_tokens.weight"), d_ids, x, T, emb.tensor_scale);
                         attention_layer(0, p0, T, tree);
                         mlp_layer(0, T);
                     });
@@ -2551,7 +2666,8 @@ public:
             } else if (!hyb && !peer_runs.empty()) {
                 // Multi-GPU segmented CUDA Graphs: GPU 0 segments + per-peer moe_experts graphs (zero host sync!)
                 ent->g_l0 = cg_capture_one([&] {
-                    hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                    const TInfo& emb = ti("model.embed_tokens.weight");
+                    embed_hc(st, emb.fmt, tw("model.embed_tokens.weight"), d_ids, x, T, emb.tensor_scale);
                     attention_layer(0, p0, T, tree);
                     mlp_layer(0, T);
                 });
@@ -2584,7 +2700,8 @@ public:
             } else {
                 // Hybrid segmented graphs: layer 0 + 41 (pre, gpuexp) pairs + final layer tail
                 ent->g_l0 = cg_capture_one([&] {
-                    hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                    const TInfo& emb = ti("model.embed_tokens.weight");
+                    embed_hc(st, emb.fmt, tw("model.embed_tokens.weight"), d_ids, x, T, emb.tensor_scale);
                     attention_layer(0, p0, T, tree);
                     mlp_layer(0, T);
                 });
@@ -2732,7 +2849,10 @@ public:
             return forward_chunk_graph(tok_all, p0, T, err, tree);
 #endif
         HCK(hipMemcpyAsync(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4, hipMemcpyHostToDevice, st));
-        hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+        {
+            const TInfo& emb = ti("model.embed_tokens.weight");
+            embed_hc(st, emb.fmt, tw("model.embed_tokens.weight"), d_ids, x, T, emb.tensor_scale);
+        }
         if (!is_tree && vis) vis->embed(st, x, p0, T);  // HY4-VISION hook: image rows replace the embeddings of the image-pad tokens
         const bool defer_eng = engram_ready;
         const bool pf_pipe = pf_active(T) && !pf_use_gather(T);
@@ -2797,7 +2917,7 @@ public:
         const float* xs = x + (size_t)first * 4 * HID;
         { PS _q(this, "head_hc_mix"); hc_pre(xs, hfn, hsc, hbs, (const float*)tw("model.norm.weight"), 4, n, hfin, (float*)nullptr); }
         const TInfo& lm = ti("lm_head.weight");
-        linear_h(st, lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n);
+        linear_h(st, lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n, lm.tensor_scale);
     }
 };
 

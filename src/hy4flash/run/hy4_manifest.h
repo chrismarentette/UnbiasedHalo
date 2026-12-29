@@ -18,7 +18,12 @@ struct TInfo {
     std::string name;
     int fmt = 0;
     std::vector<int64_t> shape;
-    uint64_t off = 0, bytes = 0;  // off relative to Section 1
+    uint64_t off = 0, bytes = 0;  // off relative to Section 1 (or shard file offset for GGUF)
+    int ggml_type = -1;           // -1 for .strata tensors, GGML type ID for GGUF
+    uint32_t shard_idx = 0;       // shard index for multi-shard GGUF
+    uint64_t file_off = 0;        // absolute byte offset inside shard for GGUF
+    bool has_scale = false;       // true when paired with companion F32 .scale tensor
+    float tensor_scale = 1.0f;    // scalar .scale value (or 1.0f if unscaled)
     int64_t rows() const { return shape.size() > 1 ? shape[0] : 1; }
     int64_t cols() const { return shape.back(); }
 };
@@ -65,6 +70,8 @@ struct Manifest {
     std::unordered_map<std::string, TInfo> T;
     std::string chat_template;
     std::string tokenizer_json;
+    bool is_gguf = false;
+    std::vector<std::string> shard_paths;
     const TInfo& get(const std::string& n) const {
         auto it = T.find(n);
         if (it == T.end()) {

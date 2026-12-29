@@ -369,6 +369,36 @@ if(STRATA_BUILD_TESTS)
   target_compile_definitions(test_hy4_hip_compat PRIVATE STRATA_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
   add_test(NAME test_hy4_hip_compat COMMAND test_hy4_hip_compat)
   set_tests_properties(test_hy4_hip_compat PROPERTIES TIMEOUT 60)
+  # unbiased-halo:afa3ce: vendored ZSTD decompressor (zero external libzstd-dev dependency on node2/node3)
+  set(_hy4_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/third_party/zstd-dec")
+  if(NOT TARGET strata_zstd_dec AND EXISTS "${_hy4_zstd_dir}/decompress/zstd_decompress.c")
+    enable_language(C)
+    add_library(strata_zstd_dec STATIC
+      ${_hy4_zstd_dir}/common/debug.c
+      ${_hy4_zstd_dir}/common/entropy_common.c
+      ${_hy4_zstd_dir}/common/error_private.c
+      ${_hy4_zstd_dir}/common/fse_decompress.c
+      ${_hy4_zstd_dir}/common/xxhash.c
+      ${_hy4_zstd_dir}/common/zstd_common.c
+      ${_hy4_zstd_dir}/decompress/huf_decompress.c
+      ${_hy4_zstd_dir}/decompress/zstd_ddict.c
+      ${_hy4_zstd_dir}/decompress/zstd_decompress.c
+      ${_hy4_zstd_dir}/decompress/zstd_decompress_block.c
+    )
+    target_include_directories(strata_zstd_dec PUBLIC "${_hy4_zstd_dir}" "${_hy4_zstd_dir}/common" "${_hy4_zstd_dir}/decompress")
+    target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+    set_target_properties(strata_zstd_dec PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  endif()
+  # unbiased-halo:afa3ce: pure-host unit test for Hy4 GGUF v3 multi-shard loader, ROCmFPX 101/103 & Q4_0/Q8_0 codecs, and inline Q4_0 EngramIO
+  if(TARGET strata_zstd_dec)
+    find_package(Threads REQUIRED)
+    add_executable(test_hy4_gguf_loader tests/test_hy4_gguf_loader.cpp src/hy4flash/run/hy4_engram.cpp src/artifact/strata_reader.cpp)
+    target_include_directories(test_hy4_gguf_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(test_hy4_gguf_loader PRIVATE STRATA_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+    target_link_libraries(test_hy4_gguf_loader PRIVATE strata_zstd_dec Threads::Threads)
+    add_test(NAME test_hy4_gguf_loader COMMAND test_hy4_gguf_loader)
+    set_tests_properties(test_hy4_gguf_loader PROPERTIES TIMEOUT 60)
+  endif()
   # strata-poly's STPK v1 sparse logit records: the double-precision logsumexp/tail mass, the Top-K order and the
   # byte format, against a float64 reference (PolyStrata v0.2.20-poly.9; src/poly/sparse_logits.hpp, no GPU, no model)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)

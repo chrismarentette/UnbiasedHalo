@@ -15,7 +15,10 @@ namespace hy4 {
 constexpr int ENGRAM_MODULES = 4;
 constexpr int ENGRAM_COLS = 16;        // 8 bigram heads + 8 trigram heads
 constexpr int ENGRAM_ROW_DIM = 96;
-constexpr int ENGRAM_ROW_BYTES = 100;  // f32 scale + 96 int8
+constexpr int ENGRAM_ROW_BYTES = 100;  // .strata Q8: f32 scale + 96 int8
+constexpr int ENGRAM_Q4_0_BLOCKS_PER_ROW = 3;   // 96 / 32
+constexpr int ENGRAM_Q4_0_BLOCK_BYTES = 18;     // fp16 scale + 16 B nibbles
+constexpr int ENGRAM_Q4_0_ROW_BYTES = 54;       // 3 * 18 B per 96-dim inline GGUF Q4_0 row
 constexpr int ENGRAM_ROWS_PER_PAGE = 40;
 constexpr size_t ENGRAM_PAGE = 4096;
 constexpr size_t ENGRAM_DEFAULT_LRU_ROWS = 6000000;  // 600 MB of rows (+ ~90 MB keys/table) ~ the 836 MiB budget
@@ -65,6 +68,8 @@ public:
     // Reads n 4 KiB pages (absolute file page index = byte offset / 4096) into dst (n*4096 bytes, 4096-aligned). `threads` workers, each keeps
     // `qd` reads outstanding (Windows overlapped); on POSIX `threads*qd` threads do blocking pread. Returns false on any short read/error.
     bool read_pages(const uint64_t* file_pages, size_t n, uint8_t* dst, int threads, int qd, std::string& err);
+    // Reads nbytes from arbitrary byte_off via blocking pread (or ReadFile on Windows). Used by inline GGUF Q4_0 Engram reader (54 B/row).
+    bool read_at(uint64_t byte_off, void* dst, size_t nbytes, std::string& err);
 private:
     uint64_t size_ = 0;
     void* h_ = nullptr;   // HANDLE (Windows) or (intptr_t)fd
@@ -90,10 +95,21 @@ public:
     // used only when its SHA-256 field equals the shard's Section-4 sha256 and its format is 8). lru_rows: clock-eviction row cache size (0 = none).
     // io_threads x qd = outstanding reads (see PageFile). cls_threads: threads for the cache lookup/copy phases (0 = auto).
     bool open(const std::string& shard, const uint8_t* sec2_seed, size_t sec2_bytes, size_t lru_rows, int io_threads, int qd, std::string& err);
+    // Inline GGUF Q4_0 Engram reader: opens shard_path (buffered pread) positioned at per_layer_token_embd.weight
+    // (table_abs_offset, num_rows rows of 96 dims = 3 * 18 = 54 bytes each). Fails closed on overflow/out-of-bounds.
+    bool open_gguf(const std::string& shard_path, uint64_t table_abs_offset, uint64_t num_rows, size_t lru_rows, int io_threads, int qd, std::string& err);
     void close();
     bool is_open() const { return open_; }
+    bool is_gguf_q4() const { return gguf_q4_mode_; }
+    uint64_t gguf_num_rows() const { return gguf_num_rows_; }
+    uint64_t gguf_table_offset() const { return gguf_table_off_; }
     // out: n rows of 100 bytes (4 B f32 scale + 96 int8), same bytes as the shard rows. Blocking, internally parallel. One call at a time.
+    // In GGUF Q4_0 mode, converts each 54-byte Q4_0 row into the 100-byte Q8 representation seamlessly.
     bool fetch_raw(const uint64_t* row_ids, size_t n, uint8_t* out, std::string& err);
+    // Inline GGUF Q4_0 exact raw row fetch: n rows of 54 bytes (3 * block_q4_0_hy4).
+    bool fetch_q4_0_raw(const uint64_t* row_ids, size_t n, uint8_t* out_54b, std::string& err);
+    // Inline GGUF Q4_0 exact dequantized fetch: n * 96 floats (0-loss vs block_q4_0_hy4 reference).
+    bool fetch_q4_0_f32(const uint64_t* row_ids, size_t n, float* out_f32, std::string& err);
     EngramStats stats() const;
     void reset_stats();
     size_t seed_rows() const { return seed_n_; }
@@ -107,6 +123,9 @@ public:
 private:
     struct Impl;
     bool open_ = false;
+    bool gguf_q4_mode_ = false;
+    size_t row_bytes_ = ENGRAM_ROW_BYTES;
+    uint64_t gguf_table_off_ = 0, gguf_num_rows_ = 0;
     PageFile pf_;
     uint64_t sec4_off_ = 0, total_pages_ = 0;
     int io_threads_ = 8, qd_ = 8, cls_threads_ = 0;

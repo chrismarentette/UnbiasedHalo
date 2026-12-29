@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "hy4_gguf_loader.h"
 #include "hy4_io.h"
 #include "hy4_manifest.h"
 #include "strata/artifact/strata_reader.hpp"
@@ -120,8 +121,24 @@ struct PeerGpu {
     std::vector<ExpertRef> experts;  // [41*512], tier=0 on this peer, tier=4 elsewhere
 };
 
+struct GgufExpertLayer {
+    const uint8_t* gate = nullptr;
+    const uint8_t* up = nullptr;
+    const uint8_t* down = nullptr;
+    float* gate_scale = nullptr;   // device [E]
+    float* up_scale = nullptr;     // device [E]
+    float* dn_scale = nullptr;     // device [E]
+    int fmt_gate = 0;
+    int fmt_up = 0;
+    int fmt_down = 0;
+};
+
 struct GpuModel {
     Manifest man;
+    GgufModelIndex gguf;
+    bool is_gguf = false;
+    std::vector<GgufExpertLayer> gguf_moe;  // [n_layers - 1] for 3D GGUF experts (101 + 512 scales)
+    float* d_gguf_moe_scales = nullptr;
     strata::artifact::StrataFileReader rd;
     std::string path;
     int primary_gpu = 0;
@@ -329,11 +346,22 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const double GB = 1e9, tot = (double)total / GB;
     double trunk = 5.92, sec4_gb = 0.0;
     if (!model_path.empty()) {
-        strata::artifact::StrataFileReader rd;
         std::string e;
-        if (rd.open(model_path, e)) {
-            trunk = (double)rd.header().sections[1].byte_length / GB;
-            sec4_gb = (double)rd.header().sections[4].byte_length / GB;
+        if (is_gguf_path(model_path)) {
+            GgufModelIndex gx;
+            if (open_hy4_gguf_model(model_path, gx, e, /*load_scalar_scales=*/false)) {
+                Manifest gm;
+                GgufLayoutPlan gp;
+                plan_gguf_layout(gx, gm, gp);
+                trunk = (double)gp.trunk_bytes / GB;
+                sec4_gb = (double)gp.expert_bytes / GB;
+            }
+        } else {
+            strata::artifact::StrataFileReader rd;
+            if (rd.open(model_path, e)) {
+                trunk = (double)rd.header().sections[1].byte_length / GB;
+                sec4_gb = (double)rd.header().sections[4].byte_length / GB;
+            }
         }
     }
     // Discrete cards (< 48 GB) keep embed_tokens (0.38 GB) in pinned mapped host memory
@@ -720,6 +748,203 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
     std::string err;
     g.path = path;
     double t0 = now_s();
+    if (is_gguf_path(path)) {
+        if (!open_hy4_gguf_model(path, g.gguf, err, /*load_scalar_scales=*/true)) {
+            fprintf(stderr, "gguf open: %s\n", err.c_str());
+            return false;
+        }
+        g.is_gguf = true;
+        GgufLayoutPlan plan;
+        plan_gguf_layout(g.gguf, g.man, plan);
+        g.trunk_bytes = plan.trunk_bytes;
+        g.sec4_bytes = plan.expert_bytes;
+        fprintf(stderr, "[load] GGUF manifest %.1f s: %zu shard(s), %zu tensors (trunk %.2f GB, experts %.2f GB, engram_table=%s)\n",
+                now_s() - t0, g.gguf.shard_paths.size(), g.man.T.size(),
+                g.trunk_bytes / 1e9, g.sec4_bytes / 1e9,
+                g.gguf.has_engram_table ? "inline_q4_0" : "none");
+
+        const bool uma_mapped = gpu_is_uma() && getenv("HY4_UMA_MAPPED") && atoi(getenv("HY4_UMA_MAPPED")) != 0;
+        const uint64_t trunk_al = (g.trunk_bytes + 4095ull) & ~4095ull;
+        double t_tr0 = now_s();
+        uint8_t* h_trunk_stage = nullptr;
+        if (uma_mapped) {
+            void* hp = nullptr;
+            HCK(hipHostMalloc(&hp, trunk_al ? trunk_al : 4096, hipHostMallocMapped));
+            HCK(hipHostGetDevicePointer((void**)&g.d_trunk, hp, 0));
+            h_trunk_stage = (uint8_t*)hp;
+        } else {
+            HCK(hipMalloc((void**)&g.d_trunk, trunk_al ? trunk_al : 4096));
+        }
+
+        // Load trunk tensors directly from their owning GGUF shards.
+        // Quantized hc_*_fn tensors (Q8_0_ROCMFPX=103 in Q4_0_STRIXFAST) are dequantized to FP32 on load.
+        std::vector<uint8_t> raw_buf;
+        std::vector<float> f32_buf;
+        uint8_t* h_trunk_pin = nullptr;
+        size_t h_trunk_pin_cap = 0;
+        if (!h_trunk_stage) {
+            uint64_t max_tb = 0;
+            for (const std::string& gname : plan.trunk_names) {
+                const GgufTensorEntry& te = g.gguf.tensors.at(gname);
+                if (!is_gguf_hc_fn_mapped_name(te.mapped_name) || !is_gguf_hy4_fmt(te.fmt)) {
+                    max_tb = std::max(max_tb, te.bytes);
+                }
+            }
+            h_trunk_pin_cap = (size_t)std::min<uint64_t>(64ull << 20, max_tb);
+            if (h_trunk_pin_cap > 0) {
+                HCK(hipHostMalloc((void**)&h_trunk_pin, h_trunk_pin_cap, hipHostMallocDefault));
+            }
+        }
+        auto free_trunk_pin = [&]() {
+            if (h_trunk_pin) {
+                HCK(hipHostFree(h_trunk_pin));
+                h_trunk_pin = nullptr;
+            }
+        };
+        for (const std::string& gname : plan.trunk_names) {
+            const GgufTensorEntry& te = g.gguf.tensors.at(gname);
+            const TInfo& ti = g.man.T.at(te.mapped_name);
+            const std::string& sp = g.gguf.shard_paths[te.shard_idx];
+            const bool deq_hc = is_gguf_hc_fn_mapped_name(te.mapped_name) && is_gguf_hy4_fmt(te.fmt);
+            if (deq_hc) {
+                raw_buf.resize((size_t)te.bytes);
+                if (!read_gguf_range(sp, te.file_offset, raw_buf.data(), raw_buf.size(), err)) {
+                    fprintf(stderr, "gguf trunk read %s: %s\n", gname.c_str(), err.c_str());
+                    free_trunk_pin();
+                    return false;
+                }
+                const uint64_t cols = te.dims[0];
+                uint64_t rows = 1;
+                for (size_t di = 1; di < te.dims.size(); ++di) rows *= te.dims[di];
+                f32_buf.resize((size_t)(rows * cols));
+                uint64_t rb = 0;
+                if (!gguf_hy4_row_bytes(te.ggml_type, cols, rb)) {
+                    fprintf(stderr, "gguf hc_fn row geometry error: %s\n", gname.c_str());
+                    free_trunk_pin();
+                    return false;
+                }
+                for (uint64_t r = 0; r < rows; ++r) {
+                    if (!dequant_row_gguf(te.ggml_type, raw_buf.data() + (size_t)(r * rb),
+                                          f32_buf.data() + (size_t)(r * cols), (int64_t)cols, te.tensor_scale)) {
+                        fprintf(stderr, "gguf hc_fn dequant failed: %s\n", gname.c_str());
+                        free_trunk_pin();
+                        return false;
+                    }
+                }
+                if (h_trunk_stage) std::memcpy(h_trunk_stage + ti.off, f32_buf.data(), (size_t)ti.bytes);
+                else HCK(hipMemcpy(g.d_trunk + ti.off, f32_buf.data(), (size_t)ti.bytes, hipMemcpyHostToDevice));
+            } else if (h_trunk_stage) {
+                if (!read_gguf_range(sp, te.file_offset, h_trunk_stage + ti.off, (size_t)te.bytes, err)) {
+                    fprintf(stderr, "gguf trunk read %s: %s\n", gname.c_str(), err.c_str());
+                    free_trunk_pin();
+                    return false;
+                }
+            } else {
+                uint64_t off = 0;
+                while (off < te.bytes) {
+                    const size_t n = (size_t)std::min<uint64_t>(h_trunk_pin_cap, te.bytes - off);
+                    if (!read_gguf_range(sp, te.file_offset + off, h_trunk_pin, n, err)) {
+                        fprintf(stderr, "gguf trunk read %s: %s\n", gname.c_str(), err.c_str());
+                        free_trunk_pin();
+                        return false;
+                    }
+                    HCK(hipMemcpy(g.d_trunk + ti.off + off, h_trunk_pin, n, hipMemcpyHostToDevice));
+                    off += n;
+                }
+            }
+        }
+        free_trunk_pin();
+        g.t_load_trunk = now_s() - t_tr0;
+
+        // Populate expert metadata & load 3D GGUF MoE expert tensors (101 + 512 per-expert F32 scales)
+        const int n_moe = std::max(0, g.man.c.n_layers - 1);
+        const int n_exp = g.man.c.n_experts;
+        g.experts.assign((size_t)n_moe * (size_t)n_exp, ExpertRef{0, 0, 0, 0, 0});
+        g.expert_rank.assign((size_t)n_moe * (size_t)n_exp, n_exp - 1);
+        g.gguf_moe.assign((size_t)n_moe, GgufExpertLayer{});
+        if (with_experts && g.sec4_bytes > 0) {
+            double t_ex0 = now_s();
+            const uint64_t sec4_al = (g.sec4_bytes + 4095ull) & ~4095ull;
+            uint8_t* h_sec4_stage = nullptr;
+            if (uma_mapped) {
+                void* hp = nullptr;
+                HCK(hipHostMalloc(&hp, sec4_al, hipHostMallocMapped));
+                HCK(hipHostGetDevicePointer((void**)&g.d_sec4, hp, 0));
+                h_sec4_stage = (uint8_t*)hp;
+                g.h_arena = h_sec4_stage;
+            } else if (hipMalloc((void**)&g.d_sec4, sec4_al) != hipSuccess) {
+                (void)hipGetLastError();
+                void* hp = nullptr;
+                if (hipHostMalloc(&hp, sec4_al, hipHostMallocMapped) != hipSuccess) {
+                    fprintf(stderr, "gguf experts alloc failed (%.2f GB)\n", sec4_al / 1e9);
+                    return false;
+                }
+                HCK(hipHostGetDevicePointer((void**)&g.d_sec4, hp, 0));
+                h_sec4_stage = (uint8_t*)hp;
+                g.h_arena = h_sec4_stage;
+            }
+            for (const std::string& gname : plan.expert_names) {
+                const GgufTensorEntry& te = g.gguf.tensors.at(gname);
+                const TInfo& ti = g.man.T.at(te.mapped_name);
+                const std::string& sp = g.gguf.shard_paths[te.shard_idx];
+                if (h_sec4_stage) {
+                    if (!read_gguf_range(sp, te.file_offset, h_sec4_stage + ti.off, (size_t)te.bytes, err)) {
+                        fprintf(stderr, "gguf expert read %s: %s\n", gname.c_str(), err.c_str());
+                        return false;
+                    }
+                } else {
+                    double dt = 0.0;
+                    stream_to_device(sp, te.file_offset, te.bytes, g.d_sec4 + ti.off, &dt, gname.c_str());
+                }
+            }
+            // Upload per-expert 512-element F32 .scale arrays in one contiguous device allocation
+            if (n_moe > 0 && n_exp > 0) {
+                const size_t total_sc = (size_t)n_moe * 3u * (size_t)n_exp;
+                std::vector<float> h_sc(total_sc, 1.0f);
+                for (int ml = 0; ml < n_moe; ++ml) {
+                    const int il = ml + 1;
+                    const std::string pf = "blk." + std::to_string(il) + ".";
+                    const std::string names[3] = {pf + "ffn_gate_exps.weight", pf + "ffn_up_exps.weight", pf + "ffn_down_exps.weight"};
+                    GgufExpertLayer& le = g.gguf_moe[(size_t)ml];
+                    for (int k = 0; k < 3; ++k) {
+                        const GgufTensorEntry* te = g.gguf.find_gguf(names[k]);
+                        if (!te) continue;
+                        const TInfo& ti = g.man.T.at(te->mapped_name);
+                        const uint8_t* ptr = g.d_sec4 + ti.off;
+                        if (k == 0) { le.gate = ptr; le.fmt_gate = te->fmt; }
+                        else if (k == 1) { le.up = ptr; le.fmt_up = te->fmt; }
+                        else { le.down = ptr; le.fmt_down = te->fmt; }
+                        if (te->has_scale) {
+                            std::vector<float> vals;
+                            if (!read_gguf_scale_values(g.gguf, *te, vals, err)) {
+                                fprintf(stderr, "gguf expert scale %s: %s\n", names[k].c_str(), err.c_str());
+                                return false;
+                            }
+                            float* dst = h_sc.data() + ((size_t)ml * 3u + (size_t)k) * (size_t)n_exp;
+                            if (vals.size() == (size_t)n_exp) {
+                                std::memcpy(dst, vals.data(), (size_t)n_exp * sizeof(float));
+                            } else if (vals.size() == 1) {
+                                std::fill(dst, dst + n_exp, vals[0]);
+                            }
+                        }
+                    }
+                }
+                HCK(hipMalloc((void**)&g.d_gguf_moe_scales, total_sc * sizeof(float)));
+                HCK(hipMemcpy(g.d_gguf_moe_scales, h_sc.data(), total_sc * sizeof(float), hipMemcpyHostToDevice));
+                for (int ml = 0; ml < n_moe; ++ml) {
+                    GgufExpertLayer& le = g.gguf_moe[(size_t)ml];
+                    float* base = g.d_gguf_moe_scales + (size_t)ml * 3u * (size_t)n_exp;
+                    le.gate_scale = base;
+                    le.up_scale = base + n_exp;
+                    le.dn_scale = base + 2 * n_exp;
+                }
+            }
+            g.t_load_experts = now_s() - t_ex0;
+        }
+        fprintf(stderr, "[load] GGUF done: trunk %.2f GB in %.1f s, experts %.2f GB in %.1f s\n",
+                g.trunk_bytes / 1e9, g.t_load_trunk, g.sec4_bytes / 1e9, g.t_load_experts);
+        return true;
+    }
     if (!g.rd.open(path, err)) {
         fprintf(stderr, "open: %s\n", err.c_str());
         return false;

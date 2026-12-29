@@ -44,8 +44,8 @@ inline int& lin_dp4a() {
 #endif
 }  // namespace skd
 
-inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
-    if (fmt == FMT_Q8ROW) linear_h_ref(s, fmt, W, N, K, X, Y, M);
+inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M, float tensor_scale = 1.0f) {
+    if (fmt == FMT_Q8ROW || is_gguf_hy4_fmt(fmt)) linear_h_ref(s, fmt, W, N, K, X, Y, M, tensor_scale);
     else if (M <= skd::lin_gemv_max_m() && M <= 16) {
 #if HY4_CUDA && HY4_MMA
         if (skd::lin_dp4a() && M <= 8) linear_h_gemv_dp4a(s, fmt, W, N, K, X, Y, M, skd::lin_dp4a() >= 2);
