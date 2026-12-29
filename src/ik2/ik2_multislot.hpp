@@ -16,6 +16,7 @@
 //   -DSTRATA_NEGCTL_IK2_BGEN_BADM_INVERT      invert BADM <slot> <1|0>
 //   -DSTRATA_NEGCTL_IK2_BGEN_DROP_PROMPT_N    emit prompt_n=0 in BGEN DONE line
 //   -DSTRATA_NEGCTL_IK2_BDONE_DROP_SPEC       zero out draft_accepted/draft_offered/verify_steps in BDONE
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_UNBOUND_RECS omit rec_old[0..3]/rec_x[0..3] in bind_slot_visit()
 #pragma once
 
 #include <cctype>
@@ -48,6 +49,12 @@ inline void bind_slot_visit(VisitT& dst, const SlotVisitT& src) {
     dst.h_v = src.h_v;
     dst.h_attn = src.h_attn;
     dst.h_mlp = src.h_mlp;
+#ifndef STRATA_NEGCTL_IK2_PAR_SPEC_UNBOUND_RECS
+    for (int i = 0; i < 4; ++i) {
+        dst.rec_old[i] = src.rec_old[i];
+        dst.rec_x[i] = src.rec_x[i];
+    }
+#endif
 }
 
 /// Value advertised in `INFO ... batch_slots=<N>` (0 when solo so frontend keeps solo GEN mode).

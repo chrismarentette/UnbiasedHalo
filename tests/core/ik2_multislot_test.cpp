@@ -14,6 +14,7 @@
 //   -DSTRATA_NEGCTL_IK2_BGEN_BADM_INVERT
 //   -DSTRATA_NEGCTL_IK2_BGEN_DROP_PROMPT_N
 //   -DSTRATA_NEGCTL_IK2_BDONE_DROP_SPEC
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_UNBOUND_RECS
 #include "../../frontend/multislot_router.hpp"
 #include "../../src/ik2/ik2_multislot.hpp"
 
@@ -43,6 +44,7 @@ struct FakeVisit {
     uint16_t *ksc4 = nullptr, *vsc4 = nullptr;
     uint16_t *kc = nullptr, *vc = nullptr;
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
+    float *rec_old[4] = {}, *rec_x[4] = {};
 };
 
 struct FakeSlotVisit {
@@ -51,6 +53,7 @@ struct FakeSlotVisit {
     uint16_t *ksc4 = nullptr, *vsc4 = nullptr;
     uint16_t *kc = nullptr, *vc = nullptr;
     float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
+    float *rec_old[4] = {}, *rec_x[4] = {};
 };
 
 std::string strip_nl(std::string s) {
@@ -76,6 +79,8 @@ void test_bind_slot_all_pointers_and_q4_isolation() {
     std::vector<uint16_t> kc_buf(2 * kRing, 0x3333), vc_buf(2 * kRing, 0x4444);
     std::vector<float> hk_buf(2 * kHist, 1.0f), hv_buf(2 * kHist, 2.0f);
     std::vector<float> ha_buf(2 * kHist, 3.0f), hm_buf(2 * kHist, 4.0f);
+    std::vector<float> rec_old_buf(2 * 4 * kHist, 0.0f);
+    std::vector<float> rec_x_buf(2 * 4 * kHist, 0.0f);
 
     FakeSlotVisit s0{
         kc8_buf.data(), vc8_buf.data(),
@@ -83,6 +88,10 @@ void test_bind_slot_all_pointers_and_q4_isolation() {
         ksc4_buf.data(), vsc4_buf.data(),
         kc_buf.data(), vc_buf.data(),
         hk_buf.data(), hv_buf.data(), ha_buf.data(), hm_buf.data(),
+        {rec_old_buf.data() + 0 * kHist, rec_old_buf.data() + 1 * kHist,
+         rec_old_buf.data() + 2 * kHist, rec_old_buf.data() + 3 * kHist},
+        {rec_x_buf.data() + 0 * kHist, rec_x_buf.data() + 1 * kHist,
+         rec_x_buf.data() + 2 * kHist, rec_x_buf.data() + 3 * kHist},
     };
     FakeSlotVisit s1{
         kc8_buf.data() + kRing, vc8_buf.data() + kRing,
@@ -90,12 +99,18 @@ void test_bind_slot_all_pointers_and_q4_isolation() {
         ksc4_buf.data() + kCtxSlot * kQ4ScaleRow, vsc4_buf.data() + kCtxSlot * kQ4ScaleRow,
         kc_buf.data() + kRing, vc_buf.data() + kRing,
         hk_buf.data() + kHist, hv_buf.data() + kHist, ha_buf.data() + kHist, hm_buf.data() + kHist,
+        {rec_old_buf.data() + 4 * kHist, rec_old_buf.data() + 5 * kHist,
+         rec_old_buf.data() + 6 * kHist, rec_old_buf.data() + 7 * kHist},
+        {rec_x_buf.data() + 4 * kHist, rec_x_buf.data() + 5 * kHist,
+         rec_x_buf.data() + 6 * kHist, rec_x_buf.data() + 7 * kHist},
     };
 
     // Start Visit pointed at slot 0 (matching initial M.V state after slots_init()).
     FakeVisit v{
         s0.kc8, s0.vc8, s0.kc4, s0.vc4, s0.ksc4, s0.vsc4,
         s0.kc, s0.vc, s0.h_k, s0.h_v, s0.h_attn, s0.h_mlp,
+        {s0.rec_old[0], s0.rec_old[1], s0.rec_old[2], s0.rec_old[3]},
+        {s0.rec_x[0], s0.rec_x[1], s0.rec_x[2], s0.rec_x[3]},
     };
     ik2::ms::bind_slot_visit(v, s0);
     check(v.kc8 == s0.kc8 && v.vc8 == s0.vc8, "bind_slot_s0_fp8");
@@ -104,6 +119,11 @@ void test_bind_slot_all_pointers_and_q4_isolation() {
     check(v.kc == s0.kc && v.vc == s0.vc, "bind_slot_s0_f16");
     check(v.h_k == s0.h_k && v.h_v == s0.h_v && v.h_attn == s0.h_attn && v.h_mlp == s0.h_mlp,
           "bind_slot_s0_convs");
+    check(v.rec_old[0] == s0.rec_old[0] && v.rec_old[1] == s0.rec_old[1] &&
+              v.rec_old[2] == s0.rec_old[2] && v.rec_old[3] == s0.rec_old[3] &&
+              v.rec_x[0] == s0.rec_x[0] && v.rec_x[1] == s0.rec_x[1] &&
+              v.rec_x[2] == s0.rec_x[2] && v.rec_x[3] == s0.rec_x[3],
+          "bind_slot_s0_recs");
 
     // Simulate solo Q4 KV prefill into slot 0.
     std::vector<uint8_t> solo_k0(kCtxSlot * kQ4Row), solo_v0(kCtxSlot * kQ4Row);
@@ -129,6 +149,11 @@ void test_bind_slot_all_pointers_and_q4_isolation() {
     check(v.kc == s1.kc && v.vc == s1.vc, "bind_slot_s1_f16");
     check(v.h_k == s1.h_k && v.h_v == s1.h_v && v.h_attn == s1.h_attn && v.h_mlp == s1.h_mlp,
           "bind_slot_s1_convs");
+    check(v.rec_old[0] == s1.rec_old[0] && v.rec_old[1] == s1.rec_old[1] &&
+              v.rec_old[2] == s1.rec_old[2] && v.rec_old[3] == s1.rec_old[3] &&
+              v.rec_x[0] == s1.rec_x[0] && v.rec_x[1] == s1.rec_x[1] &&
+              v.rec_x[2] == s1.rec_x[2] && v.rec_x[3] == s1.rec_x[3],
+          "bind_slot_s1_recs");
 
     std::vector<uint8_t> solo_k1(kCtxSlot * kQ4Row, 0xCC), solo_v1(kCtxSlot * kQ4Row, 0xDD);
     std::vector<uint16_t> solo_ks1(kCtxSlot * kQ4ScaleRow, 0x4200), solo_vs1(kCtxSlot * kQ4ScaleRow, 0x4300);
