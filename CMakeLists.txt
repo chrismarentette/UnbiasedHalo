@@ -820,6 +820,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME refill_drain_test COMMAND refill_drain_test)
     set_tests_properties(refill_drain_test PROPERTIES TIMEOUT 60)
   endif()
+  # bfeafd: the batch window's per-row penalty histories - solo-vs-batch parity against kernels/penalty_rows,
+  # multi-slot isolation, cap clamping (batch_penalty_rows.hpp) - pure CPU, header-only.  Planted negative
+  # controls (both MUST fail): -DSTRATA_NEGCTL_BATCH_PENALTY_ZERO, -DSTRATA_NEGCTL_BATCH_PENALTY_LEAK
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/batch_penalty_rows_test.cpp")
+    add_executable(batch_penalty_rows_test tests/core/batch_penalty_rows_test.cpp)
+    target_include_directories(batch_penalty_rows_test PRIVATE include)
+    add_test(NAME batch_penalty_rows_test COMMAND batch_penalty_rows_test)
+    set_tests_properties(batch_penalty_rows_test PROPERTIES TIMEOUT 60)
+  endif()
   if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/refill_batch_test.cpp")
     add_executable(refill_batch_test tests/core/refill_batch_test.cpp)
     target_include_directories(refill_batch_test PRIVATE include)
