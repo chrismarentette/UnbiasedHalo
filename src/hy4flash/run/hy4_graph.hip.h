@@ -52,6 +52,17 @@ __global__ void __launch_bounds__(256) k_dequant_wkt(const uint8_t* __restrict__
     }
 }
 template <int FMT>
+// Average the 4 hyper-connection streams x[row][4][HID] -> __half out[row][HID] (for DFly2-B6 target_layer_ids [32,36,40]).
+__global__ void k_dfly_b6_hc_mean_f2h(const float* __restrict__ x, __half* __restrict__ out) {
+    const int row = blockIdx.x;
+    const float* xr = x + (size_t)row * 4 * HID;
+    __half* dst = out + (size_t)row * HID;
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) {
+        const float v = 0.25f * (xr[i] + xr[HID + i] + xr[2 * HID + i] + xr[3 * HID + i]);
+        dst[i] = __float2half(v);
+    }
+}
+
 __global__ void __launch_bounds__(256) k_dequant_wv(const uint8_t* __restrict__ W, __half* __restrict__ wv, int NH) {
     // grid (NH * 256): one block per v row (512 cols = 2 per thread)
     const int r = blockIdx.x, h = r >> 8, j = r & 255;
@@ -279,10 +290,13 @@ public:
 
     // DFly2 hook: the top-index_topk key lists of target layers 25,29,33,37,41 for the last (up to 16) rows of the most recent forward chunk (hy4_dfly2.hip.h reads them)
     bool dfly_cap = false;
+    bool dfly_b6_cap = false;
     int32_t *dkeys[5] = {}, *dnkc[5] = {};  // [16][index_topk], [16]
+    __half* b6_hcap[3] = {};                // [16][HID] hidden captures for target_layer_ids [32,36,40] (P2b only; nullptr for P2a)
     int cap_p0 = -1, cap_rows = 0;
     bool cap_list[5] = {};
     static int dfly_slot(int il) { return il == 25 ? 0 : il == 29 ? 1 : il == 33 ? 2 : il == 37 ? 3 : il == 41 ? 4 : -1; }
+    static int dfly_b6_hid_slot(int il) { return il == 32 ? 0 : il == 36 ? 1 : il == 40 ? 2 : -1; }
     void dfly_capture_alloc() {
         for (int d = 0; d < 5; ++d) {
             if (!dkeys[d]) {
@@ -291,6 +305,19 @@ public:
             }
         }
         dfly_cap = true;
+    }
+    void dfly_b6_capture_alloc() {
+        dfly_capture_alloc();
+        for (int d = 0; d < 3; ++d) {
+            if (!b6_hcap[d]) b6_hcap[d] = dalloc<__half>((size_t)16 * HID);
+        }
+        dfly_b6_cap = true;
+    }
+    void dfly_b6_capture_h(int il, int T) {
+        const int d = dfly_b6_hid_slot(il);
+        if (d < 0 || !b6_hcap[d]) return;
+        const int nr = std::min(T, 16), r0 = T - nr;
+        hipLaunchKernelGGL(k_dfly_b6_hc_mean_f2h, dim3(nr), dim3(256), 0, st, x + (size_t)r0 * 4 * HID, b6_hcap[d]);
     }
     void dfly_capture(int il, int p0, int T, bool use_list) {
         const int d = dfly_slot(il);
@@ -2460,6 +2487,12 @@ public:
                     HCK(hipMemcpyAsync(dkeys[d] + (size_t)n_accepted * index_topk, dkeys[d] + (size_t)last_node * index_topk, (size_t)index_topk * 4, hipMemcpyDeviceToDevice, st));
                     HCK(hipMemcpyAsync(dnkc[d] + n_accepted, dnkc[d] + last_node, 4, hipMemcpyDeviceToDevice, st));
                 }
+                if (dfly_b6_cap) {
+                    for (int d = 0; d < 3; ++d) {
+                        if (!b6_hcap[d]) continue;
+                        HCK(hipMemcpyAsync(b6_hcap[d] + (size_t)n_accepted * HID, b6_hcap[d] + (size_t)last_node * HID, (size_t)HID * sizeof(__half), hipMemcpyDeviceToDevice, st));
+                    }
+                }
             }
             cap_p0 = p0;
             cap_rows = cnt;
@@ -2845,7 +2878,7 @@ public:
         }
         const bool is_tree = tree != nullptr && tree->M > 0;
 #if HY4_CUDA
-        if (cuda_graph_on && (peer_runs.empty() || !hyb) && T <= 8 && !dump && !prof && !prof2 && !(!is_tree && vis && vis->needs_fix(p0, T)))
+        if (cuda_graph_on && (peer_runs.empty() || !hyb) && T <= 8 && !dump && !prof && !prof2 && !dfly_b6_cap && !(!is_tree && vis && vis->needs_fix(p0, T)))
             return forward_chunk_graph(tok_all, p0, T, err, tree);
 #endif
         HCK(hipMemcpyAsync(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4, hipMemcpyHostToDevice, st));
@@ -2893,6 +2926,7 @@ public:
             maybe_dump("x_L" + std::to_string(il) + "_attn", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
             mlp_layer(il, T);
+            if (dfly_b6_cap) dfly_b6_capture_h(il, T);
             maybe_dump("x_L" + std::to_string(il) + "_mlp", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }

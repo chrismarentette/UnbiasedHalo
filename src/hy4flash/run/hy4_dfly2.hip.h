@@ -28,6 +28,370 @@ constexpr int DFLY_KMAX = 7;
 constexpr int DFLY_BMAX = DFLY_KMAX + 1;
 constexpr int DFLY_LAYERS[5] = {25, 29, 33, 37, 41};
 
+// P2b (hy4_angelspec_draft): 3L 128E top-3 MoE + 1 shared expert, block_size=6, ZERO persistent draft KV cache.
+constexpr int DFLY_B6_LAYERS[3] = {33, 37, 41};
+constexpr int DFLY_B6_KV_SLOTS[3] = {2, 3, 4};       // indices into Runner::dkeys/dnkc/cap_list for [33,37,41]
+constexpr int DFLY_B6_HID_LAYERS[3] = {32, 36, 40};
+constexpr int DFLY_B6_E = 128;
+constexpr int DFLY_B6_TOPK = 3;
+constexpr int DFLY_B6_MOE_D = 1536;
+constexpr int DFLY_B6_BLK_BIAS_W = 16;
+
+// norm_adjacent RoPE rotation for one (x0, x1) pair at position `pos` and pair index `i` in [0, 32).
+__device__ __forceinline__ void dfly_b6_rope_pair(float x0, float x1, int pos, int i, float theta, float& o0, float& o1) {
+    const float inv_freq = powf(theta, -(2.0f * (float)i) / 64.0f);
+    const float ang = (float)pos * inv_freq;
+    const float cs = cosf(ang), sn = sinf(ang);
+    o0 = x0 * cs - x1 * sn;
+    o1 = x0 * sn + x1 * cs;
+}
+
+// Write B latent KV rows [B][576] (RMSNorm on 0..511 + RoPE on 512..575) into ephemeral scratch (ZERO persistent draft KV cache).
+__global__ void k_dfly_b6_write_kv_scratch(const float* __restrict__ kva, const float* __restrict__ w_norm,
+                                           __half* __restrict__ dst_kv, int B, int p0, float theta, float eps) {
+    __shared__ float sh[32];
+    const int m = blockIdx.x;
+    if (m >= B) return;
+    const float* src = kva + (size_t)m * 576;
+    __half* dst = dst_kv + (size_t)m * 576;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) ss += src[i] * src[i];
+    ss = block_sum(ss, sh);
+    const float inv = rsqrtf(ss / 512.0f + eps);
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) dst[i] = __float2half(src[i] * inv * w_norm[i]);
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        float o0 = 0.0f, o1 = 0.0f;
+        dfly_b6_rope_pair(src[512 + 2 * i], src[512 + 2 * i + 1], p0 + m, i, theta, o0, o1);
+        dst[512 + 2 * i] = __float2half(o0);
+        dst[512 + 2 * i + 1] = __float2half(o1);
+    }
+}
+
+// Prepare absorbed queries qa[M][NH][576] directly from fused GGUF kv_b_proj [NH*(192+256)][512] (rows 0..191 per head = K_b).
+__global__ void __launch_bounds__(256) k_dfly_b6_prep_q_fused(int fmt, const uint8_t* __restrict__ kv_b, float scale,
+                                                              const float* __restrict__ q_b, __half* __restrict__ qa,
+                                                              int M, int NH, int p0, float theta) {
+    const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int c = blockIdx.y * 8 + wave;
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    const int be = gguf_block_elems_for_fmt(fmt);
+    if (c < 512 && bb > 0) {
+        const size_t rb = (size_t)(512 / be) * (size_t)bb;
+        const uint8_t* kb_h = kv_b + (size_t)h * 448 * rb;
+        for (int m = 0; m < M; ++m) {
+            const float* qp = q_b + ((size_t)m * NH + h) * 256;
+            float sum = 0.0f;
+            for (int i = lane; i < 192; i += 32) {
+                sum += qp[i] * gguf_decode_weight_elem(fmt, kb_h + (size_t)i * rb, c, 1.0f);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+            if (lane == 0) qa[((size_t)m * NH + h) * 576 + c] = __float2half(sum * scale);
+        }
+    }
+    if (blockIdx.y != 0) return;
+    for (int idx = tid; idx < M * 32; idx += 256) {
+        const int m = idx / 32, i = idx % 32;
+        const float* qp = q_b + ((size_t)m * NH + h) * 256 + 192 + 2 * i;
+        float o0 = 0.0f, o1 = 0.0f;
+        dfly_b6_rope_pair(qp[0], qp[1], p0 + m, i, theta, o0, o1);
+        qa[((size_t)m * NH + h) * 576 + 512 + 2 * i] = __float2half(o0);
+        qa[((size_t)m * NH + h) * 576 + 512 + 2 * i + 1] = __float2half(o1);
+    }
+}
+
+// Up-project ctx[M][NH][512] -> o[M][NH][256] directly from fused GGUF kv_b_proj [NH*(192+256)][512] (rows 192..447 per head = V_b).
+__global__ void __launch_bounds__(256) k_dfly_b6_vup_fused(int fmt, const uint8_t* __restrict__ kv_b, float scale,
+                                                           const __half* __restrict__ ctx, const float* __restrict__ gate,
+                                                           __half* __restrict__ o, int M, int NH) {
+    const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int j = blockIdx.y * 8 + wave;
+    if (j >= 256) return;
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    const int be = gguf_block_elems_for_fmt(fmt);
+    if (bb <= 0) return;
+    const size_t rb = (size_t)(512 / be) * (size_t)bb;
+    const uint8_t* row = kv_b + ((size_t)h * 448 + 192 + (size_t)j) * rb;
+    for (int m = 0; m < M; ++m) {
+        const __half* cp = ctx + ((size_t)m * NH + h) * 512;
+        float sum = 0.0f;
+        if (be == 32) {
+            const int nb = 512 >> 5;
+            for (int ib = lane; ib < nb; ib += 32) {
+                float w[32];
+                gguf_dequant_block32(fmt, row + (size_t)ib * (size_t)bb, w);
+                const __half* cblk = cp + (ib << 5);
+                float bsum = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 32; ++k) bsum += w[k] * __half2float(cblk[k]);
+                sum += bsum;
+            }
+        } else {
+            for (int c = lane; c < 512; c += 32) sum += gguf_decode_weight_elem(fmt, row, c, 1.0f) * __half2float(cp[c]);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+        if (lane == 0) {
+            float v = sum * scale;
+            const size_t gi = ((size_t)m * NH + (size_t)h) * 256 + (size_t)j;
+            if (gate) v *= 1.0f / (1.0f + expf(-gate[gi]));
+            o[gi] = __float2half(v);
+        }
+    }
+}
+
+// 0-draft-KV MLA attention: reads target KV cache READ-ONLY (via top-k list or causal [0, a)) + optional ephemeral intra-block scratch blk_kv[0..n_blk_self-1].
+// One block (256 threads = 8 waves) per (m, h). Pass blk_kv=nullptr (or n_blk_self=0) for context-only attention (e.g., attentive_correction).
+__global__ void __launch_bounds__(256) k_dfly_b6_attend_zero_kv(const __half* __restrict__ qa,
+                                                                const __half* __restrict__ target_kv, int target_slots,
+                                                                const int32_t* __restrict__ ckeys, const int32_t* __restrict__ cnk,
+                                                                const __half* __restrict__ blk_kv, int a, int B, int n_blk_self,
+                                                                const float* __restrict__ sinks, __half* __restrict__ ctx_out) {
+    const int m = blockIdx.x, h = blockIdx.y;
+    const int NH = gridDim.y;
+    if (m >= B) return;
+    __shared__ float sq[576];
+    __shared__ float sh_acc[512];
+    __shared__ float rmax[8];
+    __shared__ float sh_m, sh_l;
+    const __half* qp = qa + ((size_t)m * NH + h) * 576;
+    for (int i = threadIdx.x; i < 576; i += blockDim.x) sq[i] = __half2float(qp[i]);
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] = 0.0f;
+    __syncthreads();
+    const float qscale = 0.0625f;  // 1 / sqrt(256)
+    const int n_ctx = cnk ? cnk[0] : a;
+    const int n_self = blk_kv ? (n_blk_self < 0 ? (m + 1) : n_blk_self) : 0;
+    const int total = n_ctx + n_self;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    // Pass 1: exact max across target KV (read-only) + ephemeral blk_kv[0..n_self-1] + optional sink
+    float m_loc = sinks ? sinks[h] : -3.0e38f;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const __half* kv = nullptr;
+        if (idx < n_ctx) {
+            const int slot = ckeys ? ckeys[idx] : idx;
+            if (slot < 0 || slot >= target_slots) continue;
+            kv = target_kv + (size_t)slot * 576;
+        } else {
+            kv = blk_kv + (size_t)(idx - n_ctx) * 576;
+        }
+        float dot = 0.0f;
+        for (int i = 0; i < 576; ++i) dot += sq[i] * __half2float(kv[i]);
+        const float sc = dot * qscale;
+        if (sc > m_loc) m_loc = sc;
+    }
+    for (int off = 16; off > 0; off >>= 1) m_loc = fmaxf(m_loc, __shfl_xor(m_loc, off, 32));
+    if (lane == 0) rmax[wave] = m_loc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float gmax = sinks ? sinks[h] : -3.0e38f;
+        for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, rmax[w]);
+        sh_m = gmax;
+    }
+    __syncthreads();
+    const float gmax = sh_m;
+    // Pass 2: deterministic race-free weighted accumulation
+    float l_loc = 0.0f;
+    for (int idx = 0; idx < total; ++idx) {
+        const __half* kv = nullptr;
+        if (idx < n_ctx) {
+            const int slot = ckeys ? ckeys[idx] : idx;
+            if (slot < 0 || slot >= target_slots) continue;
+            kv = target_kv + (size_t)slot * 576;
+        } else {
+            kv = blk_kv + (size_t)(idx - n_ctx) * 576;
+        }
+        float dot = 0.0f;
+        for (int i = threadIdx.x; i < 576; i += blockDim.x) dot += sq[i] * __half2float(kv[i]);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+        if (lane == 0) rmax[wave] = dot;
+        __syncthreads();
+        float total_dot = 0.0f;
+        for (int w = 0; w < 8; ++w) total_dot += rmax[w];
+        const float w_att = expf(total_dot * qscale - gmax);
+        if (threadIdx.x == 0) l_loc += w_att;
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] += w_att * __half2float(kv[i]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) sh_l = l_loc + (sinks ? expf(sinks[h] - gmax) : 0.0f);
+    __syncthreads();
+    const float inv_l = sh_l > 0.0f ? (1.0f / sh_l) : 0.0f;
+    __half* dst = ctx_out + ((size_t)m * NH + h) * 512;
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) dst[i] = __float2half(sh_acc[i] * inv_l);
+}
+
+// Attentive correction block-prefix gated attention (block_mode="gated", block_kv_in="hidden_embed").
+// Combines target context attention (L=41) with gated intra-block prefix attention over ac_kv[0..j] using block_rel_bias + block_sink + block_gate.
+__global__ void __launch_bounds__(256) k_dfly_b6_block_attn_combine(const __half* __restrict__ qa_ac,
+                                                                    const __half* __restrict__ ac_kv, int j,
+                                                                    const float* __restrict__ blk_gate_logits,
+                                                                    const float* __restrict__ blk_gate_bias,
+                                                                    const float* __restrict__ blk_rel_bias,
+                                                                    const float* __restrict__ blk_sink,
+                                                                    __half* __restrict__ ctx_io) {
+    if (j < 0 || j >= DFLY_BMAX) return;
+    const int h = blockIdx.x;
+    const int NH = gridDim.x;
+    __shared__ float sq[576], sh_acc[512], rsum[8], sh_m;
+    const __half* qp = qa_ac + (size_t)h * 576;
+    for (int i = threadIdx.x; i < 576; i += blockDim.x) sq[i] = __half2float(qp[i]);
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] = 0.0f;
+    const float qscale = 0.0625f;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    __syncthreads();
+    float scores[DFLY_BMAX];
+    float gmax = blk_sink[h];
+    const int n_blk = j + 1;
+    for (int k = 0; k < n_blk; ++k) {
+        const __half* kv = ac_kv + (size_t)k * 576;
+        float dot = 0.0f;
+        for (int i = threadIdx.x; i < 576; i += blockDim.x) dot += sq[i] * __half2float(kv[i]);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+        if (lane == 0) rsum[wave] = dot;
+        __syncthreads();
+        float td = 0.0f;
+        for (int w = 0; w < 8; ++w) td += rsum[w];
+        const int dist = min(j - k, DFLY_B6_BLK_BIAS_W - 1);
+        const float sc = td * qscale + blk_rel_bias[h * DFLY_B6_BLK_BIAS_W + dist];
+        scores[k] = sc;
+        if (sc > gmax) gmax = sc;
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) sh_m = gmax;
+    __syncthreads();
+    gmax = sh_m;
+    float denom = expf(blk_sink[h] - gmax);
+    for (int k = 0; k < n_blk; ++k) {
+        const float w_att = expf(scores[k] - gmax);
+        denom += w_att;
+        const __half* kv = ac_kv + (size_t)k * 576;
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] += w_att * __half2float(kv[i]);
+    }
+    const int g_dist = min(j, DFLY_B6_BLK_BIAS_W - 1);
+    const float gate = 1.0f / (1.0f + expf(-(blk_gate_logits[h] + blk_gate_bias[h * DFLY_B6_BLK_BIAS_W + g_dist])));
+    const float inv_d = denom > 0.0f ? (gate / denom) : 0.0f;
+    __half* dst = ctx_io + (size_t)h * 512;
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+        dst[i] = __float2half(__half2float(dst[i]) + sh_acc[i] * inv_d);
+    }
+}
+
+// DFly2-B6 router: E=128, top_k=3, sigmoid + bias, optional route_norm, multiplied by router_scaling_factor (3.998).
+__global__ void k_dfly_b6_router_topk(const float* __restrict__ logits, const float* __restrict__ bias,
+                                      int32_t* __restrict__ idx, float* __restrict__ w,
+                                      int E, int K, bool route_norm, float scale) {
+    __shared__ float sp[DFLY_B6_E], ss[DFLY_B6_E];
+    const float* lg = logits + (size_t)blockIdx.x * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        const float p = 1.0f / (1.0f + expf(-lg[e]));
+        sp[e] = p;
+        ss[e] = p + (bias ? bias[e] : 0.0f);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int chosen[8] = {};
+        for (int k = 0; k < K; ++k) {
+            float bv = -3.0e38f;
+            int bi = 0;
+            for (int e = 0; e < E; ++e) {
+                if (ss[e] > bv || (ss[e] == bv && e < bi)) { bv = ss[e]; bi = e; }
+            }
+            chosen[k] = bi;
+            ss[bi] = -3.0e38f;
+        }
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += sp[chosen[k]];
+        for (int k = 0; k < K; ++k) {
+            idx[(size_t)blockIdx.x * K + k] = chosen[k];
+            w[(size_t)blockIdx.x * K + k] = route_norm ? (sp[chosen[k]] / (sum + 1e-20f) * scale) : (sp[chosen[k]] * scale);
+        }
+    }
+}
+
+// DFly2-B6 3D stacked GGUF MoE experts (gate_up_proj [E, 2*D, D], down_proj [E, D, D]) with clamped SwiGLU.
+__global__ void __launch_bounds__(256) k_dfly_b6_moe_gu_down(int gu_fmt, const uint8_t* __restrict__ gu_w,
+                                                             int dn_fmt, const uint8_t* __restrict__ dn_w,
+                                                             const __half* __restrict__ z,
+                                                             const int32_t* __restrict__ topk_idx,
+                                                             const float* __restrict__ topk_w,
+                                                             float* __restrict__ h_scratch,
+                                                             float* __restrict__ z_out,
+                                                             int B, int K, float swiglu_limit) {
+    const int m = blockIdx.x;
+    if (m >= B) return;
+    const int gu_bb = gguf_block_bytes_for_fmt(gu_fmt), gu_be = gguf_block_elems_for_fmt(gu_fmt);
+    const int dn_bb = gguf_block_bytes_for_fmt(dn_fmt), dn_be = gguf_block_elems_for_fmt(dn_fmt);
+    if (gu_bb <= 0 || dn_bb <= 0) return;
+    const size_t gu_rb = (size_t)(DFLY_B6_MOE_D / gu_be) * (size_t)gu_bb;
+    const size_t dn_rb = (size_t)(DFLY_B6_MOE_D / dn_be) * (size_t)dn_bb;
+    const size_t gu_eb = gu_rb * (size_t)(2 * DFLY_B6_MOE_D);
+    const size_t dn_eb = dn_rb * (size_t)DFLY_B6_MOE_D;
+    const __half* zm = z + (size_t)m * DFLY_B6_MOE_D;
+    float* hm = h_scratch + (size_t)m * DFLY_B6_MOE_D;
+    float* om = z_out + (size_t)m * DFLY_B6_MOE_D;
+    for (int r = threadIdx.x; r < DFLY_B6_MOE_D; r += blockDim.x) om[r] = 0.0f;
+    __syncthreads();
+    for (int s = 0; s < K; ++s) {
+        const int e = topk_idx[(size_t)m * K + s];
+        const float wt = topk_w[(size_t)m * K + s];
+        if (e < 0 || e >= DFLY_B6_E) continue;
+        const uint8_t* gp = gu_w + (size_t)e * gu_eb;
+        const uint8_t* up = gp + (size_t)DFLY_B6_MOE_D * gu_rb;
+        const uint8_t* dp = dn_w + (size_t)e * dn_eb;
+        for (int r = threadIdx.x; r < DFLY_B6_MOE_D; r += blockDim.x) {
+            float gv = 0.0f, uv = 0.0f;
+            const uint8_t* gr = gp + (size_t)r * gu_rb;
+            const uint8_t* ur = up + (size_t)r * gu_rb;
+            for (int i = 0; i < DFLY_B6_MOE_D; ++i) {
+                const float xv = __half2float(zm[i]);
+                gv += gguf_decode_weight_elem(gu_fmt, gr, i, 1.0f) * xv;
+                uv += gguf_decode_weight_elem(gu_fmt, ur, i, 1.0f) * xv;
+            }
+            float sil = gv / (1.0f + expf(-gv));
+            if (sil > swiglu_limit) sil = swiglu_limit;
+            if (uv > swiglu_limit) uv = swiglu_limit;
+            if (uv < -swiglu_limit) uv = -swiglu_limit;
+            hm[r] = sil * uv;
+        }
+        __syncthreads();
+        for (int r = threadIdx.x; r < DFLY_B6_MOE_D; r += blockDim.x) {
+            float yv = 0.0f;
+            const uint8_t* dr = dp + (size_t)r * dn_rb;
+            for (int i = 0; i < DFLY_B6_MOE_D; ++i) yv += gguf_decode_weight_elem(dn_fmt, dr, i, 1.0f) * hm[i];
+            om[r] += wt * yv;
+        }
+        __syncthreads();
+    }
+}
+
+// h = Hf + D_mlp + D_attn ; hc_h = half(h) ; *conf = default_conf (hy4_angelspec_draft has no trained confidence_head).
+__global__ void k_dfly_b6_corr_add(const float* __restrict__ Hf, const float* __restrict__ D_mlp,
+                                   const float* __restrict__ D_attn, __half* __restrict__ hc_h,
+                                   float* __restrict__ conf, float default_conf) {
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) {
+        hc_h[i] = __float2half(Hf[i] + D_mlp[i] + D_attn[i]);
+    }
+    if (threadIdx.x == 0 && conf) *conf = default_conf;
+}
+
+// out[m] = rms(a[m] + b[m]) * w + H[m]  (sandwich norm residual for MoE + shared expert output)
+__global__ void k_dfly_b6_add_rms_resid(const float* __restrict__ a, const float* __restrict__ b,
+                                        const float* __restrict__ w, float* __restrict__ H, float eps) {
+    __shared__ float sh[32];
+    const size_t o = (size_t)blockIdx.x * HID;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) {
+        const float v = a[o + i] + b[o + i];
+        ss += v * v;
+    }
+    ss = block_sum(ss, sh);
+    const float inv = rsqrtf(ss / HID + eps);
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) {
+        const float v = a[o + i] + b[o + i];
+        H[o + i] += v * inv * w[i];
+    }
+}
+
 // out[0:3072) = rms(a) * wa, out[3072:6144) = rms(b) * wb ; one block of 256 threads
 __global__ void k_dfly_cat2(const float* __restrict__ a, const float* __restrict__ wa, const float* __restrict__ b, const float* __restrict__ wb, __half* __restrict__ out, float eps) {
     __shared__ float sh[32];
@@ -313,12 +677,32 @@ struct DFly2 {
     Runner& r;
     const Cfg& c;
     bool ok = false;
+    bool is_b6 = false;  // true for P2b (hy4_angelspec_draft: 3L 128E top-3 MoE, 0-draft-KV, attentive_correction)
+    int b6_kmax = 5;     // block_size - 1 (B6 -> 5 draft tokens)
     int rv = 0;  // reduced-vocabulary chain: candidates per slot (0 = full lm_head per slot)
     int mask_id = DFLY_MASK_ID;
     bool split_kvb[5] = {};
     bool isolate = getenv("HY4_DRAFT_ISOLATE") != nullptr;  // debug: the drafter works on private copies of the target cache layers
     int skip = getenv("HY4_DRAFT_SKIP") ? atoi(getenv("HY4_DRAFT_SKIP")) : 0;  // debug bisect: 1 skip the 5 layers, 2 skip the base-logit pass, 4 skip the chain loop
     __half* shadow[5] = {};
+    // P2b ephemeral per-step scratch buffers (ZERO persistent draft KV cache!)
+    __half* b6_blk_kv = nullptr;   // [3][DFLY_BMAX][576] ephemeral draft-block latents (never written to target kcache)
+    __half* b6_ac_kv = nullptr;    // [DFLY_BMAX][576] ephemeral attentive_correction block latents
+    float* b6_moe_logits = nullptr;
+    float* b6_moe_w = nullptr;
+    float* b6_moe_z = nullptr;
+    float* b6_moe_h = nullptr;
+    float* b6_moe_zout = nullptr;
+    __half* b6_moe_zh = nullptr;
+    __half* b6_moe_zouth = nullptr;
+    __half* b6_sh_h = nullptr;
+    int32_t* b6_moe_idx = nullptr;
+    float* b6_ac_gate = nullptr;
+    float* b6_ac_dn = nullptr;
+    __half* b6_ac_qr = nullptr;
+    __half* b6_ac_qa = nullptr;
+    __half* b6_ac_ctx = nullptr;
+    __half* b6_ac_o = nullptr;
     int32_t* d_cand = nullptr;
     float* d_cscore = nullptr;
     hipStream_t st;
@@ -400,7 +784,123 @@ struct DFly2 {
         }
     }
 
+    bool init_b6(std::string& err) {
+        const std::string pf = "model.dfly_b6.";
+        auto has = [&](const std::string& n) { return r.g.man.T.count(n) != 0; };
+        const char* req_globals[] = {
+            "final_norm.weight", "mtp_fusion.eh_proj.weight", "mtp_fusion.enorm.weight",
+            "mtp_fusion.hnorm.weight", "mtp_fusion.gate",
+            "hidden_correction.down_proj.weight", "hidden_correction.embed_norm.weight",
+            "hidden_correction.gate_proj.weight", "hidden_correction.hidden_norm.weight",
+            "hidden_correction.up_proj.weight",
+            "hidden_correction.attention.block_gate.weight",
+            "hidden_correction.attention.block_gate_bias",
+            "hidden_correction.attention.block_rel_bias",
+            "hidden_correction.attention.block_sink",
+            "hidden_correction.attention.kv_a_layernorm.weight",
+            "hidden_correction.attention.kv_b_proj.weight",
+            "hidden_correction.attention.kv_in.weight",
+            "hidden_correction.attention.learnable_sink_param",
+            "hidden_correction.attention.o_proj.weight",
+            "hidden_correction.attention.q_a_layernorm.weight",
+            "hidden_correction.attention.q_b_proj.weight",
+            "hidden_correction.attention.q_in.weight",
+        };
+        for (const char* gn : req_globals) {
+            if (!has(pf + gn)) { err = "DFly2-B6 missing tensor: " + pf + gn; return false; }
+        }
+        for (int d = 0; d < 3; ++d) {
+            const std::string p = pf + std::to_string(d) + ".";
+            const char* req_blk[] = {
+                "input_layernorm.weight", "post_attention_layernorm.weight",
+                "self_attn.post_proj_norm.weight", "self_attn.q_a_proj.weight",
+                "self_attn.q_a_layernorm.weight", "self_attn.q_b_proj.weight",
+                "self_attn.kv_a_proj_with_mqa.weight", "self_attn.kv_a_layernorm.weight",
+                "self_attn.kv_b_proj.weight", "self_attn.linear_gate.weight",
+                "self_attn.o_proj.weight", "self_attn.learnable_sink_param",
+                "mlp.combine_output_norm.weight", "mlp.expert_bias", "mlp.gate.weight",
+                "mlp.experts.gate_up_proj", "mlp.experts.down_proj",
+                "mlp.routed_expert_down_proj.weight", "mlp.routed_expert_up_proj.weight",
+                "mlp.shared_experts.down_proj.weight", "mlp.shared_experts.gate_proj.weight",
+                "mlp.shared_experts.up_proj.weight",
+            };
+            for (const char* bn : req_blk) {
+                if (!has(p + bn)) { err = "DFly2-B6 missing tensor: " + p + bn; return false; }
+            }
+        }
+        mask_id = r.g.dfly_mask_id;
+        if (mask_id < 0 || (c.vocab > 0 && mask_id >= c.vocab)) {
+            err = "DFly2-B6 mask_token_id out of vocab bounds: " + std::to_string(mask_id);
+            return false;
+        }
+        b6_kmax = std::max(1, std::min(r.g.dfly_cfg.block_size - 1, DFLY_KMAX));
+        // Reuse target index captures [33, 37, 41] + hidden captures [32, 36, 40]; ZERO persistent draft KV cache.
+        r.dfly_b6_capture_alloc();
+        const size_t B = DFLY_BMAX;
+        H = al<float>(B * HID);
+        Hf = al<float>(B * HID);
+        F1 = al<float>(B * 16384);
+        F2 = al<float>(B * 16384);
+        F3 = al<float>(B * 16384);
+        F4 = al<float>(B * 16384);
+        Ec = al<float>(HID);
+        Dn = al<float>(HID);
+        G = al<float>(HID);
+        U = al<float>(HID);
+        d_conf = al<float>(16);
+        hprev_f = al<float>(HID);
+        Hf_h = al<__half>(B * HID);
+        hn = al<__half>(B * HID);
+        qr_h = al<__half>(B * 1024);
+        qa_h = al<__half>(B * 32 * 576);
+        ctx_h = al<__half>(B * 32 * 512);
+        o_h = al<__half>(B * 8192);
+        hcin = al<__half>(2 * HID);
+        act = al<__half>(HID);
+        hc_h = al<__half>(HID);
+        hprev_h = al<__half>(HID);
+        d_bids = al<int32_t>(16);
+        d_chain = al<int32_t>(16);
+        lstride = r.index_topk + 8;
+        dlist = al<int32_t>((size_t)B * lstride);
+        dnk = al<int32_t>(16);
+        d_cand = al<int32_t>((size_t)B * 1024);
+        d_cscore = al<float>(1024);
+        d_prev_one = al<int32_t>(4);
+        // Tiny per-step ephemeral scratch ONLY (0 persistent draft KV cache bytes).
+        b6_blk_kv = al<__half>(B * 576);
+        b6_ac_kv = al<__half>(B * 576);
+        b6_moe_logits = al<float>(B * DFLY_B6_E);
+        b6_moe_w = al<float>(B * DFLY_B6_TOPK);
+        b6_moe_idx = al<int32_t>(B * DFLY_B6_TOPK);
+        b6_moe_z = al<float>(B * DFLY_B6_MOE_D);
+        b6_moe_h = al<float>(B * DFLY_B6_MOE_D);
+        b6_moe_zout = al<float>(B * DFLY_B6_MOE_D);
+        b6_moe_zh = al<__half>(B * DFLY_B6_MOE_D);
+        b6_moe_zouth = al<__half>(B * DFLY_B6_MOE_D);
+        b6_sh_h = al<__half>(B * DFLY_B6_MOE_D);
+        b6_ac_gate = al<float>(64);
+        b6_ac_dn = al<float>(HID);
+        b6_ac_qr = al<__half>(1024);
+        b6_ac_qa = al<__half>(32 * 576);
+        b6_ac_ctx = al<__half>(32 * 512);
+        b6_ac_o = al<__half>(8192);
+        HCK(hipHostMalloc((void**)&h_bids, 64, hipHostMallocDefault));
+        HCK(hipHostMalloc((void**)&h_chain, 64, hipHostMallocDefault));
+        HCK(hipHostMalloc((void**)&h_conf, 64, hipHostMallocDefault));
+        HCK(hipHostMalloc((void**)&h_cand, (size_t)B * 1024 * 4, hipHostMallocDefault));
+        HCK(hipHostMalloc((void**)&h_cscore, (size_t)1024 * 4, hipHostMallocDefault));
+        is_b6 = true;
+        ok = true;
+        fprintf(stderr, "[dfly-b6] initialized 3L 128E top-3 MoE drafter (block_size=%d, mask_id=%d, draft_kv=0, attentive_correction=gated/hidden_embed)\n",
+                r.g.dfly_cfg.block_size, mask_id);
+        return true;
+    }
+
     bool init(std::string& err) {
+        if (r.g.dfly_is_b6 || r.g.man.T.count("model.dfly_b6.0.self_attn.q_a_proj.weight") != 0) {
+            return init_b6(err);
+        }
         const std::string pf = "model.dfly_layers.";
         auto has = [&](const std::string& n) { return r.g.man.T.count(n) != 0; };
         if (!has(pf + "0.self_attn.q_a_proj.weight")) {
@@ -542,6 +1042,7 @@ struct DFly2 {
     // can the block at anchor position a be drafted (a context list is needed for every layer above index_topk)
     bool can_draft(int a, int K) const {
         if (!ok || K < 1 || K > DFLY_KMAX) return false;
+        if (is_b6 && K > b6_kmax) return false;
         if (!r.kv_ensure(a + K + 2)) return false;
         if (a + K + 1 > r.slots_sparse) return false;
         if (r.cap_p0 < 0) return false;
@@ -550,8 +1051,194 @@ struct DFly2 {
         return true;
     }
 
+    // P2b backbone: run 3 MoE layers (0..2) reading target KV/index at [33,37,41] READ-ONLY (0 draft KV cache).
+    bool run_block_backbone_b6(int a, int xa, int K, int& N_out) {
+        if (!can_draft(a, K)) return false;
+        const int B = K + 1;
+        const int V = c.vocab;
+        const int row = a - 1 - r.cap_p0;
+        const DflyCfg& dc = r.g.dfly_cfg;
+        h_bids[0] = xa;
+        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
+        HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
+        const std::string pf = "model.dfly_b6.";
+        const TInfo& emb = r.ti("model.embed_tokens.weight");
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B, emb.tensor_scale);
+        hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
+        hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"),
+                           (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
+        r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
+        hipLaunchKernelGGL(k_dfly_fuse, dim3(1), dim3(256), 0, st, H, wf(pf + "mtp_fusion.gate"), (const float*)F1);
+        std::unique_ptr<Runner::PS> pl(new Runner::PS(&r, "dfly_b6_layers"));
+        for (int d = 0; d < 3; ++d) {
+            const int L = DFLY_B6_LAYERS[d];
+            const int kslot = DFLY_B6_KV_SLOTS[d];
+            const std::string p = pf + std::to_string(d) + ".";
+            const std::string pa = p + "self_attn";
+            const std::string pm = p + "mlp";
+            const bool use_list = r.cap_list[kslot];
+            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(p + "input_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
+            r.lin(pa + ".q_a_proj.weight", hn, F1, B);
+            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps);
+            r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
+            r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
+            // Ephemeral scratch KV ONLY — never writes into target r.kcache[L]!
+            hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(B), dim3(256), 0, st, F3, wf(pa + ".kv_a_layernorm.weight"),
+                               b6_blk_kv, B, a, (float)dc.rope_theta, dc.rms_eps);
+            const TInfo& tkvb = r.ti(pa + ".kv_b_proj.weight");
+            hipLaunchKernelGGL(k_dfly_b6_prep_q_fused, dim3(32, 512 / 8), dim3(256), 0, st, tkvb.fmt, (const uint8_t*)r.tw(pa + ".kv_b_proj.weight"),
+                               tkvb.tensor_scale, F2, qa_h, B, 32, a, (float)dc.rope_theta);
+            r.lin(pa + ".linear_gate.weight", hn, F4, B);
+            const int32_t* ck_ptr = nullptr;
+            const int32_t* cn_ptr = nullptr;
+            if (use_list) {
+                ck_ptr = (const int32_t*)(r.dkeys[kslot] + (size_t)row * r.index_topk);
+                cn_ptr = (const int32_t*)(r.dnkc[kslot] + row);
+            }
+            hipLaunchKernelGGL(k_dfly_b6_attend_zero_kv, dim3(B, 32), dim3(256), 0, st, qa_h, r.kcache[L], r.slots_sparse,
+                               ck_ptr, cn_ptr, b6_blk_kv, a, B, -1, wf(pa + ".learnable_sink_param"), ctx_h);
+            hipLaunchKernelGGL(k_dfly_b6_vup_fused, dim3(32, 256 / 8), dim3(256), 0, st, tkvb.fmt, (const uint8_t*)r.tw(pa + ".kv_b_proj.weight"),
+                               tkvb.tensor_scale, ctx_h, F4, o_h, B, 32);
+            r.lin(pa + ".o_proj.weight", o_h, F1, B);
+            hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
+            // MoE sublayer (128E top-3 + 1 shared expert, sandwich_norm=true, swiglu_limit=10.0)
+            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(p + "post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
+            r.lin(pm + ".gate.weight", hn, b6_moe_logits, B);
+            hipLaunchKernelGGL(k_dfly_b6_router_topk, dim3(B), dim3(128), 0, st, b6_moe_logits, wf(pm + ".expert_bias"),
+                               b6_moe_idx, b6_moe_w, DFLY_B6_E, DFLY_B6_TOPK, dc.route_norm, dc.router_scaling_factor);
+            r.lin(pm + ".routed_expert_down_proj.weight", hn, b6_moe_z, B);
+            hipLaunchKernelGGL(k_f2h, dim3(((size_t)B * DFLY_B6_MOE_D + 255) / 256), dim3(256), 0, st, b6_moe_z, b6_moe_zh, (size_t)B * DFLY_B6_MOE_D);
+            const TInfo& tgu = r.ti(pm + ".experts.gate_up_proj");
+            const TInfo& tdn = r.ti(pm + ".experts.down_proj");
+            hipLaunchKernelGGL(k_dfly_b6_moe_gu_down, dim3(B), dim3(256), 0, st,
+                               tgu.fmt, (const uint8_t*)r.tw(pm + ".experts.gate_up_proj"),
+                               tdn.fmt, (const uint8_t*)r.tw(pm + ".experts.down_proj"),
+                               b6_moe_zh, b6_moe_idx, b6_moe_w, b6_moe_h, b6_moe_zout, B, DFLY_B6_TOPK, dc.swiglu_limit);
+            hipLaunchKernelGGL(k_f2h, dim3(((size_t)B * DFLY_B6_MOE_D + 255) / 256), dim3(256), 0, st, b6_moe_zout, b6_moe_zouth, (size_t)B * DFLY_B6_MOE_D);
+            r.lin(pm + ".routed_expert_up_proj.weight", b6_moe_zouth, F1, B);
+            r.lin(pm + ".shared_experts.gate_proj.weight", hn, F2, B);
+            r.lin(pm + ".shared_experts.up_proj.weight", hn, F3, B);
+            const size_t ns = (size_t)B * DFLY_B6_MOE_D;
+            hipLaunchKernelGGL(k_swiglu_h, dim3((ns + 255) / 256), dim3(256), 0, st, F2, F3, b6_sh_h, ns);
+            r.lin(pm + ".shared_experts.down_proj.weight", b6_sh_h, F4, B);
+            hipLaunchKernelGGL(k_dfly_b6_add_rms_resid, dim3(B), dim3(256), 0, st, F1, F4, wf(pm + ".combine_output_norm.weight"), H, c.rms_eps);
+        }
+        hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
+        // Populate anchor slot 0 of ephemeral attentive_correction block KV scratch (hidden_embed for xa)
+        {
+            const std::string ac = pf + "hidden_correction.attention";
+            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, Ec, 1, emb.tensor_scale);
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)Hf, wf(pf + "hidden_correction.hidden_norm.weight"),
+                               (const float*)Ec, wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
+            r.lin(ac + ".kv_in.weight", hcin, F3, 1);
+            hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(1), dim3(256), 0, st, F3, wf(ac + ".kv_a_layernorm.weight"),
+                               b6_ac_kv, 1, a, (float)dc.rope_theta, dc.rms_eps);
+        }
+        pl.reset();
+        const TInfo& lm = r.ti("lm_head.weight");
+        const int N = cand_n_for(lm);
+        N_out = N;
+        if (N > 0) {
+            linear_h(st, lm.fmt, r.tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K, lm.tensor_scale);
+            hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
+            HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
+        }
+        return true;
+    }
+
+    // P2b slot evaluation: hidden_correction SwiGLU + attentive_correction (gated, hidden_embed, source layer 41 + block prefix).
+    float eval_slot_host_b6(int a, int j, int32_t prev_tok, int N, std::vector<float>& full_lg) {
+        const std::string pf = "model.dfly_b6.";
+        const std::string ac = pf + "hidden_correction.attention";
+        const TInfo& emb = r.ti("model.embed_tokens.weight");
+        const TInfo& lm = r.ti("lm_head.weight");
+        const void* lmw = r.tw("lm_head.weight");
+        const DflyCfg& dc = r.g.dfly_cfg;
+        const int row = a - 1 - r.cap_p0;
+        h_chain[0] = prev_tok;
+        HCK(hipMemcpyAsync(d_prev_one, h_chain, 4, hipMemcpyHostToDevice, st));
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_prev_one, Ec, 1, emb.tensor_scale);
+        hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"),
+                           (const float*)Ec, wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
+        // MLP correction branch
+        r.lin(pf + "hidden_correction.gate_proj.weight", hcin, G, 1);
+        r.lin(pf + "hidden_correction.up_proj.weight", hcin, U, 1);
+        hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
+        r.lin(pf + "hidden_correction.down_proj.weight", act, Dn, 1);
+        // Attentive correction branch (block_mode="gated", block_kv_in="hidden_embed", target layer 41 read-only)
+        r.lin(ac + ".q_in.weight", hcin, F1, 1);
+        hipLaunchKernelGGL(k_rms_rows, dim3(1), dim3(256), 0, st, (const float*)F1, wf(ac + ".q_a_layernorm.weight"), (float*)nullptr, b6_ac_qr, c.q_lora, c.rms_eps);
+        r.lin(ac + ".q_b_proj.weight", b6_ac_qr, F2, 1);
+        r.lin(ac + ".kv_in.weight", hcin, F3, 1);
+        hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(1), dim3(256), 0, st, F3, wf(ac + ".kv_a_layernorm.weight"),
+                           b6_ac_kv + (size_t)j * 576, 1, a + j, (float)dc.rope_theta, dc.rms_eps);
+        const TInfo& tac_kvb = r.ti(ac + ".kv_b_proj.weight");
+        hipLaunchKernelGGL(k_dfly_b6_prep_q_fused, dim3(32, 512 / 8), dim3(256), 0, st, tac_kvb.fmt, (const uint8_t*)r.tw(ac + ".kv_b_proj.weight"),
+                           tac_kvb.tensor_scale, F2, b6_ac_qa, 1, 32, a + j, (float)dc.rope_theta);
+        const int32_t* ck_ptr = r.cap_list[4] ? (const int32_t*)(r.dkeys[4] + (size_t)row * r.index_topk) : nullptr;
+        const int32_t* cn_ptr = r.cap_list[4] ? (const int32_t*)(r.dnkc[4] + row) : nullptr;
+        // Context-only attention from target layer 41 (n_blk_self=0 so b6_ac_kv[0] is never double-counted; block prefix runs in k_dfly_b6_block_attn_combine).
+        hipLaunchKernelGGL(k_dfly_b6_attend_zero_kv, dim3(1, 32), dim3(256), 0, st, b6_ac_qa, r.kcache[41], r.slots_sparse,
+                           ck_ptr, cn_ptr, nullptr, a, 1, 0, wf(ac + ".learnable_sink_param"), b6_ac_ctx);
+        r.lin(ac + ".block_gate.weight", hcin, b6_ac_gate, 1);
+        hipLaunchKernelGGL(k_dfly_b6_block_attn_combine, dim3(32), dim3(256), 0, st, b6_ac_qa, b6_ac_kv, j,
+                           b6_ac_gate, wf(ac + ".block_gate_bias"), wf(ac + ".block_rel_bias"), wf(ac + ".block_sink"), b6_ac_ctx);
+        hipLaunchKernelGGL(k_dfly_b6_vup_fused, dim3(32, 256 / 8), dim3(256), 0, st, tac_kvb.fmt, (const uint8_t*)r.tw(ac + ".kv_b_proj.weight"),
+                           tac_kvb.tensor_scale, b6_ac_ctx, (const float*)nullptr, b6_ac_o, 1, 32);
+        r.lin(ac + ".o_proj.weight", b6_ac_o, b6_ac_dn, 1);
+        hipLaunchKernelGGL(k_dfly_b6_corr_add, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), Dn, b6_ac_dn, hc_h, d_conf, 0.75f);
+        if (N > 0) {
+            launch_cand_score(lm, lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N);
+            HCK(hipMemcpyAsync(h_cscore, d_cscore, (size_t)N * 4, hipMemcpyDeviceToHost, st));
+            HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
+            HCK(hipStreamSynchronize(st));
+        } else {
+            linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1, lm.tensor_scale);
+            full_lg.resize((size_t)c.vocab);
+            HCK(hipMemcpyAsync(full_lg.data(), r.logits, (size_t)c.vocab * 4, hipMemcpyDeviceToHost, st));
+            HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
+            HCK(hipStreamSynchronize(st));
+        }
+        ++n_chain_evals;
+        return h_conf[0];
+    }
+
+    // P2b draft loop: block_size=6 -> K <= 5 tokens; zero persistent draft KV cache.
+    bool draft_b6(int a, int xa, int K, int* y, float* conf) {
+        const double t0 = now_s();
+        int N = 0;
+        if (!run_block_backbone_b6(a, xa, K, N)) return false;
+        std::vector<float> full_lg;
+        int32_t prev = xa;
+        for (int j = 1; j <= K; ++j) {
+            const float cf = eval_slot_host_b6(a, j, prev, N, full_lg);
+            int32_t best_id = 0;
+            float best_s = -3.0e38f;
+            if (N > 0) {
+                const int32_t* cids = h_cand + (size_t)(j - 1) * N;
+                for (int i = 0; i < N; ++i) {
+                    if (h_cscore[i] > best_s || (h_cscore[i] == best_s && cids[i] < best_id)) {
+                        best_s = h_cscore[i];
+                        best_id = cids[i];
+                    }
+                }
+            } else {
+                for (int i = 0; i < c.vocab; ++i) {
+                    if (full_lg[i] > best_s) { best_s = full_lg[i]; best_id = i; }
+                }
+            }
+            y[j] = best_id;
+            conf[j] = cf;
+            prev = best_id;
+        }
+        t_draft += now_s() - t0;
+        ++n_draft;
+        return true;
+    }
+
     // Draft K tokens. y[1..K] and conf[1..K] (host) after a stream sync. Returns false when the target state does not allow it.
     bool draft(int a, int xa, int K, int* y, float* conf) {
+        if (is_b6) return draft_b6(a, xa, K, y, conf);
         if (!can_draft(a, K)) return false;
         const double t0 = now_s();
         const int B = K + 1;
@@ -746,6 +1433,16 @@ struct DFly2 {
             hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
         }
         hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
+        // Populate anchor slot 0 of ephemeral attentive_correction block KV scratch (hidden_embed for xa)
+        {
+            const std::string ac = pf + "hidden_correction.attention";
+            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, Ec, 1, emb.tensor_scale);
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)Hf, wf(pf + "hidden_correction.hidden_norm.weight"),
+                               (const float*)Ec, wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
+            r.lin(ac + ".kv_in.weight", hcin, F3, 1);
+            hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(1), dim3(256), 0, st, F3, wf(ac + ".kv_a_layernorm.weight"),
+                               b6_ac_kv, 1, a, (float)dc.rope_theta, dc.rms_eps);
+        }
         pl.reset();
         // hidden_correction + lm_head, unrolled
         Runner::PS pc(&r, "dfly_chain");
@@ -793,6 +1490,7 @@ struct DFly2 {
 
     // Run the 5 DFly2 layers once for [xa, MASK x K] + batched base-logits top-N candidates (when N > 0).
     bool run_block_backbone(int a, int xa, int K, int& N_out) {
+        if (is_b6) return run_block_backbone_b6(a, xa, K, N_out);
         if (!can_draft(a, K)) return false;
         const int B = K + 1;
         const int V = c.vocab;
@@ -960,6 +1658,16 @@ struct DFly2 {
             hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
         }
         hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
+        // Populate anchor slot 0 of ephemeral attentive_correction block KV scratch (hidden_embed for xa)
+        {
+            const std::string ac = pf + "hidden_correction.attention";
+            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, Ec, 1, emb.tensor_scale);
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)Hf, wf(pf + "hidden_correction.hidden_norm.weight"),
+                               (const float*)Ec, wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
+            r.lin(ac + ".kv_in.weight", hcin, F3, 1);
+            hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(1), dim3(256), 0, st, F3, wf(ac + ".kv_a_layernorm.weight"),
+                               b6_ac_kv, 1, a, (float)dc.rope_theta, dc.rms_eps);
+        }
         pl.reset();
         const TInfo& lm = r.ti("lm_head.weight");
         const int N = cand_n_for(lm);
@@ -974,7 +1682,8 @@ struct DFly2 {
 
     // Evaluate ONE hidden_correction + lm_head slot j (1..K) given previous token prev_tok.
     // Returns confidence; fills cand scores in h_cscore[0..N-1] (if N > 0) or full logits in full_lg (if N == 0).
-    float eval_slot_host(int j, int32_t prev_tok, int N, std::vector<float>& full_lg) {
+    float eval_slot_host(int j, int32_t prev_tok, int N, std::vector<float>& full_lg, int a = 0) {
+        if (is_b6) return eval_slot_host_b6(a, j, prev_tok, N, full_lg);
         const std::string pf = "model.dfly_layers.";
         const TInfo& emb = r.ti("model.embed_tokens.weight");
         const TInfo& lm = r.ti("lm_head.weight");
@@ -1049,7 +1758,7 @@ struct DFly2 {
         auto expand = [&](int u) {
             const int d_next = (int)tree.depth[u] + 1;
             if (d_next > K) return;
-            const float cf = eval_slot_host(d_next, tree.tok[u], N, full_lg);
+            const float cf = eval_slot_host(d_next, tree.tok[u], N, full_lg, a);
             const double p_acc = std::clamp(pcal_fn(cf), 0.02, 0.995);
             const float r_u = node_reach[u];
             if (!prob_mode) {

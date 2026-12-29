@@ -146,10 +146,12 @@ struct GpuModel {
     std::vector<int> peer_devs;   // secondary GPU device ids for multi-GPU expert split (--gpus 0,1,...)
     std::vector<PeerGpu> peers;
     uint8_t* d_trunk = nullptr;   // Section 1
-    uint8_t* d_dfly = nullptr;    // Optional sidecar DFly2 GGUF weights
+    uint8_t* d_dfly = nullptr;    // Optional sidecar DFly2 / DFly2-B6 GGUF weights
     uint64_t dfly_bytes = 0;
     int dfly_mask_id = 120009;
     bool dfly_is_gguf = false;
+    bool dfly_is_b6 = false;
+    DflyCfg dfly_cfg;
     GgufModelIndex dfly_gguf;
     uint8_t* d_sec4 = nullptr;    // Section 4 (expert bodies), 4 KiB aligned bodies, same offsets as the file's directory
     uint64_t trunk_bytes = 0, sec4_bytes = 0;
@@ -1071,12 +1073,12 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
     return true;
 }
 
-// Load a sidecar DFly2 GGUF (general.architecture == "hy_v4_next_dfly", 92 tensors) into GpuModel::d_dfly.
+// Load a sidecar DFly2 GGUF — supports both P2a (hy_v4_next_dfly, 92 tensors) and P2b (hy4_angelspec_draft, 88 tensors, 0-draft-KV) into GpuModel::d_dfly.
 inline bool load_dfly_gguf(GpuModel& g, const std::string& path, std::string& err) {
     GgufModelIndex dx;
     if (!open_hy4_gguf_model(path, dx, err, /*load_scalar_scales=*/true)) return false;
     if (!dx.is_dfly) {
-        err = "dfly GGUF has unsupported architecture '" + dx.architecture + "' (expected 'hy_v4_next_dfly'): " + path;
+        err = "dfly GGUF has unsupported architecture '" + dx.architecture + "' (expected 'hy_v4_next_dfly' or 'hy4_angelspec_draft'): " + path;
         return false;
     }
     const DflyCfg& dc = dx.dfly_cfg;
@@ -1091,6 +1093,12 @@ inline bool load_dfly_gguf(GpuModel& g, const std::string& path, std::string& er
             return false;
         }
     }
+    for (int L : dc.target_layer_ids) {
+        if (L < 0 || L >= g.man.c.n_layers) {
+            err = "dfly GGUF target_layer_id " + std::to_string(L) + " out of range for target n_layers=" + std::to_string(g.man.c.n_layers);
+            return false;
+        }
+    }
     if (g.man.c.vocab > 0 && dc.mask_token_id >= g.man.c.vocab) {
         err = "dfly GGUF mask_token_id " + std::to_string(dc.mask_token_id) + " >= target vocab " + std::to_string(g.man.c.vocab);
         return false;
@@ -1098,7 +1106,10 @@ inline bool load_dfly_gguf(GpuModel& g, const std::string& path, std::string& er
 
     std::vector<std::pair<std::string, TInfo>> planned;
     uint64_t total_bytes = 0;
-    if (!plan_hy4_dfly_gguf_layout(dx, planned, total_bytes, err)) return false;
+    const bool ok_plan = dc.is_b6
+        ? plan_hy4_dfly_b6_gguf_layout(dx, planned, total_bytes, err)
+        : plan_hy4_dfly_gguf_layout(dx, planned, total_bytes, err);
+    if (!ok_plan) return false;
 
     double t0 = now_s();
     const bool uma_mapped = gpu_is_uma() && getenv("HY4_UMA_MAPPED") && atoi(getenv("HY4_UMA_MAPPED")) != 0;
@@ -1173,8 +1184,15 @@ inline bool load_dfly_gguf(GpuModel& g, const std::string& path, std::string& er
     if (h_pin) { HCK(hipHostFree(h_pin)); h_pin = nullptr; }
 
     // Replace any previous DFly2 entries (including stale fused kv_b_proj when overriding a .strata model).
-    for (int d = 0; d < dc.block_count; ++d) {
-        g.man.T.erase("model.dfly_layers." + std::to_string(d) + ".self_attn.kv_b_proj.weight");
+    if (dc.is_b6) {
+        for (auto it = g.man.T.begin(); it != g.man.T.end();) {
+            if (it->first.rfind("model.dfly_b6.", 0) == 0) it = g.man.T.erase(it);
+            else ++it;
+        }
+    } else {
+        for (int d = 0; d < dc.block_count; ++d) {
+            g.man.T.erase("model.dfly_layers." + std::to_string(d) + ".self_attn.kv_b_proj.weight");
+        }
     }
     for (auto& kv : planned) {
         g.man.T[kv.second.name] = std::move(kv.second);
@@ -1183,8 +1201,11 @@ inline bool load_dfly_gguf(GpuModel& g, const std::string& path, std::string& er
     g.dfly_bytes = total_bytes;
     g.dfly_mask_id = dc.mask_token_id;
     g.dfly_is_gguf = true;
+    g.dfly_is_b6 = dc.is_b6;
+    g.dfly_cfg = dc;
     g.dfly_gguf = std::move(dx);
-    fprintf(stderr, "[dfly-gguf] loaded %zu tensors (%.2f MB raw / %.2f MB aligned, block_size=%d, mask_id=%d) from %s in %.2f s\n",
+    fprintf(stderr, "[dfly-gguf] loaded %s: %zu tensors (%.2f MB raw / %.2f MB aligned, block_size=%d, mask_id=%d, draft_kv=0) from %s in %.2f s\n",
+            dc.is_b6 ? "hy4_angelspec_draft (P2b MoE)" : "hy_v4_next_dfly (P2a dense)",
             planned.size(), raw_bytes / 1e6, total_bytes / 1e6, dc.block_size, dc.mask_token_id, path.c_str(), now_s() - t0);
     return true;
 }
