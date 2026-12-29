@@ -24,6 +24,12 @@
 
 #include "hy4_gguf_quants.h"
 
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 static int g_failures = 0;
 
 static void check_true(bool cond, const char* msg, int line) {

@@ -35,11 +35,12 @@ static_assert(sizeof(ExpertDev) == 16, "ExpertDev");
 
 inline size_t moe_align(size_t x) { return (x + 255) & ~(size_t)255; }
 inline int moe_max128(int P) { return (P >> 7) + (P / 65 < MOE_E ? P / 65 : MOE_E) + 1; }
-// workspace layout: ints [cnt 512 | off 513 | fill 512 | active 512 | nact 1 | wcnt 4 | wl16 512 | wl32 512 | wl64 512] | pairs[P] | wl128_e[M128] | wl128_ty[M128] | h2[P][1536] (half) | y[P][1536] (float) | pair_out[P][1536] (float),  P = M*16
+// workspace layout: ints [cnt 512 | off 513 | fill 512 | active 512 | nact 1 | wcnt 4 | wl16 512 | wl32 512 | wl64 512] | pairs[P] | wl128_e[M128] | wl128_ty[M128] | h2[P][1536] (half) | y[P][1536] (float),  P = M*16
+// Note: GGUF M > 1 reuses h2 as chunked pair_out (chunk_m <= min(M/2, 256)) so moe_ws_bytes(M) stays zero-growth and .strata pays 0 extra bytes.
 inline size_t moe_ws_bytes(int M) {
     const size_t P = (size_t)M * MOE_TOPK;
     const size_t m128 = (size_t)moe_max128((int)P);
-    return moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4) + moe_align(P * MOE_D * 4);
+    return moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4);
 }
 
 namespace skd {
@@ -1438,8 +1439,8 @@ inline MoeWs moe_ws_split(void* ws, int P) {
     s.h2 = (__half*)w;
     w += moe_align((size_t)P * MOE_D * 2);
     s.y = (float*)w;
-    w += moe_align((size_t)P * MOE_D * 4);
-    s.pair_out = (float*)w;
+    // Reuse h2 (P * MOE_D * 2 bytes, unused by GGUF) as chunked pair_out (chunk_m <= min(M/2, 256)).
+    s.pair_out = (float*)s.h2;
     return s;
 }
 
@@ -1891,7 +1892,7 @@ __device__ __forceinline__ void gguf_dn_grouped_fast(const GgufMoeLayerDev& laye
                 for (int o = 16; o >= 1; o >>= 1) yv += __shfl_xor(yv, o);
                 if (lane == 0) {
                     const int pid = pairs[base + m0 + mm];
-                    pair_out[(size_t)pid * MOE_D + row] = topk_w[pid] * (yv * ds);
+                    pair_out[(size_t)pid * MOE_D + row] = __fmul_rn(topk_w[pid], __fmul_rn(yv, ds));
                 }
             }
         }
@@ -1944,7 +1945,7 @@ __device__ __forceinline__ void gguf_dn_reduce_fast(const GgufMoeLayerDev& layer
             float yv = sum[0];
 #pragma unroll
             for (int o = 16; o >= 1; o >>= 1) yv += __shfl_xor(yv, o);
-            if (lane == 0) acc += topk_w[p] * (yv * ds);
+            if (lane == 0) acc = __fadd_rn(acc, __fmul_rn(topk_w[p], __fmul_rn(yv, ds)));
         }
     }
     if (valid_row && lane == 0) z_out[(size_t)tok * MOE_D + row] = acc;
@@ -2174,8 +2175,8 @@ __global__ void __launch_bounds__(256) k_moe_gguf_dn_reduce(GgufMoeLayerDev laye
         if ((unsigned)e >= (unsigned)MOE_E) continue;
         const uint8_t* dp = layer.down + ((size_t)e * MOE_D + (size_t)row) * d_rb;
         const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
-        const float yv = gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)p * MOE_D, MOE_D) * ds;
-        if (lane == 0) acc += topk_w[p] * yv;
+        const float yv = __fmul_rn(gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)p * MOE_D, MOE_D), ds);
+        if (lane == 0) acc = __fadd_rn(acc, __fmul_rn(topk_w[p], yv));
     }
     if (lane == 0) z_out[(size_t)tok * MOE_D + row] = acc;
 }
@@ -2215,20 +2216,20 @@ __global__ void __launch_bounds__(256) k_moe_gguf_dn_grouped(GgufMoeLayerDev lay
     if (!valid_row) return;
     for (int m0 = 0; m0 < n; ++m0) {
         const int pid = pairs[base + m0];
-        const float yv = gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)pid * MOE_D, MOE_D) * ds;
-        if (lane == 0) pair_out[(size_t)pid * MOE_D + row] = topk_w[pid] * yv;
+        const float yv = __fmul_rn(gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)pid * MOE_D, MOE_D), ds);
+        if (lane == 0) pair_out[(size_t)pid * MOE_D + row] = __fmul_rn(topk_w[pid], yv);
     }
 }
 
 // Deterministic fixed slot-order (0..MOE_TOPK-1) reduction of per-pair down outputs into z_out[M][MOE_D].
 // Guarantees bit-exact (0-ULP) parity with M == 1 k_moe_gguf_dn_reduce under --det 1 & DFly2 --spec-check.
-// Grid: dim3((MOE_D + 255) / 256, M) (both <= 65535, R3-safe).
+// Grid: dim3(M, (MOE_D + 255) / 256) so gridDim.y <= 12 always (R3-safe).
 __global__ void __launch_bounds__(256) k_moe_gguf_reduce_pairs(const float* __restrict__ pair_out,
                                                                 const int32_t* __restrict__ topk_idx,
                                                                 float* __restrict__ z_out, int M) {
-    const int tok = blockIdx.y;
+    const int tok = blockIdx.x;
     if (tok >= M) return;
-    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int idx = blockIdx.y * 256 + threadIdx.x;
     if (idx >= MOE_D) return;
     float acc = 0.0f;
 #pragma unroll
@@ -2236,7 +2237,7 @@ __global__ void __launch_bounds__(256) k_moe_gguf_reduce_pairs(const float* __re
         const int p = tok * MOE_TOPK + s;
         const int e = topk_idx[p];
         if ((unsigned)e >= (unsigned)MOE_E) continue;
-        acc += pair_out[(size_t)p * MOE_D + idx];
+        acc = __fadd_rn(acc, pair_out[(size_t)p * MOE_D + idx]);
     }
     z_out[(size_t)tok * MOE_D + idx] = acc;
 }
@@ -2254,13 +2255,22 @@ inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const 
         hipLaunchKernelGGL(skd::k_moe_gguf_dn_reduce, dim3(MOE_D / 8, M), dim3(256), 0, s, layer, w.y, topk_idx, topk_w, z_out, M);
         return;
     }
-    // M > 1 (DFly2 verify & prefill): group active experts to reuse gate, up, and down weights across tokens.
-    // eb <= MOE_E (512) and MOE_D / 8 == 192, both strictly <= 65535 (R3-safe for any M).
-    const int eb = P < MOE_E ? P : MOE_E;
-    hipLaunchKernelGGL(skd::k_moe_gguf_route, dim3(1), dim3(512), 0, s, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact);
-    hipLaunchKernelGGL(skd::k_moe_gguf_gu_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
-    hipLaunchKernelGGL(skd::k_moe_gguf_dn_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, w.y, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out);
-    hipLaunchKernelGGL(skd::k_moe_gguf_reduce_pairs, dim3((MOE_D + 255) / 256, M), dim3(256), 0, s, w.pair_out, topk_idx, z_out, M);
+    // M > 1 (DFly2 verify & prefill): loop in M-chunks <= min(M/2, 256) so pair_out aliases h2 with zero moe_ws_bytes(M) growth.
+    // eb <= MOE_E (512), MOE_D / 8 == 192, and (MOE_D + 255) / 256 <= 12 (R3-safe for any M).
+    const int chunk_cap = (M / 2) < 256 ? (M / 2) : 256;
+    for (int m0 = 0; m0 < M; m0 += chunk_cap) {
+        const int cm = (M - m0) < chunk_cap ? (M - m0) : chunk_cap;
+        const int cP = cm * MOE_TOPK;
+        const int eb = cP < MOE_E ? cP : MOE_E;
+        const __half* z_c = z + (size_t)m0 * MOE_D;
+        const int32_t* idx_c = topk_idx + (size_t)m0 * MOE_TOPK;
+        const float* w_c = topk_w + (size_t)m0 * MOE_TOPK;
+        float* out_c = z_out + (size_t)m0 * MOE_D;
+        hipLaunchKernelGGL(skd::k_moe_gguf_route, dim3(1), dim3(512), 0, s, idx_c, cP, w.cnt, w.off, w.pairs, w.active, w.nact);
+        hipLaunchKernelGGL(skd::k_moe_gguf_gu_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
+        hipLaunchKernelGGL(skd::k_moe_gguf_dn_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out);
+        hipLaunchKernelGGL(skd::k_moe_gguf_reduce_pairs, dim3(cm, (MOE_D + 255) / 256), dim3(256), 0, s, w.pair_out, idx_c, out_c, cm);
+    }
 }
 
 }  // namespace hy4
