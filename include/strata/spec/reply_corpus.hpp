@@ -44,6 +44,7 @@ public:
         std::fill(buckets_.begin(), buckets_.end(), Bucket{});
         head_ = 0;
         run_len_ = 0;
+        turn_start_ = 0;
     }
 
     /// Insert a turn-boundary sentinel so drafts never bridge unrelated replies.
@@ -51,6 +52,7 @@ public:
         ring_[head_ & kMask] = kSentinel;
         ++head_;
         run_len_ = 0;
+        turn_start_ = head_;
     }
 
     /// Append a single emitted/accepted token. Negative tokens are treated as turn boundaries.
@@ -114,7 +116,12 @@ public:
         for (int w = 0; w < b.n; ++w) {
             if (b.key[w] != key) continue;
             const uint64_t p = b.pos[w];
-            if (!is_live(p)) continue;
+            // Exclude the active current turn (prevents self-shadowing while appending tokens).
+            if (p >= turn_start_ || !is_live(p)) continue;
+            // Skip matches with no continuation token (e.g. sentinel-ended turn tail) so they
+            // do not shadow earlier turns in the same bucket that have continuations.
+            const uint64_t next_p = p + 1;
+            if (next_p >= head_ || !is_live(next_p) || ring_[next_p & kMask] == kSentinel) continue;
 
             int len = 0;
             while (len < max_ext) {
@@ -189,6 +196,7 @@ private:
     std::vector<Bucket> buckets_;
     uint64_t head_ = 0;
     uint64_t run_len_ = 0;
+    uint64_t turn_start_ = 0;
 };
 
 }  // namespace strata::spec

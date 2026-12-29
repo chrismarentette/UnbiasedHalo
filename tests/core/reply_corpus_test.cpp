@@ -137,6 +137,30 @@ void test_negative_and_oob_inputs() {
     check(corpus.propose(valid, 4, 4, out, &match_len) == 0, "reset clears corpus");
 }
 
+void test_no_self_shadowing_or_sentinel_shadowing() {
+    ReplyCorpus corpus;
+    const int32_t prior_turn[] = {10, 20, 30, 40, 50, 60, 70, 80};
+    corpus.append(prior_turn, 8);
+    corpus.end_turn();
+
+    // Multi-token active current turn (no end_turn() yet) matching prior_turn's prefix
+    // MUST NOT shadow prior_turn.
+    const int32_t active_turn[] = {10, 20, 30, 40};
+    corpus.append(active_turn, 4);
+    int32_t out[8] = {};
+    int match_len = 0;
+    int k = corpus.propose(active_turn, 4, 4, out, &match_len);
+    check(k == 4 && match_len == 4 && out[0] == 50 && out[1] == 60 && out[2] == 70 && out[3] == 80,
+          "active current turn does not shadow prior turn");
+
+    // Ending that turn right after the 4-token prefix (sentinel-ended turn)
+    // MUST NOT shadow prior_turn either.
+    corpus.end_turn();
+    k = corpus.propose(active_turn, 4, 4, out, &match_len);
+    check(k == 4 && match_len == 4 && out[0] == 50 && out[1] == 60 && out[2] == 70 && out[3] == 80,
+          "sentinel-ended turn does not shadow prior turn");
+}
+
 }  // namespace
 
 int main() {
@@ -144,6 +168,7 @@ int main() {
     test_turn_boundary_isolation();
     test_wrap_around();
     test_negative_and_oob_inputs();
+    test_no_self_shadowing_or_sentinel_shadowing();
 
     if (failures > 0) {
         std::fprintf(stderr, "reply_corpus_test: %d failure(s)\n", failures);

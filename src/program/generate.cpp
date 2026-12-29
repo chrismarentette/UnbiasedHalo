@@ -11451,7 +11451,7 @@ int main(int argc, char** argv) {
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         std::unique_ptr<strata::spec::ReplyCorpus> reply_corpus;
-        if (o.suffix_draft > 0 || o.lookup_chain > 0) reply_corpus = std::make_unique<strata::spec::ReplyCorpus>();
+        if (o.suffix_draft > 0) reply_corpus = std::make_unique<strata::spec::ReplyCorpus>();
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
@@ -15238,8 +15238,17 @@ int main(int argc, char** argv) {
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
-                    const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
-                    const int match = sfx.last_match();
+                    int k = sfx.propose(2 * S - 1, pl_sbuf.data());
+                    int match = sfx.last_match();
+                    if (reply_corpus && k == 0) {
+                        int rc_match = 0;
+                        const auto& h = sfx.history();
+                        const int rk = reply_corpus->propose(h.data(), h.size(), 2 * S - 1, pl_sbuf.data(), &rc_match);
+                        if (rk > 0) {
+                            k = rk;
+                            match = rc_match;
+                        }
+                    }
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
                     const strata::spec::DraftPolicy::Pick pk = policy.choose(w.T, std::min(k, S - 1), match);
                     if (!pk.lookup) return;
@@ -17136,8 +17145,6 @@ int main(int argc, char** argv) {
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
-        std::unique_ptr<strata::spec::ReplyCorpus> reply_corpus;
-        if (o.suffix_draft > 0 || o.lookup_chain > 0) reply_corpus = std::make_unique<strata::spec::ReplyCorpus>();
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
