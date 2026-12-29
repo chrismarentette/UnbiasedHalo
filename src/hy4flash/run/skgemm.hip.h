@@ -588,6 +588,103 @@ __global__ void __launch_bounds__(256) k_linear_gguf(const uint8_t* __restrict__
     }
 }
 
+// Fast M=1..8 direct-register GGUF Q8_0 / Q8_0_ROCMFPX GEMV (zero LDS, zero __syncthreads(), exact h2_dot_f32).
+// Preserves the exact ib_lane/sub block order and shfl_xor(16..1) reduction order of k_linear_gguf for 0-ULP parity.
+template <int FMT, int NWAVES, int MT>
+__global__ void __launch_bounds__(NWAVES * 32)
+k_linear_gguf_mt_q8(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X,
+                    float* __restrict__ Y, int M, float tensor_scale) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NWAVES + wave;
+    if (row >= N) return;
+    constexpr uint32_t kBB = (FMT == FMT_Q8_0_ROCMFPX) ? 33u : 34u;
+    constexpr uint32_t kQOff = (FMT == FMT_Q8_0_ROCMFPX) ? 0u : 2u;
+    const int nb = K >> 5;
+    const uint8_t* rp = W + (size_t)row * (size_t)nb * kBB;
+    const uint32_t mis = (uint32_t)((uintptr_t)rp & 3u);
+    const uint32_t* rp32 = reinterpret_cast<const uint32_t*>(rp - mis);
+    const int ib_lane = lane >> 2;
+    const int sub = lane & 3;
+    const bool x_aligned = (((uintptr_t)X & 15u) == 0u) && ((K & 7) == 0);
+    const uint32_t mag = h2_splat(1152.0f);
+    float acc[MT];
+#pragma unroll
+    for (int mm = 0; mm < MT; ++mm) acc[mm] = 0.0f;
+    for (int ib = ib_lane; ib < nb; ib += 8) {
+        const uint32_t blk_off = mis + (uint32_t)ib * kBB;
+        const uint32_t off = blk_off + kQOff + (uint32_t)(sub * 8);
+        const uint32_t wi = off >> 2, sh = off & 3u;
+        const uint32_t w0 = rp32[wi], w1 = rp32[wi + 1];
+        uint32_t u0, u1;
+        if (sh == 0u) {
+            u0 = w0;
+            u1 = w1;
+        } else {
+            const uint32_t w2 = rp32[wi + 2];
+            u0 = byte_funnel(w1, w0, sh);
+            u1 = byte_funnel(w2, w1, sh);
+        }
+        float d = 0.0f;
+        if constexpr (FMT == FMT_Q8_0_ROCMFPX) {
+            const uint32_t soff = blk_off + 32u;
+            d = ue4m3_to_f32_rocmfpx((uint8_t)((rp32[soff >> 2] >> ((soff & 3u) * 8u)) & 0xFFu));
+        } else {
+            const uint32_t swi = blk_off >> 2, ssh = blk_off & 3u;
+            uint32_t sw = rp32[swi];
+            if (ssh != 0u) sw = byte_funnel(rp32[swi + 1], sw, ssh);
+            d = fp16_to_f32_hy4((uint16_t)(sw & 0xFFFFu));
+        }
+        const uint32_t x0 = u0 ^ 0x80808080u;
+        const uint32_t x1 = u1 ^ 0x80808080u;
+        uint32_t wp[4];
+        wp[0] = h2_sub(0x64006400u | (x0 & 0xFFu) | ((x0 & 0xFF00u) << 8), mag);
+        wp[1] = h2_sub(0x64006400u | ((x0 >> 16) & 0xFFu) | ((x0 >> 8) & 0xFF0000u), mag);
+        wp[2] = h2_sub(0x64006400u | (x1 & 0xFFu) | ((x1 & 0xFF00u) << 8), mag);
+        wp[3] = h2_sub(0x64006400u | ((x1 >> 16) & 0xFFu) | ((x1 >> 8) & 0xFF0000u), mag);
+        const int xoff = ib * 32 + sub * 8;
+        if (M == MT) {
+#pragma unroll
+            for (int mm = 0; mm < MT; ++mm) {
+                const __half* xp = X + (size_t)mm * K + xoff;
+                uint4 xv;
+                if (x_aligned) {
+                    xv = *reinterpret_cast<const uint4*>(xp);
+                } else {
+                    uint16_t h[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                    xv = make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                    (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+                }
+                acc[mm] += d * gguf_dot8_h2(wp, xv);
+            }
+        } else {
+            for (int mm = 0; mm < M; ++mm) {
+                const __half* xp = X + (size_t)mm * K + xoff;
+                uint4 xv;
+                if (x_aligned) {
+                    xv = *reinterpret_cast<const uint4*>(xp);
+                } else {
+                    uint16_t h[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                    xv = make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                    (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+                }
+                acc[mm] += d * gguf_dot8_h2(wp, xv);
+            }
+        }
+    }
+#pragma unroll
+    for (int mm = 0; mm < MT; ++mm) {
+        float v = acc[mm];
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off);
+        if (lane == 0 && mm < M) Y[(size_t)mm * N + row] = v * tensor_scale;
+    }
+}
+
 template <int FMT>
 __global__ void k_embed_gguf(const uint8_t* __restrict__ W, int K, const int32_t* __restrict__ ids, float* __restrict__ out, float tensor_scale) {
     const int t = blockIdx.x;
@@ -649,9 +746,23 @@ inline void linear_h_ref(hipStream_t s, int fmt, const void* W, int N, int K, co
         HY4_LAUNCH_GGUF(FMT_F16);
         HY4_LAUNCH_GGUF(FMT_BF16);
         HY4_LAUNCH_GGUF(FMT_Q4_0);
-        HY4_LAUNCH_GGUF(FMT_Q8_0);
+        case FMT_Q8_0:
+            if (M == 1 && (K & 31) == 0 && K > 0) hipLaunchKernelGGL((skd::k_linear_gguf_mt_q8<FMT_Q8_0, 4, 1>), dim3((N + 3) / 4), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale);
+            else if (M <= 1) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 1);
+            else if (M <= 2) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 2);
+            else if (M <= 4) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 4);
+            else if (M <= 8) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 8);
+            else HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 16);
+            break;
         HY4_LAUNCH_GGUF(FMT_ROCMFP4_FAST);
-        HY4_LAUNCH_GGUF(FMT_Q8_0_ROCMFPX);
+        case FMT_Q8_0_ROCMFPX:
+            if (M == 1 && (K & 31) == 0 && K > 0) hipLaunchKernelGGL((skd::k_linear_gguf_mt_q8<FMT_Q8_0_ROCMFPX, 4, 1>), dim3((N + 3) / 4), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale);
+            else if (M <= 1) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 1);
+            else if (M <= 2) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 2);
+            else if (M <= 4) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 4);
+            else if (M <= 8) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 8);
+            else HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 16);
+            break;
         case FMT_Q8ROW: hipLaunchKernelGGL((skd::k_linear_q8row<8>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M); break;
         default: fprintf(stderr, "linear_h: unsupported fmt %d\n", fmt); abort();
     }
