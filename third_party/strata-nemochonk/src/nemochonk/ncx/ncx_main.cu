@@ -4778,7 +4778,8 @@ void Engine::forward(const int* ids, int T) {
         if (l.ffn == 2) {
             pmark("pre");
             fr = fuse_decode_ok(T) && !(dbgp & 16);
-            if (fr && l.down) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
+            const bool fr_down = fr && l.down;
+            if (fr_down) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
                 if (ov) { CK(cudaEventRecord(ev_fork, st)); tl(l, 0); }
                 nc_route_down_fused(d_streams, l.sc_read, l.sc_norm, l.gate, l.down, d_router, d_latent, NEXP, LAT, EPS, st);
                 if (ov) {
@@ -4836,7 +4837,7 @@ void Engine::forward(const int* ids, int T) {
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
-            else if (!fr && !(dbgp & 16)) {
+            else if (!fr_down && !(dbgp & 16)) {
                 if (l.down_q.is_iq()) qlin(l.down_q, d_shortcut, T, d_latent);
                 else bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             }
@@ -4867,7 +4868,7 @@ void Engine::forward(const int* ids, int T) {
                 {  // the mixer, on the 2nd stream, queued only now
                     std::swap(st, st2);
                     CK(cudaStreamWaitEvent(st, ev_fork, 0));
-                    if (fr) rd_wait = true;
+                    if (fr_down) rd_wait = true;
                     mixer_body(l, false); shared_early(l);
                     rd_wait = false;
                     CK(cudaEventRecord(ev_join, st));
