@@ -2271,150 +2271,6 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     return registry;
 }
 
-template<int NMAT>
-struct Q8PackedGroupArgs {
-    const int8_t* qs[NMAT];
-    const half* dpl[NMAT];
-    float* y[NMAT];
-    int n_out[NMAT];
-    int max_n_out;
-};
-
-// R3 grouped src1-sharing kernel (MIT llama.cpp PR#34307 / e251ff1f pattern):
-// Evaluates NMAT (2 or 3) packed Q8_0 matrices sharing the identical x_q8_1 input in one launch.
-// Loads x_q8_1 (u0, u1, d1) once per (kbx, j) and reuses it across all NMAT matrices in registers.
-// Preserves the bit-exact per-row dot-product reduction order of native_q8_0_packed_kernel.
-template<int NCOLS, int NMAT, bool TS = false>
-__launch_bounds__(WARPS * WARP, 1)
-__global__ void native_q8_0_packed_grouped_kernel(Q8PackedGroupArgs<NMAT> args,
-                                                  const Q81Block* __restrict__ x,
-                                                  int n_in, int row_step) {
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int nb = n_in / 32;
-    const int kqs = 2 * (tid % 4);
-    __shared__ float partial[2][WARPS - 1][NMAT][NCOLS][WARP];
-    int buf = 0;
-    for (int row = int(blockIdx.x); row < args.max_n_out; row += row_step, buf ^= 1) {
-        float tmp[NMAT][NCOLS] = {};
-        for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
-#pragma unroll
-            for (int j = 0; j < NCOLS; ++j) {
-                const Q81Block* xb = x + std::size_t(j) * nb + kbx;
-                const int* u = reinterpret_cast<const int*>(xb->qs);
-                const int u0 = u[kqs];
-                const int u1 = u[kqs + 1];
-                const float d1 = __low2float(xb->ds);
-#pragma unroll
-                for (int m = 0; m < NMAT; ++m) {
-                    if (row < args.n_out[m]) {
-                        const std::size_t block = std::size_t(row) * nb + kbx;
-                        const int* p = reinterpret_cast<const int*>(args.qs[m] + block * 32) + kqs;
-                        const int v0 = STRATA_Q8P_LOAD(p);
-                        const int v1 = STRATA_Q8P_LOAD(p + 1);
-                        const float d0 = args.dpl[m][block];
-                        int sumi = 0;
-                        sumi = STRATA_DP4A(v0, u0, sumi);
-                        sumi = STRATA_DP4A(v1, u1, sumi);
-                        tmp[m][j] += d0 * d1 * float(sumi);
-                    }
-                }
-            }
-        }
-        if (threadIdx.y > 0) {
-#pragma unroll
-            for (int m = 0; m < NMAT; ++m) {
-                if (row < args.n_out[m]) {
-#pragma unroll
-                    for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][m][j][threadIdx.x] = tmp[m][j];
-                }
-            }
-        }
-        __syncthreads();
-        if (TS && threadIdx.y == 0) {
-            constexpr int P = s26ts::pow2_ceil(NCOLS);
-#pragma unroll
-            for (int m = 0; m < NMAT; ++m) {
-                if (row < args.n_out[m]) {
-                    float v[P];
-#pragma unroll
-                    for (int j = 0; j < NCOLS; ++j) {
-#pragma unroll
-                        for (int l = 0; l < WARPS - 1; ++l) tmp[m][j] += partial[buf][l][m][j][threadIdx.x];
-                        v[j] = tmp[m][j];
-                    }
-#pragma unroll
-                    for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
-                    const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
-                    const int j = s26ts::tsum_token<P>(int(threadIdx.x));
-                    if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS)
-                        args.y[m][std::size_t(j) * args.n_out[m] + row] = sum;
-                }
-            }
-        } else if (threadIdx.y == 0) {
-#pragma unroll
-            for (int m = 0; m < NMAT; ++m) {
-                if (row < args.n_out[m]) {
-#pragma unroll
-                    for (int j = 0; j < NCOLS; ++j) {
-#pragma unroll
-                        for (int l = 0; l < WARPS - 1; ++l) tmp[m][j] += partial[buf][l][m][j][threadIdx.x];
-                        tmp[m][j] = warp_sum(tmp[m][j]);
-                        if (threadIdx.x == 0) args.y[m][std::size_t(j) * args.n_out[m] + row] = tmp[m][j];
-                    }
-                }
-            }
-        }
-    }
-}
-
-template<int NCOLS, int NMAT>
-void q8_packed_grouped_launch(const Q8PackedGroupArgs<NMAT>& args, const Q81Block* x, int n_in, cudaStream_t s) {
-    const Q8PackedGroupTilePlan plan = q8_packed_group_grid(args.max_n_out, Q8P_PERSIST_MAX_IN, q8p_grid(), n_in);
-    if (s26_tsum_on())
-        native_q8_0_packed_grouped_kernel<NCOLS, NMAT, true><<<unsigned(plan.grid), dim3(WARP, WARPS), 0, s>>>(
-            args, x, n_in, plan.row_step);
-    else
-        native_q8_0_packed_grouped_kernel<NCOLS, NMAT><<<unsigned(plan.grid), dim3(WARP, WARPS), 0, s>>>(
-            args, x, n_in, plan.row_step);
-}
-
-bool q8_packed_group_dispatch(const MmvqPackedGroup& group, const void* x_q8_1,
-                              int n_in, int ncols, void* stream) {
-    auto& registry = q8_packed_registry();
-    if (registry.empty() || !q8_packed_group_eligible(group, n_in, ncols, g_multi_exact, x_q8_1 != nullptr, stream != nullptr))
-        return false;
-    const Q8Packed* found[2] = {};
-    for (int m = 0; m < 2; ++m) {
-        const auto it = registry.find(group.w[m]);
-        if (it == registry.end() || it->second.n_in != n_in || it->second.n_out != group.n_out[m]) return false;
-        found[m] = &it->second;
-    }
-    const int max_n_out = q8_packed_group_max_n_out(group);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
-    Q8PackedGroupArgs<2> args = {};
-    for (int m = 0; m < 2; ++m) {
-        args.qs[m] = found[m]->qs;
-        args.dpl[m] = found[m]->d;
-        args.y[m] = group.y[m];
-        args.n_out[m] = group.n_out[m];
-    }
-    args.max_n_out = max_n_out;
-    switch (ncols) {
-        case 1: q8_packed_grouped_launch<1, 2>(args, x, n_in, s); break;
-        case 2: q8_packed_grouped_launch<2, 2>(args, x, n_in, s); break;
-        case 3: q8_packed_grouped_launch<3, 2>(args, x, n_in, s); break;
-        case 4: q8_packed_grouped_launch<4, 2>(args, x, n_in, s); break;
-        case 5: q8_packed_grouped_launch<5, 2>(args, x, n_in, s); break;
-        case 6: q8_packed_grouped_launch<6, 2>(args, x, n_in, s); break;
-        case 7: q8_packed_grouped_launch<7, 2>(args, x, n_in, s); break;
-        case 8: q8_packed_grouped_launch<8, 2>(args, x, n_in, s); break;
-        default: return false;
-    }
-    launch_check();
-    return true;
-}
-
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
@@ -3225,27 +3081,15 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
 }
 
-bool native_mmvq_q8_packed_group(const MmvqPackedGroup& group, const void* x_q8_1,
-                                 int n_in, int ncols, void* stream) {
-    return q8_packed_group_dispatch(group, x_q8_1, n_in, ncols, stream);
-}
-
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
-    if (ggml_type != 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
-        !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
+    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
+    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+        n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto& reg = q8_packed_registry();
-    const bool r1 = reg.count(w1) != 0, r2 = reg.count(w2) != 0;
-    if (r1 && r2) {
-        MmvqPackedGroup group = {{w1, w2}, {y1, y2}, {n_out, n_out}, 2};
-        return native_mmvq_q8_packed_group(group, x_q8_1, n_in, ncols, stream);
-    }
-    if (r1 || r2) return false;
-    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
-    if (!g_multi_exact || ncols < 2 || ncols > 8 || n_in / F::DIV < F::BPI)
-        return false;
+    if (reg.count(w1) || reg.count(w2)) return false;
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
