@@ -210,7 +210,10 @@ const bool g_batch_self_commit = env_on("STRATA_BATCH_SELF_COMMIT");
 // each over the window's rows (up to 8 per launch, each row reading its own slot's indexer keys and K/V) instead of
 // one call per row; every row is computed by the same kernel with the same arithmetic as its own call.  Not with a
 // streamed KV cache (a row's block resolve could evict the blocks an earlier row of the same slot selected).
-const bool g_qsa_slots = env_on("STRATA_QSA_SLOTS");
+bool qsa_slots_on() {
+    static const bool on = env_on("STRATA_QSA_SLOTS");
+    return on;
+}
 
 // every row of a batch window is another slot's (no slot has proposal rows)
 bool one_row_per_slot(const int* rows, int S) {
@@ -1610,7 +1613,7 @@ bool Verifier::record_window_range(int T, size_t sidx_begin, size_t sidx_end, bo
                     const char* v = std::getenv("STRATA_BATCH_GDN_GROUPS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
-                if (batch_rec_ && gdn_groups_on && te - tb <= 8) {
+                if (batch_rec_ && !keep_rows && gdn_groups_on && te - tb <= 8) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1644,7 +1647,7 @@ bool Verifier::record_window_range(int T, size_t sidx_begin, size_t sidx_end, bo
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi (solo and per-slot batch_rec_); only the
                 // STRATA_BATCH_GDN_GROUPS path passes no q8_1 destination and quantizes here.
-                const bool gdn_qfused = g_qfuse() && !(batch_rec_ && gdn_groups_on && te - tb <= 8);
+                const bool gdn_qfused = g_qfuse() && !(batch_rec_ && !keep_rows && gdn_groups_on && te - tb <= 8);
                 if (!gdn_qfused) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
@@ -1914,7 +1917,7 @@ bool Verifier::record_window_range(int T, size_t sidx_begin, size_t sidx_end, bo
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
-                if (batch_rec_ && g_qsa_slots)
+                if (batch_rec_ && qsa_slots_on())
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // STRATA_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
@@ -1945,7 +1948,7 @@ bool Verifier::record_window_range(int T, size_t sidx_begin, size_t sidx_end, bo
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
                 } else
-                if (batch_rec_ && g_qsa_slots && !streamed) {
+                if (batch_rec_ && qsa_slots_on() && !streamed) {
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
                     // their slots' keys and K/V here and write their own scores/sel/scratch/attn rows, so running
                     // each step for all rows before the next is the per-row loop's result
