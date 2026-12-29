@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import struct
 import subprocess
@@ -231,7 +232,7 @@ def main() -> int:
             for k in dirty:
                 print(f"FAIL: spill-bound {k['name'][:110]} vgpr_spill={k['vgpr_spill']} "
                       f"sgpr_spill={k['sgpr_spill']} dynamic_stack={k['dynamic_stack']}", file=sys.stderr)
-            return 1
+            return 2
         print(f"PASS: 0-spill audit — every kernel matching /{args.require_clean}/ has 0 spill slots")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
