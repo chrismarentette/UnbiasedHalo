@@ -8268,6 +8268,7 @@ int main(int argc, char** argv) {
                 int slot = -1, phase = 0;   // 1: reading its prompt, 2: writing, 3: done
                 size_t p0 = 0;
                 int cached = 0, n_out = 0, tok = -1;
+                long long draft_offered = 0, draft_accepted = 0, verify_steps = 0;
                 double t0 = 0, t1 = 0;
                 bool cancel = false;
             };
@@ -8644,7 +8645,9 @@ int main(int argc, char** argv) {
                     if (r->bgen) {
                         if (r->cancel) {
                             const double tn = now();
-                            const std::string bdl = ik2::ms::format_bdone(r->slot, r->n_out, "cancel", (tn - r->t1) * 1e3);
+                            const std::string bdl = ik2::ms::format_bdone(r->slot, r->n_out, "cancel", (tn - r->t1) * 1e3,
+                                                                          r->draft_accepted, r->draft_offered,
+                                                                          r->verify_steps);
                             std::fputs(bdl.c_str(), stdout);
                             sh[r->slot].busy = false, sh[r->slot].used = tn;
                             r->phase = 3;
@@ -8743,7 +8746,9 @@ int main(int argc, char** argv) {
                                                                                    S.hist.size(), ctx_s);
                                 if (fin) {
                                     const double tn = now();
-                                    const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, fin, (tn - r.t1) * 1e3);
+                                    const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, fin, (tn - r.t1) * 1e3,
+                                                                                  r.draft_accepted, r.draft_offered,
+                                                                                  r.verify_steps);
                                     std::fputs(bdl.c_str(), stdout);
                                     S.busy = false, S.used = tn;
                                     r.phase = 3;
@@ -8771,6 +8776,9 @@ int main(int argc, char** argv) {
                                   r.slot);
                         const double dt = now() - ts;
                         const int m = (int) next.size();
+                        r.draft_offered += std::max(0, B - 1);
+                        r.draft_accepted += std::max(0, m - 1);
+                        ++r.verify_steps;
                         if (src == 2) S.sctl.took_lookup(B, m - 1, dt);
                         else S.sctl.took_spec(B, m - 1, dt);
                         S.hist.push_back(r.tok);
@@ -8789,7 +8797,9 @@ int main(int argc, char** argv) {
                             }
                             if (ep.finish) {
                                 const double tn = now();
-                                const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, ep.finish, (tn - r.t1) * 1e3);
+                                const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, ep.finish, (tn - r.t1) * 1e3,
+                                                                              r.draft_accepted, r.draft_offered,
+                                                                              r.verify_steps);
                                 std::fputs(bdl.c_str(), stdout);
                                 S.busy = false, S.used = tn;
                                 r.phase = 3;

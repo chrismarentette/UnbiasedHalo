@@ -15,6 +15,7 @@
 //   -DSTRATA_NEGCTL_IK2_BGEN_SKIP_BUSY_CHECK  allow BGEN admission into an already-busy slot
 //   -DSTRATA_NEGCTL_IK2_BGEN_BADM_INVERT      invert BADM <slot> <1|0>
 //   -DSTRATA_NEGCTL_IK2_BGEN_DROP_PROMPT_N    emit prompt_n=0 in BGEN DONE line
+//   -DSTRATA_NEGCTL_IK2_BDONE_DROP_SPEC       zero out draft_accepted/draft_offered/verify_steps in BDONE
 #pragma once
 
 #include <cctype>
@@ -268,9 +269,22 @@ inline std::string format_bt(int slot, int tok) {
     return std::string(b);
 }
 
-inline std::string format_bdone(int slot, int produced, const char* finish, double decode_ms) {
-    char b[128];
-    std::snprintf(b, sizeof b, "BDONE %d %d %s %.1f\n", slot, produced, finish, decode_ms);
+inline std::string format_bdone(int slot, int produced, const char* finish, double decode_ms,
+                                long long draft_accepted = 0, long long draft_offered = 0,
+                                long long verify_steps = 0) {
+    char b[192];
+    if (draft_accepted > 0 || draft_offered > 0 || verify_steps > 0) {
+#ifdef STRATA_NEGCTL_IK2_BDONE_DROP_SPEC
+        draft_accepted = 0;
+        draft_offered = 0;
+        verify_steps = 0;
+#endif
+        std::snprintf(b, sizeof b, "BDONE %d %d %s %.1f %lld %lld %lld\n",
+                      slot, produced, finish, decode_ms,
+                      draft_accepted, draft_offered, verify_steps);
+    } else {
+        std::snprintf(b, sizeof b, "BDONE %d %d %s %.1f\n", slot, produced, finish, decode_ms);
+    }
     return std::string(b);
 }
 

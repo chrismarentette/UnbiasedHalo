@@ -13,6 +13,7 @@
 //   -DSTRATA_NEGCTL_IK2_BGEN_SKIP_BUSY_CHECK
 //   -DSTRATA_NEGCTL_IK2_BGEN_BADM_INVERT
 //   -DSTRATA_NEGCTL_IK2_BGEN_DROP_PROMPT_N
+//   -DSTRATA_NEGCTL_IK2_BDONE_DROP_SPEC
 #include "../../frontend/multislot_router.hpp"
 #include "../../src/ik2/ik2_multislot.hpp"
 
@@ -268,8 +269,21 @@ void test_admit_step_decisions_and_router_roundtrip() {
     ev = router.route_line(strip_nl(ik2::ms::format_bdone(0, 4, "length", 25.0)));
     check(ev.kind == strata_frontend::MultiSlotEventKind::DONE && ev.slot == 0 &&
               ev.produced == 4 && ev.finish == "length" &&
+              ev.draft_accepted == 0 && ev.draft_offered == 0 && !ev.has_verify_steps &&
               router.get(0)->state == strata_frontend::MultiSlotState::FREE,
           "wire_bdone_releases_slot0");
+
+    // 7-field BDONE with speculative telemetry (backward-compatible extension)
+    check(router.try_admit(0, 103, 12), "router_admit_s0_spec");
+    const std::string bdone_spec = strip_nl(ik2::ms::format_bdone(0, 12, "stop", 45.6, 7, 9, 4));
+    check(bdone_spec == "BDONE 0 12 stop 45.6 7 9 4", "wire_bdone_spec_7field_format");
+    ev = router.route_line(bdone_spec);
+    check(ev.kind == strata_frontend::MultiSlotEventKind::DONE && ev.slot == 0 &&
+              ev.produced == 12 && ev.finish == "stop" &&
+              ev.draft_accepted == 7 && ev.draft_offered == 9 &&
+              ev.verify_steps == 4 && ev.has_verify_steps &&
+              router.get(0)->state == strata_frontend::MultiSlotState::FREE,
+          "wire_bdone_spec_7field_parsed");
 
     // Slot 1: max_new=1 -> BADM 1 0 releases cleanly
     ev = router.route_line(strip_nl(ik2::ms::format_badm(1, false)));
