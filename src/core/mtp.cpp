@@ -1,6 +1,5 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
-#include "strata/core/mtp_dense_pack_plan.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -154,10 +153,6 @@ MtpDrafter::~MtpDrafter() {
     if (side_) cudaStreamDestroy(side_);
     if (sh_fork_) cudaEventDestroy(sh_fork_);
     if (sh_join_) cudaEventDestroy(sh_join_);
-    // STRATA_Q8_PACKED (unbiased-halo:183b72): every dense packed registration goes away, and its owned buffer
-    // is freed, BEFORE `dense_` (its key) and after every graph that captured the packed GEMVs is destroyed.
-    for (const auto& p : packed_dense_) { strata::kernels::native_q8_0_packed_unregister(p.key); cudaFree(p.dev); }
-    packed_dense_.clear();
     if (owns_weights_ && dense_) cudaFree(dense_);
     if (owns_weights_ && experts_) cudaFree(experts_);
     if (state_arena_) cudaFree(state_arena_);
@@ -303,44 +298,6 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 #endif
 }
 
-// STRATA_Q8_PACKED (unbiased-halo:183b72): the drafter's dense Q8_0 projections on the packed qs / d plane -
-// bitwise equal outputs (include/strata/kernels/native_mmvq.hpp), the fleet default since src/core/arch_defaults.cpp.
-// The plan is pure host (include/strata/core/mtp_dense_pack_plan.hpp); the repack reads the still-live HOST blob
-// slices, so this runs ONLY at load (never inside a capture region).  Fail-soft like NativeDense / native_head:
-// a failed alloc or copy clears the latched error, frees that buffer and leaves the remaining tensors on the
-// exact unpacked Q8_0 GEMV; what registered before the failure is kept and freed by ~MtpDrafter.
-void MtpDrafter::pack_dense_q8(const std::vector<uint8_t>& blob) {
-    if (q4_ || dense_ == nullptr || !packed_dense_.empty()) return;   // --mtp-q4: wq() answers from dense4_
-    std::vector<MtpDenseRow> rows;
-    rows.reserve(tensors_.size());
-    for (const auto& t : tensors_) rows.push_back({t.name, t.kind, t.rows, t.cols, t.off, t.bytes});
-    const auto plan = plan_mtp_dense_packed(rows, blob.size(), strata::kernels::native_q8_0_packed_enabled(), q4_);
-    if (plan.empty()) return;
-    std::vector<uint8_t> host;
-    uint64_t packed_bytes = 0;
-    for (const auto& item : plan) {
-        void* dev = nullptr;
-        if (cudaMalloc(&dev, item.packed_bytes) != cudaSuccess) { (void) cudaGetLastError(); break; }
-        host.resize(item.packed_bytes);
-        strata::kernels::native_q8_0_pack_host(blob.data() + item.src_off, host.data(), item.n_in, item.n_out);
-        if (cudaMemcpy(dev, host.data(), item.packed_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            (void) cudaGetLastError();
-            cudaFree(dev);
-            break;
-        }
-        // the key is exactly the pointer wq() / q8() hand the GEMVs; the plan already matched the register call's
-        // eligibility predicate, so this cannot throw
-        strata::kernels::native_q8_0_packed_register(dense_ + item.src_off, dev, item.n_in, item.n_out);
-        packed_dense_.push_back({dense_ + item.src_off, dev});
-        packed_bytes += item.packed_bytes;
-    }
-    if (!packed_dense_.empty()) {
-        vram_ += packed_bytes;
-        std::fprintf(stderr, "strata mtp: STRATA_Q8_PACKED packed %zu dense Q8_0 projections (+%.1f MiB)\n",
-                     packed_dense_.size(), (double) packed_bytes / 1048576.0);
-    }
-}
-
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
@@ -395,8 +352,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
-        // the packed Q8_0 copies: load time, while the host blob is live, before any graph exists
-        pack_dense_q8(blob);
     }
     // ---- the routed experts, one blob each (Q2_0 default, or native GGUF layout via experts.txt)
     if (shared == nullptr) {

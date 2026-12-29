@@ -340,12 +340,6 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(native_rope_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME native_rope_policy_test COMMAND native_rope_policy_test)
   set_tests_properties(native_rope_policy_test PROPERTIES TIMEOUT 60)
-  # unbiased-halo:183b72: the pure-host plan behind the MTP drafter's dense Q8_0 packed copies
-  # (include/strata/core/mtp_dense_pack_plan.hpp, no GPU, no CUDA runtime - header-only, zero shadow copies)
-  add_executable(mtp_dense_pack_plan_test tests/core/mtp_dense_pack_plan_test.cpp)
-  target_include_directories(mtp_dense_pack_plan_test PRIVATE include)
-  add_test(NAME mtp_dense_pack_plan_test COMMAND mtp_dense_pack_plan_test)
-  set_tests_properties(mtp_dense_pack_plan_test PROPERTIES TIMEOUT 60)
   # strata-poly's STPK v1 sparse logit records: the double-precision logsumexp/tail mass, the Top-K order and the
   # byte format, against a float64 reference (PolyStrata v0.2.20-poly.9; src/poly/sparse_logits.hpp, no GPU, no model)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
