@@ -12,6 +12,10 @@ constexpr int kKC = 64;   // K a step: two sub-blocks
 // BM rows (MT tiles of 16) x BN = NW 16 NTW weight rows per block; NW waves, each NTW column tiles of 16 and every row tile
 template <int T, bool GU, int BM, int NW, int NTW>
 __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+    if constexpr (!hp::hipk_type_supported_gfx11(T) || (GU && BM == 64 && NW == 4 && NTW == 2)) return;
+#endif
     constexpr int NM = GU ? 2 : 1, MT = BM / 16, BN = NW * 16 * NTW, NTH = NW * 32;
     static_assert(BM % 16 == 0, "row tiles");
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
@@ -120,10 +124,10 @@ __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg
         // gfx11 wave32 WMMA: both operands are full 16-half fragments.  The B operand decodes BOTH halves of the
         // k-group (p = 2*ks and p = 2*ks+1) so the fragment holds the lane's 16 K values; the A operand is the
         // lane's 16 halves of the row.  (gfx12 keeps the 8-half split below, unchanged.)
-        h16v bf[NM][NTW];
         auto step = [&](auto tt) {
             constexpr int t = decltype(tt)::value;
             constexpr int sub = t >> 1, ks = t & 1;
+            const int kcol = sub * 32 + ks * 16;
 #pragma unroll
             for (int m = 0; m < NM; ++m)
 #pragma unroll
@@ -136,19 +140,15 @@ __global__ void __launch_bounds__(NW * 32) set_kernel_r(const SetArgs a, int dbg
                     const uint2 u00 = codes4(c0_0, h0), u01 = codes4(c1_0, h0);
                     const uint2 u10 = codes4(c0_1, h1), u11 = codes4(c1_1, h1);
                     const uint32_t w[8] = {u00.x, u00.y, u01.x, u01.y, u10.x, u10.y, u11.x, u11.y};
-                    bf[m][j] = __builtin_bit_cast(h16v, w);
+                    const h16v bf_mj = __builtin_bit_cast(h16v, w);
+#pragma unroll
+                    for (int i = 0; i < MT; ++i) {
+                        if (i * 16 < nr) {   // (a tile past the rows: skipped, uniform)
+                            const h16v af = frag16(&xs[b][i * 16 + l16][kcol]);
+                            acc[m][i][j] = wmma16(af, bf_mj, acc[m][i][j]);
+                        }
+                    }
                 }
-            const int kcol = sub * 32 + ks * 16;
-#pragma unroll
-            for (int i = 0; i < MT; ++i) {
-                if (i * 16 < nr) {   // (a tile past the rows: skipped, uniform)
-                    const h16v af = frag16(&xs[b][i * 16 + l16][kcol]);
-#pragma unroll
-                    for (int m = 0; m < NM; ++m)
-#pragma unroll
-                        for (int j = 0; j < NTW; ++j) acc[m][i][j] = wmma16(af, bf[m][j], acc[m][i][j]);
-                }
-            }
         };
 #else
         hv8 bf[NM][NTW];

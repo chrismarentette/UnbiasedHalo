@@ -323,7 +323,10 @@ inline bool launch(const SetArgs& a, cudaStream_t s) {
             if (cfg == 4 && a.max_rows <= 32) return runr<T, GU, 32, 8, 2>(a, s);
             if (cfg == 5 && a.max_rows <= 32) return runr<T, GU, 32, 2, 1>(a, s);
             if (a.max_rows <= 32) return runr<T, GU, 32, 4, 2>(a, s);
-            if (a.max_rows <= 64) return runr<T, GU, 64, 4, 2>(a, s);
+            if (a.max_rows <= 64) {
+                if constexpr (GU) { if (device_is_gfx11()) return runr<T, GU, 64, 8, 1>(a, s); }
+                return runr<T, GU, 64, 4, 2>(a, s);
+            }
             return runr<T, GU, 128, 8, 1>(a, s);
         }
         if (a.max_rows <= 32) return run<T, GU, 32, 64, 2, 4>(a, s);
