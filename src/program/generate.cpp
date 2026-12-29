@@ -85,6 +85,7 @@
 #include "strata/program/message_boundary.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
+#include "strata/spec/reply_corpus.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/program/merge_first.hpp"
@@ -11449,6 +11450,8 @@ int main(int argc, char** argv) {
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        std::unique_ptr<strata::spec::ReplyCorpus> reply_corpus;
+        if (o.suffix_draft > 0) reply_corpus = std::make_unique<strata::spec::ReplyCorpus>();
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
@@ -15235,8 +15238,17 @@ int main(int argc, char** argv) {
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
-                    const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
-                    const int match = sfx.last_match();
+                    int k = sfx.propose(2 * S - 1, pl_sbuf.data());
+                    int match = sfx.last_match();
+                    if (reply_corpus && k == 0) {
+                        int rc_match = 0;
+                        const auto& h = sfx.history();
+                        const int rk = reply_corpus->propose(h.data(), h.size(), 2 * S - 1, pl_sbuf.data(), &rc_match);
+                        if (rk > 0) {
+                            k = rk;
+                            match = rc_match;
+                        }
+                    }
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
                     const strata::spec::DraftPolicy::Pick pk = policy.choose(w.T, std::min(k, S - 1), match);
                     if (!pk.lookup) return;
@@ -15507,6 +15519,7 @@ int main(int argc, char** argv) {
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
+                        if (reply_corpus) reply_corpus->append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
@@ -15661,8 +15674,17 @@ int main(int argc, char** argv) {
                 bool from_sfx = false;
                 int sfx_match = 0;
                 if (!rb_forcing_step && o.suffix_draft > 0 && !first_window) {
-                    const int k = sfx.propose(S - 1, sbuf.data());
+                    int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
+                    if (reply_corpus && k == 0) {
+                        int rc_match = 0;
+                        const auto& h = sfx.history();
+                        const int rk = reply_corpus->propose(h.data(), h.size(), S - 1, sbuf.data(), &rc_match);
+                        if (rk > 0) {
+                            k = rk;
+                            sfx_match = rc_match;
+                        }
+                    }
                     if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
@@ -15858,6 +15880,7 @@ int main(int argc, char** argv) {
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
+                    if (reply_corpus) reply_corpus->append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
@@ -16098,6 +16121,7 @@ int main(int argc, char** argv) {
             //      chunk=<tokens> experts_streamed=<blobs>   (key=value, last: the first chunk of the request's longest
             //      batched segment, 0 when it read none; the expert blobs its prompt read copied host -> device on
             //      every stage - not the CPU share's, the stage helper's or a --peer-device peer's)
+            if (reply_corpus) reply_corpus->end_turn();
             char chain_txt[128] = "";
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
