@@ -266,79 +266,316 @@ __global__ void k_embed_q8row(const uint8_t* __restrict__ W, int N, int K, const
     for (int k = threadIdx.x; k < K; k += blockDim.x) out[(size_t)t * K + k] = (float)q[k] * scale;
 }
 
-// Vectorized/block-dequant GGUF weights (F16, BF16, Q4_0, Q8_0, Q4_0_ROCMFP4_FAST=101, Q8_0_ROCMFPX=103)
-// Decodes each 32-element block scale ONCE per block (32x fewer scale conversions than scalar per-element decode)
-// and applies companion scalar .scale ONCE per output row dot product.
+// ---- Vectorized 16B-aligned GGUF block streaming & exact packed-fp16 / fp32 decode helpers ----
+// Handles odd block strides (ROCMFP4_FAST=17B, Q4_0=18B, Q8_0_ROCMFPX=33B, Q8_0=34B) with zero
+// unaligned global/LDS accesses: each wave32 cooperatively loads aligned uint4 chunks into its
+// private LDS slice wbuf[kRawU32], then extracts aligned uint32 words via byte_funnel.
+// Every quant value in Q4_0 ([-8,7]), ROCMFP4_FAST ([-10,10]), and Q8_0/Q8_0_ROCMFPX ([-128,127])
+// converts EXACTLY into IEEE-754 fp16 so h2_dot_f32 (v_dot2_f32_f16 on gfx1151) accumulates in
+// exact fp32 with zero quantization loss.
+
+constexpr int GGUF_RAW_U4_MAX_Q8_NB16 = 34;  // ceil((15 + 16*33)/16) = 34; ceil((15 + 16*34)/16) = 35
+constexpr int GGUF_RAW_U4_MAX_Q4_NB16 = 19;  // ceil((15 + 16*18)/16) = 19 -> 304 B/wave (Q4_0 16 blks)
+constexpr int GGUF_RAW_U32_MAX_Q4_NB16 = GGUF_RAW_U4_MAX_Q4_NB16 * 4;
+constexpr int GGUF_RAW_U4_MAX_NB8 = 18;      // ceil((15 + 8*34)/16) = 18 -> 288 B/wave (Q8 8 blks)
+constexpr int GGUF_RAW_U32_MAX_NB8 = GGUF_RAW_U4_MAX_NB8 * 4;
+
+template <int FMT>
+constexpr int gguf_tile_blocks() {
+    return 16;  // BK = 512 for all 4 quant formats -> full Wave32 coalescing (34-35 u4 for Q8, 18-19 u4 for Q4)
+}
+template <int FMT>
+constexpr int gguf_block_bytes_ct() {
+    return (FMT == FMT_F16 || FMT == FMT_BF16) ? 2
+         : (FMT == FMT_Q4_0) ? (int)sizeof(block_q4_0_hy4)
+         : (FMT == FMT_Q8_0) ? (int)sizeof(block_q8_0_hy4)
+         : (FMT == FMT_ROCMFP4_FAST) ? (int)sizeof(block_rocmfp4_fast_hy4)
+         : (FMT == FMT_Q8_0_ROCMFPX) ? (int)sizeof(block_rocmfp8_hy4)
+         : 4;
+}
+template <int FMT>
+constexpr int gguf_raw_u4_cap() {
+    return (15 + gguf_tile_blocks<FMT>() * gguf_block_bytes_ct<FMT>() + 15) >> 4;
+}
+
+__device__ __forceinline__ uint32_t gguf_ld_u8_u32(const uint32_t* base, uint32_t off) {
+    return (base[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+__device__ __forceinline__ uint32_t gguf_ld_u32_u32(const uint32_t* base, uint32_t off) {
+    const uint32_t wi = off >> 2;
+    const uint32_t sh = off & 3u;
+    const uint32_t lo = base[wi];
+    if (sh == 0u) return lo;
+    return byte_funnel(base[wi + 1], lo, sh);
+}
+__device__ __forceinline__ void gguf_ld_u64_u32(const uint32_t* base, uint32_t off, uint32_t& out0, uint32_t& out1) {
+    const uint32_t wi = off >> 2;
+    const uint32_t sh = off & 3u;
+    const uint32_t w0 = base[wi];
+    const uint32_t w1 = base[wi + 1];
+    if (sh == 0u) {
+        out0 = w0;
+        out1 = w1;
+        return;
+    }
+    const uint32_t w2 = base[wi + 2];
+    out0 = byte_funnel(w1, w0, sh);
+    out1 = byte_funnel(w2, w1, sh);
+}
+
+// Branchless exact ROCmFP4 Codebook10 nibble -> biased uint8 in [6..26] (value + 16, exact for fp16 magic 1040.0f).
+__device__ __forceinline__ uint32_t gguf_rocmfp4_nib_biased16(uint32_t q) {
+    const uint32_t nib = q & 0x0Fu;
+    const uint32_t mag3 = nib & 0x07u;
+    const uint32_t mag = mag3 <= 4u ? mag3 : (2u * mag3 - 4u);
+    return (nib & 0x08u) ? (16u - mag) : (16u + mag);
+}
+
+// Cooperatively loads `nbytes` starting at `p0` into 16B-aligned `wbuf_u32` (wave32 coalesced uint4 loads on GPU).
+// Returns leading alignment offset `mis` in [0..15] so payload starts at byte `mis` inside `wbuf_u32`.
+__device__ __forceinline__ uint32_t gguf_load_wave_u4(const uint8_t* p0, int nbytes, int lane, uint32_t* wbuf_u32) {
+    const uint32_t mis = (uint32_t)((uintptr_t)p0 & 15u);
+    const int n_u4 = ((int)mis + nbytes + 15) >> 4;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    const uint4* aligned = reinterpret_cast<const uint4*>(p0 - mis);
+    uint4* dst = reinterpret_cast<uint4*>(wbuf_u32);
+    for (int j = lane; j < n_u4; j += 32) dst[j] = aligned[j];
+#else
+    if (lane == 0) {
+        uint8_t* b = reinterpret_cast<uint8_t*>(wbuf_u32);
+        for (int i = 0; i < n_u4 * 16; ++i) b[i] = 0;
+        for (int i = 0; i < nbytes; ++i) b[mis + i] = p0[i];
+    }
+#endif
+    return mis;
+}
+
+// Unpack 8 exact weights (sub in 0..3 selects slice within 32-element block) as 4 packed half2 words + block scale `d`.
+template <int FMT>
+__device__ __forceinline__ void gguf_unpack_8_h2(const uint32_t* wbuf, uint32_t blk_off, int sub, uint32_t (&wp)[4], float& d) {
+    if constexpr (FMT == FMT_Q8_0_ROCMFPX) {
+        d = ue4m3_to_f32_rocmfpx((uint8_t)gguf_ld_u8_u32(wbuf, blk_off + 32u));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + (uint32_t)(sub * 8), u0, u1);
+        const uint32_t x0 = u0 ^ 0x80808080u;
+        const uint32_t x1 = u1 ^ 0x80808080u;
+        const uint32_t mag = h2_splat(1152.0f);
+        wp[0] = h2_sub(0x64006400u | (x0 & 0xFFu) | ((x0 & 0xFF00u) << 8), mag);
+        wp[1] = h2_sub(0x64006400u | ((x0 >> 16) & 0xFFu) | ((x0 >> 8) & 0xFF0000u), mag);
+        wp[2] = h2_sub(0x64006400u | (x1 & 0xFFu) | ((x1 & 0xFF00u) << 8), mag);
+        wp[3] = h2_sub(0x64006400u | ((x1 >> 16) & 0xFFu) | ((x1 >> 8) & 0xFF0000u), mag);
+    } else if constexpr (FMT == FMT_Q8_0) {
+        d = fp16_to_f32_hy4((uint16_t)(gguf_ld_u32_u32(wbuf, blk_off) & 0xFFFFu));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + 2u + (uint32_t)(sub * 8), u0, u1);
+        const uint32_t x0 = u0 ^ 0x80808080u;
+        const uint32_t x1 = u1 ^ 0x80808080u;
+        const uint32_t mag = h2_splat(1152.0f);
+        wp[0] = h2_sub(0x64006400u | (x0 & 0xFFu) | ((x0 & 0xFF00u) << 8), mag);
+        wp[1] = h2_sub(0x64006400u | ((x0 >> 16) & 0xFFu) | ((x0 >> 8) & 0xFF0000u), mag);
+        wp[2] = h2_sub(0x64006400u | (x1 & 0xFFu) | ((x1 & 0xFF00u) << 8), mag);
+        wp[3] = h2_sub(0x64006400u | ((x1 >> 16) & 0xFFu) | ((x1 >> 8) & 0xFF0000u), mag);
+    } else if constexpr (FMT == FMT_Q4_0) {
+        d = fp16_to_f32_hy4((uint16_t)(gguf_ld_u32_u32(wbuf, blk_off) & 0xFFFFu));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + 2u + (uint32_t)((sub & 1) * 8), u0, u1);
+        if (sub >= 2) { u0 >>= 4; u1 >>= 4; }
+        const uint32_t mag = h2_splat(1032.0f);
+        wp[0] = h2_sub(0x64006400u | (u0 & 0x0Fu) | ((u0 & 0x0F00u) << 8), mag);
+        wp[1] = h2_sub(0x64006400u | ((u0 >> 16) & 0x0Fu) | ((u0 >> 8) & 0x0F0000u), mag);
+        wp[2] = h2_sub(0x64006400u | (u1 & 0x0Fu) | ((u1 & 0x0F00u) << 8), mag);
+        wp[3] = h2_sub(0x64006400u | ((u1 >> 16) & 0x0Fu) | ((u1 >> 8) & 0x0F0000u), mag);
+    } else if constexpr (FMT == FMT_ROCMFP4_FAST) {
+        d = ue4m3_to_f32_rocmfpx((uint8_t)gguf_ld_u8_u32(wbuf, blk_off + 16u));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + (uint32_t)((sub & 1) * 8), u0, u1);
+        if (sub >= 2) { u0 >>= 4; u1 >>= 4; }
+        const uint32_t mag = h2_splat(1040.0f);
+        wp[0] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u0) | (gguf_rocmfp4_nib_biased16(u0 >> 8) << 16), mag);
+        wp[1] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u0 >> 16) | (gguf_rocmfp4_nib_biased16(u0 >> 24) << 16), mag);
+        wp[2] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u1) | (gguf_rocmfp4_nib_biased16(u1 >> 8) << 16), mag);
+        wp[3] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u1 >> 16) | (gguf_rocmfp4_nib_biased16(u1 >> 24) << 16), mag);
+    } else {
+        d = 0.0f;
+        wp[0] = wp[1] = wp[2] = wp[3] = 0u;
+    }
+}
+
+// Unpack 8 exact weights as fp32 + block scale `d` (used by down-projection where h_in is fp32).
+template <int FMT>
+__device__ __forceinline__ void gguf_unpack_8_f32(const uint32_t* wbuf, uint32_t blk_off, int sub, float (&wf)[8], float& d) {
+    if constexpr (FMT == FMT_Q8_0_ROCMFPX) {
+        d = ue4m3_to_f32_rocmfpx((uint8_t)gguf_ld_u8_u32(wbuf, blk_off + 32u));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + (uint32_t)(sub * 8), u0, u1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wf[i] = (float)(int8_t)((u0 >> (8 * i)) & 0xFFu);
+            wf[4 + i] = (float)(int8_t)((u1 >> (8 * i)) & 0xFFu);
+        }
+    } else if constexpr (FMT == FMT_Q8_0) {
+        d = fp16_to_f32_hy4((uint16_t)(gguf_ld_u32_u32(wbuf, blk_off) & 0xFFFFu));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + 2u + (uint32_t)(sub * 8), u0, u1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wf[i] = (float)(int8_t)((u0 >> (8 * i)) & 0xFFu);
+            wf[4 + i] = (float)(int8_t)((u1 >> (8 * i)) & 0xFFu);
+        }
+    } else if constexpr (FMT == FMT_Q4_0) {
+        d = fp16_to_f32_hy4((uint16_t)(gguf_ld_u32_u32(wbuf, blk_off) & 0xFFFFu));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + 2u + (uint32_t)((sub & 1) * 8), u0, u1);
+        if (sub >= 2) { u0 >>= 4; u1 >>= 4; }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wf[i] = (float)((int)((u0 >> (8 * i)) & 0x0Fu) - 8);
+            wf[4 + i] = (float)((int)((u1 >> (8 * i)) & 0x0Fu) - 8);
+        }
+    } else if constexpr (FMT == FMT_ROCMFP4_FAST) {
+        d = ue4m3_to_f32_rocmfpx((uint8_t)gguf_ld_u8_u32(wbuf, blk_off + 16u));
+        uint32_t u0, u1;
+        gguf_ld_u64_u32(wbuf, blk_off + (uint32_t)((sub & 1) * 8), u0, u1);
+        if (sub >= 2) { u0 >>= 4; u1 >>= 4; }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wf[i] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> (8 * i)) & 0x0Fu));
+            wf[4 + i] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> (8 * i)) & 0x0Fu));
+        }
+    } else {
+        d = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wf[i] = 0.0f;
+    }
+}
+
+__device__ __forceinline__ float gguf_dot8_h2(const uint32_t (&wp)[4], const uint4& xv) {
+    float p = h2_dot_f32(wp[0], xv.x, 0.f);
+    p = h2_dot_f32(wp[1], xv.y, p);
+    p = h2_dot_f32(wp[2], xv.z, p);
+    return h2_dot_f32(wp[3], xv.w, p);
+}
+
+// Fast wave32 coalesced GGUF linear kernel (F16, BF16, Q4_0, Q8_0, Q4_0_ROCMFP4_FAST=101, Q8_0_ROCMFPX=103).
+// - Quantized 32-elem formats use 16B-aligned uint4 wave loads into per-wave LDS, exact fp16 weight unpack
+//   with h2_dot_f32 (v_dot2_f32_f16 on gfx1151, fp32 accum), shared X tile in LDS across all 8 waves,
+//   and multi-token register reuse (each weight block is read ONCE per MT tokens).
+// - Guarded with `valid_row` (no early return before __syncthreads()) so tail blocks with N % 8 != 0 stay deadlock-free.
 template <int FMT, int MT>
 __global__ void __launch_bounds__(256) k_linear_gguf(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X,
                                                       float* __restrict__ Y, int M, float tensor_scale) {
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + wave;
-    if (row >= N) return;
+    const bool valid_row = (row < N);
+    constexpr bool kIsQuant32 = (FMT == FMT_Q4_0 || FMT == FMT_Q8_0 || FMT == FMT_ROCMFP4_FAST || FMT == FMT_Q8_0_ROCMFPX);
+    if constexpr (kIsQuant32) {
+        constexpr int kBlockBytes = gguf_block_bytes_ct<FMT>();
+        constexpr int kTileBlocks = gguf_tile_blocks<FMT>();   // 16 for Q4 (BK=512), 8 for Q8 (BK=256)
+        constexpr int kTileU4 = kTileBlocks * 4;               // 64 or 32 uint4s (8 halves each) per token
+        constexpr int kRawU32 = gguf_raw_u4_cap<FMT>() * 4;
+        const int nb = K >> 5;
+        if ((K & 31) == 0 && nb > 0) {
+            const uint8_t* rp = valid_row ? (W + (size_t)row * (size_t)nb * (size_t)kBlockBytes) : nullptr;
+            __shared__ __attribute__((aligned(16))) uint4 xs[MT * kTileU4];
+            __shared__ __attribute__((aligned(16))) uint32_t wraw[8][kRawU32];
+            uint32_t* my_w = wraw[wave];
+            const int ib_lane = lane >> 2;   // 0..7 (8 blocks processed per sub-pass)
+            const int sub = lane & 3;        // 0..3 (8 weights per lane)
+            const bool x_aligned = (((uintptr_t)X & 15u) == 0u) && ((K & 7) == 0);
+
+            for (int m0 = 0; m0 < M; m0 += MT) {
+                float acc[MT];
+#pragma unroll
+                for (int mm = 0; mm < MT; ++mm) acc[mm] = 0.f;
+                const int mcnt = (M - m0) < MT ? (M - m0) : MT;
+
+                for (int ib0 = 0; ib0 < nb; ib0 += kTileBlocks) {
+                    const int nbc = (nb - ib0) < kTileBlocks ? (nb - ib0) : kTileBlocks;
+                    const int k0 = ib0 << 5;
+                    const int nu4_x = nbc << 2;  // 4 uint4 (32 halves) per block
+                    // Cooperatively load X[m0..m0+mcnt-1][k0..k0+nbc*32-1] into LDS (shared by all 8 waves).
+                    if (x_aligned) {
+                        for (int i = threadIdx.x; i < mcnt * nu4_x; i += 256) {
+                            const int mm = i / nu4_x;
+                            const int c = i - mm * nu4_x;
+                            xs[mm * kTileU4 + c] = *reinterpret_cast<const uint4*>(X + (size_t)(m0 + mm) * K + k0 + c * 8);
+                        }
+                    } else {
+                        for (int i = threadIdx.x; i < mcnt * nu4_x; i += 256) {
+                            const int mm = i / nu4_x;
+                            const int c = i - mm * nu4_x;
+                            const __half* xp = X + (size_t)(m0 + mm) * K + k0 + c * 8;
+                            uint16_t h[8];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                            xs[mm * kTileU4 + c] = make_uint4(
+                                (uint32_t)h[0] | ((uint32_t)h[1] << 16),
+                                (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                (uint32_t)h[4] | ((uint32_t)h[5] << 16),
+                                (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+                        }
+                    }
+                    // Each valid wave issues a single coalesced 16B-aligned uint4 load for this tile's weight blocks.
+                    uint32_t mis = 0u;
+                    if (valid_row) {
+                        mis = gguf_load_wave_u4(rp + (size_t)ib0 * (size_t)kBlockBytes, nbc * kBlockBytes, lane, my_w);
+                    }
+                    __syncthreads();
+
+                    if (valid_row) {
+                        constexpr int kPasses = kTileBlocks / 8;  // 2 for Q4 (16 blks), 1 for Q8 (8 blks)
+#pragma unroll
+                        for (int ps = 0; ps < kPasses; ++ps) {
+                            const int ib_local = ps * 8 + ib_lane;
+                            if (ib_local < nbc) {
+                                uint32_t wp[4];
+                                float d = 0.f;
+                                gguf_unpack_8_h2<FMT>(my_w, mis + (uint32_t)(ib_local * kBlockBytes), sub, wp, d);
+                                const int x_col = ib_local * 4 + sub;
+                                if (mcnt == MT) {
+#pragma unroll
+                                    for (int mm = 0; mm < MT; ++mm) {
+                                        acc[mm] += d * gguf_dot8_h2(wp, xs[mm * kTileU4 + x_col]);
+                                    }
+                                } else {
+                                    for (int mm = 0; mm < mcnt; ++mm) {
+                                        acc[mm] += d * gguf_dot8_h2(wp, xs[mm * kTileU4 + x_col]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                if (valid_row) {
+#pragma unroll
+                    for (int mm = 0; mm < MT; ++mm) {
+                        float v = acc[mm];
+#pragma unroll
+                        for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off);
+                        if (lane == 0 && mm < mcnt) Y[(size_t)(m0 + mm) * N + row] = v * tensor_scale;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // F16 / BF16 / F32 (or non-32-multiple K fallback)
+    if (!valid_row) return;
     constexpr int kBlockElems = (FMT == FMT_F16 || FMT == FMT_BF16 || FMT == FMT_F32) ? 1 : 32;
-    constexpr size_t kBlockBytes = (FMT == FMT_F16 || FMT == FMT_BF16) ? 2u
-                                 : (FMT == FMT_Q4_0) ? sizeof(block_q4_0_hy4)
-                                 : (FMT == FMT_Q8_0) ? sizeof(block_q8_0_hy4)
-                                 : (FMT == FMT_ROCMFP4_FAST) ? sizeof(block_rocmfp4_fast_hy4)
-                                 : (FMT == FMT_Q8_0_ROCMFPX) ? sizeof(block_rocmfp8_hy4)
-                                 : 4u;
-    const int nb = K >> 5;  // all GGUF quant weights have K % 32 == 0
+    constexpr size_t kBlockBytes = (size_t)gguf_block_bytes_ct<FMT>();
     const uint8_t* rp = W + (size_t)row * ((size_t)K / (size_t)kBlockElems) * kBlockBytes;
-    const bool aligned_blk = (kBlockElems == 32) && ((K & 31) == 0);
     for (int m0 = 0; m0 < M; m0 += MT) {
         float acc[MT];
 #pragma unroll
         for (int i = 0; i < MT; ++i) acc[i] = 0.f;
-        if (aligned_blk) {
-            for (int ib = lane; ib < nb; ib += 32) {
-                const uint8_t* blk = rp + (size_t)ib * kBlockBytes;
-                const int k0 = ib << 5;
-                float d = 1.0f;
-                float wq[32];
-                if constexpr (FMT == FMT_Q4_0) {
-                    d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+        for (int k = lane; k < K; k += 32) {
+            const float w = gguf_decode_weight_elem(FMT, rp, k, 1.0f);
 #pragma unroll
-                    for (int j = 0; j < 16; ++j) {
-                        const uint8_t b = blk[2 + j];
-                        wq[j] = (float)((int)(b & 0x0Fu) - 8);
-                        wq[j + 16] = (float)((int)(b >> 4) - 8);
-                    }
-                } else if constexpr (FMT == FMT_Q8_0) {
-                    d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
-#pragma unroll
-                    for (int j = 0; j < 32; ++j) wq[j] = (float)(int8_t)blk[2 + j];
-                } else if constexpr (FMT == FMT_ROCMFP4_FAST) {
-                    d = ue4m3_to_f32_rocmfpx(blk[16]);
-#pragma unroll
-                    for (int j = 0; j < 16; ++j) {
-                        const uint8_t b = blk[j];
-                        wq[j] = (float)rocmfp4_decode_nibble_hy4(b & 0x0Fu);
-                        wq[j + 16] = (float)rocmfp4_decode_nibble_hy4(b >> 4);
-                    }
-                } else if constexpr (FMT == FMT_Q8_0_ROCMFPX) {
-                    d = ue4m3_to_f32_rocmfpx(blk[32]);
-#pragma unroll
-                    for (int j = 0; j < 32; ++j) wq[j] = (float)(int8_t)blk[j];
-                }
-#pragma unroll
-                for (int mm = 0; mm < MT; ++mm) {
-                    if (m0 + mm < M) {
-                        const __half* xp = X + (size_t)(m0 + mm) * K + k0;
-                        float bsum = 0.f;
-#pragma unroll
-                        for (int j = 0; j < 32; ++j) bsum += wq[j] * __half2float(xp[j]);
-                        acc[mm] += d * bsum;
-                    }
-                }
-            }
-        } else {
-            // F16 / BF16 / F32 (or non-32-multiple K)
-            for (int k = lane; k < K; k += 32) {
-                const float w = gguf_decode_weight_elem(FMT, rp, k, 1.0f);
-#pragma unroll
-                for (int mm = 0; mm < MT; ++mm) {
-                    if (m0 + mm < M) acc[mm] += w * __half2float(X[(size_t)(m0 + mm) * K + k]);
-                }
+            for (int mm = 0; mm < MT; ++mm) {
+                if (m0 + mm < M) acc[mm] += w * __half2float(X[(size_t)(m0 + mm) * K + k]);
             }
         }
 #pragma unroll
@@ -384,8 +621,17 @@ __global__ void k_embed_gguf(const uint8_t* __restrict__ W, int K, const int32_t
 #define HY4_LAUNCH_SK(F)                                                                                                    \
     case F: hipLaunchKernelGGL((skd::k_linear_sk<F, 8>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M); break
 
+#define HY4_LAUNCH_GGUF_MT(F, MT)                                                                                           \
+    hipLaunchKernelGGL((skd::k_linear_gguf<F, MT>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale)
+
 #define HY4_LAUNCH_GGUF(F)                                                                                                  \
-    case F: hipLaunchKernelGGL((skd::k_linear_gguf<F, 8>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale); break
+    case F:                                                                                                                 \
+        if (M <= 1) HY4_LAUNCH_GGUF_MT(F, 1);                                                                               \
+        else if (M <= 2) HY4_LAUNCH_GGUF_MT(F, 2);                                                                          \
+        else if (M <= 4) HY4_LAUNCH_GGUF_MT(F, 4);                                                                          \
+        else if (M <= 8) HY4_LAUNCH_GGUF_MT(F, 8);                                                                          \
+        else HY4_LAUNCH_GGUF_MT(F, 16);                                                                                     \
+        break
 
 // Y[m][n] = sum_k W[n][k] * X[m][k]. W: device pointer to the raw .strata or GGUF bytes of the [N,K] weight.
 // reference (phase 1) kernels; the production dispatcher linear_h() is in skhy4.hip.h
