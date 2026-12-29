@@ -2383,8 +2383,8 @@ bool native_mmvq_q8_packed_group(const MmvqPackedGroup& group, const void* x_q8_
     auto& registry = q8_packed_registry();
     if (registry.empty() || !q8_packed_group_eligible(group, n_in, ncols, g_multi_exact, x_q8_1 != nullptr, stream != nullptr))
         return false;
-    const Q8Packed* found[3] = {};
-    for (int m = 0; m < group.count; ++m) {
+    const Q8Packed* found[2] = {};
+    for (int m = 0; m < 2; ++m) {
         const auto it = registry.find(group.w[m]);
         if (it == registry.end() || it->second.n_in != n_in || it->second.n_out != group.n_out[m]) return false;
         found[m] = &it->second;
@@ -2392,46 +2392,24 @@ bool native_mmvq_q8_packed_group(const MmvqPackedGroup& group, const void* x_q8_
     const int max_n_out = q8_packed_group_max_n_out(group);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    if (group.count == 2) {
-        Q8PackedGroupArgs<2> args = {};
-        for (int m = 0; m < 2; ++m) {
-            args.qs[m] = found[m]->qs;
-            args.dpl[m] = found[m]->d;
-            args.y[m] = group.y[m];
-            args.n_out[m] = group.n_out[m];
-        }
-        args.max_n_out = max_n_out;
-        switch (ncols) {
-            case 1: q8_packed_grouped_launch<1, 2>(args, x, n_in, s); break;
-            case 2: q8_packed_grouped_launch<2, 2>(args, x, n_in, s); break;
-            case 3: q8_packed_grouped_launch<3, 2>(args, x, n_in, s); break;
-            case 4: q8_packed_grouped_launch<4, 2>(args, x, n_in, s); break;
-            case 5: q8_packed_grouped_launch<5, 2>(args, x, n_in, s); break;
-            case 6: q8_packed_grouped_launch<6, 2>(args, x, n_in, s); break;
-            case 7: q8_packed_grouped_launch<7, 2>(args, x, n_in, s); break;
-            case 8: q8_packed_grouped_launch<8, 2>(args, x, n_in, s); break;
-            default: return false;
-        }
-    } else {
-        Q8PackedGroupArgs<3> args = {};
-        for (int m = 0; m < 3; ++m) {
-            args.qs[m] = found[m]->qs;
-            args.dpl[m] = found[m]->d;
-            args.y[m] = group.y[m];
-            args.n_out[m] = group.n_out[m];
-        }
-        args.max_n_out = max_n_out;
-        switch (ncols) {
-            case 1: q8_packed_grouped_launch<1, 3>(args, x, n_in, s); break;
-            case 2: q8_packed_grouped_launch<2, 3>(args, x, n_in, s); break;
-            case 3: q8_packed_grouped_launch<3, 3>(args, x, n_in, s); break;
-            case 4: q8_packed_grouped_launch<4, 3>(args, x, n_in, s); break;
-            case 5: q8_packed_grouped_launch<5, 3>(args, x, n_in, s); break;
-            case 6: q8_packed_grouped_launch<6, 3>(args, x, n_in, s); break;
-            case 7: q8_packed_grouped_launch<7, 3>(args, x, n_in, s); break;
-            case 8: q8_packed_grouped_launch<8, 3>(args, x, n_in, s); break;
-            default: return false;
-        }
+    Q8PackedGroupArgs<2> args = {};
+    for (int m = 0; m < 2; ++m) {
+        args.qs[m] = found[m]->qs;
+        args.dpl[m] = found[m]->d;
+        args.y[m] = group.y[m];
+        args.n_out[m] = group.n_out[m];
+    }
+    args.max_n_out = max_n_out;
+    switch (ncols) {
+        case 1: q8_packed_grouped_launch<1, 2>(args, x, n_in, s); break;
+        case 2: q8_packed_grouped_launch<2, 2>(args, x, n_in, s); break;
+        case 3: q8_packed_grouped_launch<3, 2>(args, x, n_in, s); break;
+        case 4: q8_packed_grouped_launch<4, 2>(args, x, n_in, s); break;
+        case 5: q8_packed_grouped_launch<5, 2>(args, x, n_in, s); break;
+        case 6: q8_packed_grouped_launch<6, 2>(args, x, n_in, s); break;
+        case 7: q8_packed_grouped_launch<7, 2>(args, x, n_in, s); break;
+        case 8: q8_packed_grouped_launch<8, 2>(args, x, n_in, s); break;
+        default: return false;
     }
     launch_check();
     return true;
@@ -3256,7 +3234,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto& reg = q8_packed_registry();
     const bool r1 = reg.count(w1) != 0, r2 = reg.count(w2) != 0;
     if (r1 && r2) {
-        MmvqPackedGroup group = {{w1, w2, nullptr}, {y1, y2, nullptr}, {n_out, n_out, 0}, 2};
+        MmvqPackedGroup group = {{w1, w2}, {y1, y2}, {n_out, n_out}, 2};
         return native_mmvq_q8_packed_group(group, x_q8_1, n_in, ncols, stream);
     }
     if (r1 || r2) return false;

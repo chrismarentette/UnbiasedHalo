@@ -4,12 +4,12 @@
 
 namespace strata::kernels {
 
-/// Grouped src1-sharing launch descriptor for 2 or 3 registered packed Q8_0 matrices
-/// (e.g. gate/up, k/v, or Q/K/V including unequal n_out for GQA) sharing the identical x_q8_1 input.
+/// Grouped src1-sharing launch descriptor for 2 registered packed Q8_0 matrices
+/// (e.g. gate/up or k/v) sharing the identical x_q8_1 input.
 struct MmvqPackedGroup {
-    const void* w[3];
-    float* y[3];
-    int n_out[3];
+    const void* w[2];
+    float* y[2];
+    int n_out[2];
     int count;
 };
 
@@ -18,7 +18,7 @@ struct MmvqPackedGroup {
 /// requires multi_exact only for ncols > 1.
 inline bool q8_packed_group_eligible(const MmvqPackedGroup& group, int n_in, int ncols,
                                      bool multi_exact, bool has_x, bool has_stream) {
-    if (group.count != 2 && group.count != 3) return false;
+    if (group.count != 2) return false;
     if (ncols < 1 || ncols > 8) return false;
     if (ncols > 1 && !multi_exact) return false;
     if (n_in <= 0 || n_in % 32 != 0) return false;

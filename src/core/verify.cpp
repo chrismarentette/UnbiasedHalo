@@ -2147,11 +2147,13 @@ bool Verifier::record_window_range(int T, size_t sidx_begin, size_t sidx_end, bo
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
+            const bool pair_on = (lfuse_on(n) && g_lfuse_pair()) ||
+                                 (nsw.gate_type == 8 && nsw.up_type == 8 && native_q8_0_packed_enabled() && n >= 1 && n <= 8);
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0),
+                                    (sg_ready ? 1 : 0) | (pair_on ? 2 : 0),
                                     loop_on ? pass : -1, loop_on ? l : -1);
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {

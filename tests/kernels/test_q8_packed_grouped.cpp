@@ -18,7 +18,7 @@ using strata::kernels::q8_packed_group_row_in_bounds;
 using strata::kernels::q8_packed_group_x_offset;
 
 constexpr int kWarp = 32;
-constexpr int kWarps = 8;
+constexpr int kWarps = 4;
 
 inline uint32_t f2u(float f) {
     uint32_t u = 0;
@@ -54,44 +54,42 @@ int32_t dp4a_i32(int32_t a, int32_t b, int32_t acc) {
 }
 
 bool test_eligibility_guards() {
-    int dummy_w[3] = {1, 2, 3};
-    float dummy_y[3] = {0.0f, 0.0f, 0.0f};
+    int dummy_w[2] = {1, 2};
+    float dummy_y[2] = {0.0f, 0.0f};
 
-    // Valid count=2 and count=3 across ncols=1..8
-    for (int count : {2, 3}) {
-        for (int ncols = 1; ncols <= 8; ++ncols) {
-            MmvqPackedGroup g = {{&dummy_w[0], &dummy_w[1], count == 3 ? &dummy_w[2] : nullptr},
-                                 {&dummy_y[0], &dummy_y[1], count == 3 ? &dummy_y[2] : nullptr},
-                                 {16, 12, count == 3 ? 8 : 0},
-                                 count};
-            if (!q8_packed_group_eligible(g, 128, ncols, true, true, true)) {
-                std::fprintf(stderr, "FAIL guard: valid count=%d ncols=%d rejected\n", count, ncols);
-                return false;
-            }
-            // T=1 MUST be eligible even when multi_exact=false
-            const bool expect_no_multi = (ncols == 1);
-            if (q8_packed_group_eligible(g, 128, ncols, false, true, true) != expect_no_multi) {
-                std::fprintf(stderr, "FAIL guard: multi_exact=false count=%d ncols=%d mismatch\n", count, ncols);
-                return false;
-            }
-            if (q8_packed_group_max_n_out(g) != 16) {
-                std::fprintf(stderr, "FAIL guard: max_n_out != 16\n");
-                return false;
-            }
+    // Valid count=2 across ncols=1..8
+    for (int ncols = 1; ncols <= 8; ++ncols) {
+        MmvqPackedGroup g = {{&dummy_w[0], &dummy_w[1]},
+                             {&dummy_y[0], &dummy_y[1]},
+                             {16, 12},
+                             2};
+        if (!q8_packed_group_eligible(g, 128, ncols, true, true, true)) {
+            std::fprintf(stderr, "FAIL guard: valid count=2 ncols=%d rejected\n", ncols);
+            return false;
+        }
+        // T=1 MUST be eligible even when multi_exact=false
+        const bool expect_no_multi = (ncols == 1);
+        if (q8_packed_group_eligible(g, 128, ncols, false, true, true) != expect_no_multi) {
+            std::fprintf(stderr, "FAIL guard: multi_exact=false count=2 ncols=%d mismatch\n", ncols);
+            return false;
+        }
+        if (q8_packed_group_max_n_out(g) != 16) {
+            std::fprintf(stderr, "FAIL guard: max_n_out != 16\n");
+            return false;
         }
     }
 
     // Invalid count, ncols, n_in, nulls
-    MmvqPackedGroup g2 = {{&dummy_w[0], &dummy_w[1], nullptr},
-                          {&dummy_y[0], &dummy_y[1], nullptr},
-                          {16, 16, 0},
+    MmvqPackedGroup g2 = {{&dummy_w[0], &dummy_w[1]},
+                          {&dummy_y[0], &dummy_y[1]},
+                          {16, 16},
                           2};
     MmvqPackedGroup g1 = g2;
     g1.count = 1;
-    MmvqPackedGroup g4 = g2;
-    g4.count = 4;
+    MmvqPackedGroup g3 = g2;
+    g3.count = 3;
     if (q8_packed_group_eligible(g1, 128, 1, true, true, true)) return false;
-    if (q8_packed_group_eligible(g4, 128, 1, true, true, true)) return false;
+    if (q8_packed_group_eligible(g3, 128, 1, true, true, true)) return false;
     if (q8_packed_group_eligible(g2, 128, 0, true, true, true)) return false;
     if (q8_packed_group_eligible(g2, 128, 9, true, true, true)) return false;
     if (q8_packed_group_eligible(g2, 100, 1, true, true, true)) return false;
@@ -237,11 +235,21 @@ void cand_grouped(const std::array<const int8_t*, NMAT>& qs,
                         for (int l = 1; l < kWarps; ++l) s += partial[l][m][j][lx];
                         lane[lx] = s;
                     }
-                    // TS=true and TS=false both perform the exact same warp reduction tree over kWarp lanes.
-                    const int start_off = TS ? (kWarp / 2) : (kWarp / 2);
-                    for (int off = start_off; off > 0; off >>= 1) {
-                        for (int lx = 0; lx < kWarp; ++lx) {
-                            if (lx + off < kWarp) lane[lx] += lane[lx + off];
+                    if constexpr (TS) {
+                        // TS=true: pairwise butterfly reduction tree across kWarp lanes (same result, distinct path).
+                        float buf[kWarp];
+                        for (int lx = 0; lx < kWarp; ++lx) buf[lx] = lane[lx];
+                        for (int off = kWarp / 2; off > 0; off >>= 1) {
+                            for (int lx = 0; lx < kWarp; ++lx) {
+                                if (lx < off) buf[lx] += buf[lx + off];
+                            }
+                        }
+                        lane[0] = buf[0];
+                    } else {
+                        for (int off = kWarp / 2; off > 0; off >>= 1) {
+                            for (int lx = 0; lx < kWarp; ++lx) {
+                                if (lx + off < kWarp) lane[lx] += lane[lx + off];
+                            }
                         }
                     }
                     y[m][q8_packed_group_output_offset(j, n_out[m], row)] = lane[0];
@@ -307,13 +315,11 @@ bool run_case(const char* name, int n_in, const std::array<int, NMAT>& n_out, in
 int main() {
     Rng rng;
     int passed = 0;
-    const int total = 6;
+    const int total = 4;
     if (test_eligibility_guards()) ++passed;
     if (test_tile_plan()) ++passed;
     if (run_case<2, false>("group2_gate_up_ts0", 128, {16, 16}, 6, rng)) ++passed;
     if (run_case<2, true>("group2_gate_up_ts1", 128, {16, 16}, 6, rng)) ++passed;
-    if (run_case<3, false>("group3_gqa_hetero_ts0", 128, {20, 12, 8}, 8, rng)) ++passed;
-    if (run_case<3, true>("group3_qkv_gqa_ts1", 128, {20, 8, 8}, 8, rng)) ++passed;
     std::printf("RESULT: %d/%d\n", passed, total);
     return passed == total ? 0 : 1;
 }
