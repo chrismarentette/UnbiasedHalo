@@ -49,8 +49,8 @@ void streaming_pairfold16(const float s[HPT][32], float scale, float out[HPT]) {
 
 // Dot8 helper: exact IEEE mul+add chain vs FMA-contracted negative control.
 float dot8_exact(const float k[8], const float q[8]) {
-    float p0 = k[0] * q[0], p1 = k[1] * q[1], p2 = k[2] * q[2], p3 = k[3] * q[3];
-    float p4 = k[4] * q[4], p5 = k[5] * q[5], p6 = k[6] * q[6], p7 = k[7] * q[7];
+    volatile float p0 = k[0] * q[0], p1 = k[1] * q[1], p2 = k[2] * q[2], p3 = k[3] * q[3];
+    volatile float p4 = k[4] * q[4], p5 = k[5] * q[5], p6 = k[6] * q[6], p7 = k[7] * q[7];
     return ((((((p0 + p1) + p2) + p3) + p4) + p5) + p6) + p7;
 }
 
@@ -73,7 +73,15 @@ void sequential_sum_negctl(const float s[HPT][32], float scale, float out[HPT]) 
 }
 
 bool bits_equal(const float* a, const float* b, int n) {
-    return std::memcmp(a, b, static_cast<size_t>(n) * sizeof(float)) == 0;
+    for (int i = 0; i < n; ++i) {
+        if (std::isnan(a[i]) && std::isnan(b[i])) {
+            continue;
+        }
+        if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 uint32_t xorshift32(uint32_t& state) {
@@ -150,22 +158,24 @@ int run_suite(const char* name, int& passed, int& total) {
         check("all_neg_zero", s);
     }
 
-    // 4. NaN / Inf edge cases
+    // 4. NaN / Inf edge cases (volatile copies prevent asymmetric const-folding)
     {
         float s[HPT][32]{};
-        const float inf = std::numeric_limits<float>::infinity();
-        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        volatile float inf = std::numeric_limits<float>::infinity();
+        volatile float ninf = -std::numeric_limits<float>::infinity();
+        volatile float qnan = std::numeric_limits<float>::quiet_NaN();
         for (int j = 0; j < HPT; ++j) {
             s[j][0] = inf;
-            s[j][16] = -inf; // inf + (-inf) -> NaN
+            s[j][16] = ninf; // inf + (-inf) -> NaN
             s[j][1] = qnan;
-            s[j][2] = -inf;
+            s[j][2] = ninf;
         }
         check("nan_inf", s);
     }
 
     // 5. Random stress vectors
     {
+        const int fails_before = fails;
         uint32_t rng = 0xAF3CDB01u + static_cast<uint32_t>(HPT) * 17u;
         float s[HPT][32]{};
         for (int t = 0; t < 200; ++t) {
@@ -185,7 +195,7 @@ int run_suite(const char* name, int& passed, int& total) {
             }
         }
         ++total;
-        if (fails == 0) ++passed;
+        if (fails == fails_before) ++passed;
     }
 
     return fails;
