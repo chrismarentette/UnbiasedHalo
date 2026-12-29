@@ -45,10 +45,22 @@ static int export_tokenizer(const std::string& file, const std::string& dir) {
     return 0;
 }
 
-// `strata-hy4 --info FILE.strata`: one line of key=value facts, no GPU needed
+// `strata-hy4 --info FILE.strata|MODEL.gguf|SHARD_DIR`: one line of key=value facts, no GPU needed
 static int print_info(const std::string& file, const std::string& vision) {
-    strata::artifact::StrataFileReader rd;
     std::string err;
+    if (is_gguf_path(file)) {
+        GgufModelIndex gx;
+        if (!open_hy4_gguf_model(file, gx, err)) {
+            fprintf(stderr, "gguf open: %s\n", err.c_str());
+            return 1;
+        }
+        printf("arch=hy4flash format=gguf layers=%d hidden=%d vocab=%d experts=%d eos=%d shards=%zu tensors=%zu engram_table=%s\n",
+               gx.cfg.n_layers, gx.cfg.hidden, gx.cfg.vocab, gx.cfg.n_experts, gx.cfg.eos,
+               gx.shard_paths.size(), gx.tensors.size(),
+               gx.has_engram_table ? "inline_q4_0" : "none");
+        return 0;
+    }
+    strata::artifact::StrataFileReader rd;
     if (!rd.open(file, err)) {
         fprintf(stderr, "open: %s\n", err.c_str());
         return 1;

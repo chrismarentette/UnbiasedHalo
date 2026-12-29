@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "hy4_gguf_loader.h"
 #include "hy4_io.h"
 #include "hy4_manifest.h"
 #include "strata/artifact/strata_reader.hpp"
@@ -122,6 +123,8 @@ struct PeerGpu {
 
 struct GpuModel {
     Manifest man;
+    GgufModelIndex gguf;
+    bool is_gguf = false;
     strata::artifact::StrataFileReader rd;
     std::string path;
     int primary_gpu = 0;
@@ -720,6 +723,19 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
     std::string err;
     g.path = path;
     double t0 = now_s();
+    if (is_gguf_path(path)) {
+        if (!open_hy4_gguf_model(path, g.gguf, err)) {
+            fprintf(stderr, "gguf open: %s\n", err.c_str());
+            return false;
+        }
+        g.is_gguf = true;
+        fill_manifest_from_gguf(g.gguf, g.man);
+        fprintf(stderr, "[load] GGUF manifest %.1f s: %zu shard(s), %zu tensors (engram_table=%s)\n",
+                now_s() - t0, g.gguf.shard_paths.size(), g.man.T.size(),
+                g.gguf.has_engram_table ? "inline_q4_0" : "none");
+        fprintf(stderr, "[load] GGUF metadata & codecs ready; full GGUF trunk/expert execution path lands in P2/P3\n");
+        return false;
+    }
     if (!g.rd.open(path, err)) {
         fprintf(stderr, "open: %s\n", err.c_str());
         return false;

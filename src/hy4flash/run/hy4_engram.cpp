@@ -3,15 +3,18 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
 #include <functional>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <thread>
 
+#include "hy4_gguf_quants.h"
 #include "hy4_json.h"
 #include "strata/artifact/strata_reader.hpp"
 
@@ -316,6 +319,42 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
     if (bad.load()) { err = first_err; return false; }
     return true;
 }
+bool PageFile::read_at(uint64_t byte_off, void* dst, size_t nbytes, std::string& err) {
+    if (!h_) { err = "PageFile not open"; return false; }
+    if (nbytes == 0) return true;
+    if (!dst) { err = "read_at: null destination"; return false; }
+    if (nbytes > size_ || byte_off > size_ - nbytes) { err = "read_at: out of bounds"; return false; }
+    uint8_t* out = (uint8_t*)dst;
+    size_t done = 0;
+    while (done < nbytes) {
+        const uint64_t cur = byte_off + done;
+        const DWORD chunk = (DWORD)std::min<size_t>(nbytes - done, 16u << 20);
+        OVERLAPPED ov{};
+        ov.Offset = (DWORD)(cur & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD)(cur >> 32);
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) { err = "CreateEventW failed"; return false; }
+        ov.hEvent = ev;
+        DWORD got = 0;
+        BOOL ok = ReadFile((HANDLE)h_, out + done, chunk, &got, &ov);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) {
+                CloseHandle(ev);
+                err = "ReadFile failed at offset " + std::to_string(cur);
+                return false;
+            }
+            if (!GetOverlappedResult((HANDLE)h_, &ov, &got, TRUE)) {
+                CloseHandle(ev);
+                err = "GetOverlappedResult failed at offset " + std::to_string(cur);
+                return false;
+            }
+        }
+        CloseHandle(ev);
+        if (got == 0) { err = "unexpected EOF at offset " + std::to_string(cur); return false; }
+        done += got;
+    }
+    return true;
+}
 #else
 static bool engram_in_cgroup_mem_limit() {
     uint64_t host_bytes = 0;
@@ -407,6 +446,24 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
     if (bad.load()) { err = first_err; return false; }
     return true;
 }
+bool PageFile::read_at(uint64_t byte_off, void* dst, size_t nbytes, std::string& err) {
+    if (!h_) { err = "PageFile not open"; return false; }
+    if (nbytes == 0) return true;
+    if (!dst) { err = "read_at: null destination"; return false; }
+    if (nbytes > size_ || byte_off > size_ - nbytes) { err = "read_at: out of bounds"; return false; }
+    int fd = (int)((intptr_t)h_ - 1);
+    uint8_t* out = (uint8_t*)dst;
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t g = pread(fd, out + done, nbytes - done, (off_t)(byte_off + done));
+        if (g <= 0) {
+            err = "short/failed pread at offset " + std::to_string(byte_off + done);
+            return false;
+        }
+        done += (size_t)g;
+    }
+    return true;
+}
 #endif
 
 // ---------------------------------------------------------------- EngramIO
@@ -416,6 +473,10 @@ EngramIO::~EngramIO() { close(); }
 void EngramIO::close() {
     pf_.close();
     open_ = false;
+    gguf_q4_mode_ = false;
+    row_bytes_ = ENGRAM_ROW_BYTES;
+    gguf_table_off_ = 0;
+    gguf_num_rows_ = 0;
     seed_n_ = 0;
     seed_ids_.clear(); seed_ids_.shrink_to_fit();
     seed_data_.clear(); seed_data_.shrink_to_fit();
@@ -430,6 +491,8 @@ void EngramIO::close() {
 
 bool EngramIO::open(const std::string& shard, const uint8_t* sec2, size_t sec2_bytes, size_t lru_rows, int io_threads, int qd, std::string& err) {
     close();
+    gguf_q4_mode_ = false;
+    row_bytes_ = ENGRAM_ROW_BYTES;
     io_threads_ = std::max(1, io_threads);
     qd_ = std::max(1, qd);
     strata::artifact::StrataFileReader hdr;
@@ -489,6 +552,42 @@ bool EngramIO::open(const std::string& shard, const uint8_t* sec2, size_t sec2_b
     return true;
 }
 
+bool EngramIO::open_gguf(const std::string& shard_path, uint64_t table_abs_offset, uint64_t num_rows, size_t lru_rows, int io_threads, int qd, std::string& err) {
+    close();
+    if (num_rows == 0) { err = "open_gguf: num_rows must be > 0"; return false; }
+    if (num_rows > std::numeric_limits<uint64_t>::max() / (uint64_t)ENGRAM_Q4_0_ROW_BYTES) {
+        err = "open_gguf: table byte size overflow";
+        return false;
+    }
+    const uint64_t table_bytes = num_rows * (uint64_t)ENGRAM_Q4_0_ROW_BYTES;
+    // Use buffered pread so arbitrary 54-byte row offsets never trip O_DIRECT alignment constraints.
+    if (!pf_.open_buffered(shard_path, err)) return false;
+    if (table_bytes > pf_.size() || table_abs_offset > pf_.size() - table_bytes) {
+        pf_.close();
+        err = "open_gguf: Q4_0 Engram table exceeds file bounds in " + shard_path;
+        return false;
+    }
+    io_threads_ = std::max(1, io_threads);
+    qd_ = std::max(1, qd);
+    gguf_q4_mode_ = true;
+    row_bytes_ = ENGRAM_Q4_0_ROW_BYTES;
+    gguf_table_off_ = table_abs_offset;
+    gguf_num_rows_ = num_rows;
+    total_pages_ = (table_bytes + ENGRAM_PAGE - 1) / ENGRAM_PAGE;
+    if (lru_rows > 0) {
+        lru_cap_ = lru_rows;
+        lru_keys_.assign(lru_cap_, EMPTY64);
+        lru_ref_.assign(lru_cap_, 0);
+        lru_data_.resize(lru_cap_ * row_bytes_);
+        size_t cap = 1;
+        while (cap < lru_cap_ + lru_cap_ / 3 + 1) cap <<= 1;
+        lru_mask_ = cap - 1;
+        lru_tab_.assign(cap, EMPTY32);
+    }
+    open_ = true;
+    return true;
+}
+
 int EngramIO::lru_find(uint64_t key) const {
     size_t p = (size_t)(mix64(key) & lru_mask_);
     for (;;) {
@@ -531,7 +630,7 @@ void EngramIO::lru_insert(uint64_t key, const uint8_t* raw) {
     if (lru_keys_[slot] != EMPTY64) lru_tab_erase(lru_keys_[slot]);
     lru_keys_[slot] = key;
     lru_ref_[slot] = 1;
-    std::memcpy(&lru_data_[slot * ENGRAM_ROW_BYTES], raw, ENGRAM_ROW_BYTES);
+    std::memcpy(&lru_data_[slot * row_bytes_], raw, row_bytes_);
     size_t p = (size_t)(mix64(key) & lru_mask_);
     while (lru_tab_[p] != EMPTY32) p = (p + 1) & lru_mask_;
     lru_tab_[p] = (uint32_t)slot;
@@ -539,8 +638,125 @@ void EngramIO::lru_insert(uint64_t key, const uint8_t* raw) {
     if (lru_used_ < lru_cap_) ++lru_used_;
 }
 
+bool EngramIO::fetch_q4_0_raw(const uint64_t* ids, size_t n, uint8_t* out_54b, std::string& err) {
+    if (!open_ || !gguf_q4_mode_) { err = "EngramIO not open in GGUF Q4_0 mode"; return false; }
+    std::lock_guard<std::mutex> lk(mu_);
+    auto t_start = Clock::now();
+    if (n == 0) return true;
+    if (!ids || !out_54b) { err = "fetch_q4_0_raw: null pointer"; return false; }
+#ifdef STRATA_NEGCTL_HY4_ENGRAM_BAD_OFFSET
+    constexpr uint64_t kRowStride = (uint64_t)ENGRAM_Q4_0_ROW_BYTES - 2u;  // intentional bad stride negative control
+#else
+    constexpr uint64_t kRowStride = (uint64_t)ENGRAM_Q4_0_ROW_BYTES;
+#endif
+    std::vector<size_t> miss_idx;
+    miss_idx.reserve(n);
+    uint64_t n_lru = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t id = ids[i];
+        if (id >= gguf_num_rows_) { err = "fetch_q4_0_raw: row id out of range"; return false; }
+        uint8_t* dst = out_54b + i * ENGRAM_Q4_0_ROW_BYTES;
+        if (lru_cap_) {
+            int s = lru_find(id);
+            if (s >= 0) {
+                std::memcpy(dst, &lru_data_[(size_t)s * row_bytes_], row_bytes_);
+                lru_ref_[(size_t)s] = 1;
+                ++n_lru;
+                continue;
+            }
+        }
+        miss_idx.push_back(i);
+    }
+    st_lookups_ += n;
+    st_lru_ += n_lru;
+    st_miss_ += miss_idx.size();
+    if (!miss_idx.empty()) {
+        auto t_io = Clock::now();
+        std::atomic<size_t> next{0};
+        std::atomic<bool> bad{false};
+        std::mutex emu;
+        std::string first_err;
+        auto worker = [&]() {
+            for (;;) {
+                const size_t k = next.fetch_add(1);
+                if (k >= miss_idx.size() || bad.load()) break;
+                const size_t oi = miss_idx[k];
+                const uint64_t id = ids[oi];
+                const uint64_t off = gguf_table_off_ + id * kRowStride;
+                std::string local_err;
+                if (!pf_.read_at(off, out_54b + oi * ENGRAM_Q4_0_ROW_BYTES, ENGRAM_Q4_0_ROW_BYTES, local_err)) {
+                    std::lock_guard<std::mutex> el(emu);
+                    if (!bad.exchange(true)) first_err = local_err;
+                    break;
+                }
+            }
+        };
+        const int nt = (int)std::min<size_t>((size_t)std::max(1, io_threads_), miss_idx.size());
+        if (nt <= 1 || miss_idx.size() < 4) {
+            worker();
+        } else {
+            helper_pool().run(nt, std::function<void()>(worker));
+        }
+        st_io_ns_ += ns_since(t_io);
+        if (bad.load()) { st_fetch_ns_ += ns_since(t_start); err = "fetch_q4_0_raw: " + first_err; return false; }
+        st_pages_ += miss_idx.size();
+        st_bytes_ += miss_idx.size() * ENGRAM_Q4_0_ROW_BYTES;
+        if (lru_cap_) {
+            for (size_t oi : miss_idx) {
+                const uint64_t id = ids[oi];
+                if (lru_find(id) < 0) lru_insert(id, out_54b + oi * ENGRAM_Q4_0_ROW_BYTES);
+            }
+        }
+    }
+    st_fetch_ns_ += ns_since(t_start);
+    return true;
+}
+
+bool EngramIO::fetch_q4_0_f32(const uint64_t* ids, size_t n, float* out_f32, std::string& err) {
+    if (n == 0) return true;
+    if (!out_f32) { err = "fetch_q4_0_f32: null output"; return false; }
+    std::vector<uint8_t> raw(n * ENGRAM_Q4_0_ROW_BYTES);
+    if (!fetch_q4_0_raw(ids, n, raw.data(), err)) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (!dequant_q4_0_row(raw.data() + i * ENGRAM_Q4_0_ROW_BYTES, out_f32 + i * ENGRAM_ROW_DIM, ENGRAM_ROW_DIM)) {
+            err = "fetch_q4_0_f32: dequant failed";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::string& err) {
     if (!open_) { err = "EngramIO not open"; return false; }
+    if (gguf_q4_mode_) {
+        if (n == 0) return true;
+        if (!out) { err = "fetch_raw: null output"; return false; }
+        std::vector<uint8_t> raw(n * ENGRAM_Q4_0_ROW_BYTES);
+        if (!fetch_q4_0_raw(ids, n, raw.data(), err)) return false;
+        float vals[ENGRAM_ROW_DIM];
+        for (size_t i = 0; i < n; ++i) {
+            if (!dequant_q4_0_row(raw.data() + i * ENGRAM_Q4_0_ROW_BYTES, vals, ENGRAM_ROW_DIM)) {
+                err = "fetch_raw: Q4_0 dequant failed";
+                return false;
+            }
+            float amax = 0.0f;
+            for (int d = 0; d < ENGRAM_ROW_DIM; ++d) {
+                const float a = std::fabs(vals[d]);
+                if (a > amax) amax = a;
+            }
+            const float scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+            uint8_t* dst = out + i * ENGRAM_ROW_BYTES;
+            std::memcpy(dst, &scale, 4);
+            for (int d = 0; d < ENGRAM_ROW_DIM; ++d) {
+                int q = (int)std::lrintf(vals[d] * inv);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                dst[4 + d] = (uint8_t)(int8_t)q;
+            }
+        }
+        return true;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     auto t_start = Clock::now();
     if (n == 0) return true;

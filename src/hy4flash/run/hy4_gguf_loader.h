@@ -1,0 +1,1099 @@
+// hy4_gguf_loader.h - Bounded multi-shard GGUF v3 loader for Hy4-Flash (hy_v4_flash).
+// Plain C++17 host-only header (no HIP/CUDA/ggml dependency).
+//
+// Features:
+//   - Auto-detects single GGUF files, split shards (*-00001-of-NNNNN.gguf), and directories of shards.
+//   - Bounded little-endian GGUF v3 header parsing with strict overflow checks and fail-closed rejection
+//     of truncated files, malformed metadata, duplicate tensors, and unsupported quant types.
+//   - Parses all hy_v4_flash.* metadata (incl. Engram/PLE tables, attention, RoPE, hyper-connections).
+//   - Maps GGUF tensor names (token_embd, output, blk.{L}.*) to canonical hy4 runner names.
+//   - Binds companion F32 .scale tensors for ROCmFPX types 101 (Q4_0_ROCMFP4_FAST) and 103 (Q8_0_ROCMFPX).
+//   - Provides overflow-safe 3D expert slicing for ffn_{gate,up,down}_exps.weight.
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "hy4_engram.h"
+#include "hy4_gguf_quants.h"
+#include "hy4_manifest.h"
+
+namespace hy4 {
+
+namespace gguf_detail {
+
+constexpr uint32_t kGgufMagic = 0x46554747u;  // "GGUF" LE
+constexpr uint32_t kGgufVersion3 = 3u;
+constexpr uint64_t kMaxStringLen = 16ull << 20;   // 16 MiB cap (chat templates/tokens fit easily)
+constexpr uint64_t kMaxArrayLen = 1ull << 24;     // 16M elements cap
+constexpr uint64_t kMaxTensorsPerShard = 1u << 20;
+constexpr uint64_t kMaxKvPerShard = 1u << 20;
+
+// GGUF metadata value types
+enum GgufValType : uint32_t {
+    GV_UINT8 = 0,
+    GV_INT8 = 1,
+    GV_UINT16 = 2,
+    GV_INT16 = 3,
+    GV_UINT32 = 4,
+    GV_INT32 = 5,
+    GV_FLOAT32 = 6,
+    GV_BOOL = 7,
+    GV_STRING = 8,
+    GV_ARRAY = 9,
+    GV_UINT64 = 10,
+    GV_INT64 = 11,
+    GV_FLOAT64 = 12,
+};
+
+inline bool scalar_type_size(uint32_t t, uint64_t& sz) {
+    switch (t) {
+        case GV_UINT8:
+        case GV_INT8:
+        case GV_BOOL:
+            sz = 1;
+            return true;
+        case GV_UINT16:
+        case GV_INT16:
+            sz = 2;
+            return true;
+        case GV_UINT32:
+        case GV_INT32:
+        case GV_FLOAT32:
+            sz = 4;
+            return true;
+        case GV_UINT64:
+        case GV_INT64:
+        case GV_FLOAT64:
+            sz = 8;
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline int seek_abs(FILE* f, uint64_t off) {
+#if defined(_WIN32)
+    return _fseeki64(f, (long long)off, SEEK_SET);
+#else
+    return fseeko(f, (off_t)off, SEEK_SET);
+#endif
+}
+
+inline bool file_size_of(FILE* f, uint64_t& out_size) {
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) return false;
+    const long long sz = _ftelli64(f);
+    if (sz < 0) return false;
+    if (_fseeki64(f, 0, SEEK_SET) != 0) return false;
+    out_size = (uint64_t)sz;
+    return true;
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) return false;
+    const off_t sz = ftello(f);
+    if (sz < 0) return false;
+    if (fseeko(f, 0, SEEK_SET) != 0) return false;
+    out_size = (uint64_t)sz;
+    return true;
+#endif
+}
+
+struct BoundedReader {
+    FILE* f = nullptr;
+    uint64_t pos = 0;
+    uint64_t size = 0;
+
+    bool read_bytes(void* dst, size_t n) {
+        if (n > size || pos > size - n) return false;
+        if (n == 0) return true;
+        if (std::fread(dst, 1, n, f) != n) return false;
+        pos += n;
+        return true;
+    }
+
+    bool skip(uint64_t n) {
+        if (n > size || pos > size - n) return false;
+        if (n == 0) return true;
+        pos += n;
+        return seek_abs(f, pos) == 0;
+    }
+
+    bool read_u8(uint8_t& v) { return read_bytes(&v, 1); }
+    bool read_i8(int8_t& v) { return read_bytes(&v, 1); }
+
+    bool read_u16(uint16_t& v) {
+        uint8_t b[2];
+        if (!read_bytes(b, 2)) return false;
+        v = (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
+        return true;
+    }
+
+    bool read_i16(int16_t& v) {
+        uint16_t u = 0;
+        if (!read_u16(u)) return false;
+        std::memcpy(&v, &u, 2);
+        return true;
+    }
+
+    bool read_u32(uint32_t& v) {
+        uint8_t b[4];
+        if (!read_bytes(b, 4)) return false;
+        v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+        return true;
+    }
+
+    bool read_i32(int32_t& v) {
+        uint32_t u = 0;
+        if (!read_u32(u)) return false;
+        std::memcpy(&v, &u, 4);
+        return true;
+    }
+
+    bool read_u64(uint64_t& v) {
+        uint8_t b[8];
+        if (!read_bytes(b, 8)) return false;
+        v = 0;
+        for (int i = 0; i < 8; ++i) v |= (uint64_t)b[i] << (i * 8);
+        return true;
+    }
+
+    bool read_i64(int64_t& v) {
+        uint64_t u = 0;
+        if (!read_u64(u)) return false;
+        std::memcpy(&v, &u, 8);
+        return true;
+    }
+
+    bool read_f32(float& v) {
+        uint32_t u = 0;
+        if (!read_u32(u)) return false;
+        std::memcpy(&v, &u, 4);
+        return true;
+    }
+
+    bool read_f64(double& v) {
+        uint64_t u = 0;
+        if (!read_u64(u)) return false;
+        std::memcpy(&v, &u, 8);
+        return true;
+    }
+
+    bool read_str(std::string& out, uint64_t max_len = kMaxStringLen) {
+        uint64_t len = 0;
+        if (!read_u64(len) || len > max_len) return false;
+        if (len > size || pos > size - len) return false;
+        out.resize((size_t)len);
+        return len == 0 || read_bytes(&out[0], (size_t)len);
+    }
+
+    bool skip_str(uint64_t max_len = kMaxStringLen) {
+        uint64_t len = 0;
+        if (!read_u64(len) || len > max_len) return false;
+        return skip(len);
+    }
+};
+
+struct KvVal {
+    uint32_t type = 0;
+    uint32_t elem_type = 0;  // for GV_ARRAY
+    uint64_t u = 0;
+    int64_t i = 0;
+    double f = 0.0;
+    bool b = false;
+    std::string s;
+    std::vector<uint64_t> au;
+    std::vector<int64_t> ai;
+    std::vector<double> af;
+    std::vector<uint8_t> ab;
+
+    bool is_int() const {
+        return type == GV_UINT8 || type == GV_INT8 || type == GV_UINT16 || type == GV_INT16 ||
+               type == GV_UINT32 || type == GV_INT32 || type == GV_UINT64 || type == GV_INT64;
+    }
+    int64_t as_i64() const {
+        if (type == GV_UINT8 || type == GV_UINT16 || type == GV_UINT32 || type == GV_UINT64) return (int64_t)u;
+        return i;
+    }
+    uint64_t as_u64() const {
+        if (type == GV_INT8 || type == GV_INT16 || type == GV_INT32 || type == GV_INT64) return (uint64_t)i;
+        return u;
+    }
+    double as_f64() const {
+        if (type == GV_FLOAT32 || type == GV_FLOAT64) return f;
+        return (double)as_i64();
+    }
+};
+
+inline bool should_keep_array_kv(const std::string& key) {
+    return key == "hy_v4_flash.swiglu_clamp_exp" ||
+           key == "hy_v4_flash.attention.head_count" ||
+           key == "hy_v4_flash.attention.sliding_window_pattern" ||
+           key == "hy_v4_flash.attention.indexer.types" ||
+           key == "hy_v4_flash.ple.layers" ||
+           key == "hy_v4_flash.ple.layer_multipliers" ||
+           key == "hy_v4_flash.ple.head_offsets" ||
+           key == "hy_v4_flash.ple.head_vocab_sizes" ||
+           key == "hy_v4_flash.engram.token_map";
+}
+
+inline bool read_kv_val(BoundedReader& br, const std::string& key, uint32_t t, KvVal& out, bool& keep, std::string& err, int depth = 0) {
+    out = KvVal{};
+    out.type = t;
+    keep = true;
+    switch (t) {
+        case GV_UINT8: { uint8_t x = 0; if (!br.read_u8(x)) { err = "truncated uint8 kv: " + key; return false; } out.u = x; return true; }
+        case GV_INT8: { int8_t x = 0; if (!br.read_i8(x)) { err = "truncated int8 kv: " + key; return false; } out.i = x; return true; }
+        case GV_UINT16: { uint16_t x = 0; if (!br.read_u16(x)) { err = "truncated uint16 kv: " + key; return false; } out.u = x; return true; }
+        case GV_INT16: { int16_t x = 0; if (!br.read_i16(x)) { err = "truncated int16 kv: " + key; return false; } out.i = x; return true; }
+        case GV_UINT32: { uint32_t x = 0; if (!br.read_u32(x)) { err = "truncated uint32 kv: " + key; return false; } out.u = x; return true; }
+        case GV_INT32: { int32_t x = 0; if (!br.read_i32(x)) { err = "truncated int32 kv: " + key; return false; } out.i = x; return true; }
+        case GV_UINT64: { uint64_t x = 0; if (!br.read_u64(x)) { err = "truncated uint64 kv: " + key; return false; } out.u = x; return true; }
+        case GV_INT64: { int64_t x = 0; if (!br.read_i64(x)) { err = "truncated int64 kv: " + key; return false; } out.i = x; return true; }
+        case GV_FLOAT32: { float x = 0.0f; if (!br.read_f32(x)) { err = "truncated float32 kv: " + key; return false; } out.f = x; return true; }
+        case GV_FLOAT64: { double x = 0.0; if (!br.read_f64(x)) { err = "truncated float64 kv: " + key; return false; } out.f = x; return true; }
+        case GV_BOOL: { uint8_t x = 0; if (!br.read_u8(x)) { err = "truncated bool kv: " + key; return false; } out.b = (x != 0); return true; }
+        case GV_STRING:
+            if (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges") {
+                keep = false;
+                if (!br.skip_str()) { err = "truncated string kv: " + key; return false; }
+                return true;
+            }
+            if (!br.read_str(out.s)) { err = "truncated string kv: " + key; return false; }
+            return true;
+        case GV_ARRAY: {
+            if (depth > 2) { err = "GGUF array nesting too deep: " + key; return false; }
+            uint32_t et = 0;
+            uint64_t count = 0;
+            if (!br.read_u32(et) || !br.read_u64(count)) { err = "truncated array header: " + key; return false; }
+            if (count > kMaxArrayLen) { err = "implausible GGUF array length: " + key; return false; }
+            out.elem_type = et;
+            const bool store = (depth == 0) && should_keep_array_kv(key);
+            if (!store) {
+                keep = false;
+                uint64_t esz = 0;
+                if (scalar_type_size(et, esz)) {
+                    if (count > std::numeric_limits<uint64_t>::max() / esz) { err = "array byte size overflow: " + key; return false; }
+                    if (!br.skip(count * esz)) { err = "truncated array payload: " + key; return false; }
+                    return true;
+                }
+                if (et == GV_STRING) {
+                    for (uint64_t i = 0; i < count; ++i) {
+                        if (!br.skip_str()) { err = "truncated string array element: " + key; return false; }
+                    }
+                    return true;
+                }
+                if (et == GV_ARRAY) {
+                    for (uint64_t i = 0; i < count; ++i) {
+                        KvVal dummy;
+                        bool dk = false;
+                        if (!read_kv_val(br, key, et, dummy, dk, err, depth + 1)) return false;
+                    }
+                    return true;
+                }
+                err = "unknown GGUF array element type " + std::to_string(et) + " for " + key;
+                return false;
+            }
+            // Stored metadata array
+            uint64_t esz = 0;
+            if (!scalar_type_size(et, esz)) { err = "unsupported stored array type for " + key; return false; }
+            if (count > std::numeric_limits<uint64_t>::max() / esz) { err = "array byte size overflow: " + key; return false; }
+            if (count * esz > br.size || br.pos > br.size - count * esz) { err = "truncated array payload: " + key; return false; }
+            if (et == GV_BOOL) {
+                out.ab.resize((size_t)count);
+                for (uint64_t i = 0; i < count; ++i) {
+                    uint8_t v = 0;
+                    if (!br.read_u8(v)) { err = "truncated bool array: " + key; return false; }
+                    out.ab[(size_t)i] = v ? 1 : 0;
+                }
+            } else if (et == GV_FLOAT32 || et == GV_FLOAT64) {
+                out.af.resize((size_t)count);
+                for (uint64_t i = 0; i < count; ++i) {
+                    if (et == GV_FLOAT32) {
+                        float v = 0.0f;
+                        if (!br.read_f32(v)) { err = "truncated f32 array: " + key; return false; }
+                        out.af[(size_t)i] = v;
+                    } else {
+                        double v = 0.0;
+                        if (!br.read_f64(v)) { err = "truncated f64 array: " + key; return false; }
+                        out.af[(size_t)i] = v;
+                    }
+                }
+            } else if (et == GV_UINT8 || et == GV_UINT16 || et == GV_UINT32 || et == GV_UINT64) {
+                out.au.resize((size_t)count);
+                for (uint64_t i = 0; i < count; ++i) {
+                    uint64_t v = 0;
+                    bool ok = false;
+                    if (et == GV_UINT8) { uint8_t x = 0; ok = br.read_u8(x); v = x; }
+                    else if (et == GV_UINT16) { uint16_t x = 0; ok = br.read_u16(x); v = x; }
+                    else if (et == GV_UINT32) { uint32_t x = 0; ok = br.read_u32(x); v = x; }
+                    else { ok = br.read_u64(v); }
+                    if (!ok) { err = "truncated uint array: " + key; return false; }
+                    out.au[(size_t)i] = v;
+                }
+            } else {
+                out.ai.resize((size_t)count);
+                for (uint64_t i = 0; i < count; ++i) {
+                    int64_t v = 0;
+                    bool ok = false;
+                    if (et == GV_INT8) { int8_t x = 0; ok = br.read_i8(x); v = x; }
+                    else if (et == GV_INT16) { int16_t x = 0; ok = br.read_i16(x); v = x; }
+                    else if (et == GV_INT32) { int32_t x = 0; ok = br.read_i32(x); v = x; }
+                    else { ok = br.read_i64(v); }
+                    if (!ok) { err = "truncated int array: " + key; return false; }
+                    out.ai[(size_t)i] = v;
+                }
+            }
+            return true;
+        }
+        default:
+            err = "unknown GGUF metadata value type " + std::to_string(t) + " for " + key;
+            return false;
+    }
+}
+
+inline bool parse_split_suffix(const std::string& filename, std::string& stem, int& shard_idx, int& shard_count) {
+    // Matches "<stem>-NNNNN-of-MMMMM.gguf" (exactly 5 ASCII digits each)
+    const std::string suf = ".gguf";
+    if (filename.size() <= 19) return false;  // min: "x-00001-of-00001.gguf" (21 bytes)
+    if (filename.compare(filename.size() - suf.size(), suf.size(), suf) != 0) return false;
+    const size_t base = filename.size() - suf.size();  // points at ".gguf"
+    if (base < 16) return false;
+    const size_t p_cnt = base - 5;
+    const size_t p_of = p_cnt - 4;
+    const size_t p_idx = p_of - 5;
+    const size_t p_dash = p_idx - 1;
+    if (p_dash == 0 || filename[p_dash] != '-') return false;
+    if (filename.compare(p_of, 4, "-of-") != 0) return false;
+    auto parse5 = [&](size_t off, int& out) -> bool {
+        int val = 0;
+        for (int i = 0; i < 5; ++i) {
+            const char c = filename[off + (size_t)i];
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        out = val;
+        return true;
+    };
+    if (!parse5(p_idx, shard_idx) || !parse5(p_cnt, shard_count)) return false;
+    if (shard_idx < 1 || shard_count < 1 || shard_idx > shard_count) return false;
+    stem = filename.substr(0, p_dash);
+    return true;
+}
+
+}  // namespace gguf_detail
+
+// ---- Tensor suffix helpers ----
+inline bool ends_with_scale_suffix(const std::string& name) {
+    return name.size() > 6 && name.compare(name.size() - 6, 6, ".scale") == 0;
+}
+
+inline std::string scale_to_weight_name(const std::string& scale_name) {
+    if (!ends_with_scale_suffix(scale_name)) return scale_name;
+    return scale_name.substr(0, scale_name.size() - 6) + ".weight";
+}
+
+// ---- Canonical GGUF -> hy4 (.strata) tensor name mapping ----
+inline std::string map_hy4_gguf_tensor_name(const std::string& g) {
+    if (g == "token_embd.weight") return "model.embed_tokens.weight";
+    if (g == "output.weight") return "lm_head.weight";
+    if (g == "output_norm.weight") return "model.norm.weight";
+    if (g == "output_hc_fn.weight") return "model.hc_head.hc_head_fn";
+    if (g == "output_hc_scale.weight") return "model.hc_head.hc_head_scale";
+    if (g == "output_hc_base.weight") return "model.hc_head.hc_head_base";
+    if (g == "per_layer_token_embd.weight") return g;  // inline Q4_0 Engram table
+
+    if (g.rfind("blk.", 0) == 0) {
+        const size_t dot2 = g.find('.', 4);
+        if (dot2 != std::string::npos) {
+            const std::string lstr = g.substr(4, dot2 - 4);
+            bool all_digits = !lstr.empty();
+            for (char ch : lstr) {
+                if (!std::isdigit((unsigned char)ch)) { all_digits = false; break; }
+            }
+            if (all_digits) {
+                const std::string suf = g.substr(dot2 + 1);
+                const std::string pf = "model.layers." + lstr + ".";
+                if (suf == "attn_norm.weight") return pf + "input_layernorm.weight";
+                if (suf == "post_attention_norm.weight") return pf + "post_attention_layernorm.weight";
+                if (suf == "ffn_norm.weight") return pf + "pre_feedforward_layernorm.weight";
+                if (suf == "post_ffw_norm.weight") return pf + "post_feedforward_layernorm.weight";
+                if (suf == "attn_q_a.weight") return pf + "self_attn.q_a_proj.weight";
+                if (suf == "attn_q_a_norm.weight") return pf + "self_attn.q_a_layernorm.weight";
+                if (suf == "attn_q_b.weight") return pf + "self_attn.q_b_proj.weight";
+                if (suf == "attn_kv_a_mqa.weight") return pf + "self_attn.kv_a_proj_with_mqa.weight";
+                if (suf == "attn_kv_a_norm.weight") return pf + "self_attn.kv_a_layernorm.weight";
+                if (suf == "attn_k_b.weight") return pf + "self_attn.k_b_proj.weight";
+                if (suf == "attn_v_b.weight") return pf + "self_attn.v_b_proj.weight";
+                if (suf == "attn_output.weight") return pf + "self_attn.o_proj.weight";
+                if (suf == "attn_gate.weight") return pf + "self_attn.linear_gate.weight";
+                if (suf == "attn_sinks.weight") return pf + "self_attn.sinks.weight";
+                if (suf == "hc_attn_fn.weight") return pf + "hc_attn_layer.hc_pre.hc_fn";
+                if (suf == "hc_attn_scale.weight") return pf + "hc_attn_layer.hc_pre.hc_scale";
+                if (suf == "hc_attn_base.weight") return pf + "hc_attn_layer.hc_pre.hc_base";
+                if (suf == "hc_ffn_fn.weight") return pf + "hc_mlp_layer.hc_pre.hc_fn";
+                if (suf == "hc_ffn_scale.weight") return pf + "hc_mlp_layer.hc_pre.hc_scale";
+                if (suf == "hc_ffn_base.weight") return pf + "hc_mlp_layer.hc_pre.hc_base";
+                if (suf == "ffn_gate.weight") return pf + "mlp.gate_proj.weight";
+                if (suf == "ffn_up.weight") return pf + "mlp.up_proj.weight";
+                if (suf == "ffn_down.weight") return pf + "mlp.down_proj.weight";
+                if (suf == "ffn_gate_inp.weight") return pf + "mlp.gate.weight";
+                if (suf == "exp_probs_b.bias") return pf + "mlp.gate.e_score_correction_bias";
+                if (suf == "ffn_gate_shexp.weight") return pf + "mlp.shared_experts.gate_proj.weight";
+                if (suf == "ffn_up_shexp.weight") return pf + "mlp.shared_experts.up_proj.weight";
+                if (suf == "ffn_down_shexp.weight") return pf + "mlp.shared_experts.down_proj.weight";
+                if (suf == "ffn_routed_up.weight") return pf + "mlp.routed_up_proj.weight";
+                if (suf == "ffn_routed_down.weight") return pf + "mlp.routed_down_proj.weight";
+                if (suf == "ffn_gate_exps.weight") return pf + "mlp.experts.gate_proj.weight";
+                if (suf == "ffn_up_exps.weight") return pf + "mlp.experts.up_proj.weight";
+                if (suf == "ffn_down_exps.weight") return pf + "mlp.experts.down_proj.weight";
+                if (suf == "indexer.attn_k.weight") return pf + "self_attn.compressed_indexer.token_key_projection.weight";
+                if (suf == "indexer.k_norm.weight") return pf + "self_attn.compressed_indexer.token_key_norm.weight";
+                if (suf == "indexer.attn_q_b.weight") return pf + "self_attn.compressed_indexer.query_projection.weight";
+                if (suf == "indexer.proj.weight") return pf + "self_attn.compressed_indexer.head_weight_projection.weight";
+                if (suf == "indexer_compressor_ape.weight") return pf + "self_attn.compressed_indexer.compressor.ape.weight";
+                if (suf == "indexer_compressor_gate.weight") return pf + "self_attn.compressed_indexer.compressor.gate_proj.weight";
+                if (suf == "indexer_compressor_norm.weight") return pf + "self_attn.compressed_indexer.compressor.norm.weight";
+                if (suf == "indexer_compressor_value.weight") return pf + "self_attn.compressed_indexer.compressor.value_proj.weight";
+                if (suf == "engram_gate.weight") return pf + "engram_layer.gate.weight";
+                if (suf == "engram_hc_scale.weight") return pf + "engram_layer.unified_per_hc_scales";
+                if (suf == "engram_kv.weight") return pf + "engram_layer.kv_proj.weight";
+                if (suf == "engram_kv_b.weight") return pf + "engram_layer.kv_proj.bias";
+                if (suf == "engram_lookup_norm.weight") return pf + "engram_layer.lookup_per_head_norms.weight";
+                if (suf == "engram_pre_gamma.weight") return pf + "engram_layer.unified_pre_gamma";
+            }
+        }
+    }
+    return g;
+}
+
+// ---- Path detection & multi-shard discovery ----
+inline bool is_gguf_path(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec)) {
+        const std::string ext = fs::path(path).extension().string();
+        std::string lo = ext;
+        for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+        return lo == ".gguf";
+    }
+    if (fs::is_directory(path, ec)) {
+        for (const auto& ent : fs::directory_iterator(path, ec)) {
+            if (ent.is_regular_file(ec)) {
+                std::string lo = ent.path().extension().string();
+                for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+                if (lo == ".gguf") return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool discover_gguf_shards(const std::string& path, std::vector<std::string>& out_shards, std::string& err) {
+    namespace fs = std::filesystem;
+    out_shards.clear();
+    std::error_code ec;
+    const fs::path p(path);
+    if (!fs::exists(p, ec)) {
+        err = "GGUF path does not exist: " + path;
+        return false;
+    }
+    if (fs::is_directory(p, ec)) {
+        std::vector<fs::path> ggufs;
+        for (const auto& ent : fs::directory_iterator(p, ec)) {
+            if (ec) { err = "failed to iterate directory: " + path; return false; }
+            if (!ent.is_regular_file(ec)) continue;
+            std::string lo = ent.path().extension().string();
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if (lo == ".gguf") ggufs.push_back(ent.path());
+        }
+        if (ggufs.empty()) { err = "no .gguf files found in directory: " + path; return false; }
+        std::sort(ggufs.begin(), ggufs.end());
+        // If directory contains split shards, validate stem/index/count contiguity
+        std::string stem0;
+        int idx0 = 0, cnt0 = 0;
+        if (gguf_detail::parse_split_suffix(ggufs[0].filename().string(), stem0, idx0, cnt0)) {
+            std::map<int, std::string> by_idx;
+            for (const auto& gp : ggufs) {
+                std::string st;
+                int si = 0, sc = 0;
+                if (gguf_detail::parse_split_suffix(gp.filename().string(), st, si, sc) && st == stem0) {
+                    if (sc != cnt0) { err = "inconsistent GGUF shard count in " + gp.string(); return false; }
+                    if (by_idx.count(si)) { err = "duplicate GGUF shard index " + std::to_string(si); return false; }
+                    by_idx[si] = gp.string();
+                }
+            }
+            if ((int)by_idx.size() != cnt0) {
+                err = "missing GGUF shard(s): found " + std::to_string(by_idx.size()) + " of " + std::to_string(cnt0);
+                return false;
+            }
+            for (int i = 1; i <= cnt0; ++i) {
+                auto it = by_idx.find(i);
+                if (it == by_idx.end()) { err = "missing GGUF shard " + std::to_string(i) + " of " + std::to_string(cnt0); return false; }
+                out_shards.push_back(it->second);
+            }
+            return true;
+        }
+        if (ggufs.size() > 1) {
+            err = "multiple non-split .gguf files in directory " + path + "; pass explicit shard path";
+            return false;
+        }
+        out_shards.push_back(ggufs[0].string());
+        return true;
+    }
+    if (!fs::is_regular_file(p, ec)) {
+        err = "GGUF path is neither a regular file nor directory: " + path;
+        return false;
+    }
+    std::string stem;
+    int idx = 0, cnt = 0;
+    if (!gguf_detail::parse_split_suffix(p.filename().string(), stem, idx, cnt)) {
+        out_shards.push_back(p.string());
+        return true;
+    }
+    const fs::path dir = p.parent_path().empty() ? fs::path(".") : p.parent_path();
+    for (int i = 1; i <= cnt; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", i, cnt);
+        const fs::path sp = dir / (stem + buf);
+        if (!fs::is_regular_file(sp, ec)) {
+            err = "missing GGUF shard: " + sp.string();
+            return false;
+        }
+        out_shards.push_back(sp.string());
+    }
+    return true;
+}
+
+// ---- Parsed GGUF tensor record ----
+struct GgufTensorEntry {
+    std::string gguf_name;
+    std::string mapped_name;
+    std::vector<uint64_t> dims;   // GGUF order: dims[0] varies fastest (K)
+    uint32_t ggml_type = 0;
+    int fmt = -1;
+    uint32_t shard_idx = 0;
+    uint64_t data_offset = 0;     // relative to shard data section
+    uint64_t file_offset = 0;     // absolute byte offset in shard file
+    uint64_t bytes = 0;
+
+    // Companion F32 .scale tensor (for ROCmFPX types 101 / 103)
+    bool has_scale = false;
+    std::string scale_name;
+    uint32_t scale_shard_idx = 0;
+    uint64_t scale_file_offset = 0;
+    uint64_t scale_bytes = 0;
+    uint64_t scale_count = 0;
+    float tensor_scale = 1.0f;    // loaded scalar when scale_count == 1
+};
+
+// Overflow-safe byte offset & size of expert slice `expert_id` in a 3D GGUF tensor shaped (K, N, E).
+inline bool gguf_expert_slice(const GgufTensorEntry& t, uint64_t expert_id, uint64_t& abs_file_off, uint64_t& slice_bytes, std::string& err) {
+    if (t.dims.size() != 3) { err = "gguf_expert_slice: tensor is not 3D: " + t.gguf_name; return false; }
+    if (expert_id >= t.dims[2]) { err = "gguf_expert_slice: expert_id out of range for " + t.gguf_name; return false; }
+    uint64_t rb = 0;
+    if (!gguf_hy4_row_bytes(t.ggml_type, t.dims[0], rb)) { err = "gguf_expert_slice: bad row geometry for " + t.gguf_name; return false; }
+    if (t.dims[1] > std::numeric_limits<uint64_t>::max() / rb) { err = "gguf_expert_slice: slice size overflow for " + t.gguf_name; return false; }
+    const uint64_t sb = rb * t.dims[1];
+    if (expert_id > std::numeric_limits<uint64_t>::max() / sb) { err = "gguf_expert_slice: offset overflow for " + t.gguf_name; return false; }
+    const uint64_t rel = expert_id * sb;
+    if (rel > t.bytes || sb > t.bytes - rel) { err = "gguf_expert_slice: slice exceeds tensor bytes for " + t.gguf_name; return false; }
+    if (t.file_offset > std::numeric_limits<uint64_t>::max() - rel) { err = "gguf_expert_slice: file offset overflow"; return false; }
+    abs_file_off = t.file_offset + rel;
+    slice_bytes = sb;
+    return true;
+}
+
+struct GgufShardMeta {
+    std::string path;
+    uint64_t file_size = 0;
+    uint64_t data_offset = 0;
+    uint64_t alignment = 32;
+    uint64_t tensor_count = 0;
+};
+
+struct GgufModelIndex {
+    std::vector<std::string> shard_paths;
+    std::vector<GgufShardMeta> shard_meta;
+    std::string architecture;
+    std::string model_name;
+    uint32_t file_type = 0;
+    std::string chat_template;
+
+    Cfg cfg;
+    EngramCfg engram_cfg;
+    EngramMeta engram_meta;
+    bool has_engram_meta = false;
+
+    std::unordered_map<std::string, GgufTensorEntry> tensors;
+    std::unordered_map<std::string, std::string> by_mapped_name;  // mapped -> gguf_name
+
+    // Inline Q4_0 Engram table (per_layer_token_embd.weight)
+    bool has_engram_table = false;
+    uint32_t engram_table_shard_idx = 0;
+    uint64_t engram_table_file_offset = 0;
+    uint64_t engram_table_rows = 0;
+    uint64_t engram_table_dim = 0;
+    uint32_t engram_table_type = 0;
+
+    const GgufTensorEntry* find_gguf(const std::string& name) const {
+        auto it = tensors.find(name);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+    const GgufTensorEntry* find_mapped(const std::string& mapped_name) const {
+        auto it = by_mapped_name.find(mapped_name);
+        if (it == by_mapped_name.end()) return nullptr;
+        return find_gguf(it->second);
+    }
+};
+
+// Bounded read of raw bytes from a shard file.
+inline bool read_gguf_range(const std::string& shard_path, uint64_t file_offset, void* dst, size_t nbytes, std::string& err) {
+    if (nbytes == 0) return true;
+    if (!dst) { err = "read_gguf_range: null destination"; return false; }
+    FILE* f = std::fopen(shard_path.c_str(), "rb");
+    if (!f) { err = "read_gguf_range: cannot open " + shard_path; return false; }
+    uint64_t fsz = 0;
+    if (!gguf_detail::file_size_of(f, fsz)) { std::fclose(f); err = "read_gguf_range: stat failed for " + shard_path; return false; }
+    if (nbytes > fsz || file_offset > fsz - nbytes) {
+        std::fclose(f);
+        err = "read_gguf_range: out of bounds in " + shard_path;
+        return false;
+    }
+    if (gguf_detail::seek_abs(f, file_offset) != 0 || std::fread(dst, 1, nbytes, f) != nbytes) {
+        std::fclose(f);
+        err = "read_gguf_range: short read in " + shard_path;
+        return false;
+    }
+    std::fclose(f);
+    return true;
+}
+
+inline bool read_gguf_scale_values(const GgufModelIndex& idx, const GgufTensorEntry& t, std::vector<float>& out, std::string& err) {
+    out.clear();
+    if (!t.has_scale) {
+        out.push_back(1.0f);
+        return true;
+    }
+    if (t.scale_shard_idx >= idx.shard_paths.size()) {
+        err = "read_gguf_scale_values: invalid shard idx for " + t.scale_name;
+        return false;
+    }
+    if (t.scale_count == 0 || t.scale_bytes != t.scale_count * 4u) {
+        err = "read_gguf_scale_values: bad scale byte size for " + t.scale_name;
+        return false;
+    }
+    std::vector<uint8_t> raw((size_t)t.scale_bytes);
+    if (!read_gguf_range(idx.shard_paths[t.scale_shard_idx], t.scale_file_offset, raw.data(), raw.size(), err)) return false;
+    out.resize((size_t)t.scale_count);
+    for (uint64_t i = 0; i < t.scale_count; ++i) {
+        const float v = hy4_u32_as_f32(hy4_ld_u32_le(raw.data() + (size_t)i * 4));
+        if (!std::isfinite(v)) {
+            err = "read_gguf_scale_values: non-finite scale in " + t.scale_name;
+            return false;
+        }
+        out[(size_t)i] = v;
+    }
+    return true;
+}
+
+inline bool parse_hy4_gguf_metadata(const std::map<std::string, gguf_detail::KvVal>& kvs, GgufModelIndex& idx, std::string& err) {
+    auto get = [&](const std::string& k) -> const gguf_detail::KvVal* {
+        auto it = kvs.find(k);
+        return it == kvs.end() ? nullptr : &it->second;
+    };
+    const auto* arch = get("general.architecture");
+    if (!arch || arch->type != gguf_detail::GV_STRING) {
+        err = "GGUF missing general.architecture";
+        return false;
+    }
+    idx.architecture = arch->s;
+    if (idx.architecture != "hy_v4_flash") {
+        err = "GGUF unsupported architecture '" + idx.architecture + "' (expected 'hy_v4_flash')";
+        return false;
+    }
+    if (const auto* nm = get("general.name"); nm && nm->type == gguf_detail::GV_STRING) idx.model_name = nm->s;
+    if (const auto* ft = get("general.file_type"); ft && ft->is_int()) idx.file_type = (uint32_t)ft->as_u64();
+    if (const auto* ct = get("tokenizer.chat_template"); ct && ct->type == gguf_detail::GV_STRING) idx.chat_template = ct->s;
+
+    Cfg& c = idx.cfg;
+    if (const auto* v = get("hy_v4_flash.block_count"); v && v->is_int()) c.n_layers = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.embedding_length"); v && v->is_int()) c.hidden = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.vocab_size"); v && v->is_int()) c.vocab = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.expert_count"); v && v->is_int()) c.n_experts = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.expert_used_count"); v && v->is_int()) c.top_k = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.expert_weights_scale")) c.routed_scale = (float)v->as_f64();
+    if (const auto* v = get("hy_v4_flash.attention.q_lora_rank"); v && v->is_int()) c.q_lora = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.attention.kv_lora_rank"); v && v->is_int()) c.kv_lora = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.attention.key_length_mla"); v && v->is_int()) c.qk_head = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.attention.value_length_mla"); v && v->is_int()) c.v_head = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.rope.dimension_count"); v && v->is_int()) c.qk_rope = (int)v->as_i64();
+    if (c.qk_head > c.qk_rope) c.qk_nope = c.qk_head - c.qk_rope;
+    if (const auto* v = get("hy_v4_flash.attention.layer_norm_rms_epsilon")) c.rms_eps = (float)v->as_f64();
+    if (const auto* v = get("hy_v4_flash.attention.sliding_window"); v && v->is_int()) c.window = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.attention.indexer.head_count"); v && v->is_int()) c.n_idx_head = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.attention.indexer.key_length"); v && v->is_int()) c.idx_dim = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.attention.indexer.top_k"); v && v->is_int()) c.index_topk = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.attention.indexer.kpool"); v && v->is_int()) c.kpool = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.rope.freq_base")) c.theta_sparse = v->as_f64();
+    if (const auto* v = get("hy_v4_flash.rope.freq_base_swa")) c.theta_swa = v->as_f64();
+    if (const auto* v = get("hy_v4_flash.hyper_connection.count"); v && v->is_int()) c.hc = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_flash.hyper_connection.epsilon")) c.hc_eps = (float)v->as_f64();
+    if (const auto* v = get("hy_v4_flash.hyper_connection.magnitude")) c.hc_mag = (float)v->as_f64();
+    if (const auto* v = get("tokenizer.ggml.bos_token_id"); v && v->is_int()) c.bos = (int)v->as_i64();
+    if (const auto* v = get("tokenizer.ggml.eos_token_id"); v && v->is_int()) c.eos = (int)v->as_i64();
+
+    if (c.n_layers <= 0 || c.hidden <= 0 || c.vocab <= 0) {
+        err = "GGUF invalid hy_v4_flash core dimensions";
+        return false;
+    }
+
+    if (const auto* sw = get("hy_v4_flash.swiglu_clamp_exp"); sw && !sw->af.empty()) {
+        c.swiglu_limit = (float)sw->af[0];
+    }
+
+    c.is_swa.assign((size_t)c.n_layers, 0);
+    if (const auto* swa = get("hy_v4_flash.attention.sliding_window_pattern"); swa && swa->type == gguf_detail::GV_ARRAY) {
+        if ((int)swa->ab.size() != c.n_layers) {
+            err = "GGUF sliding_window_pattern size mismatch";
+            return false;
+        }
+        for (int i = 0; i < c.n_layers; ++i) c.is_swa[(size_t)i] = swa->ab[(size_t)i] ? 1 : 0;
+    }
+
+    if (const auto* hc_arr = get("hy_v4_flash.attention.head_count"); hc_arr && hc_arr->type == gguf_detail::GV_ARRAY) {
+        const size_t n = !hc_arr->ai.empty() ? hc_arr->ai.size() : hc_arr->au.size();
+        if ((int)n != c.n_layers) {
+            err = "GGUF attention.head_count size mismatch";
+            return false;
+        }
+        bool got_sparse = false, got_swa = false;
+        for (int i = 0; i < c.n_layers; ++i) {
+            const int h = !hc_arr->ai.empty() ? (int)hc_arr->ai[(size_t)i] : (int)hc_arr->au[(size_t)i];
+            if (c.is_swa[(size_t)i]) {
+                if (!got_swa) { c.heads_swa = h; got_swa = true; }
+            } else {
+                if (!got_sparse) { c.heads_sparse = h; got_sparse = true; }
+            }
+        }
+    }
+
+    // Engram / PLE metadata (optional for minimal synthetic tests, required when present)
+    const auto* ple_layers = get("hy_v4_flash.ple.layers");
+    if (ple_layers && ple_layers->type == gguf_detail::GV_ARRAY) {
+        EngramCfg& ec = idx.engram_cfg;
+        EngramMeta& em = idx.engram_meta;
+        em = EngramMeta{};
+        ec = EngramCfg{};
+
+        const size_t nl = !ple_layers->ai.empty() ? ple_layers->ai.size() : ple_layers->au.size();
+        ec.layers.resize(nl);
+        for (size_t i = 0; i < nl; ++i) {
+            ec.layers[i] = !ple_layers->ai.empty() ? (int)ple_layers->ai[i] : (int)ple_layers->au[i];
+        }
+        ec.n_mod = (int)nl;
+        if (const auto* ng = get("hy_v4_flash.ple.ngram_size"); ng && ng->is_int()) ec.n_gram = (int)ng->as_i64();
+        if (const auto* nh = get("hy_v4_flash.ple.heads_per_ngram"); nh && nh->is_int()) ec.n_head = (int)nh->as_i64();
+        ec.n_cols = (ec.n_gram - 1) * ec.n_head;
+        if (const auto* pid = get("hy_v4_flash.engram.pad_token_id"); pid && pid->is_int()) ec.pad_id = (int)pid->as_i64();
+
+        if (const auto* tm = get("hy_v4_flash.engram.token_map"); tm && tm->type == gguf_detail::GV_ARRAY) {
+            const size_t n = !tm->ai.empty() ? tm->ai.size() : tm->au.size();
+            ec.token_map.resize(n);
+            em.token_map.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                const int64_t val = !tm->ai.empty() ? tm->ai[i] : (int64_t)tm->au[i];
+                ec.token_map[i] = val;
+                em.token_map[i] = (int32_t)val;
+            }
+        }
+        if (const auto* mu = get("hy_v4_flash.ple.layer_multipliers"); mu && mu->type == gguf_detail::GV_ARRAY) {
+            const size_t n = !mu->ai.empty() ? mu->ai.size() : mu->au.size();
+            ec.mult.resize(n);
+            for (size_t i = 0; i < n; ++i) ec.mult[i] = !mu->ai.empty() ? (uint64_t)mu->ai[i] : mu->au[i];
+        }
+        if (const auto* pr = get("hy_v4_flash.ple.head_vocab_sizes"); pr && pr->type == gguf_detail::GV_ARRAY) {
+            const size_t n = !pr->ai.empty() ? pr->ai.size() : pr->au.size();
+            ec.primes.resize(n);
+            for (size_t i = 0; i < n; ++i) ec.primes[i] = !pr->ai.empty() ? (uint64_t)pr->ai[i] : pr->au[i];
+        }
+        if (const auto* of = get("hy_v4_flash.ple.head_offsets"); of && of->type == gguf_detail::GV_ARRAY) {
+            const size_t n = !of->ai.empty() ? of->ai.size() : of->au.size();
+            ec.offs.resize(n);
+            for (size_t i = 0; i < n; ++i) ec.offs[i] = !of->ai.empty() ? of->ai[i] : (int64_t)of->au[i];
+        }
+
+        em.n_mod = ec.n_mod;
+        em.n_gram = ec.n_gram;
+        em.n_head = ec.n_head;
+        em.layers = ec.layers;
+        em.pad_id = ec.pad_id;
+        if (!em.token_map.empty()) {
+            if (em.pad_id < 0 || (size_t)em.pad_id >= em.token_map.size()) {
+                err = "GGUF engram.pad_token_id out of token_map bounds";
+                return false;
+            }
+            em.pad_cid = em.token_map[(size_t)em.pad_id];
+        }
+        if (em.n_mod == ENGRAM_MODULES && ec.n_gram == 3 && ec.n_head * 2 == ENGRAM_COLS &&
+            ec.mult.size() == (size_t)(ENGRAM_MODULES * 3) &&
+            ec.primes.size() == (size_t)(ENGRAM_MODULES * ENGRAM_COLS) &&
+            ec.offs.size() == (size_t)(ENGRAM_MODULES * ENGRAM_COLS)) {
+            int64_t max_end = 0;
+            for (int a = 0; a < ENGRAM_MODULES; ++a) {
+                for (int b = 0; b < 3; ++b) em.mult[a][b] = ec.mult[(size_t)(a * 3 + b)];
+                for (int h = 0; h < ENGRAM_COLS; ++h) {
+                    em.primes[a][h] = ec.primes[(size_t)(a * ENGRAM_COLS + h)];
+                    em.offsets[a][h] = ec.offs[(size_t)(a * ENGRAM_COLS + h)];
+                    const int64_t end = em.offsets[a][h] + (int64_t)em.primes[a][h];
+                    if (end > max_end) max_end = end;
+                }
+            }
+            em.total_rows = max_end;
+            idx.has_engram_meta = true;
+        }
+    }
+    return true;
+}
+
+inline bool open_hy4_gguf_model(const std::string& path, GgufModelIndex& idx, std::string& err, bool load_scalar_scales = true) {
+    idx = GgufModelIndex{};
+    if (!discover_gguf_shards(path, idx.shard_paths, err)) return false;
+
+    std::map<std::string, gguf_detail::KvVal> kvs;
+    idx.shard_meta.reserve(idx.shard_paths.size());
+
+    for (size_t si = 0; si < idx.shard_paths.size(); ++si) {
+        const std::string& sp = idx.shard_paths[si];
+        FILE* f = std::fopen(sp.c_str(), "rb");
+        if (!f) { err = "cannot open GGUF shard: " + sp; return false; }
+
+        uint64_t fsz = 0;
+        if (!gguf_detail::file_size_of(f, fsz)) {
+            std::fclose(f);
+            err = "cannot stat GGUF shard: " + sp;
+            return false;
+        }
+        gguf_detail::BoundedReader br{f, 0, fsz};
+
+        uint32_t magic = 0, version = 0;
+        uint64_t n_tensors = 0, n_kv = 0;
+        if (!br.read_u32(magic) || !br.read_u32(version) || !br.read_u64(n_tensors) || !br.read_u64(n_kv)) {
+            std::fclose(f);
+            err = "GGUF header truncated: " + sp;
+            return false;
+        }
+        if (magic != gguf_detail::kGgufMagic) {
+            std::fclose(f);
+            err = "not a GGUF file (bad magic): " + sp;
+            return false;
+        }
+        if (version != gguf_detail::kGgufVersion3) {
+            std::fclose(f);
+            err = "unsupported GGUF version " + std::to_string(version) + " (expected 3): " + sp;
+            return false;
+        }
+        if (n_tensors > gguf_detail::kMaxTensorsPerShard || n_kv > gguf_detail::kMaxKvPerShard) {
+            std::fclose(f);
+            err = "implausible GGUF header counts: " + sp;
+            return false;
+        }
+
+        uint64_t alignment = 32;
+        for (uint64_t ki = 0; ki < n_kv; ++ki) {
+            std::string key;
+            uint32_t vt = 0;
+            if (!br.read_str(key) || !br.read_u32(vt)) {
+                std::fclose(f);
+                err = "truncated GGUF kv entry in " + sp;
+                return false;
+            }
+            gguf_detail::KvVal val;
+            bool keep = false;
+            if (!gguf_detail::read_kv_val(br, key, vt, val, keep, err)) {
+                std::fclose(f);
+                return false;
+            }
+            if (key == "general.alignment" && val.is_int()) {
+                const uint64_t al = val.as_u64();
+                if (al == 0 || (al & (al - 1)) != 0) {
+                    std::fclose(f);
+                    err = "invalid general.alignment in " + sp;
+                    return false;
+                }
+                alignment = al;
+            }
+            if (si == 0 && keep) {
+                kvs[key] = std::move(val);
+            }
+        }
+
+        std::vector<GgufTensorEntry> shard_tensors;
+        shard_tensors.reserve((size_t)n_tensors);
+        for (uint64_t ti = 0; ti < n_tensors; ++ti) {
+            GgufTensorEntry te;
+            uint32_t nd = 0;
+            if (!br.read_str(te.gguf_name) || !br.read_u32(nd)) {
+                std::fclose(f);
+                err = "truncated GGUF tensor header in " + sp;
+                return false;
+            }
+            if (nd == 0 || nd > 4) {
+                std::fclose(f);
+                err = "invalid tensor rank " + std::to_string(nd) + " for " + te.gguf_name;
+                return false;
+            }
+            te.dims.resize(nd);
+            for (uint32_t d = 0; d < nd; ++d) {
+                if (!br.read_u64(te.dims[d]) || te.dims[d] == 0) {
+                    std::fclose(f);
+                    err = "invalid tensor dim for " + te.gguf_name;
+                    return false;
+                }
+            }
+            if (!br.read_u32(te.ggml_type) || !br.read_u64(te.data_offset)) {
+                std::fclose(f);
+                err = "truncated GGUF tensor descriptor for " + te.gguf_name;
+                return false;
+            }
+            te.fmt = ggml_type_to_hy4_fmt(te.ggml_type);
+            if (te.fmt < 0) {
+                std::fclose(f);
+                err = "unsupported GGUF quant type " + std::to_string(te.ggml_type) + " for tensor " + te.gguf_name;
+                return false;
+            }
+            if (!gguf_hy4_tensor_bytes(te.ggml_type, te.dims.data(), te.dims.size(), te.bytes)) {
+                std::fclose(f);
+                err = "invalid/overflow tensor byte size for " + te.gguf_name;
+                return false;
+            }
+            te.shard_idx = (uint32_t)si;
+            te.mapped_name = map_hy4_gguf_tensor_name(te.gguf_name);
+            shard_tensors.push_back(std::move(te));
+        }
+
+        // Compute aligned data section start
+        const uint64_t rem = br.pos % alignment;
+        const uint64_t pad = rem ? (alignment - rem) : 0;
+        if (pad > fsz || br.pos > fsz - pad) {
+            std::fclose(f);
+            err = "GGUF data section alignment overflows EOF in " + sp;
+            return false;
+        }
+        const uint64_t data_off = br.pos + pad;
+        std::fclose(f);
+
+        idx.shard_meta.push_back(GgufShardMeta{sp, fsz, data_off, alignment, n_tensors});
+
+        for (auto& te : shard_tensors) {
+            if (te.data_offset > fsz - data_off || te.bytes > (fsz - data_off - te.data_offset)) {
+                err = "GGUF tensor '" + te.gguf_name + "' exceeds shard EOF in " + sp;
+                return false;
+            }
+            te.file_offset = data_off + te.data_offset;
+            if (idx.tensors.count(te.gguf_name)) {
+                err = "duplicate GGUF tensor across shards: " + te.gguf_name;
+                return false;
+            }
+            idx.by_mapped_name[te.mapped_name] = te.gguf_name;
+            idx.tensors.emplace(te.gguf_name, std::move(te));
+        }
+    }
+
+    if (!parse_hy4_gguf_metadata(kvs, idx, err)) return false;
+
+    // Bind companion F32 .scale tensors to their base weight tensors
+    for (const auto& kv : idx.tensors) {
+        if (!ends_with_scale_suffix(kv.first)) continue;
+        const GgufTensorEntry& st = kv.second;
+        if (st.ggml_type != GGML_TYPE_F32_ID) {
+            err = "companion .scale tensor is not F32: " + st.gguf_name;
+            return false;
+        }
+        const std::string wname = scale_to_weight_name(st.gguf_name);
+        auto wit = idx.tensors.find(wname);
+        if (wit == idx.tensors.end()) continue;
+        GgufTensorEntry& wt = wit->second;
+        uint64_t sc_elems = 1;
+        for (uint64_t d : st.dims) sc_elems *= d;
+        const uint64_t expected = (wt.dims.size() == 3 && sc_elems > 1) ? wt.dims[2] : 1u;
+        if (sc_elems != expected) {
+            err = "companion .scale element count mismatch for " + wt.gguf_name +
+                  " (got " + std::to_string(sc_elems) + ", expected " + std::to_string(expected) + ")";
+            return false;
+        }
+        wt.has_scale = true;
+        wt.scale_name = st.gguf_name;
+        wt.scale_shard_idx = st.shard_idx;
+        wt.scale_file_offset = st.file_offset;
+        wt.scale_bytes = st.bytes;
+        wt.scale_count = sc_elems;
+        if (load_scalar_scales && sc_elems == 1) {
+            std::vector<float> vals;
+            if (!read_gguf_scale_values(idx, wt, vals, err)) return false;
+            wt.tensor_scale = vals[0];
+        }
+    }
+
+    // Locate inline Q4_0 Engram table if present
+    if (const auto* ple = idx.find_gguf("per_layer_token_embd.weight")) {
+        if (ple->ggml_type != GGML_TYPE_Q4_0_ID || ple->dims.size() != 2) {
+            err = "per_layer_token_embd.weight must be 2D Q4_0 (got type " + std::to_string(ple->ggml_type) + ")";
+            return false;
+        }
+        if (ple->dims[0] != (uint64_t)ENGRAM_ROW_DIM) {
+            err = "per_layer_token_embd.weight dim[0] must be 96 (got " + std::to_string(ple->dims[0]) + ")";
+            return false;
+        }
+        idx.has_engram_table = true;
+        idx.engram_table_shard_idx = ple->shard_idx;
+        idx.engram_table_file_offset = ple->file_offset;
+        idx.engram_table_dim = ple->dims[0];
+        idx.engram_table_rows = ple->dims[1];
+        idx.engram_table_type = ple->ggml_type;
+    }
+
+    return true;
+}
+
+// Populate a Manifest compatible with hy4 runner lookups from a parsed GgufModelIndex.
+inline void fill_manifest_from_gguf(const GgufModelIndex& idx, Manifest& m) {
+    m = Manifest{};
+    m.c = idx.cfg;
+    m.e = idx.engram_cfg;
+    m.chat_template = idx.chat_template;
+    m.is_gguf = true;
+    m.shard_paths = idx.shard_paths;
+    for (const auto& kv : idx.tensors) {
+        const GgufTensorEntry& te = kv.second;
+        if (ends_with_scale_suffix(te.gguf_name)) continue;
+        TInfo ti;
+        ti.name = te.mapped_name;
+        ti.fmt = te.fmt;
+        ti.ggml_type = (int)te.ggml_type;
+        // Convert GGUF fastest-first (K, N, [E]) -> row-major ([E], N, K)
+        ti.shape.resize(te.dims.size());
+        for (size_t i = 0; i < te.dims.size(); ++i) {
+            ti.shape[i] = (int64_t)te.dims[te.dims.size() - 1 - i];
+        }
+        ti.off = te.file_offset;
+        ti.file_off = te.file_offset;
+        ti.shard_idx = te.shard_idx;
+        ti.bytes = te.bytes;
+        ti.has_scale = te.has_scale;
+        ti.tensor_scale = te.tensor_scale;
+        m.T[ti.name] = std::move(ti);
+    }
+}
+
+}  // namespace hy4
