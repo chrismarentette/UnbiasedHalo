@@ -1,12 +1,13 @@
-// src/ik2/ik2_launch_policy.hpp - Pure launch-bounds policy for ik2's two hot spill-bound kernels (id:6b9ddf).
+// src/ik2/ik2_launch_policy.hpp - Pure launch-bounds policy for ik2's spill-bound hot kernels (id:6b9ddf,
+// extended id:968258, id:532b4b).
 //
-// Pillar C (unbiased-halo:a04f18) fatbin triage of the gfx1151 strata-ik2 bundle measured the two kernels'
-// VGPR spills: experts_gu_iq_mma_kernel (hot decode MoE experts, 189-204 spill dwords/lane at SPLIT 3) and
-// attn_block_mma_kernel (hot verify/block attention, 288-480 spill dwords/lane at NT 2/3).  Both kernels'
-// __launch_bounds__ minBlocksPerCU hints capped the allocator below their live sets.  The hints relax on
-// HIP/RDNA3.5 - the triaged platform - and the CUDA hints stay (the triage is AMD-only, so NVIDIA's
-// occupancy behavior is unchanged).  The values are pure constexpr so tests/core/ik2_launch_policy_test.cpp
-// can pin them on the host under both platform branches.
+// Pillar C (unbiased-halo:a04f18) fatbin triage of the gfx1151 strata-ik2 bundle started this policy with two
+// hot kernels (experts_gu_iq_mma_kernel 189-204 spill dwords/lane at SPLIT 3, attn_block_mma_kernel 288-480 at
+// NT 2/3); the follow-up triages (7f7ed7 Wave-4, 968258; and the 532b4b re-triage after 968258 killed 36 of 45
+// spilling kernels) extended it to the grouped experts kernels.  Every hint here caps or frees the VGPR
+// allocator below/above a kernel's live set.  The hints relax on HIP/RDNA3.5 - the triaged platform - and the
+// CUDA hints stay (the triage is AMD-only, so NVIDIA's occupancy behavior is unchanged).  The values are pure
+// constexpr so tests/core/ik2_launch_policy_test.cpp can pin them on the host under both platform branches.
 #pragma once
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -49,6 +50,28 @@ IK2_LAUNCH_POLICY_HD constexpr int ik2_block_gu_iq_min_blocks(int split) { (void
 #endif
 #else
 IK2_LAUNCH_POLICY_HD constexpr int ik2_block_gu_iq_min_blocks(int split) { (void) split; return 1; }
+#endif
+
+/// experts_gate_up_g_kernel / experts_gate_up_swiglu_g_kernel / experts_down_g_kernel's __launch_bounds__
+/// minBlocksPerCU hint (id:532b4b).  These three grouped MoE kernels carried NO minBlocksPerCU policy at all
+/// (bare __global__, no __launch_bounds__); on HIP/RDNA3.5 the backend's default occupancy assumption capped
+/// the allocator at 192 VGPRs, and the 532b4b fatbin re-triage measured the trio spilling 246 (swiglu), 14
+/// (gate_up) and 6 (down) dwords per lane every grouped decode launch.  On HIP/RDNA3.5 the hint is 1: the
+/// kernels launch kGroupWarps * 32 = 128 threads, so minBlocksPerCU 1 opens the full 256-VGPR file over the
+/// row_dot_multi/row_dot_pair_multi live sets.  The CUDA branch exists so the symbol maps on both platforms
+/// but is NEVER referenced there (the kernels keep the bare __global__ there, byte-for-byte - NVIDIA
+/// occupancy unchanged).
+/// Planted negative control (tests only - never defined in an engine build; prove the test goes RED):
+///   g++/clang++ -DSTRATA_USE_HIP=1 -DSTRATA_NEGCTL_IK2_EXPERTS_G_CAP  caps min_blocks at 8 (too high: the
+///   allocator would clamp to 32 VGPRs and re-spill; tests/core/ik2_launch_policy_test.cpp must fail).
+#ifdef STRATA_USE_HIP
+#ifdef STRATA_NEGCTL_IK2_EXPERTS_G_CAP
+IK2_LAUNCH_POLICY_HD constexpr int ik2_experts_g_min_blocks() { return 8; }   // PLANTED NEGATIVE CONTROL: never define outside the gate build
+#else
+IK2_LAUNCH_POLICY_HD constexpr int ik2_experts_g_min_blocks() { return 1; }
+#endif
+#else
+IK2_LAUNCH_POLICY_HD constexpr int ik2_experts_g_min_blocks() { return 1; }
 #endif
 
 /// attn_block_mma_kernel's __launch_bounds__ minBlocksPerCU hint (id:6b9ddf Pillar C C2).  NT 2/3 spilled

@@ -1532,7 +1532,16 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
             for (int j = 0; j < kFaBN / 8; ++j) {
                 s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
                 const uint16_t* kr = K + (j * 8 + (lane & 7)) * kFaLd + (lane >> 3) * 8;   // (two k-steps an ldmatrix)
+                // id:532b4b (gfx1151, attn_flash_f16_kernel<4, false, u8/u16> 103-107 spill dwords/lane): on HIP
+                // the SIMT QK kk loop rolls, so one ldsm_x4 + two mma16816 are live per iteration instead of all
+                // kFaD/16 = 8 steps' ldmatrix results hoisted at once.  Each s[j] accumulator chains
+                // sequentially in source order either way: bit-exact.  CUDA keeps #pragma unroll
+                // byte-for-byte.
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int kk = 0; kk < kFaD / 16; kk += 2) {
                     uint32_t b0, b1, b2, b3;
                     ldsm_x4(b0, b1, b2, b3, kr + kk * 16);
@@ -1613,7 +1622,14 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
                 for (int j = 0; j < kFaD / 8; ++j)
                     for (int e = 0; e < 4; ++e) wg_fence_operand(o[j][e]);
             } else {
+                // id:532b4b: the PV kk loop rolls on HIP (one V-tile's ldmatrix chain live, pa[kk] read as it is
+                // consumed); the inner j loop stays FULLY UNROLLED so the o[16][4] accumulators never take a
+                // dynamic index (no scratch for the online-softmax accumulators).  Same mma order: bit-exact.
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int kk = 0; kk < kFaBN / 16; ++kk) {
                     const uint16_t* vr = V + (kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * kFaLd + (lane >> 4) * 8;
 #pragma unroll
@@ -4244,7 +4260,16 @@ __device__ void row_dot_pair_multi(int type, const uint8_t* wg, const uint8_t* w
             float wvg[16], wvu[16];
             decode_nvfp4_wv(*(const uint32_t*) (bg + 4 + sub * 8), *(const uint32_t*) (bg + 8 + sub * 8), wvg);
             decode_nvfp4_wv(*(const uint32_t*) (bu + 4 + sub * 8), *(const uint32_t*) (bu + 8 + sub * 8), wvu);
+            // id:532b4b (gfx1151): this trio of helpers is reached ONLY by experts_gate_up_swiglu_g_kernel (the
+            // 246-spill-dword kernel), so relaxing these per-token dot loops on HIP cannot perturb any other
+            // kernel.  Full unroll hoisted N_CAP lanes' worth of __ldg xs[t] values live at once; rolled, one
+            // token's fragment is live per iteration.  The t iterations are independent and each acc chain is
+            // sequential in source order either way: bit-exact by construction.  CUDA keeps #pragma unroll.
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int t = 0; t < N_CAP; ++t) {
                 if (t >= n) break;
                 const float* xp_t = xs[t] + sb * 16;
@@ -4305,7 +4330,11 @@ __device__ void row_dot_pair_multi(int type, const uint8_t* wg, const uint8_t* w
                 const float wu3 = (float) scu[is + 6] * (float) ((int) ((lu1 >> 4) | (((qhu >> 6) & 3) << 4)) - 32);
 
                 const int xn = x0 + nn * 128 + lane;
+#ifdef STRATA_USE_HIP
+#pragma unroll 1   // id:532b4b: swiglu-only helper; one token's loads live per iteration (bit-exact, see above)
+#else
 #pragma unroll
+#endif
                 for (int t = 0; t < N_CAP; ++t) {
                     if (t >= n) break;
                     const float xv0 = __ldg(xs[t] + xn), xv1 = __ldg(xs[t] + xn + 32);
@@ -4353,7 +4382,11 @@ __device__ void row_dot_pair_multi(int type, const uint8_t* wg, const uint8_t* w
                 const float wu0 = du * (float) scu0 * (float) ((lou & 0xF) + (((qhu >> is0) & 1) ? 16 : 0)) - mnu * (float) mu0;
                 const float wu1 = du * (float) scu1 * (float) ((lou >> 4) + (((qhu >> is1) & 1) ? 16 : 0)) - mnu * (float) mu1;
                 const int xp0 = x0 + 64 * j64;
+#ifdef STRATA_USE_HIP
+#pragma unroll 1   // id:532b4b: swiglu-only helper; one token's loads live per iteration (bit-exact, see above)
+#else
 #pragma unroll
+#endif
                 for (int t = 0; t < N_CAP; ++t) {
                     if (t >= n) break;
                     const float xv0 = __ldg(xs[t] + xp0), xv1 = __ldg(xs[t] + xp0 + 32);
@@ -4452,7 +4485,18 @@ __device__ __forceinline__ void experts_down_g_run(const uint8_t* w, const int* 
 }
 
 // group g: blob[g], n[g] tokens, their rows of x tok[g][j] and their output rows row[g][j]
-__global__ void experts_gate_up_g_kernel(const uint8_t* const* blob, const int* n, const int* tok, const int* orow,
+// id:532b4b (post-968258 fatbin re-triage, gfx1151): this trio carried NO minBlocksPerCU policy; the HIP
+// backend's default occupancy assumption capped the allocator at 192 VGPRs and the trio spilled 246/14/6
+// dwords per lane.  On HIP/RDNA3.5 only they take __launch_bounds__(kGroupWarps * 32,
+// ik2_experts_g_min_blocks()) = <128, 1> (the full 256-VGPR file); CUDA keeps the bare __global__ byte-for-
+// byte (NVIDIA occupancy unchanged).  The swiglu kernel's spilling hot loops lived in row_dot_pair_multi
+// (swiglu-exclusive, id:532b4b below); row_dot_multi is shared with 0-spill kernels and stays untouched.
+#ifdef STRATA_USE_HIP
+__global__ void __launch_bounds__(kGroupWarps * 32, ik2_experts_g_min_blocks())
+#else
+__global__ void
+#endif
+experts_gate_up_g_kernel(const uint8_t* const* blob, const int* n, const int* tok, const int* orow,
                                          int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F,
                                          size_t rb_gate, size_t rb_up, float* gu) {
     const int g = blockIdx.y, ng = n[g];
@@ -4470,7 +4514,12 @@ __global__ void experts_gate_up_g_kernel(const uint8_t* const* blob, const int* 
         experts_gate_up_g_run<kGroupMax>(bl, tok_g, orow_g, ng, ty_gate, ty_up, eb0, x, C, F, rb_gate, rb_up, gu);
 }
 
-__global__ void experts_gate_up_swiglu_g_kernel(const uint8_t* const* blob, const int* n, const int* tok,
+#ifdef STRATA_USE_HIP
+__global__ void __launch_bounds__(kGroupWarps * 32, ik2_experts_g_min_blocks())
+#else
+__global__ void
+#endif
+experts_gate_up_swiglu_g_kernel(const uint8_t* const* blob, const int* n, const int* tok,
                                                 const int* orow, int ty_gate, int ty_up, size_t eb0, const float* x,
                                                 int C, int F, size_t rb_gate, size_t rb_up, const float* sg,
                                                 const float* su, float gcap, float ucap, uint16_t* h) {
@@ -4493,7 +4542,12 @@ __global__ void experts_gate_up_swiglu_g_kernel(const uint8_t* const* blob, cons
                                                 sg, su, gcap, ucap, h);
 }
 
-__global__ void experts_down_g_kernel(const uint8_t* const* blob, const int* n, const int* orow, int ty_down,
+#ifdef STRATA_USE_HIP
+__global__ void __launch_bounds__(kGroupWarps * 32, ik2_experts_g_min_blocks())
+#else
+__global__ void
+#endif
+experts_down_g_kernel(const uint8_t* const* blob, const int* n, const int* orow, int ty_down,
                                       size_t off_down, const uint16_t* h, int C, int F, size_t rb_down, float* y) {
     const int g = blockIdx.y, ng = n[g];
     if (ng <= 0) return;
@@ -5647,14 +5701,24 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
                 // whole step loop.  NT == 1 keeps the original register-held qf.  The reload returns the identical
                 // bits (q16 is never written here) and the mma order per tile is unchanged: bit-exact.
                 const uint2* qr = qr_a[j];
-#pragma unroll
+                // id:532b4b: rolled (still bit-exact as above), LLVM can no longer hoist all kFaD/16 = 8 steps'
+                // __ldg(qr) results live simultaneously; one (v, mma) pair is live per iteration.
+#pragma unroll 1
                 for (int kk = 0; kk < kFaD / 16; ++kk) {
                     const uint2 v = __ldg(qr + kk * 4 + tq);
                     mma16816((kk & 1) ? sb : sa, ka[kk], q_ok[j] ? v.x : 0u, q_ok[j] ? v.y : 0u);
                 }
+            } else if constexpr (NT >= 2) {
+                // id:532b4b (NT == 3): rolled for the same reason - NT 3 spilled 269-325 dwords per lane even
+                // at the relaxed <256 VGPR, min_blocks 2> bounds.  Same mma order: bit-exact.
+#pragma unroll 1
+                for (int kk = 0; kk < kFaD / 16; ++kk)
+                    mma16816((kk & 1) ? sb : sa, ka[kk], qf[j][kk][0], qf[j][kk][1]);
             } else {
+                // NT == 1 (id:532b4b): 149-205 VGPRs, 0 spills - kept FULLY UNROLLED, byte-for-byte untouched.
 #pragma unroll
-                for (int kk = 0; kk < kFaD / 16; ++kk) mma16816((kk & 1) ? sb : sa, ka[kk], qf[j][kk][0], qf[j][kk][1]);
+                for (int kk = 0; kk < kFaD / 16; ++kk)
+                    mma16816((kk & 1) ? sb : sa, ka[kk], qf[j][kk][0], qf[j][kk][1]);
             }
 #else
 #pragma unroll

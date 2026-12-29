@@ -1,9 +1,11 @@
 // tests/core/ik2_launch_policy_test.cpp - Host-only unit test for ik2's launch-bounds policy (id:6b9ddf,
-// extended id:968258).  Pins the minBlocksPerCU hints the hot kernels' __launch_bounds__ use, on both platform
-// branches (compiled with and without -DSTRATA_USE_HIP=1).  Negative control: flipping any value in
-// src/ik2/ik2_launch_policy.hpp turns this test RED.  Planted negative control (id:968258):
-//   g++/clang++ -DSTRATA_USE_HIP=1 -DSTRATA_NEGCTL_IK2_BLOCK_GU_CAP  must exit NON-ZERO
-//   (experts_block_gu_iq_kernel's min_blocks forced to 8 - too high, the allocator re-spills).
+// extended id:968258, id:532b4b).  Pins the minBlocksPerCU hints the hot kernels' __launch_bounds__ use, on both
+// platform branches (compiled with and without -DSTRATA_USE_HIP=1).  Negative control: flipping any value in
+// src/ik2/ik2_launch_policy.hpp turns this test RED.  Planted negative controls (prove the test goes RED):
+//   g++/clang++ -DSTRATA_USE_HIP=1 -DSTRATA_NEGCTL_IK2_BLOCK_GU_CAP    must exit NON-ZERO
+//     (experts_block_gu_iq_kernel's min_blocks forced to 8 - too high, the allocator re-spills).
+//   g++/clang++ -DSTRATA_USE_HIP=1 -DSTRATA_NEGCTL_IK2_EXPERTS_G_CAP   must exit NON-ZERO
+//     (the grouped experts g kernels' min_blocks forced to 8 - the 192-VGPR spill cap comes back).
 #include "../../src/ik2/ik2_launch_policy.hpp"
 
 #include <cstdio>
@@ -37,6 +39,8 @@ int main() {
     check_case("block_gu_iq_split3_hip", ik2::k::ik2_block_gu_iq_min_blocks(3), 1);
     check_case("block_gu_iq_split6_hip", ik2::k::ik2_block_gu_iq_min_blocks(6), 1);
     check_case("block_gu_iq_split9_hip", ik2::k::ik2_block_gu_iq_min_blocks(9), 1);
+    // id:532b4b: the grouped experts g kernels take min_blocks 1 on HIP (256-VGPR file, no 192-VGPR default cap).
+    check_case("experts_g_hip", ik2::k::ik2_experts_g_min_blocks(), 1);
 #else
     // CUDA branch: the pre-6b9ddf hints, unchanged (the triage is AMD-only).
     check_case("gu_iq_split3_cuda", ik2::k::ik2_gu_iq_min_blocks(3), 12);
@@ -50,11 +54,15 @@ int main() {
     check_case("block_gu_iq_split3_cuda", ik2::k::ik2_block_gu_iq_min_blocks(3), 1);
     check_case("block_gu_iq_split6_cuda", ik2::k::ik2_block_gu_iq_min_blocks(6), 1);
     check_case("block_gu_iq_split9_cuda", ik2::k::ik2_block_gu_iq_min_blocks(9), 1);
+    // id:532b4b: the CUDA branch defines the symbol (so it maps on both platforms) but ik2_kernels.cu never
+    // references it there - the three experts g kernels keep the bare __global__ byte-for-byte unchanged.
+    check_case("experts_g_cuda", ik2::k::ik2_experts_g_min_blocks(), 1);
 #endif
     // Both branches must stay within sane bounds whatever the platform.
     check_case("gu_iq_split_floor", ik2::k::ik2_gu_iq_min_blocks(3) >= 1 ? 1 : 0, 1);
     check_case("attn_nt_floor", ik2::k::ik2_attn_block_min_blocks(2) >= 1 ? 1 : 0, 1);
     check_case("block_gu_iq_floor", ik2::k::ik2_block_gu_iq_min_blocks(6) >= 1 ? 1 : 0, 1);
+    check_case("experts_g_floor", ik2::k::ik2_experts_g_min_blocks() >= 1 ? 1 : 0, 1);
 
     std::printf("ik2_launch_policy_test: %d/%d passed\n", g_passed, g_passed + g_failed);
     return g_failed == 0 ? 0 : 1;
