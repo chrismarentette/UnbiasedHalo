@@ -399,6 +399,10 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME test_ncx_hip_iq_preq COMMAND test_ncx_hip_iq_preq)
     set_tests_properties(test_ncx_hip_iq_preq PROPERTIES TIMEOUT 120)
   endif()
+  # Pillar C B3 NemoChonk warp_dot_q8_0 lossless qs/d plane repack 0-ULP parity test (unbiased-halo:12b9ca)
+  add_executable(test_nc_q8_plane_repack_0ulp tests/test_nc_q8_plane_repack_0ulp.cpp)
+  add_test(NAME test_nc_q8_plane_repack_0ulp COMMAND test_nc_q8_plane_repack_0ulp)
+  set_tests_properties(test_nc_q8_plane_repack_0ulp PROPERTIES TIMEOUT 60)
 
   # ik2 hot-kernel __launch_bounds__ policy (id:6b9ddf): host-only, both default/CUDA and HIP branches
   add_executable(ik2_launch_policy_test tests/core/ik2_launch_policy_test.cpp)
