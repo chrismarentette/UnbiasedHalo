@@ -1635,6 +1635,319 @@ struct GgufMoeLayerDev {
 
 namespace skd {
 
+__device__ __forceinline__ bool gguf_is_quant32_fmt(int fmt) {
+    return fmt == FMT_Q4_0 || fmt == FMT_Q8_0 || fmt == FMT_ROCMFP4_FAST || fmt == FMT_Q8_0_ROCMFPX;
+}
+__device__ __forceinline__ bool gguf_is_q4_fmt(int fmt) {
+    return fmt == FMT_Q4_0 || fmt == FMT_ROCMFP4_FAST;
+}
+
+__device__ __forceinline__ void gguf_load_w_chunk_sw(int fmt, const uint8_t* row, int ib0, int nbc, int lane, uint32_t* my_w, uint32_t& mis) {
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    mis = gguf_load_wave_u4(row + (size_t)ib0 * (size_t)bb, nbc * bb, lane, my_w);
+}
+
+template <int MT>
+__device__ __forceinline__ void gguf_dot_chunk_half_sw(int fmt, const uint32_t* my_w, uint32_t mis, int ib_local, int nbc, int mcnt,
+                                                       int lane, const uint4* xs, int tile_u4, float (&acc)[MT]) {
+    const int sub = lane & 3;
+    if (ib_local >= nbc) return;
+    uint32_t wp[4];
+    float d = 0.f;
+    switch (fmt) {
+        case FMT_ROCMFP4_FAST: gguf_unpack_8_h2<FMT_ROCMFP4_FAST>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_rocmfp4_fast_hy4)), sub, wp, d); break;
+        case FMT_Q4_0:         gguf_unpack_8_h2<FMT_Q4_0>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_q4_0_hy4)), sub, wp, d); break;
+        case FMT_Q8_0_ROCMFPX: gguf_unpack_8_h2<FMT_Q8_0_ROCMFPX>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_rocmfp8_hy4)), sub, wp, d); break;
+        case FMT_Q8_0:         gguf_unpack_8_h2<FMT_Q8_0>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_q8_0_hy4)), sub, wp, d); break;
+        default: return;
+    }
+    const int x_col = ib_local * 4 + sub;
+    if (mcnt == MT) {
+#pragma unroll
+        for (int mm = 0; mm < MT; ++mm) acc[mm] += d * gguf_dot8_h2(wp, xs[mm * tile_u4 + x_col]);
+    } else {
+        for (int mm = 0; mm < mcnt; ++mm) acc[mm] += d * gguf_dot8_h2(wp, xs[mm * tile_u4 + x_col]);
+    }
+}
+
+template <int MT>
+__device__ __forceinline__ void gguf_dot_chunk_f32_sw(int fmt, const uint32_t* my_w, uint32_t mis, int ib_local, int nbc, int mcnt,
+                                                      int lane, const float4* hs, int tile_f4, float (&acc)[MT]) {
+    const int sub = lane & 3;
+    if (ib_local >= nbc) return;
+    float wf[8];
+    float d = 0.f;
+    switch (fmt) {
+        case FMT_ROCMFP4_FAST: gguf_unpack_8_f32<FMT_ROCMFP4_FAST>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_rocmfp4_fast_hy4)), sub, wf, d); break;
+        case FMT_Q4_0:         gguf_unpack_8_f32<FMT_Q4_0>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_q4_0_hy4)), sub, wf, d); break;
+        case FMT_Q8_0_ROCMFPX: gguf_unpack_8_f32<FMT_Q8_0_ROCMFPX>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_rocmfp8_hy4)), sub, wf, d); break;
+        case FMT_Q8_0:         gguf_unpack_8_f32<FMT_Q8_0>(my_w, mis + (uint32_t)(ib_local * (int)sizeof(block_q8_0_hy4)), sub, wf, d); break;
+        default: return;
+    }
+    const int h_col = (ib_local * 4 + sub) * 2;
+    if (mcnt == MT) {
+#pragma unroll
+        for (int mm = 0; mm < MT; ++mm) {
+            const float4 h0 = hs[mm * tile_f4 + h_col];
+            const float4 h1 = hs[mm * tile_f4 + h_col + 1];
+            float p = wf[0] * h0.x + wf[1] * h0.y + wf[2] * h0.z + wf[3] * h0.w;
+            p += wf[4] * h1.x + wf[5] * h1.y + wf[6] * h1.z + wf[7] * h1.w;
+            acc[mm] += d * p;
+        }
+    } else {
+        for (int mm = 0; mm < mcnt; ++mm) {
+            const float4 h0 = hs[mm * tile_f4 + h_col];
+            const float4 h1 = hs[mm * tile_f4 + h_col + 1];
+            float p = wf[0] * h0.x + wf[1] * h0.y + wf[2] * h0.z + wf[3] * h0.w;
+            p += wf[4] * h1.x + wf[5] * h1.y + wf[6] * h1.z + wf[7] * h1.w;
+            acc[mm] += d * p;
+        }
+    }
+}
+
+template <int TB, int RAW_U32>
+__device__ __forceinline__ void gguf_gu_slot_fast(const GgufMoeLayerDev& layer, const uint8_t* gp, const uint8_t* up,
+                                                  const __half* zt, float gs, float us, bool valid_row, int wave, int lane,
+                                                  int p, int row, float* h_out, uint4* xs, uint32_t (*wg)[RAW_U32], uint32_t (*wu)[RAW_U32]) {
+    constexpr int kTileU4 = TB * 4;
+    constexpr int kPasses = TB / 8;
+    const int nb = MOE_D >> 5;
+    const int ib_lane = lane >> 2;
+    const bool z_aligned = (((uintptr_t)zt & 15u) == 0u);
+    float ag[1] = {0.f}, au[1] = {0.f};
+    for (int ib0 = 0; ib0 < nb; ib0 += TB) {
+        const int nbc = (nb - ib0) < TB ? (nb - ib0) : TB;
+        const int k0 = ib0 << 5;
+        const int nu4_x = nbc << 2;
+        if (z_aligned) {
+            for (int i = threadIdx.x; i < nu4_x; i += 256) xs[i] = *reinterpret_cast<const uint4*>(zt + k0 + i * 8);
+        } else {
+            for (int i = threadIdx.x; i < nu4_x; i += 256) {
+                const __half* xp = zt + k0 + i * 8;
+                uint16_t h[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                xs[i] = make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                   (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+            }
+        }
+        uint32_t mg = 0u, mu = 0u;
+        if (valid_row) {
+            gguf_load_w_chunk_sw(layer.fmt_gate, gp, ib0, nbc, lane, wg[wave], mg);
+            gguf_load_w_chunk_sw(layer.fmt_up, up, ib0, nbc, lane, wu[wave], mu);
+        }
+        __syncthreads();
+        if (valid_row) {
+#pragma unroll
+            for (int ps = 0; ps < kPasses; ++ps) {
+                gguf_dot_chunk_half_sw<1>(layer.fmt_gate, wg[wave], mg, ps * 8 + ib_lane, nbc, 1, lane, xs, kTileU4, ag);
+                gguf_dot_chunk_half_sw<1>(layer.fmt_up, wu[wave], mu, ps * 8 + ib_lane, nbc, 1, lane, xs, kTileU4, au);
+            }
+        }
+        __syncthreads();
+    }
+    if (valid_row) {
+        float gv = ag[0], uv = au[0];
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) { gv += __shfl_xor(gv, off); uv += __shfl_xor(uv, off); }
+        if (lane == 0) {
+            gv *= gs;
+            uv *= us;
+            const float lim = layer.swiglu_limit;
+            float sil = gv / (1.0f + __expf(-gv));
+            if (sil > lim) sil = lim;
+            float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
+            h_out[(size_t)p * MOE_D + row] = sil * uc;
+        }
+    }
+}
+
+template <int TB, int RAW_U32, int MT>
+__device__ __forceinline__ void gguf_gu_grouped_fast(const GgufMoeLayerDev& layer, const uint8_t* gp, const uint8_t* up,
+                                                     const __half* z, const int* pairs, int base, int n, float gs, float us,
+                                                     bool valid_row, int wave, int lane, int row, float* h_out,
+                                                     uint4* xs, uint32_t (*wg)[RAW_U32], uint32_t (*wu)[RAW_U32]) {
+    constexpr int kTileU4 = TB * 4;
+    constexpr int kPasses = TB / 8;
+    const int nb = MOE_D >> 5;
+    const int ib_lane = lane >> 2;
+    const float lim = layer.swiglu_limit;
+    const bool z_aligned = (((uintptr_t)z & 15u) == 0u);
+    for (int m0 = 0; m0 < n; m0 += MT) {
+        const int mcnt = (n - m0) < MT ? (n - m0) : MT;
+        float ag[MT], au[MT];
+#pragma unroll
+        for (int mm = 0; mm < MT; ++mm) { ag[mm] = 0.f; au[mm] = 0.f; }
+        for (int ib0 = 0; ib0 < nb; ib0 += TB) {
+            const int nbc = (nb - ib0) < TB ? (nb - ib0) : TB;
+            const int k0 = ib0 << 5;
+            const int nu4_x = nbc << 2;
+            if (z_aligned) {
+                for (int i = threadIdx.x; i < mcnt * nu4_x; i += 256) {
+                    const int mm = i / nu4_x;
+                    const int c = i - mm * nu4_x;
+                    const int tok = pairs[base + m0 + mm] / MOE_TOPK;
+                    xs[mm * kTileU4 + c] = *reinterpret_cast<const uint4*>(z + (size_t)tok * MOE_D + k0 + c * 8);
+                }
+            } else {
+                for (int i = threadIdx.x; i < mcnt * nu4_x; i += 256) {
+                    const int mm = i / nu4_x;
+                    const int c = i - mm * nu4_x;
+                    const int tok = pairs[base + m0 + mm] / MOE_TOPK;
+                    const __half* xp = z + (size_t)tok * MOE_D + k0 + c * 8;
+                    uint16_t h[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                    xs[mm * kTileU4 + c] = make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                                      (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+                }
+            }
+            uint32_t mg = 0u, mu = 0u;
+            if (valid_row) {
+                gguf_load_w_chunk_sw(layer.fmt_gate, gp, ib0, nbc, lane, wg[wave], mg);
+                gguf_load_w_chunk_sw(layer.fmt_up, up, ib0, nbc, lane, wu[wave], mu);
+            }
+            __syncthreads();
+            if (valid_row) {
+#pragma unroll
+                for (int ps = 0; ps < kPasses; ++ps) {
+                    gguf_dot_chunk_half_sw<MT>(layer.fmt_gate, wg[wave], mg, ps * 8 + ib_lane, nbc, mcnt, lane, xs, kTileU4, ag);
+                    gguf_dot_chunk_half_sw<MT>(layer.fmt_up, wu[wave], mu, ps * 8 + ib_lane, nbc, mcnt, lane, xs, kTileU4, au);
+                }
+            }
+            __syncthreads();
+        }
+        if (valid_row) {
+            for (int mm = 0; mm < mcnt; ++mm) {
+                float gv = ag[mm], uv = au[mm];
+#pragma unroll
+                for (int o = 16; o >= 1; o >>= 1) { gv += __shfl_xor(gv, o); uv += __shfl_xor(uv, o); }
+                if (lane == 0) {
+                    gv *= gs;
+                    uv *= us;
+                    float sil = gv / (1.0f + __expf(-gv));
+                    if (sil > lim) sil = lim;
+                    float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
+                    h_out[(size_t)pairs[base + m0 + mm] * MOE_D + row] = sil * uc;
+                }
+            }
+        }
+    }
+}
+
+template <int TB, int RAW_U32, int MT>
+__device__ __forceinline__ void gguf_dn_grouped_fast(const GgufMoeLayerDev& layer, const uint8_t* dp,
+                                                     const float* h_in, const float* topk_w, const int* pairs,
+                                                     int base, int n, float ds, bool valid_row, int wave, int lane, int row,
+                                                     float* z_out, float4* hs, uint32_t (*wd)[RAW_U32]) {
+    constexpr int kTileF4 = TB * 8;
+    constexpr int kPasses = TB / 8;
+    const int nb = MOE_D >> 5;
+    const int ib_lane = lane >> 2;
+    const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
+    for (int m0 = 0; m0 < n; m0 += MT) {
+        const int mcnt = (n - m0) < MT ? (n - m0) : MT;
+        float acc[MT];
+#pragma unroll
+        for (int mm = 0; mm < MT; ++mm) acc[mm] = 0.f;
+        for (int ib0 = 0; ib0 < nb; ib0 += TB) {
+            const int nbc = (nb - ib0) < TB ? (nb - ib0) : TB;
+            const int k0 = ib0 << 5;
+            const int nf4 = nbc << 3;
+            if (h_aligned) {
+                for (int i = threadIdx.x; i < mcnt * nf4; i += 256) {
+                    const int mm = i / nf4;
+                    const int c = i - mm * nf4;
+                    const int pid = pairs[base + m0 + mm];
+                    hs[mm * kTileF4 + c] = *reinterpret_cast<const float4*>(h_in + (size_t)pid * MOE_D + k0 + c * 4);
+                }
+            } else {
+                for (int i = threadIdx.x; i < mcnt * nf4; i += 256) {
+                    const int mm = i / nf4;
+                    const int c = i - mm * nf4;
+                    const int pid = pairs[base + m0 + mm];
+                    const float* f = h_in + (size_t)pid * MOE_D + k0 + c * 4;
+                    hs[mm * kTileF4 + c] = make_float4(f[0], f[1], f[2], f[3]);
+                }
+            }
+            uint32_t md = 0u;
+            if (valid_row) gguf_load_w_chunk_sw(layer.fmt_down, dp, ib0, nbc, lane, wd[wave], md);
+            __syncthreads();
+            if (valid_row) {
+#pragma unroll
+                for (int ps = 0; ps < kPasses; ++ps) {
+                    gguf_dot_chunk_f32_sw<MT>(layer.fmt_down, wd[wave], md, ps * 8 + ib_lane, nbc, mcnt, lane, hs, kTileF4, acc);
+                }
+            }
+            __syncthreads();
+        }
+        if (valid_row) {
+            for (int mm = 0; mm < mcnt; ++mm) {
+                float yv = acc[mm];
+#pragma unroll
+                for (int o = 16; o >= 1; o >>= 1) yv += __shfl_xor(yv, o);
+                if (lane == 0) {
+                    const int pid = pairs[base + m0 + mm];
+                    const int tok = pid / MOE_TOPK;
+                    atomicAdd(&z_out[(size_t)tok * MOE_D + row], topk_w[pid] * (yv * ds));
+                }
+            }
+        }
+    }
+}
+
+template <int TB, int RAW_U32>
+__device__ __forceinline__ void gguf_dn_reduce_fast(const GgufMoeLayerDev& layer, const float* h_in,
+                                                    const int32_t* topk_idx, const float* topk_w,
+                                                    int tok, size_t d_rb, bool valid_row, int wave, int lane, int row,
+                                                    float* z_out, float4* hs, uint32_t (*wd)[RAW_U32]) {
+    constexpr int kTileF4 = TB * 8;
+    constexpr int kPasses = TB / 8;
+    const int nb = MOE_D >> 5;
+    const int ib_lane = lane >> 2;
+    const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
+    float acc = 0.0f;
+    for (int s = 0; s < MOE_TOPK; ++s) {
+        const int p = tok * MOE_TOPK + s;
+        const int e = topk_idx[p];
+        if ((unsigned)e >= (unsigned)MOE_E) continue;
+        const uint8_t* dp = valid_row ? (layer.down + ((size_t)e * MOE_D + (size_t)row) * d_rb) : nullptr;
+        const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
+        const float* hp = h_in + (size_t)p * MOE_D;
+        float sum[1] = {0.f};
+        for (int ib0 = 0; ib0 < nb; ib0 += TB) {
+            const int nbc = (nb - ib0) < TB ? (nb - ib0) : TB;
+            const int k0 = ib0 << 5;
+            const int nf4 = nbc << 3;
+            if (h_aligned) {
+                for (int i = threadIdx.x; i < nf4; i += 256) hs[i] = *reinterpret_cast<const float4*>(hp + k0 + i * 4);
+            } else {
+                for (int i = threadIdx.x; i < nf4; i += 256) {
+                    const float* f = hp + k0 + i * 4;
+                    hs[i] = make_float4(f[0], f[1], f[2], f[3]);
+                }
+            }
+            uint32_t md = 0u;
+            if (valid_row) gguf_load_w_chunk_sw(layer.fmt_down, dp, ib0, nbc, lane, wd[wave], md);
+            __syncthreads();
+            if (valid_row) {
+#pragma unroll
+                for (int ps = 0; ps < kPasses; ++ps) {
+                    gguf_dot_chunk_f32_sw<1>(layer.fmt_down, wd[wave], md, ps * 8 + ib_lane, nbc, 1, lane, hs, kTileF4, sum);
+                }
+            }
+            __syncthreads();
+        }
+        if (valid_row) {
+            float yv = sum[0];
+#pragma unroll
+            for (int o = 16; o >= 1; o >>= 1) yv += __shfl_xor(yv, o);
+            if (lane == 0) acc += topk_w[p] * (yv * ds);
+        }
+    }
+    if (valid_row && lane == 0) z_out[(size_t)tok * MOE_D + row] = acc;
+}
+
 __device__ __forceinline__ float gguf_dot_row_half(int fmt, const uint8_t* row, const __half* x, int K) {
     const int lane = threadIdx.x & 31;
     const int bb = gguf_block_bytes_for_fmt(fmt);
@@ -1683,6 +1996,54 @@ __device__ __forceinline__ float gguf_dot_row_f32(int fmt, const uint8_t* row, c
     return sum;
 }
 
+// Single-block counting sort for GGUF 3D experts (bounds-checks expert ids in [0, MOE_E), zero extra workspace).
+__global__ void __launch_bounds__(512) k_moe_gguf_route(const int32_t* __restrict__ idx, int P,
+                                                         int* __restrict__ cnt, int* __restrict__ off,
+                                                         int* __restrict__ pairs, int* __restrict__ active,
+                                                         int* __restrict__ nact) {
+    __shared__ int c[MOE_E], sc[MOE_E], fl[MOE_E], fill[MOE_E];
+    const int t = threadIdx.x;
+    c[t] = 0;
+    fill[t] = 0;
+    __syncthreads();
+    for (int i = t; i < P; i += 512) {
+        const int e = idx[i];
+        if ((unsigned)e < (unsigned)MOE_E) atomicAdd(&c[e], 1);
+    }
+    __syncthreads();
+    const int cv = c[t];
+    const int f = cv > 0;
+    sc[t] = cv;
+    fl[t] = f;
+    __syncthreads();
+    for (int d = 1; d < MOE_E; d <<= 1) {
+        int a = 0, b = 0;
+        if (t >= d) { a = sc[t - d]; b = fl[t - d]; }
+        __syncthreads();
+        sc[t] += a;
+        fl[t] += b;
+        __syncthreads();
+    }
+    const int incl = sc[t], inclf = fl[t];
+    cnt[t] = cv;
+    off[t] = incl - cv;
+    if (t == MOE_E - 1) {
+        off[MOE_E] = incl;
+        *nact = inclf;
+    }
+    if (f) active[inclf - 1] = t;
+    __syncthreads();
+    sc[t] = incl - cv;
+    __syncthreads();
+    for (int i = t; i < P; i += 512) {
+        const int e = idx[i];
+        if ((unsigned)e >= (unsigned)MOE_E) continue;
+        const int pos = atomicAdd(&fill[e], 1);
+        pairs[sc[e] + pos] = i;
+    }
+}
+
+// Fast per-slot GGUF gate+up (used at M == 1; R3-safe gridDim.x = P, gridDim.y = MOE_D / 8 <= 65535).
 __global__ void __launch_bounds__(256) k_moe_gguf_gu(GgufMoeLayerDev layer, const __half* __restrict__ z,
                                                       const int32_t* __restrict__ topk_idx, float* __restrict__ h_out, int M) {
     const int p = blockIdx.x;  // [0, M * MOE_TOPK)
@@ -1692,14 +2053,32 @@ __global__ void __launch_bounds__(256) k_moe_gguf_gu(GgufMoeLayerDev layer, cons
     if ((unsigned)e >= (unsigned)MOE_E) return;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.y * 8 + wave;
-    if (row >= MOE_D) return;
+    const bool valid_row = (row < MOE_D);
     const size_t g_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_gate)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_gate);
     const size_t u_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_up)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_up);
-    const uint8_t* gp = layer.gate + ((size_t)e * MOE_D + (size_t)row) * g_rb;
-    const uint8_t* up = layer.up + ((size_t)e * MOE_D + (size_t)row) * u_rb;
     const __half* zt = z + (size_t)tok * MOE_D;
     const float gs = layer.gate_scale ? layer.gate_scale[e] : 1.0f;
     const float us = layer.up_scale ? layer.up_scale[e] : 1.0f;
+
+    const bool fast_q = gguf_is_quant32_fmt(layer.fmt_gate) && gguf_is_quant32_fmt(layer.fmt_up) && ((MOE_D & 31) == 0);
+    if (fast_q) {
+        // Hoist shared memory once so TB=16 and TB=8 branches share the exact same LDS (5.8 KB instead of 10.9 KB).
+        __shared__ __attribute__((aligned(16))) uint4 xs[16 * 4];
+        __shared__ __attribute__((aligned(16))) uint32_t wg[8][GGUF_RAW_U32_MAX_Q4_NB16];
+        __shared__ __attribute__((aligned(16))) uint32_t wu[8][GGUF_RAW_U32_MAX_Q4_NB16];
+        const uint8_t* gp = valid_row ? (layer.gate + ((size_t)e * MOE_D + (size_t)row) * g_rb) : nullptr;
+        const uint8_t* up = valid_row ? (layer.up + ((size_t)e * MOE_D + (size_t)row) * u_rb) : nullptr;
+        if (gguf_is_q4_fmt(layer.fmt_gate) && gguf_is_q4_fmt(layer.fmt_up)) {
+            gguf_gu_slot_fast<16, GGUF_RAW_U32_MAX_Q4_NB16>(layer, gp, up, zt, gs, us, valid_row, wave, lane, p, row, h_out, xs, wg, wu);
+        } else {
+            gguf_gu_slot_fast<8, GGUF_RAW_U32_MAX_Q4_NB16>(layer, gp, up, zt, gs, us, valid_row, wave, lane, p, row, h_out, xs, wg, wu);
+        }
+        return;
+    }
+
+    if (!valid_row) return;
+    const uint8_t* gp = layer.gate + ((size_t)e * MOE_D + (size_t)row) * g_rb;
+    const uint8_t* up = layer.up + ((size_t)e * MOE_D + (size_t)row) * u_rb;
     const float gv = gguf_dot_row_half(layer.fmt_gate, gp, zt, MOE_D) * gs;
     const float uv = gguf_dot_row_half(layer.fmt_up, up, zt, MOE_D) * us;
     if (lane == 0) {
@@ -1711,6 +2090,58 @@ __global__ void __launch_bounds__(256) k_moe_gguf_gu(GgufMoeLayerDev layer, cons
     }
 }
 
+// Grouped GGUF gate+up (M > 1): loads each active expert's gate & up weights ONCE per MT=8 pairs sharing expert e.
+// Grid: dim3(eb, MOE_D / 8) where eb = min(P, MOE_E) <= 512 and MOE_D / 8 = 192 (both << 65535, R3-safe).
+__global__ void __launch_bounds__(256) k_moe_gguf_gu_grouped(GgufMoeLayerDev layer, const __half* __restrict__ z,
+                                                              const int* __restrict__ cnt, const int* __restrict__ off,
+                                                              const int* __restrict__ pairs, const int* __restrict__ active,
+                                                              const int* __restrict__ nact, float* __restrict__ h_out) {
+    if ((int)blockIdx.x >= *nact) return;
+    const int e = active[blockIdx.x];
+    const int n = cnt[e];
+    if (n <= 0) return;
+    const int base = off[e];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * 8 + wave;
+    const bool valid_row = (row < MOE_D);
+    const size_t g_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_gate)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_gate);
+    const size_t u_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_up)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_up);
+    const uint8_t* gp = valid_row ? (layer.gate + ((size_t)e * MOE_D + (size_t)row) * g_rb) : nullptr;
+    const uint8_t* up = valid_row ? (layer.up + ((size_t)e * MOE_D + (size_t)row) * u_rb) : nullptr;
+    const float gs = layer.gate_scale ? layer.gate_scale[e] : 1.0f;
+    const float us = layer.up_scale ? layer.up_scale[e] : 1.0f;
+    const float lim = layer.swiglu_limit;
+
+    const bool fast_q = gguf_is_quant32_fmt(layer.fmt_gate) && gguf_is_quant32_fmt(layer.fmt_up) && ((MOE_D & 31) == 0);
+    if (fast_q) {
+        // Hoist shared memory once so TB=16 and TB=8 branches share the exact same LDS (12.8 KB instead of 21.3 KB).
+        __shared__ __attribute__((aligned(16))) uint4 xs[8 * 16 * 4];
+        __shared__ __attribute__((aligned(16))) uint32_t wg[8][GGUF_RAW_U32_MAX_Q4_NB16];
+        __shared__ __attribute__((aligned(16))) uint32_t wu[8][GGUF_RAW_U32_MAX_Q4_NB16];
+        if (gguf_is_q4_fmt(layer.fmt_gate) && gguf_is_q4_fmt(layer.fmt_up)) {
+            gguf_gu_grouped_fast<16, GGUF_RAW_U32_MAX_Q4_NB16, 8>(layer, gp, up, z, pairs, base, n, gs, us, valid_row, wave, lane, row, h_out, xs, wg, wu);
+        } else {
+            gguf_gu_grouped_fast<8, GGUF_RAW_U32_MAX_Q4_NB16, 8>(layer, gp, up, z, pairs, base, n, gs, us, valid_row, wave, lane, row, h_out, xs, wg, wu);
+        }
+        return;
+    }
+
+    if (!valid_row) return;
+    for (int m0 = 0; m0 < n; ++m0) {
+        const int pid = pairs[base + m0];
+        const __half* zt = z + (size_t)(pid / MOE_TOPK) * MOE_D;
+        const float gv = gguf_dot_row_half(layer.fmt_gate, gp, zt, MOE_D) * gs;
+        const float uv = gguf_dot_row_half(layer.fmt_up, up, zt, MOE_D) * us;
+        if (lane == 0) {
+            float sil = gv / (1.0f + __expf(-gv));
+            if (sil > lim) sil = lim;
+            float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
+            h_out[(size_t)pid * MOE_D + row] = sil * uc;
+        }
+    }
+}
+
+// Fast per-token GGUF down+reduce (used at M == 1; vectorized 16B-aligned uint4 loads + LDS h reuse).
 __global__ void __launch_bounds__(256) k_moe_gguf_dn_reduce(GgufMoeLayerDev layer, const float* __restrict__ h_in,
                                                              const int32_t* __restrict__ topk_idx, const float* __restrict__ topk_w,
                                                              float* __restrict__ z_out, int M) {
@@ -1718,9 +2149,23 @@ __global__ void __launch_bounds__(256) k_moe_gguf_dn_reduce(GgufMoeLayerDev laye
     if (tok >= M) return;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + wave;
-    if (row >= MOE_D) return;
+    const bool valid_row = (row < MOE_D);
     const size_t d_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_down)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_down);
     float acc = 0.0f;
+
+    if (gguf_is_quant32_fmt(layer.fmt_down) && ((MOE_D & 31) == 0)) {
+        // Hoist shared memory once so TB=16 and TB=8 branches share the exact same LDS (4.4 KB instead of 7.7 KB).
+        __shared__ __attribute__((aligned(16))) float4 hs[16 * 8];
+        __shared__ __attribute__((aligned(16))) uint32_t wd[8][GGUF_RAW_U32_MAX_Q4_NB16];
+        if (gguf_is_q4_fmt(layer.fmt_down)) {
+            gguf_dn_reduce_fast<16, GGUF_RAW_U32_MAX_Q4_NB16>(layer, h_in, topk_idx, topk_w, tok, d_rb, valid_row, wave, lane, row, z_out, hs, wd);
+        } else {
+            gguf_dn_reduce_fast<8, GGUF_RAW_U32_MAX_Q4_NB16>(layer, h_in, topk_idx, topk_w, tok, d_rb, valid_row, wave, lane, row, z_out, hs, wd);
+        }
+        return;
+    }
+
+    if (!valid_row) return;
     for (int s = 0; s < MOE_TOPK; ++s) {
         const int p = tok * MOE_TOPK + s;
         const int e = topk_idx[p];
@@ -1733,6 +2178,47 @@ __global__ void __launch_bounds__(256) k_moe_gguf_dn_reduce(GgufMoeLayerDev laye
     if (lane == 0) z_out[(size_t)tok * MOE_D + row] = acc;
 }
 
+// Grouped GGUF down + atomicAdd reduce (M > 1): loads each active expert's down weights ONCE per MT=8 pairs sharing expert e.
+// Grid: dim3(eb, MOE_D / 8) where eb = min(P, MOE_E) <= 512 and MOE_D / 8 = 192 (both << 65535, R3-safe).
+// Caller must zero z_out (M * MOE_D floats) before launch.
+__global__ void __launch_bounds__(256) k_moe_gguf_dn_grouped(GgufMoeLayerDev layer, const float* __restrict__ h_in,
+                                                              const float* __restrict__ topk_w,
+                                                              const int* __restrict__ cnt, const int* __restrict__ off,
+                                                              const int* __restrict__ pairs, const int* __restrict__ active,
+                                                              const int* __restrict__ nact, float* __restrict__ z_out) {
+    if ((int)blockIdx.x >= *nact) return;
+    const int e = active[blockIdx.x];
+    const int n = cnt[e];
+    if (n <= 0) return;
+    const int base = off[e];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * 8 + wave;
+    const bool valid_row = (row < MOE_D);
+    const size_t d_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_down)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_down);
+    const uint8_t* dp = valid_row ? (layer.down + ((size_t)e * MOE_D + (size_t)row) * d_rb) : nullptr;
+    const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
+
+    if (gguf_is_quant32_fmt(layer.fmt_down) && ((MOE_D & 31) == 0)) {
+        // Hoist shared memory once so TB=16 and TB=8 branches share the exact same LDS (18.4 KB instead of 28.6 KB).
+        __shared__ __attribute__((aligned(16))) float4 hs[8 * 16 * 8];
+        __shared__ __attribute__((aligned(16))) uint32_t wd[8][GGUF_RAW_U32_MAX_Q4_NB16];
+        if (gguf_is_q4_fmt(layer.fmt_down)) {
+            gguf_dn_grouped_fast<16, GGUF_RAW_U32_MAX_Q4_NB16, 8>(layer, dp, h_in, topk_w, pairs, base, n, ds, valid_row, wave, lane, row, z_out, hs, wd);
+        } else {
+            gguf_dn_grouped_fast<8, GGUF_RAW_U32_MAX_Q4_NB16, 8>(layer, dp, h_in, topk_w, pairs, base, n, ds, valid_row, wave, lane, row, z_out, hs, wd);
+        }
+        return;
+    }
+
+    if (!valid_row) return;
+    for (int m0 = 0; m0 < n; ++m0) {
+        const int pid = pairs[base + m0];
+        const int tok = pid / MOE_TOPK;
+        const float yv = gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)pid * MOE_D, MOE_D) * ds;
+        if (lane == 0) atomicAdd(&z_out[(size_t)tok * MOE_D + row], topk_w[pid] * yv);
+    }
+}
+
 }  // namespace skd
 
 inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const __half* z,
@@ -1740,9 +2226,19 @@ inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const 
     if (!layer.gate || !layer.up || !layer.down || !ws || M <= 0) return;
     const int P = M * MOE_TOPK;
     const skd::MoeWs w = skd::moe_ws_split(ws, P);
-    // Reuse w.y (float[P][MOE_D]) as intermediate float h buffer
-    hipLaunchKernelGGL(skd::k_moe_gguf_gu, dim3(P, MOE_D / 8), dim3(256), 0, s, layer, z, topk_idx, w.y, M);
-    hipLaunchKernelGGL(skd::k_moe_gguf_dn_reduce, dim3(MOE_D / 8, M), dim3(256), 0, s, layer, w.y, topk_idx, topk_w, z_out, M);
+    if (M == 1) {
+        // R3-safe: gridDim.x = P, gridDim.y = MOE_D / 8 (192 <= 65535)
+        hipLaunchKernelGGL(skd::k_moe_gguf_gu, dim3(P, MOE_D / 8), dim3(256), 0, s, layer, z, topk_idx, w.y, M);
+        hipLaunchKernelGGL(skd::k_moe_gguf_dn_reduce, dim3(MOE_D / 8, M), dim3(256), 0, s, layer, w.y, topk_idx, topk_w, z_out, M);
+        return;
+    }
+    // M > 1 (DFly2 verify & prefill): group active experts to reuse gate, up, and down weights across tokens.
+    // eb <= MOE_E (512) and MOE_D / 8 == 192, both strictly <= 65535 (R3-safe for any M).
+    const int eb = P < MOE_E ? P : MOE_E;
+    hipLaunchKernelGGL(skd::k_moe_gguf_route, dim3(1), dim3(512), 0, s, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact);
+    hipLaunchKernelGGL(skd::k_moe_gguf_gu_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
+    (void)hipMemsetAsync(z_out, 0, (size_t)M * MOE_D * sizeof(float), s);
+    hipLaunchKernelGGL(skd::k_moe_gguf_dn_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, w.y, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, z_out);
 }
 
 }  // namespace hy4
