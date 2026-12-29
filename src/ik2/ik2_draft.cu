@@ -1,6 +1,7 @@
 // src/ik2/ik2_draft.cu - maya-ik2's drafter (the design: ik2_draft.hpp).
 #include "ik2_draft.hpp"
 #include "ik2_kernels.cuh"
+#include "ik2_par_spec.hpp"
 
 #include <cuda_fp16.h>
 #include <fcntl.h>
@@ -141,9 +142,21 @@ struct DLayer {
     int cap = 0;                                           // their rows: a ring of the last cap positions
 };
 
+struct DSlotLayer {
+    float *kc = nullptr, *vc = nullptr;
+    uint16_t *kc16 = nullptr, *vc16 = nullptr;
+    int cap = 0;
+};
+struct DSlot {
+    std::vector<DSlotLayer> L;
+    float* f_rnn = nullptr;
+};
+
 struct Drafter {
     int taps = 8, C = 4608, H = 48, KV = 8, F = 18432, R = 256, V = 0, ctx = 0;
     int cap = 0;   // the rows of the layer without a window's context cache (IK2_DRAFT_CTX, default the context)
+    int slot_cur = 0;
+    std::vector<DSlot> slots;   // empty when solo (--parallel 1)
     float* ctx_tmp = nullptr;   // write_context's K and V rows before an FP16 cache, [2][kMixRows][KV * 128]
     float eps = 1e-6f, theta = 1e6f;
     std::vector<DLayer> L;
@@ -542,6 +555,75 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     cu(cudaStreamSynchronize(d->s), "propose");
     std::memcpy(out, d->h_out, proposals * sizeof(int));
 }
+
+size_t init_slots(Drafter* d, int n_slots, int ctx_s) {
+    if (!d || n_slots <= 1) return 0;
+    const size_t KD = (size_t) d->KV * 128;
+    const size_t C = (size_t) d->C;
+    size_t extra = 0;
+    d->slots.assign((size_t) n_slots, DSlot{});
+    for (int s = 0; s < n_slots; ++s) d->slots[(size_t) s].L.resize(d->L.size());
+
+    for (size_t li = 0; li < d->L.size(); ++li) {
+        DLayer& l = d->L[li];
+        if (l.local) {
+            const int local_cap = std::min(ctx_s, l.cap);
+            d->slots[0].L[li] = {l.kc, l.vc, nullptr, nullptr, local_cap};
+            for (int s = 1; s < n_slots; ++s) {
+                float* kc = dalloc<float>((size_t) local_cap * KD);
+                float* vc = dalloc<float>((size_t) local_cap * KD);
+                cu(cudaMemsetAsync(kc, 0, (size_t) local_cap * KD * sizeof(float), d->s), "slot kc zero");
+                cu(cudaMemsetAsync(vc, 0, (size_t) local_cap * KD * sizeof(float), d->s), "slot vc zero");
+                d->slots[(size_t) s].L[li] = {kc, vc, nullptr, nullptr, local_cap};
+                extra += (size_t) local_cap * KD * 2 * sizeof(float);
+            }
+        } else {
+            const auto plan = ik2::par_spec::plan_draft_global_slices(n_slots, ctx_s, l.cap);
+            if (plan.slot_cap <= 0) throw std::runtime_error("drafter: invalid slot context capacity");
+            if (plan.reuse_base) {
+                for (int s = 0; s < n_slots; ++s) {
+                    const size_t off = (size_t) s * (size_t) plan.slot_cap * KD;
+                    d->slots[(size_t) s].L[li] = {nullptr, nullptr, l.kc16 + off, l.vc16 + off, plan.slot_cap};
+                }
+            } else {
+                d->slots[0].L[li] = {nullptr, nullptr, l.kc16, l.vc16, plan.slot_cap};
+                for (int s = 1; s < n_slots; ++s) {
+                    uint16_t* kc16 = dalloc<uint16_t>((size_t) plan.slot_cap * KD);
+                    uint16_t* vc16 = dalloc<uint16_t>((size_t) plan.slot_cap * KD);
+                    cu(cudaMemsetAsync(kc16, 0, (size_t) plan.slot_cap * KD * sizeof(uint16_t), d->s), "slot kc16 zero");
+                    cu(cudaMemsetAsync(vc16, 0, (size_t) plan.slot_cap * KD * sizeof(uint16_t), d->s), "slot vc16 zero");
+                    d->slots[(size_t) s].L[li] = {nullptr, nullptr, kc16, vc16, plan.slot_cap};
+                    extra += (size_t) plan.slot_cap * KD * 2 * sizeof(uint16_t);
+                }
+            }
+        }
+    }
+
+    d->slots[0].f_rnn = d->f_rnn;
+    for (int s = 1; s < n_slots; ++s) {
+        float* fr = dalloc<float>(C);
+        cu(cudaMemsetAsync(fr, 0, C * sizeof(float), d->s), "slot f_rnn zero");
+        d->slots[(size_t) s].f_rnn = fr;
+        extra += C * sizeof(float);
+    }
+
+    d->slot_cur = -1;
+    bind_slot(d, 0);
+    d->vram += extra;
+    return extra;
+}
+
+void bind_slot(Drafter* d, int slot) {
+    if (!d || d->slots.empty() || slot == d->slot_cur) return;
+    if (slot < 0 || (size_t) slot >= d->slots.size()) throw std::runtime_error("drafter: slot out of range");
+    const DSlot& src = d->slots[(size_t) slot];
+    for (size_t li = 0; li < d->L.size(); ++li)
+        ik2::par_spec::bind_draft_slot_layer(d->L[li], src.L[li]);
+    ik2::par_spec::bind_draft_slot_f_rnn(*d, src.f_rnn);
+    d->slot_cur = slot;
+}
+
+int current_slot(const Drafter* d) { return d ? d->slot_cur : 0; }
 
 size_t bytes(const Drafter* d) { return d->vram; }
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {

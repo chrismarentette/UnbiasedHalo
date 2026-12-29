@@ -55,6 +55,14 @@ void apply_subset(Drafter* d, const int32_t* ids, int n_sub);
 /// picked token back into a canonical id before the Markov loop feeds it to the target's embedding (w1's
 /// gather consumes canonical ids) and before the proposals go out.  The host copy stays with HeadSubset.
 void set_subset_map(Drafter* d, const int32_t* sub_to_id);
+/// Sets up per-slot mutable draft state (local F32 rings, global FP16 context cache slices, and f_rnn)
+/// for `--parallel N` while sharing all read-only model and fold weights.  Returns extra device bytes allocated.
+/// When n_slots <= 1, solo state is left completely untouched and 0 is returned.
+size_t init_slots(Drafter* d, int n_slots, int ctx_s);
+/// Binds the drafter's context caches and f_rnn to slot `slot` (no-op when solo or already bound).
+void bind_slot(Drafter* d, int slot);
+/// Currently bound slot index (0 when solo).
+int current_slot(const Drafter* d);
 /// VRAM it holds, bytes.
 size_t bytes(const Drafter* d);
 
