@@ -5490,6 +5490,14 @@ int main(int argc, char** argv) {
                 batch_mtp_D = 0;
                 std::fprintf(stderr, "strata generate: --batch-mtp: disabled (budget yields D=0 for slots=%d, mtp_req_t=%d, maxT=%d)\n",
                              o.batch, mtp_req_t, strata::kernels::kVerifyMaxT);
+                const int n = slots_in_windows(o.batch);
+                if (n < o.batch) {
+                    std::fprintf(stderr, "strata generate: WARNING: --batch-mtp disabled and --batch %d exceeds %d rows "
+                                         "per window; capping to %d slots\n", o.batch, (int) strata::kernels::kVerifyMaxT, n);
+                    for (auto& v : bslot_ss) v.resize((size_t) n);
+                    o.batch = n;
+                    if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
+                }
             } else {
                 batch_mtp_D = slot_D;
                 // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
@@ -11846,11 +11854,12 @@ int main(int argc, char** argv) {
             for (int t = 0; t < S; ++t) b_bpen_rows[t] = strata::core::BatchPenaltyRow{-1, 0};
             for (int a = 0; a < A; ++a) {
                 const BSlot& sl = bs[(size_t) active[a]];   // tail: the tokens the slot's state consumed
+                const int slot_rows = batch_mtp ? (1 + n_d_arr[a]) : 1;
                 b_slots[a] = strata::core::BatchPenaltySlot{sl.ids.data(), (long long) sl.ids.size(),
-                                                            tok + first[a], batch_mtp ? 2 : 1,
+                                                            tok + first[a], slot_rows,
                                                             sl.penalty_last_n};
-                b_bpen_rows[first[a]] = strata::core::BatchPenaltyRow{a, 0};
-                if (batch_mtp) b_bpen_rows[first[a] + 1] = strata::core::BatchPenaltyRow{a, 1};
+                for (int j = 0; j < slot_rows; ++j)
+                    b_bpen_rows[first[a] + j] = strata::core::BatchPenaltyRow{a, j};
             }
             if (!stage_batch_penalties(ver, b_slots, A, b_bpen_rows, S)) return false;
 
