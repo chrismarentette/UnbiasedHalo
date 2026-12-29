@@ -59,6 +59,17 @@ int main() {
         check(fixed_mixed == "{\"text\":\"\\uFFFD\\uD83D\\uDE00\"}", "lone high before valid pair");
         check(json::parse(fixed_mixed).at("text").get<std::string>() == "\xEF\xBF\xBD\xF0\x9F\x98\x80",
               "lone high before valid pair parses cleanly");
+
+        // R2: Raw WTF-8 3-byte surrogate bytes (ED A0 80..ED BF BF) in incoming JSON bodies
+        const std::string raw_wtf8_hi = std::string("{\"text\":\"a") + "\xED\xA0\x80" + "b\"}";
+        const std::string fixed_raw_hi = sanitize_json_surrogates(raw_wtf8_hi);
+        check(fixed_raw_hi == "{\"text\":\"a\xEF\xBF\xBD" "b\"}", "raw WTF-8 high surrogate replaced in JSON");
+        check(json::parse(fixed_raw_hi).at("text").get<std::string>() == "a\xEF\xBF\xBD" "b",
+              "raw WTF-8 high surrogate parses to U+FFFD");
+
+        const std::string raw_wtf8_lo = std::string("{\"text\":\"x") + "\xED\xBF\xBF" + "y\"}";
+        const std::string fixed_raw_lo = sanitize_json_surrogates(raw_wtf8_lo);
+        check(fixed_raw_lo == "{\"text\":\"x\xEF\xBF\xBD" "y\"}", "raw WTF-8 low surrogate replaced in JSON");
     }
 
     // 2. UTF-8 / WTF-8 surrogate byte sanitization
@@ -91,6 +102,35 @@ int main() {
         check(!body.contains("reasoning_effort"), "qwen4 open-think continue clears reasoning_effort=off");
         check(!body.at("chat_template_kwargs").contains("enable_thinking"),
               "qwen4 open-think continue clears enable_thinking=false");
+
+        // R2: chat_template_kwargs.reasoning_effort="off" must also be cleared
+        json kw_eff = {
+            {"continue_final_message", true},
+            {"reasoning_effort", "off"},
+            {"chat_template_kwargs", {{"enable_thinking", false}, {"reasoning_effort", "off"}}},
+            {"messages", json::array({
+                {{"role", "user"}, {"content", "hi"}},
+                {{"role", "assistant"}, {"content", "<think>step 1"}}
+            })}
+        };
+        normalize_continue_final_message(kw_eff, /*is_qwen4_chat=*/true);
+        check(!kw_eff.contains("reasoning_effort"), "qwen4 open-think continue clears top-level reasoning_effort=off");
+        check(!kw_eff.at("chat_template_kwargs").contains("reasoning_effort"),
+              "qwen4 open-think continue clears chat_template_kwargs.reasoning_effort=off");
+        check(!kw_eff.at("chat_template_kwargs").contains("enable_thinking"),
+              "qwen4 open-think continue clears chat_template_kwargs.enable_thinking=false");
+
+        // R2: top-level reasoning_effort="off" cleared even without chat_template_kwargs
+        json no_kw = {
+            {"continue_final_message", true},
+            {"reasoning_effort", "off"},
+            {"messages", json::array({
+                {{"role", "assistant"}, {"content", ""}}
+            })}
+        };
+        normalize_continue_final_message(no_kw, /*is_qwen4_chat=*/true);
+        check(!no_kw.contains("reasoning_effort"),
+              "qwen4 empty-assistant continue clears reasoning_effort=off without chat_template_kwargs");
 
         // Closed think block should keep explicit off setting
         json closed = {
@@ -126,6 +166,19 @@ int main() {
         std::string prompt2 = "<s>assistant\nHello\n\n";
         dedupe_assistant_prefill_trailing_ws(intentional, prompt2);
         check(prompt2 == "<s>assistant\nHello\n\n", "intentional double trailing newline preserved");
+
+        // R2: implicit opt.prefill_assistant path (no continue_final_message, no add_generation_prompt=false)
+        json implicit_prefill = {
+            {"messages", json::array({
+                {{"role", "assistant"}, {"content", "Hello\n"}}
+            })}
+        };
+        std::string prompt3 = "<s>assistant\nHello\n\n";
+        dedupe_assistant_prefill_trailing_ws(implicit_prefill, prompt3, /*prefill_assistant=*/true);
+        check(prompt3 == "<s>assistant\nHello\n", "implicit prefill_assistant collapses duplicated trailing newline");
+        std::string prompt4 = "<s>assistant\nHello\n\n";
+        dedupe_assistant_prefill_trailing_ws(implicit_prefill, prompt4, /*prefill_assistant=*/false);
+        check(prompt4 == "<s>assistant\nHello\n\n", "non-prefill assistant leaves prompt untouched");
     }
 
     // 5. Conflicting max_tokens / max_completion_tokens / n_predict aliases
@@ -145,7 +198,7 @@ int main() {
               "null n_predict dropped without shadowing max_tokens");
     }
 
-    // 6. Nullable / non-string tool schema enum guard
+    // 6. Nullable tool schema enum guard (preserves non-string types, drops null, erases all-null, skips property named "enum")
     {
         json tools = json::array({
             {{"type", "function"},
@@ -154,19 +207,30 @@ int main() {
                  {"parameters", {
                      {"type", "object"},
                      {"properties", {
-                         {"mode", {{"type", "string"}, {"enum", json::array({"fast", nullptr, 42, true})}}},
-                         {"pure", {{"type", "string"}, {"enum", json::array({"a", "b"})}}}
+                         {"mode", {{"type", "string"}, {"enum", json::array({"fast", nullptr, 42, 3.5, true})}}},
+                         {"all_null", {{"type", "string"}, {"enum", json::array({nullptr, nullptr})}}},
+                         {"pure", {{"type", "string"}, {"enum", json::array({"a", "b"})}}},
+                         {"enum", {{"type", "string"}, {"enum", json::array({"x", nullptr})}}}
                      }}
                  }}
              }}}
         });
         sanitize_tool_enums(tools);
-        const auto & mode_enum = tools[0]["function"]["parameters"]["properties"]["mode"]["enum"];
-        check(mode_enum.size() == 3 && mode_enum[0] == "fast" && mode_enum[1] == "42" && mode_enum[2] == "true",
-              "nullable/non-string tool enum sanitized to strings");
-        const auto & pure_enum = tools[0]["function"]["parameters"]["properties"]["pure"]["enum"];
+        const auto & props = tools[0]["function"]["parameters"]["properties"];
+        const auto & mode_enum = props["mode"]["enum"];
+        check(mode_enum.size() == 4 && mode_enum[0] == "fast" &&
+              mode_enum[1].is_number_integer() && mode_enum[1] == 42 &&
+              mode_enum[2].is_number_float() && mode_enum[2] == 3.5 &&
+              mode_enum[3].is_boolean() && mode_enum[3] == true,
+              "nullable tool enum drops null and preserves int/float/bool types");
+        check(!props["all_null"].contains("enum"),
+              "all-null tool enum is erased");
+        const auto & pure_enum = props["pure"]["enum"];
         check(pure_enum.size() == 2 && pure_enum[0] == "a" && pure_enum[1] == "b",
               "pure string tool enum untouched");
+        check(props.contains("enum") && props["enum"].is_object() &&
+              props["enum"]["enum"].size() == 1 && props["enum"]["enum"][0] == "x",
+              "property literally named 'enum' preserved and its inner enum sanitized");
     }
 
     if (failures == 0) {

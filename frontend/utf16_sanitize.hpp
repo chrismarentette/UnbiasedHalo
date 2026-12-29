@@ -41,13 +41,26 @@ inline bool is_low_surrogate(uint32_t cp)  { return cp >= 0xDC00u && cp <= 0xDFF
 // Replaces unpaired \uD800..\uDFFF JSON escapes with \uFFFD while leaving valid
 // high+low surrogate pairs, escaped backslashes (\\uD800), and all other text intact.
 inline std::string sanitize_json_surrogates(std::string_view raw) {
-    if (raw.find("\\u") == std::string_view::npos && raw.find("\\U") == std::string_view::npos) {
+    if (raw.find("\\u") == std::string_view::npos &&
+        raw.find("\\U") == std::string_view::npos &&
+        raw.find('\xED') == std::string_view::npos) {
         return std::string(raw);
     }
     std::string out;
     out.reserve(raw.size());
     bool in_string = false;
     for (size_t i = 0; i < raw.size();) {
+        const unsigned char ub = (unsigned char) raw[i];
+        if (ub == 0xEDu && i + 2 < raw.size()) {
+            const unsigned char b1 = (unsigned char) raw[i + 1];
+            const unsigned char b2 = (unsigned char) raw[i + 2];
+            if (b1 >= 0xA0u && b1 <= 0xBFu && b2 >= 0x80u && b2 <= 0xBFu) {
+                // Raw WTF-8 / CESU-8 3-byte surrogate (U+D800..U+DFFF) -> U+FFFD.
+                out.append("\xEF\xBF\xBD", 3);
+                i += 3;
+                continue;
+            }
+        }
         const char c = raw[i];
         if (!in_string) {
             if (c == '"') in_string = true;

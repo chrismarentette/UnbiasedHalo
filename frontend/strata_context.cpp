@@ -2388,7 +2388,7 @@ void strata_context::init_routes(server_http_context & http) {
         if (data.contains("prompt") && data.at("prompt").is_string()) {
             std::string prompt = data.at("prompt").get<std::string>();
             const size_t before = prompt.size();
-            strata_frontend::dedupe_assistant_prefill_trailing_ws(body, prompt);
+            strata_frontend::dedupe_assistant_prefill_trailing_ws(body, prompt, I->params.prefill_assistant);
             if (prompt.size() != before) {
                 data["prompt"] = std::move(prompt);
             }

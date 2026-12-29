@@ -42,16 +42,21 @@ void normalize_continue_final_message(J & body, bool is_qwen4_chat) {
         ? last.at("content").template get<std::string>() : std::string();
     const bool has_open_think = content.find("<think>") != std::string::npos &&
                                 content.find("</think>") == std::string::npos;
-    if ((content.empty() || has_open_think) && body.contains("chat_template_kwargs") &&
-        body.at("chat_template_kwargs").is_object()) {
-        auto & kwargs = body["chat_template_kwargs"];
-        if (kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean() &&
-            !kwargs.at("enable_thinking").template get<bool>()) {
-            kwargs.erase("enable_thinking");
-        }
+    if (content.empty() || has_open_think) {
         if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string() &&
             body.at("reasoning_effort").template get<std::string>() == "off") {
             body.erase("reasoning_effort");
+        }
+        if (body.contains("chat_template_kwargs") && body.at("chat_template_kwargs").is_object()) {
+            auto & kwargs = body["chat_template_kwargs"];
+            if (kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean() &&
+                !kwargs.at("enable_thinking").template get<bool>()) {
+                kwargs.erase("enable_thinking");
+            }
+            if (kwargs.contains("reasoning_effort") && kwargs.at("reasoning_effort").is_string() &&
+                kwargs.at("reasoning_effort").template get<std::string>() == "off") {
+                kwargs.erase("reasoning_effort");
+            }
         }
     }
 }
@@ -61,10 +66,11 @@ void normalize_continue_final_message(J & body, bool is_qwen4_chat) {
 // while the assistant message's own content did not end with "\n\n", collapse the
 // single duplicated trailing newline.
 template <class J>
-void dedupe_assistant_prefill_trailing_ws(const J & body, std::string & prompt) {
+void dedupe_assistant_prefill_trailing_ws(const J & body, std::string & prompt, bool prefill_assistant = false) {
     if (!body.is_object() || !body.contains("messages") || !body.at("messages").is_array()) return;
     if (body.at("messages").empty()) return;
-    const bool prefill = is_continue_final_message_enabled(body) ||
+    const bool prefill = prefill_assistant ||
+                         is_continue_final_message_enabled(body) ||
                          (body.contains("add_generation_prompt") &&
                           body.at("add_generation_prompt").is_boolean() &&
                           !body.at("add_generation_prompt").template get<bool>());
@@ -105,35 +111,35 @@ void normalize_max_tokens_aliases(J & body) {
     }
 }
 
-// Guard 4: nullable / non-string tool schema enum guard.
-// Recursively walks tool schemas and sanitizes any "enum" array containing null (dropped)
-// or non-string entries (converted via dump() to strings) so Jinja templates calling
-// `prop.enum | join(', ')` cannot throw HTTP 500. Pure string enums are untouched.
+// Guard 4: nullable tool schema enum guard.
+// Recursively walks tool schemas and drops null entries from any JSON-Schema "enum" array
+// (erasing "enum" if it becomes empty). Valid non-string entries (int/float/bool) are left
+// intact so json-schema-to-grammar GBNF types are preserved. A property literally named
+// "enum" inside a "properties" map is never confused with a schema "enum" keyword.
 template <class J>
-void sanitize_tool_enums(J & node) {
+void sanitize_tool_enums(J & node, bool in_properties_map = false) {
     if (node.is_array()) {
-        for (auto & item : node) sanitize_tool_enums(item);
+        for (auto & item : node) sanitize_tool_enums(item, false);
         return;
     }
     if (!node.is_object()) return;
-    if (node.contains("enum") && node.at("enum").is_array()) {
-        bool needs_rewrite = false;
+    if (!in_properties_map && node.contains("enum") && node.at("enum").is_array()) {
+        bool has_null = false;
         for (const auto & e : node.at("enum")) {
-            if (!e.is_string()) { needs_rewrite = true; break; }
+            if (e.is_null()) { has_null = true; break; }
         }
-        if (needs_rewrite) {
+        if (has_null) {
             J cleaned = J::array();
             for (const auto & e : node.at("enum")) {
-                if (e.is_null()) continue;
-                if (e.is_string()) cleaned.push_back(e);
-                else cleaned.push_back(e.dump());
+                if (!e.is_null()) cleaned.push_back(e);
             }
-            node["enum"] = std::move(cleaned);
+            if (cleaned.empty()) node.erase("enum");
+            else node["enum"] = std::move(cleaned);
         }
     }
     for (auto kv : node.items()) {
-        if (kv.key() == "enum") continue;
-        sanitize_tool_enums(kv.value());
+        if (!in_properties_map && kv.key() == "enum") continue;
+        sanitize_tool_enums(kv.value(), !in_properties_map && kv.key() == "properties");
     }
 }
 
