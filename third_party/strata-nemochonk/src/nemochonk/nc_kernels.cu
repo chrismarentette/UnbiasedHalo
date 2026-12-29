@@ -1395,74 +1395,78 @@ __global__ void __launch_bounds__(128) k_dense_hip_wmma_16x128(
     const int br = tid >> 2, bc = (tid & 3) * 8;
     const auto* Ab = reinterpret_cast<const uint16_t*>(A);
 
-    // Drain WMMA accumulators in two column-halves (16 cols/wave per pass) to halve live
-    // accumulator VGPRs while keeping LDS identical (23040 B) and 0-ULP accumulation order per column.
+    nc_hip_f8 acc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    nc_hip_f8 acc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    {
+        if (ar < BM) {
+            const uint4 pa = (m0 + ar < M) ? *reinterpret_cast<const uint4*>(Ab + (int64_t)(m0 + ar) * K + ac) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&sA[0][ar * LD + ac]) = pa;
+        }
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int r = br + s * 32;
+            *reinterpret_cast<uint4*>(&sB[0][r * LD + bc]) = nc_hip_load_w8_bf16<WMODE>(W_raw, W_e8m0, n0 + r, N, 0, K, bc);
+        }
+    }
+    __syncthreads();
+
+    int cur = 0;
     #pragma unroll 1
-    for (int half = 0; half < 2; ++half) {
-        nc_hip_f8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        {
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int kn = k0 + BK;
+        const bool has_next = (kn < K);
+        uint4 pa_n = make_uint4(0, 0, 0, 0);
+        uint4 pb_n[4];
+        if (has_next) {
             if (ar < BM) {
-                const uint4 pa = (m0 + ar < M) ? *reinterpret_cast<const uint4*>(Ab + (int64_t)(m0 + ar) * K + ac) : make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(&sA[0][ar * LD + ac]) = pa;
+                pa_n = (m0 + ar < M) ? *reinterpret_cast<const uint4*>(Ab + (int64_t)(m0 + ar) * K + kn + ac) : make_uint4(0, 0, 0, 0);
             }
             #pragma unroll
             for (int s = 0; s < 4; ++s) {
-                const int r = br + s * 32;
-                *reinterpret_cast<uint4*>(&sB[0][r * LD + bc]) = nc_hip_load_w8_bf16<WMODE>(W_raw, W_e8m0, n0 + r, N, 0, K, bc);
+                pb_n[s] = nc_hip_load_w8_bf16<WMODE>(W_raw, W_e8m0, n0 + br + s * 32, N, kn, K, bc);
             }
         }
-        __syncthreads();
 
-        int cur = 0;
-        #pragma unroll 1
-        for (int k0 = 0; k0 < K; k0 += BK) {
-            const int kn = k0 + BK;
-            const bool has_next = (kn < K);
-            uint4 pa_n = make_uint4(0, 0, 0, 0);
-            uint4 pb_n[4];
-            if (has_next) {
-                if (ar < BM) {
-                    pa_n = (m0 + ar < M) ? *reinterpret_cast<const uint4*>(Ab + (int64_t)(m0 + ar) * K + kn + ac) : make_uint4(0, 0, 0, 0);
-                }
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    pb_n[s] = nc_hip_load_w8_bf16<WMODE>(W_raw, W_e8m0, n0 + br + s * 32, N, kn, K, bc);
-                }
-            }
+        const uint16_t* pA = sA[cur];
+        const uint16_t* pB = sB[cur];
+        const int a_row = ln * LD;
+        const int b_row0 = (wid * 32 + ln) * LD;
+        const int b_row1 = (wid * 32 + 16 + ln) * LD;
 
-            const uint16_t* pA = sA[cur];
-            const uint16_t* pB = sB[cur];
-            const int a_row = ln * LD;
-            const int b_row = (wid * 32 + half * 16 + ln) * LD;
+        #pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const nc_hip_bffrag fa = nc_hip_load_bf16_lds(pA + a_row, ks, hh);
+            const nc_hip_bffrag fb0 = nc_hip_load_bf16_lds(pB + b_row0, ks, hh);
+            const nc_hip_bffrag fb1 = nc_hip_load_bf16_lds(pB + b_row1, ks, hh);
+            acc0 = nc_hip_wmma_bf16(fa, fb0, acc0);
+            acc1 = nc_hip_wmma_bf16(fa, fb1, acc1);
+        }
 
+        if (has_next) {
+            const int nxt = cur ^ 1;
+            if (ar < BM) *reinterpret_cast<uint4*>(&sA[nxt][ar * LD + ac]) = pa_n;
             #pragma unroll
-            for (int ks = 0; ks < BK; ks += 16) {
-                const nc_hip_bffrag fa = nc_hip_load_bf16_lds(pA + a_row, ks, hh);
-                const nc_hip_bffrag fb = nc_hip_load_bf16_lds(pB + b_row, ks, hh);
-                acc = nc_hip_wmma_bf16(fa, fb, acc);
+            for (int s = 0; s < 4; ++s) {
+                *reinterpret_cast<uint4*>(&sB[nxt][(br + s * 32) * LD + bc]) = pb_n[s];
             }
-
-            if (has_next) {
-                const int nxt = cur ^ 1;
-                if (ar < BM) *reinterpret_cast<uint4*>(&sA[nxt][ar * LD + ac]) = pa_n;
-                #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    *reinterpret_cast<uint4*>(&sB[nxt][(br + s * 32) * LD + bc]) = pb_n[s];
-                }
-                __syncthreads();
-                cur = nxt;
-            }
+            __syncthreads();
+            cur = nxt;
         }
+    }
 
-        const int nc = n0 + wid * 32 + half * 16 + ln;
-        if (nc < N) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int mr = m0 + nc_hip_tok(i, hh);
-                if (mr < M) nc_hip_store_out<OutT>(C, (int64_t)mr * out_stride + nc, acc[i]);
-            }
+    const int nc0 = n0 + wid * 32 + ln;
+    const int nc1 = nc0 + 16;
+    const bool ok0 = (nc0 < N);
+    const bool ok1 = (nc1 < N);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int mr = m0 + nc_hip_tok(i, hh);
+        if (mr < M) {
+            const int64_t base = (int64_t)mr * out_stride;
+            if (ok0) nc_hip_store_out<OutT>(C, base + nc0, acc0[i]);
+            if (ok1) nc_hip_store_out<OutT>(C, base + nc1, acc1[i]);
         }
-        if (half == 0) __syncthreads();
     }
 #else
     (void)A; (void)W_raw; (void)W_e8m0; (void)C; (void)M; (void)N; (void)K; (void)out_stride;

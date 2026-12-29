@@ -1,9 +1,15 @@
 // Host-only 0-ULP bit-exact unit test for unbiased-halo:1d6874 (Pillar C C4+C5).
+// Includes the production header ncx_split_half_helpers.h directly.
 // Verifies:
 //   (C5) k_gemv_q8h split-half NC weight prefetch/consume matches whole-row prefetch bit-for-bit.
-//   (C4a) k_expert_iq_w1/w2_wmma_hip per-mi scoped itile drain matches simultaneous itile[NT_M] bit-for-bit.
-//   (C4b) k_dense_hip_wmma_16x128 two column-half drain matches dual acc0/acc1 bit-for-bit.
-// Compile with -DNEGCTL_SWAP_ORDER to verify the planted negative control turns RED.
+//   (C4) k_expert_iq_w1/w2_wmma_hip non-sub16 `else` branch per-mi scoped itile drain matches
+//        simultaneous itile[NT_M] bit-for-bit.
+//   (Helpers) Boundary & indexing invariants for ncx_split_half_h0/h1/base and ncx_iq_else_*.
+// Negative controls:
+//   -DNEGCTL_C5_SWAP_ORDER : planted C5 half-order swap must fail (RED).
+//   -DNEGCTL_C4_SWAP_PAIR  : planted C4 channel-scale mismatch must fail (RED).
+
+#include "ncx_split_half_helpers.h"
 
 #include <cmath>
 #include <cstdint>
@@ -27,12 +33,45 @@ static float rand_f32(uint32_t& s, float scale = 1.0f) {
     return (static_cast<float>(v) / static_cast<float>(1 << 23)) * scale;
 }
 
+// ---------- (Helpers) Production header boundary & indexing invariants ----------
+static bool test_production_helpers() {
+    if (ncx::ncx_split_half_h0(1) != 1 || ncx::ncx_split_half_h1(1) != 0) return false;
+    if (ncx::ncx_split_half_h0(3) != 1 || ncx::ncx_split_half_h1(3) != 2) return false;
+    if (ncx::ncx_split_half_h0(8) != 4 || ncx::ncx_split_half_h1(8) != 4) return false;
+    if (ncx::ncx_split_half_h0(12) != 6 || ncx::ncx_split_half_h1(12) != 6) return false;
+
+    for (int nc : {1, 2, 3, 8, 12}) {
+        const int h0 = ncx::ncx_split_half_h0(nc);
+        const int h1 = ncx::ncx_split_half_h1(nc);
+        if (h0 + h1 != nc) return false;
+        for (int c = 0; c < h0; ++c) {
+            if (ncx::ncx_split_half_base(0, c, h0, 7) != c * 512 + 7 * 16) return false;
+        }
+        for (int c = 0; c < h1; ++c) {
+            if (ncx::ncx_split_half_base(1, c, h0, 7) != (h0 + c) * 512 + 7 * 16) return false;
+        }
+    }
+
+    for (int sbi = 0; sbi < 3; ++sbi) {
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ch = ncx::ncx_iq_else_ch(sbi, ib);
+            if (ch != ((sbi * 256 + ib * 32) >> 7)) return false;
+            for (int t = 0; t < 2; ++t) {
+                const int sub16 = ncx::ncx_iq_else_sub16(ib, t);
+                if (sub16 != ib * 2 + t) return false;
+                if (ncx::ncx_iq_else_koff(sbi, sub16) != sbi * 256 + sub16 * 16) return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ---------- (C5) Split-half NC weight prefetch vs whole-row prefetch ----------
 template <int NC, int RW, bool X16>
 static bool test_c5_split_half_nc() {
-    constexpr int NC_H0 = (NC > 1) ? (NC / 2) : NC;
-#ifndef NEGCTL_SWAP_ORDER
-    constexpr int NC_H1 = NC - NC_H0;
+    constexpr int NC_H0 = ncx::ncx_split_half_h0(NC);
+#ifndef NEGCTL_C5_SWAP_ORDER
+    constexpr int NC_H1 = ncx::ncx_split_half_h1(NC);
 #endif
 
     uint32_t seed = 0x1d6874c5u ^ (NC * 31u) ^ (RW * 7u) ^ (X16 ? 1u : 0u);
@@ -58,10 +97,10 @@ static bool test_c5_split_half_nc() {
         }
     }
 
-    // Split-half: consume [0..NC_H0) then [NC_H0..NC)
+    // Split-half using production ncx_split_half_base indexing
     float got[RW];
     for (int r = 0; r < RW; ++r) got[r] = 0.f;
-#ifdef NEGCTL_SWAP_ORDER
+#ifdef NEGCTL_C5_SWAP_ORDER
     for (int c = NC_H0; c < NC; ++c) {
         for (int r = 0; r < RW; ++r) {
             const float val = X16 ? static_cast<float>(sh[r * NC + c] * 256 + sl[r * NC + c])
@@ -78,15 +117,16 @@ static bool test_c5_split_half_nc() {
     }
 #else
     for (int c = 0; c < NC_H0; ++c) {
+        const int cc = ncx::ncx_split_half_base(0, c, NC_H0, 0) / 512;
         for (int r = 0; r < RW; ++r) {
-            const float val = X16 ? static_cast<float>(sh[r * NC + c] * 256 + sl[r * NC + c])
-                                  : static_cast<float>(sh[r * NC + c]);
-            got[r] = std::fmaf(e[r * NC + c] * s[c], val, got[r]);
+            const float val = X16 ? static_cast<float>(sh[r * NC + cc] * 256 + sl[r * NC + cc])
+                                  : static_cast<float>(sh[r * NC + cc]);
+            got[r] = std::fmaf(e[r * NC + cc] * s[cc], val, got[r]);
         }
     }
     if constexpr (NC_H1 > 0) {
         for (int c = 0; c < NC_H1; ++c) {
-            const int cc = NC_H0 + c;
+            const int cc = ncx::ncx_split_half_base(1, c, NC_H0, 0) / 512;
             for (int r = 0; r < RW; ++r) {
                 const float val = X16 ? static_cast<float>(sh[r * NC + cc] * 256 + sl[r * NC + cc])
                                       : static_cast<float>(sh[r * NC + cc]);
@@ -106,81 +146,74 @@ static bool test_c5_split_half_nc() {
     return true;
 }
 
-// ---------- (C4a) Per-mi scoped itile drain vs simultaneous itile[NT_M] ----------
-template <int NT_M, int STEPS>
-static bool test_c4a_scoped_itile() {
-    uint32_t seed = 0x1d6874a4u;
+// ---------- (C4) Non-sub16 `else` branch per-mi scoped itile vs simultaneous itile[NT_M] ----------
+template <int NT_M, int NSB>
+static bool test_c4_iq_else_scoped_itile() {
+    uint32_t seed = 0x1d6874a4u ^ (NT_M * 17u) ^ (NSB * 5u);
     float ref[NT_M][8] = {};
     float got[NT_M][8] = {};
-    for (int st = 0; st < STEPS; ++st) {
-        const float wsc = rand_f32(seed, 0.1f);
-        int itile_all[NT_M][8];
-        float xsc[NT_M][8];
-        for (int mi = 0; mi < NT_M; ++mi) {
-            for (int i = 0; i < 8; ++i) {
-                itile_all[mi][i] = static_cast<int>(lcg(seed) % 4001u) - 2000;
-                xsc[mi][i] = rand_f32(seed, 0.25f);
+    constexpr int MAX_CH = (NSB * 256) >> 7;
+    std::vector<float> xsc(NT_M * 8 * (MAX_CH + 1));
+    for (float& v : xsc) v = rand_f32(seed, 0.25f);
+
+    for (int sbi = 0; sbi < NSB; ++sbi) {
+        for (int ib = 0; ib < 8; ++ib) {
+            const float wsc = rand_f32(seed, 0.1f);
+            int part[2][NT_M][8];
+            for (int t = 0; t < 2; ++t) {
+                for (int mi = 0; mi < NT_M; ++mi) {
+                    for (int i = 0; i < 8; ++i) {
+                        part[t][mi][i] = static_cast<int>(lcg(seed) % 2001u) - 1000;
+                    }
+                }
             }
-        }
-        // Reference: compute all mi into itile[NT_M], then drain all
-        for (int mi = 0; mi < NT_M; ++mi) {
-            for (int i = 0; i < 8; ++i) {
-                ref[mi][i] = std::fmaf(static_cast<float>(itile_all[mi][i]), wsc * xsc[mi][i], ref[mi][i]);
+
+            // Reference: simultaneous itile[NT_M] across t=0,1 then drain
+            {
+                int itile[NT_M][8] = {};
+                for (int t = 0; t < 2; ++t) {
+                    for (int mi = 0; mi < NT_M; ++mi) {
+                        for (int i = 0; i < 8; ++i) itile[mi][i] += part[t][mi][i];
+                    }
+                }
+                const int ch = (sbi * 256 + ib * 32) >> 7;
+                for (int mi = 0; mi < NT_M; ++mi) {
+                    for (int i = 0; i < 8; ++i) {
+                        const float s = xsc[((mi * 8 + i) * (MAX_CH + 1)) + ch];
+                        ref[mi][i] = std::fmaf(static_cast<float>(itile[mi][i]), wsc * s, ref[mi][i]);
+                    }
+                }
             }
-        }
-        // New: scope itile per mi and drain immediately
-        for (int mi = 0; mi < NT_M; ++mi) {
-            int itile[8];
-            for (int i = 0; i < 8; ++i) itile[i] = itile_all[mi][i];
-            for (int i = 0; i < 8; ++i) {
-                got[mi][i] = std::fmaf(static_cast<float>(itile[i]), wsc * xsc[mi][i], got[mi][i]);
+
+            // New: per-mi single scoped itile using production ncx_iq_else_* helpers
+            {
+#ifdef NEGCTL_C4_SWAP_PAIR
+                const int ch = (ncx::ncx_iq_else_ch(sbi, ib) + 1) % (MAX_CH + 1);
+#else
+                const int ch = ncx::ncx_iq_else_ch(sbi, ib);
+#endif
+                for (int mi = 0; mi < NT_M; ++mi) {
+                    int itile[8] = {};
+                    for (int t = 0; t < 2; ++t) {
+                        (void)ncx::ncx_iq_else_koff(sbi, ncx::ncx_iq_else_sub16(ib, t));
+                        for (int i = 0; i < 8; ++i) itile[i] += part[t][mi][i];
+                    }
+                    for (int i = 0; i < 8; ++i) {
+                        const float s = xsc[((mi * 8 + i) * (MAX_CH + 1)) + ch];
+                        got[mi][i] = std::fmaf(static_cast<float>(itile[i]), wsc * s, got[mi][i]);
+                    }
+                }
             }
         }
     }
+
     for (int mi = 0; mi < NT_M; ++mi) {
         for (int i = 0; i < 8; ++i) {
             if (f32_bits(ref[mi][i]) != f32_bits(got[mi][i])) {
-                std::fprintf(stderr, "FAIL C4a mi=%d i=%d ref=0x%08x got=0x%08x\n",
-                             mi, i, f32_bits(ref[mi][i]), f32_bits(got[mi][i]));
+                std::fprintf(stderr, "FAIL C4 (NT_M=%d,NSB=%d) mi=%d i=%d ref=0x%08x got=0x%08x\n",
+                             NT_M, NSB, mi, i, f32_bits(ref[mi][i]), f32_bits(got[mi][i]));
                 return false;
             }
-        }
-    }
-    return true;
-}
-
-// ---------- (C4b) Two column-half drain vs dual acc0/acc1 ----------
-static bool test_c4b_dense_half_drain() {
-    constexpr int KSTEPS = 16;
-    uint32_t seed = 0x1d6874b4u;
-    std::vector<float> a(KSTEPS * 8), b0(KSTEPS * 8), b1(KSTEPS * 8);
-    for (int k = 0; k < KSTEPS * 8; ++k) {
-        a[k] = rand_f32(seed, 1.0f);
-        b0[k] = rand_f32(seed, 1.0f);
-        b1[k] = rand_f32(seed, 1.0f);
-    }
-    float ref0[8] = {}, ref1[8] = {};
-    for (int k = 0; k < KSTEPS; ++k) {
-        for (int i = 0; i < 8; ++i) {
-            ref0[i] = std::fmaf(a[k * 8 + i], b0[k * 8 + i], ref0[i]);
-            ref1[i] = std::fmaf(a[k * 8 + i], b1[k * 8 + i], ref1[i]);
-        }
-    }
-    float got[2][8] = {};
-    for (int half = 0; half < 2; ++half) {
-        float acc[8] = {};
-        const float* bp = (half == 0) ? b0.data() : b1.data();
-        for (int k = 0; k < KSTEPS; ++k) {
-            for (int i = 0; i < 8; ++i) {
-                acc[i] = std::fmaf(a[k * 8 + i], bp[k * 8 + i], acc[i]);
-            }
-        }
-        for (int i = 0; i < 8; ++i) got[half][i] = acc[i];
-    }
-    for (int i = 0; i < 8; ++i) {
-        if (f32_bits(ref0[i]) != f32_bits(got[0][i]) || f32_bits(ref1[i]) != f32_bits(got[1][i])) {
-            std::fprintf(stderr, "FAIL C4b i=%d\n", i);
-            return false;
         }
     }
     return true;
@@ -196,13 +229,14 @@ int main() {
             std::fprintf(stderr, "FAILED: %s\n", name);
         }
     };
+    run(test_production_helpers(), "production_helpers");
     run(test_c5_split_half_nc<12, 4, false>(), "c5_k6144_rw4_x8");
     run(test_c5_split_half_nc<12, 4, true>(), "c5_k6144_rw4_x16");
     run(test_c5_split_half_nc<8, 2, false>(), "c5_k4096_rw2_x8");
     run(test_c5_split_half_nc<3, 1, true>(), "c5_nc3_rw1_x16");
     run(test_c5_split_half_nc<1, 4, false>(), "c5_nc1_rw4_x8");
-    run(test_c4a_scoped_itile<2, 48>(), "c4a_scoped_itile_ntm2");
-    run(test_c4b_dense_half_drain(), "c4b_dense_half_drain");
+    run(test_c4_iq_else_scoped_itile<2, 3>(), "c4_w1_else_ntm2_nsb3");
+    run(test_c4_iq_else_scoped_itile<2, 2>(), "c4_w2_else_ntm2_nsb2");
 
     std::printf("test_ncx_spills_wmma_0ulp: %d/%d PASS\n", pass, total);
     return (pass == total) ? 0 : 1;

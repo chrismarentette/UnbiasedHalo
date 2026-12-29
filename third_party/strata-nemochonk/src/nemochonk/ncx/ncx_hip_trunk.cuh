@@ -9,6 +9,7 @@
 //     sdot4 on gfx103x through hip_compat __dp4a): 4 MACs per instruction instead of a convert + FMA per weight.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
+#include "ncx_split_half_helpers.h"
 
 namespace hipq {
 
@@ -16,8 +17,8 @@ template <int KT, int RW, bool X16, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N,
                                                   int fwht, float clamp_scale, OutT* __restrict__ y) {
     constexpr int K = KT, NC = K / 512, NCH = K / 128;
-    constexpr int NC_H0 = (NC > 1) ? (NC / 2) : NC;
-    constexpr int NC_H1 = NC - NC_H0;
+    constexpr int NC_H0 = ncx_split_half_h0(NC);
+    constexpr int NC_H1 = ncx_split_half_h1(NC);
     __shared__ __align__(16) int8_t xh[K];
     __shared__ __align__(16) int8_t xl[X16 ? K : 16];
     __shared__ float xsc[NCH];
@@ -94,14 +95,14 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
             const float* sr = sc + (size_t)row * (K >> 6);
             #pragma unroll
             for (int c = 0; c < NC_H1; ++c) {
-                const int base = (NC_H0 + c) * 512 + lane * 16;
+                const int base = ncx_split_half_base(1, c, NC_H0, lane);
                 qq1[r][c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
                 e1[r][c] = sr[base >> 6];
             }
         }
         #pragma unroll
         for (int c = 0; c < NC_H1; ++c) {
-            const int base = (NC_H0 + c) * 512 + lane * 16;
+            const int base = ncx_split_half_base(1, c, NC_H0, lane);
             const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
             uint4 l4 = make_uint4(0, 0, 0, 0);
             if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(xl + base);

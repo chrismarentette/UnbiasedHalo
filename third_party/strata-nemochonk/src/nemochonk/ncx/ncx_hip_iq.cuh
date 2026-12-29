@@ -17,6 +17,7 @@
 //   6. Fast superblock-parallel R4 -> BF16/F32 decoder (k_decode_r4_mat) for M > 8 trunk prefill.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
+#include "ncx_split_half_helpers.h"
 #if defined(STRATA_USE_HIP)
 
 namespace hipiq {
@@ -1135,37 +1136,35 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_wmma_hip(
                 }
             }
         } else {
+            // Tight staging-temp scoping + per-mi single itile drain (0-ULP exact, zero extra global reads, LDS unchanged)
+            // cuts live accumulator VGPRs in the non-sub16 WMMA path where NT_M=2 previously exceeded 96 VGPRs.
             #pragma unroll 1
             for (int ib = 0; ib < 8; ++ib) {
-                ncx_i8 itile[NT_M];
+                const int ch = ncx_iq_else_ch(sbi, ib);
                 #pragma unroll
-                for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
-                float wsc = 0.0f;
-                #pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    const int sub16 = ib * 2 + t;
-                    const int k_off = sbi * 256 + sub16 * 16;
-                    const ncx_ifrag b = load_iq_ifrag<CODE>(sb, sub16, hh, wsc);
-#if defined(__GFX12__)
-                    __builtin_amdgcn_s_setprio(1);
-#endif
+                for (int mi = 0; mi < NT_M; ++mi) {
+                    ncx_i8 itile = {0, 0, 0, 0, 0, 0, 0, 0};
+                    float wsc = 0.0f;
                     #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) {
-                        const ncx_ifrag a = ncx_load_a_i8_swz(xs, COLS, mi * 16 + n, k_off, hh);
-                        itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                    }
+                    for (int t = 0; t < 2; ++t) {
+                        const int sub16 = ncx_iq_else_sub16(ib, t);
+                        const int k_off = ncx_iq_else_koff(sbi, sub16);
+                        const ncx_ifrag b = load_iq_ifrag<CODE>(sb, sub16, hh, wsc);
 #if defined(__GFX12__)
-                    __builtin_amdgcn_s_setprio(0);
+                        __builtin_amdgcn_s_setprio(1);
 #endif
-                }
-                const int ch = (sbi * 256 + ib * 32) >> 7;
-                #pragma unroll
-                for (int mi = 0; mi < NT_M; ++mi)
+                        const ncx_ifrag a = ncx_load_a_i8_swz(xs, COLS, mi * 16 + n, k_off, hh);
+                        itile = ncx_wmma_i8(a, b, itile);
+#if defined(__GFX12__)
+                        __builtin_amdgcn_s_setprio(0);
+#endif
+                    }
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int q = mi * 16 + ncx_tok(i, hh);
-                        facc[mi][i] = fmaf(static_cast<float>(itile[mi][i]), wsc * xsc[q * 6 + ch], facc[mi][i]);
+                        facc[mi][i] = fmaf(static_cast<float>(itile[i]), wsc * xsc[q * 6 + ch], facc[mi][i]);
                     }
+                }
             }
         }
     }
@@ -1261,37 +1260,35 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_wmma_hip(
                     }
                 }
             } else {
+                // Tight staging-temp scoping + per-mi single itile drain (0-ULP exact, zero extra global reads, LDS unchanged)
+                // cuts live accumulator VGPRs in the non-sub16 WMMA path where NT_M=2 previously exceeded 96 VGPRs.
                 #pragma unroll 1
                 for (int ib = 0; ib < 8; ++ib) {
-                    ncx_i8 itile[NT_M];
+                    const int c4 = ncx_iq_else_ch(sl, ib);
                     #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
-                    float wsc = 0.0f;
-                    #pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        const int sub16 = ib * 2 + t;
-                        const int lk_off = sl * 256 + sub16 * 16;
-                        const ncx_ifrag b = load_iq_ifrag<CODE>(sb, sub16, hh, wsc);
-#if defined(__GFX12__)
-                        __builtin_amdgcn_s_setprio(1);
-#endif
+                    for (int mi = 0; mi < NT_M; ++mi) {
+                        ncx_i8 itile = {0, 0, 0, 0, 0, 0, 0, 0};
+                        float wsc = 0.0f;
                         #pragma unroll
-                        for (int mi = 0; mi < NT_M; ++mi) {
-                            const ncx_ifrag a = ncx_load_a_i8_swz(xs, KT, mi * 16 + n, lk_off, hh);
-                            itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                        }
+                        for (int t = 0; t < 2; ++t) {
+                            const int sub16 = ncx_iq_else_sub16(ib, t);
+                            const int lk_off = ncx_iq_else_koff(sl, sub16);
+                            const ncx_ifrag b = load_iq_ifrag<CODE>(sb, sub16, hh, wsc);
 #if defined(__GFX12__)
-                        __builtin_amdgcn_s_setprio(0);
+                            __builtin_amdgcn_s_setprio(1);
 #endif
-                    }
-                    const int c4 = (sl * 256 + ib * 32) >> 7;
-                    #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi)
+                            const ncx_ifrag a = ncx_load_a_i8_swz(xs, KT, mi * 16 + n, lk_off, hh);
+                            itile = ncx_wmma_i8(a, b, itile);
+#if defined(__GFX12__)
+                            __builtin_amdgcn_s_setprio(0);
+#endif
+                        }
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const int q = mi * 16 + ncx_tok(i, hh);
-                            facc[mi][i] = fmaf(static_cast<float>(itile[mi][i]), wsc * xsc[q * 4 + c4], facc[mi][i]);
+                            facc[mi][i] = fmaf(static_cast<float>(itile[i]), wsc * xsc[q * 4 + c4], facc[mi][i]);
                         }
+                    }
                 }
             }
         }
