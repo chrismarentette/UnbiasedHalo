@@ -263,7 +263,8 @@ struct strata_context_impl {
     Slot slot;
     // Concurrent batch decode slot router (--batch N when engine INFO advertises batch_slots > 1).
     // When batch_slots <= 1, solo `slot` / `GEN` remains 100% untouched.
-    MultiSlotRouter multislot_router{1};
+    mutable std::mutex multislot_mtx;
+    strata_frontend::MultiSlotRouter multislot_router{1};
 
     struct TelemetrySnap {
         bool     is_processing             = false;
@@ -329,10 +330,16 @@ struct strata_context_impl {
     };
 
     MetricsSnap snapshot_metrics(bool reset_bucket = true) {
+        int active_batch = 0;
+        {
+            std::lock_guard<std::mutex> mlk(multislot_mtx);
+            if (multislot_router.enabled()) {
+                active_batch = multislot_router.active_count();
+            }
+        }
         std::lock_guard<std::mutex> lk(telemetry_mtx);
         MetricsSnap out;
         out.metrics      = metrics;
-        const int active_batch = multislot_router.enabled() ? multislot_router.active_count() : 0;
         out.n_processing = active_batch > 0 ? active_batch : (telemetry.is_processing ? 1 : 0);
         if (reset_bucket) {
             metrics.reset_bucket();
@@ -375,28 +382,41 @@ struct strata_context_impl {
                 launch(std::move(task));
                 return true;
 
-            case SERVER_TASK_TYPE_CANCEL:
-                if (multislot_router.enabled()) {
-                    const int bs = multislot_router.find_slot_by_task(task.id_target);
-                    if (bs >= 0) {
-                        std::lock_guard<std::mutex> io(engine_io_mtx);
-                        engine.bstop(bs);
-                        multislot_router.mark_stop_sent(bs);
-                        return true;
+            case SERVER_TASK_TYPE_CANCEL: {
+                int cancel_bs = -1;
+                {
+                    std::lock_guard<std::mutex> mlk(multislot_mtx);
+                    if (multislot_router.enabled()) {
+                        cancel_bs = multislot_router.find_slot_by_task(task.id_target);
+                        if (cancel_bs >= 0) {
+                            multislot_router.mark_stop_sent(cancel_bs);
+                        }
                     }
+                }
+                if (cancel_bs >= 0) {
+                    std::lock_guard<std::mutex> io(engine_io_mtx);
+                    engine.bstop(cancel_bs);
+                    return true;
                 }
                 if (slot.active() && slot.task->id == task.id_target) {
                     cancel_current();
                 }
                 return true;
+            }
 
             case SERVER_TASK_TYPE_NEXT_RESPONSE:
                 return true;
 
             case SERVER_TASK_TYPE_METRICS: {
+                int active_batch = 0;
+                {
+                    std::lock_guard<std::mutex> mlk(multislot_mtx);
+                    if (multislot_router.enabled()) {
+                        active_batch = multislot_router.active_count();
+                    }
+                }
                 auto res = std::make_unique<server_task_result_metrics>();
                 res->id = task.id;
-                const int active_batch = multislot_router.enabled() ? multislot_router.active_count() : 0;
                 res->n_processing_slots = active_batch > 0 ? active_batch : (slot.active() ? 1 : 0);
                 res->n_tasks_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
                 res->metrics            = metrics;
@@ -639,7 +659,27 @@ struct strata_context_impl {
         }
 
         const std::string header = gen_header(t, slot.n_predict, slot.images_path, slot.image_keys, slot.head_vocab, slot.loop_passes);
-        if (!engine.send_request(header, ids)) {
+        int bslot = -1;
+        {
+            std::lock_guard<std::mutex> mlk(multislot_mtx);
+            if (multislot_router.enabled()) {
+                bslot = multislot_router.find_free_slot();
+                if (bslot >= 0 && !multislot_router.try_admit(bslot, t.id, slot.n_predict)) {
+                    bslot = -1;
+                }
+            }
+        }
+        bool sent = false;
+        if (bslot >= 0) {
+            sent = engine.send_bgen(bslot, header, ids);
+            if (!sent) {
+                std::lock_guard<std::mutex> mlk(multislot_mtx);
+                multislot_router.release(bslot);
+            }
+        } else {
+            sent = engine.send_request(header, ids);
+        }
+        if (!sent) {
             send_error(t, "the engine is not running", ERROR_TYPE_UNAVAILABLE);
             slot.release();
             return;
@@ -1189,6 +1229,38 @@ struct strata_context_impl {
             case EngineLine::INFO:
                 LOG_INF("engine: %s\n", line.raw.c_str());
                 break;
+
+            case EngineLine::BTOKEN: {
+                {
+                    std::lock_guard<std::mutex> mlk(multislot_mtx);
+                    multislot_router.route_line(line.raw);
+                }
+                if (!slot.cancelled && slot.has_next_token) {
+                    on_token(line.token);
+                }
+                break;
+            }
+
+            case EngineLine::BDONE: {
+                {
+                    std::lock_guard<std::mutex> mlk(multislot_mtx);
+                    multislot_router.route_line(line.raw);
+                }
+                on_done(line);
+                break;
+            }
+
+            case EngineLine::BADM: {
+                {
+                    std::lock_guard<std::mutex> mlk(multislot_mtx);
+                    multislot_router.route_line(line.raw);
+                }
+                if (!line.badm_ok && slot.active() && !slot.cancelled) {
+                    send_error(*slot.task, "engine refused batch slot admission", ERROR_TYPE_UNAVAILABLE);
+                    finish_slot();
+                }
+                break;
+            }
 
             case EngineLine::REUSED:
             case EngineLine::OTHER:
@@ -1924,7 +1996,12 @@ bool strata_context::start_engine(const common_params & params, const std::strin
     for (const auto & a : engine_args) {
         argv.push_back(a);
     }
-    return impl->engine.start(engine_exe, argv, err);
+    const bool ok = impl->engine.start(engine_exe, argv, err);
+    if (ok) {
+        std::lock_guard<std::mutex> mlk(impl->multislot_mtx);
+        impl->multislot_router.reset(impl->engine.batch_slots());
+    }
+    return ok;
 }
 
 void strata_context::set_picture_cache(size_t entries, size_t bytes) {
@@ -2177,7 +2254,12 @@ void strata_context::init_routes(server_http_context & http) {
         }
         // llama.cpp's shape ("status") plus the fields upstream PolyStrata clients (tools/strata_bench.py,
         // its is_strata / wait_ready) look for: "service" and "loaded". The engine only serves once loaded.
-        res->ok({{"status", "ok"}, {"busy", I->slot.active() || I->multislot_router.any_active()},
+        bool batch_busy = false;
+        {
+            std::lock_guard<std::mutex> mlk(I->multislot_mtx);
+            batch_busy = I->multislot_router.any_active();
+        }
+        res->ok({{"status", "ok"}, {"busy", I->slot.active() || batch_busy},
                  {"service", "strata"}, {"loaded", true},
                  {"model", I->model_name}, {"max_context", I->n_ctx}});
         return res;
@@ -2185,9 +2267,18 @@ void strata_context::init_routes(server_http_context & http) {
 
     auto get_slots = [I](const server_http_req &) {
         auto res = I->create_response();
-        if (I->multislot_router.enabled()) {
+        bool batch_enabled = false;
+        std::vector<strata_frontend::MultiSlotEntry> snapshot;
+        {
+            std::lock_guard<std::mutex> mlk(I->multislot_mtx);
+            batch_enabled = I->multislot_router.enabled();
+            if (batch_enabled) {
+                snapshot = I->multislot_router.entries();
+            }
+        }
+        if (batch_enabled) {
             json arr = json::array();
-            for (const auto & e : I->multislot_router.entries()) {
+            for (const auto & e : snapshot) {
                 arr.push_back({
                     {"id", e.id},
                     {"id_task", e.task_id},

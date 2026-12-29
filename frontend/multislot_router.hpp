@@ -267,7 +267,7 @@ public:
                 }
                 break;
             case MultiSlotEventKind::ADM_REFUSED:
-                if (s.state == MultiSlotState::ADMITTING) {
+                if (s.state == MultiSlotState::ADMITTING || s.state == MultiSlotState::STOPPING) {
                     release(ev.slot);
                 }
                 break;

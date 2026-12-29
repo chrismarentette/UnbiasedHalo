@@ -143,11 +143,25 @@ static void test_bstop_and_formatters() {
           "format_bgen for GENI header");
 }
 
+static void test_badm_refused_during_stopping() {
+    MultiSlotRouter r(2);
+    CHECK(r.try_admit(0, 500, 16), "admit slot 0 for stopping refusal test");
+    CHECK(r.mark_stop_sent(0), "mark_stop_sent(0) while ADMITTING");
+    CHECK(r.get(0)->state == MultiSlotState::STOPPING, "slot 0 is STOPPING");
+
+    MultiSlotEvent ev = r.route_line("BADM 0 0");
+    CHECK(ev.kind == MultiSlotEventKind::ADM_REFUSED, "BADM 0 0 during STOPPING -> ADM_REFUSED");
+    CHECK(r.active_count() == 0, "BADM 0 0 during STOPPING must release slot without leak");
+    CHECK(r.get(0)->state == MultiSlotState::FREE, "slot 0 is FREE after BADM 0 during STOPPING");
+    CHECK(!r.get(0)->stop_sent, "stop_sent cleared after release");
+}
+
 int main() {
     test_admission_and_slots_accounting();
     test_badm_refusal_and_confirm();
     test_multiplexed_bt_bdone_and_0ulp_identity();
     test_bstop_and_formatters();
+    test_badm_refused_during_stopping();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);
