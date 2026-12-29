@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/verify_release.hpp"   // 7d8f78 (basalt@1b756af7): the released-window verdicts, host-tested pure
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
@@ -412,11 +413,16 @@ void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
-            const bool done = v->release_gpu_waits(5000);
-            if (f != nullptr)
-                std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU %s\n",
-                             done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
-                                  : "did not finish within 5 s");
+            const cudaError_t status = v->release_gpu_waits(5000);   // 7d8f78: a query error is not "finished"
+            if (f == nullptr) continue;
+            if (status == cudaSuccess)
+                std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU finished in %lld ms\n",
+                             (long long) ms_since(t0));
+            else if (status == cudaErrorNotReady)
+                std::fprintf(f, "strata: released the verify window's GPU waits (#267): the GPU did not finish within 5 s\n");
+            else
+                std::fprintf(f, "strata: released the verify window's GPU waits (#267): stream query failed: %s\n",
+                             cudaGetErrorString(status));
         }
     if (f != nullptr) std::fflush(f);
 }
@@ -434,9 +440,14 @@ std::atomic<uint64_t> g_trace_next{0};
 int64_t trace_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
-std::string released_note(bool drained) {
-    return drained ? "; its GPU waits were released and the GPU finished (#267)"
-                   : "; its GPU waits were released but the GPU did not finish within 5 s (#267)";
+// The pure classifier (verify_release.hpp) speaks plain ints; this TU's CUDA/HIP headers must agree on the codes.
+static_assert((int) cudaSuccess == (int) strata::core::verify_detail::kReleaseCompleted,
+              "the release verdict mapping must know cudaSuccess");
+static_assert((int) cudaErrorNotReady == (int) strata::core::verify_detail::kReleaseNotReady,
+              "the release verdict mapping must know cudaErrorNotReady");
+std::string released_note(cudaError_t status) {
+    return strata::core::verify_detail::released_note(
+        static_cast<int>(status), [](int code) { return cudaGetErrorString(static_cast<cudaError_t>(code)); });
 }
 // #267 test hook: STRATA_TEST_VERIFY_STALL=N withholds the last layer's flag in the N-th window (1-based), so the
 // GPU spins on a flag nobody raises - the bounded window wait and the release are then what ends it.  Unset: never.
@@ -459,7 +470,7 @@ const int64_t g_test_drop = [] {
 }();
 }  // namespace
 
-bool Verifier::release_gpu_waits(int timeout_ms) {
+cudaError_t Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
     trace_ev("RELEASE", -1, -1, timeout_ms);
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
@@ -473,16 +484,25 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     const Clock::time_point t0 = Clock::now();
     for (cudaStream_t s : {cs_, copy_}) {
         if (s == nullptr) continue;
-        while (cudaStreamQuery(s) == cudaErrorNotReady) {
+        for (;;) {
+            const cudaError_t q = cudaStreamQuery(s);
+            if (q == cudaSuccess) break;
+            // 7d8f78 (basalt@1b756af7): only `not ready` is "the window is still running".  A query ERROR - a
+            // faulted card, a poisoned context - used to leave this loop through the same door as completion,
+            // and the engine logged "the GPU finished" over a fault.  Fail closed: hand the error to the caller.
+            if (!strata::core::verify_detail::release_still_waiting((int) q)) {
+                trace_ev("RELEASE-QUERY-ERROR", -1, -1, (int64_t) q);
+                return q;
+            }
             if (ms_since(t0) > timeout_ms) {
                 trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
-                return false;
+                return cudaErrorNotReady;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
     trace_ev("RELEASE-DRAINED", -1, -1, (int64_t) ms_since(t0));   // aux: ms the GPU took to finish once released
-    return true;
+    return cudaSuccess;
 }
 
 void Verifier::trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const {
@@ -3316,7 +3336,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
-                    const bool drained = release_gpu_waits(5000);
+                    const cudaError_t drained = release_gpu_waits(5000);
                     trace_dump(stderr);   // ... and after it: did the GPU move once its waits were raised?
                     err = "verify: timed out at layer " + std::to_string(l) + released_note(drained);
                     return false;
