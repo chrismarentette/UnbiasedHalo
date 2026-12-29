@@ -439,8 +439,9 @@ int main(int argc, char** argv) {
         // `native_qsa_rms_norm_weighted` followed by `native_rope_apply` for both contiguous
         // (`in_stride == head_dim`) and strided Q/gate split (`in_stride == 2 * head_dim`) inputs,
         // across supported head_dims (128, 256) and both unscaled and YaRN scaling.
-        // The kernel is off by default on the HIP build until this check passes there (native_norm_rope_usable): the
-        // check then reports SKIPPED, and STRATA_NORM_ROPE=1 runs it (gfx1151, Aurora, 0.1.40: it does not pass).
+        // Since #796487 this kernel is DEFAULT-ON on the HIP build too (native_norm_rope_usable / rope_fused_usable_
+        // decision): the fused fold was fixed bit-exact against `apply()` on AMD (native_rope_policy.hpp), so this
+        // check runs and must pass there. STRATA_NO_NORM_ROPE=1 or STRATA_NORM_ROPE=0 reports SKIPPED.
         const bool run6 = strata::kernels::native_norm_rope_usable(256, 64);
         if (!run6)
             std::printf("  native_qsa_rms_norm_rope                   SKIPPED (the fused kernel is not enabled on this build)\n");
