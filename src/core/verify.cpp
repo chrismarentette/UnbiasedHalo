@@ -1,6 +1,7 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify_release.hpp"   // 7d8f78 (basalt@1b756af7): the released-window verdicts, host-tested pure
+#include "strata/core/defer_commit_policy.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
@@ -4971,11 +4972,8 @@ void Verifier::absorb_stats(Verifier& o) {
 }
 
 static bool defer_commit_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_DEFER_COMMIT");
-        return v == nullptr || v[0] != '0';
-    }();
-    return on;
+    static const char* const v = std::getenv("STRATA_DEFER_COMMIT");
+    return strata::core::resolve_defer_commit_enabled(v, strata::kernels::loop_adapter().loaded());
 }
 
 bool Verifier::flush_deferred_commit(bool sync, std::string& err) {
