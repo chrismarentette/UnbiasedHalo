@@ -14633,6 +14633,7 @@ int main(int argc, char** argv) {
                     do {
                         if (!batch_step()) { in_prompt_read = false; batch_fatal = true; e = "a batch window failed"; return false; }
                     } while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
+                    if (!ver.flush_deferred_batch_commit(true, e)) { in_prompt_read = false; batch_fatal = true; return false; }
                     in_prompt_read = false;
                     ++il_parts;
                     il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();

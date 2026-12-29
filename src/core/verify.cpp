@@ -4271,22 +4271,6 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                              void* user, int32_t* out, std::string& err) {
     using namespace strata::kernels;
     const OnDevice on_device(device_); if (!flush_deferred_commit(false, err)) return false;
-    if (deferred_bcommit_.pending) {
-        const int next_head_slot = window_head_subset(rows, S) ? 1 : 0;
-        const auto act = strata::core::on_next_batch_window(
-            deferred_bcommit_, 0, ar_on(), pass_slot(), next_head_slot, true);
-        if (act == strata::core::BatchCommitAction::FlushAsync ||
-            act == strata::core::BatchCommitAction::FlushSync) {
-            // Synchronize before stage_batch() overwrites h_commitb_ on the CPU.
-            if (!flush_deferred_batch_commit(true, err)) return false;
-        }
-    }
-    const ModelGeometry& g = *g_;
-    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    // f7e966: the window's head is the AND of its rows' slot modes (any full-head slot forces the full bank, so a
-    // subset slot never runs over a vocabulary whose rows lost its request's excluded tokens and vice versa).  The
-    // mode is window-scoped: bkey()/stage_batch/capture take it, and the global flag is restored below so a solo
-    // request whose prompt read interleaves with these windows keeps the head its own request asked for.
     struct ScopedHeadSubset {
         bool& ref;
         bool saved;
@@ -4294,7 +4278,18 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     };
     const ScopedHeadSubset head_guard{head_vocab_subset_, head_vocab_subset_};
     head_vocab_subset_ = window_head_subset(rows, S);
-    win_head_slot_ = head_slot();   // the bank this window and its commit graph key on
+    const int next_head_slot = head_slot();
+    if (deferred_bcommit_.pending) {
+        const auto act = strata::core::on_next_batch_window(
+            deferred_bcommit_, ar_on(), pass_slot(), next_head_slot, true);
+        if (act == strata::core::BatchCommitAction::FlushSync) {
+            // Synchronize before stage_batch() overwrites h_commitb_ on the CPU.
+            if (!flush_deferred_batch_commit(true, err)) return false;
+        }
+    }
+    const ModelGeometry& g = *g_;
+    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+    win_head_slot_ = next_head_slot;   // the bank this window and its commit graph key on
     if (!stage_batch(rows, S, 0, tokens, pos, err)) { win_head_slot_ = -1; return false; }
     strata::core::GapTimer hg_gap(strata::core::kGapVerify);
     const cudaError_t le = exec_bm_[bkey(rows, S, 0)].launch(cs_);
@@ -4430,12 +4425,11 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             defer_commit_enabled(), ar_on(), /*any_slot_done=*/false, /*nan_flush=*/false,
             strata::kernels::loop_adapter().loaded());
         if (act == strata::core::BatchCommitAction::Defer) {
-            deferred_bcommit_.record(0, S, pass_slot(), win_head_slot_);
+            deferred_bcommit_.record(S, pass_slot(), win_head_slot_);
             deferred_bcommit_bkey_ = bkey(last_rows_, S, row_base_);
             for (int t = 0; t < S; ++t) {
                 deferred_bcommit_rows_[t] = last_rows_[t];
                 deferred_bcommit_pos_[t] = last_pos_b_[t];
-                deferred_bcommit_tok_[t] = last_tokens_[t];
             }
             deferred_bcommit_keep_.resize(slots_.size());
             for (size_t s = 0; s < slots_.size(); ++s)
@@ -5126,12 +5120,11 @@ bool Verifier::flush_deferred_commit(bool sync, std::string& err) {
 }
 
 bool Verifier::flush_deferred_batch_commit(bool sync, std::string& err) {
-    if (!deferred_bcommit_.pending) return true;
+    if (!deferred_bcommit_.pending)
+        return next_ == nullptr || next_->flush_deferred_batch_commit(sync, err);
     const OnDevice on_device(device_);
     const int S = deferred_bcommit_.prev_rows;
     const int saved_head = win_head_slot_;
-    const bool saved_ar_off = ar_off_;
-    const int saved_row_base = row_base_;
     win_head_slot_ = deferred_bcommit_.prev_head_slot;
     const int64_t CB = 2 + max_t_;
     for (int t = 0; t < S;) {
@@ -5140,8 +5133,6 @@ bool Verifier::flush_deferred_batch_commit(bool sync, std::string& err) {
         const int slot = deferred_bcommit_rows_[first];
         if (slot < 0 || (size_t) slot >= deferred_bcommit_keep_.size()) {
             win_head_slot_ = saved_head;
-            ar_off_ = saved_ar_off;
-            row_base_ = saved_row_base;
             deferred_bcommit_.clear();
             deferred_bcommit_bkey_.clear();
             err = "verify: deferred batch commit slot index out of range";
@@ -5157,8 +5148,6 @@ bool Verifier::flush_deferred_batch_commit(bool sync, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const std::vector<int> bkey_val = deferred_bcommit_bkey_;
     win_head_slot_ = saved_head;
-    ar_off_ = saved_ar_off;
-    row_base_ = saved_row_base;
     deferred_bcommit_.clear();
     deferred_bcommit_bkey_.clear();
     auto it = commit_bm_.find(bkey_val);

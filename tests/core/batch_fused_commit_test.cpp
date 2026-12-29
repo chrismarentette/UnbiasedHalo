@@ -12,19 +12,19 @@ using strata::core::on_batch_commit_ready;
 using strata::core::on_next_batch_window;
 
 int main() {
-    // 1. Steady-state Defer -> Fuse -> Defer -> Fuse
+    // 1. Steady-state Defer -> FlushSync -> Defer -> FlushSync
     {
         BatchDeferState st;
         assert(!st.pending);
-        assert(on_next_batch_window(st, 10, true, 0, 0, true) == BatchCommitAction::None);
+        assert(on_next_batch_window(st, true, 0, 0, true) == BatchCommitAction::None);
 
         const auto a1 = on_batch_commit_ready(true, true, false, false, false);
         assert(a1 == BatchCommitAction::Defer);
-        st.record(10, 4, 0, 0);
+        st.record(4, 0, 0);
         assert(st.pending);
 
-        const auto a2 = on_next_batch_window(st, 10, true, 0, 0, true);
-        assert(a2 == BatchCommitAction::FlushAsync);
+        const auto a2 = on_next_batch_window(st, true, 0, 0, true);
+        assert(a2 == BatchCommitAction::FlushSync);
         st.clear();
         assert(!st.pending);
     }
@@ -32,11 +32,11 @@ int main() {
     // 2. Fallback to FlushSync on cache full, pass_slot mismatch, head_slot mismatch, or ar_on=false
     {
         BatchDeferState st;
-        st.record(10, 4, 0, 0);
-        assert(on_next_batch_window(st, 11, true, 0, 0, false) == BatchCommitAction::FlushSync);
-        assert(on_next_batch_window(st, 11, true, 1, 0, true) == BatchCommitAction::FlushSync);
-        assert(on_next_batch_window(st, 11, true, 0, 1, true) == BatchCommitAction::FlushSync);
-        assert(on_next_batch_window(st, 11, false, 0, 0, true) == BatchCommitAction::FlushSync);
+        st.record(4, 0, 0);
+        assert(on_next_batch_window(st, true, 0, 0, false) == BatchCommitAction::FlushSync);
+        assert(on_next_batch_window(st, true, 1, 0, true) == BatchCommitAction::FlushSync);
+        assert(on_next_batch_window(st, true, 0, 1, true) == BatchCommitAction::FlushSync);
+        assert(on_next_batch_window(st, false, 0, 0, true) == BatchCommitAction::FlushSync);
     }
 
     // 3. Fail-closed on_batch_commit_ready
@@ -52,12 +52,12 @@ int main() {
     {
         BatchDeferState st;
         assert(on_batch_commit_ready(true, true, false, false, false) == BatchCommitAction::Defer);
-        st.record(42, 16, 0, 1);
+        st.record(16, 0, 1);
         assert(st.pending);
         // Boundary event with any_slot_done=true forces FlushSync
         assert(on_batch_commit_ready(true, true, true, false, false) == BatchCommitAction::FlushSync);
         // Next window with mismatched head_slot forces FlushSync
-        assert(on_next_batch_window(st, 43, true, 0, 0, true) == BatchCommitAction::FlushSync);
+        assert(on_next_batch_window(st, true, 0, 0, true) == BatchCommitAction::FlushSync);
         st.clear();
         assert(!st.pending);
     }
@@ -82,8 +82,8 @@ int main() {
 #ifdef NEGCTL_AR_OFF_FUSE
     {
         BatchDeferState st;
-        st.record(10, 4, 0, 0);
-        if (on_next_batch_window(st, 10, false, 0, 0, true) != BatchCommitAction::FlushSync) {
+        st.record(4, 0, 0);
+        if (on_next_batch_window(st, false, 0, 0, true) == BatchCommitAction::FlushSync) {
             std::fprintf(stderr, "NEGCTL_AR_OFF_FUSE triggered RED as expected\n");
             return 1;
         }

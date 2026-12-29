@@ -737,7 +737,6 @@ private:
     std::vector<int> deferred_bcommit_keep_;
     std::vector<int> deferred_bcommit_bkey_;
     int64_t deferred_bcommit_pos_[strata::kernels::kVerifyMaxT] = {};
-    int32_t deferred_bcommit_tok_[strata::kernels::kVerifyMaxT] = {};
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };
     FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
