@@ -459,6 +459,15 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME test_nc_multislot_p2 COMMAND test_nc_multislot_p2)
   set_tests_properties(test_nc_multislot_p2 PROPERTIES TIMEOUT 60)
 
+  # NemoChonk decode-step-1 stale d_act_q8 regression test (unbiased-halo:cc22bd)
+  add_executable(test_nc_decode_step1_head_q8 tests/test_nc_decode_step1_head_q8.cpp)
+  target_include_directories(test_nc_decode_step1_head_q8 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  target_compile_definitions(test_nc_decode_step1_head_q8 PRIVATE
+    NC_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  add_test(NAME test_nc_decode_step1_head_q8 COMMAND test_nc_decode_step1_head_q8)
+  set_tests_properties(test_nc_decode_step1_head_q8 PROPERTIES TIMEOUT 60)
+
   # ik2 per-slot lookup + DSpark drafting under --parallel > 1 (unbiased-halo:216033)
   add_executable(ik2_par_spec_test tests/core/ik2_par_spec_test.cpp src/spec/suffix_drafter.cpp)
   target_include_directories(ik2_par_spec_test PRIVATE
