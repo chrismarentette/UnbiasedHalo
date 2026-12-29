@@ -409,8 +409,20 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
     const MappedCopy c = a.c[blockIdx.y];
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        // Preserve coherent volatile loads from host-mapped PCIe/GTT memory on HIP:
+        // casting away volatile for float4 assignment lets L1 serve stale cache lines.
+        // Scalar volatile uint32_t loads stay bit-exact while keeping WP 1B's batched launch.
+        const volatile uint32_t* s = (const volatile uint32_t*) c.src;
+        uint4* d = (uint4*) c.dst;
+        for (int64_t i = i0; i < c.words / 4; i += st) {
+            const int64_t w = i * 4;
+            d[i] = make_uint4(s[w + 0], s[w + 1], s[w + 2], s[w + 3]);
+        }
+#else
         const volatile float4* s = (const volatile float4*) c.src;
         for (int64_t i = i0; i < c.words / 4; i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
+#endif
     } else {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
         for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];

@@ -9,6 +9,7 @@
 //   -DSTRATA_NEGCTL_GRAPH_NODE_CAP[=N] : lowers effective cap (bare define => 1)
 //   -DSTRATA_NEGCTL_NO_CHUNK           : disables multi-chunk splitting (forces 1 chunk)
 //   -DSTRATA_NEGCTL_BAD_EVICT          : swaps Tier 1 / Tier 2 eviction priority
+//   -DSTRATA_NEGCTL_EVICT_DEFERRED_COMMIT : drops deferred_commit_slot protection (R1 BLOCKER-2)
 #pragma once
 
 #include <algorithm>
@@ -170,13 +171,32 @@ inline GraphNodeValidation validate_captured_node_count(size_t nn,
 ///           non-active multi-chunk graphs)
 ///   Tier 2: Inactive pass_slot / head_slot solo graphs
 ///   Tier 3: LRU batch-layout graph pairs (exec_bm_ / commit_bm_) excluding keep key
-///   Tier 4: Active (pass_slot, T, head_slot) window graph + commit_exec_[pass_slot] (protected)
+///   Tier 4: Active (pass_slot, T, head_slot) window graph + commit_exec_[pass_slot]
+///           + commit_exec_[deferred_commit_slot] when deferred_commit_n > 0 (protected)
 enum class EvictTier : uint8_t {
     OptionalOrSplit = 1,
     InactiveBank = 2,
     BatchLru = 3,
     Protected = 4,
 };
+
+/// Classifies a commit_exec_[pass_slot] graph under the 4-tier eviction policy.
+/// Both the active pass's commit graph AND any pass holding an unflushed deferred
+/// commit (deferred_commit_n > 0 && pass_slot == deferred_commit_slot) are Tier 4
+/// (Protected / non-evictable).
+inline constexpr EvictTier classify_commit_exec_tier(int pass_slot, int active_pass,
+                                                     int deferred_commit_n,
+                                                     int deferred_commit_slot,
+                                                     bool protect_all_passes = false) {
+    if (protect_all_passes || active_pass < 0 || pass_slot == active_pass) return EvictTier::Protected;
+#if !defined(STRATA_NEGCTL_EVICT_DEFERRED_COMMIT)
+    if (deferred_commit_n > 0 && pass_slot == deferred_commit_slot) return EvictTier::Protected;
+#else
+    (void) deferred_commit_n;
+    (void) deferred_commit_slot;
+#endif
+    return EvictTier::InactiveBank;
+}
 
 struct EvictCandidate {
     EvictTier tier = EvictTier::Protected;

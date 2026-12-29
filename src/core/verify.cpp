@@ -4027,10 +4027,12 @@ bool Verifier::evict_tiered_graph(const std::vector<int>& keep_batch, int active
                                   bool& evicted, std::string& err) {
     evicted = false;
     // PR#12076 4-tier eviction order:
-    //   Tier 1: Optional/split/fallback banks (inactive ar_off_ fallback bank; non-active multi-chunk graphs)
+    //   Tier 1: Optional/split/fallback banks (exec_dc_, inactive ar_off_ fallback bank; non-active multi-chunk graphs)
     //   Tier 2: Inactive pass_slot / head_slot solo graphs and inactive commit_exec_[p]
     //   Tier 3: LRU batch-layout graph pairs (exec_bm_ / commit_bm_) excluding keep_batch
-    //   Tier 4: Active (active_pass, active_t, active_head) window + commit_exec_[active_pass] (never evicted)
+    //   Tier 4: Active (active_pass, active_t, active_head) window + commit_exec_[active_pass]
+    //           + commit_exec_[deferred_commit_slot_] while deferred_commit_n_ > 0 (never evicted)
+    //           + all pass solo/commit graphs while capture_all() is running (protect_all_passes_)
     struct Entry {
         EvictTier tier;
         int kind;   // 0=exec_, 1=exec_nr_, 2=commit_exec_, 3=batch_lru, 4=exec_dc_
@@ -4050,32 +4052,37 @@ bool Verifier::evict_tiered_graph(const std::vector<int>& keep_batch, int active
     for (int p = 0; p < kMaxLoopGraphPasses; ++p) {
         for (int t = 1; t < 9; ++t) {
             for (int s = 0; s < 2; ++s) {
-                const bool is_active = (p == active_pass && t == active_t && s == active_head);
+                const bool is_active = (active_pass >= 0 && p == active_pass && t == active_t && s == active_head);
                 const bool is_inactive_bank = (active_pass >= 0 && p != active_pass) ||
                                               (active_head >= 0 && s != active_head);
+                const bool protect_pass_t = protect_all_passes_ && t <= max_t_;
+                // Never evict an active exec_dc_ out from under its capture/launch.
                 if (exec_dc_[p][t][s].valid() && !is_active) {
                     push(EvictTier::OptionalOrSplit, 4, p, t, s, (uint64_t) (p * 32 + t * 2 + s));
                 }
                 if (exec_[p][t][s].valid()) {
                     const bool is_fallback = use_nr;
-                    const bool is_split_nonactive = !is_active && exec_[p][t][s].n_chunks > 1;
+                    const bool is_split_nonactive = !is_active && !protect_pass_t && exec_[p][t][s].n_chunks > 1;
                     if (is_fallback || is_split_nonactive)
                         push(EvictTier::OptionalOrSplit, 0, p, t, s, (uint64_t) (p * 32 + t * 2 + s));
-                    else if (is_inactive_bank)
+                    else if (is_inactive_bank && !protect_pass_t)
                         push(EvictTier::InactiveBank, 0, p, t, s, (uint64_t) (p * 32 + t * 2 + s));
                 }
                 if (exec_nr_[p][t][s].valid()) {
                     const bool is_fallback = !use_nr;
-                    const bool is_split_nonactive = !is_active && exec_nr_[p][t][s].n_chunks > 1;
+                    const bool is_split_nonactive = !is_active && !protect_pass_t && exec_nr_[p][t][s].n_chunks > 1;
                     if (is_fallback || is_split_nonactive)
                         push(EvictTier::OptionalOrSplit, 1, p, t, s, (uint64_t) (p * 32 + t * 2 + s));
-                    else if (is_inactive_bank)
+                    else if (is_inactive_bank && !protect_pass_t)
                         push(EvictTier::InactiveBank, 1, p, t, s, (uint64_t) (p * 32 + t * 2 + s));
                 }
             }
         }
-        if (commit_exec_[p] != nullptr && active_pass >= 0 && p != active_pass) {
-            push(EvictTier::InactiveBank, 2, p, 0, 0, (uint64_t) p);
+        if (commit_exec_[p] != nullptr) {
+            const EvictTier ctier = classify_commit_exec_tier(p, active_pass, deferred_commit_n_,
+                                                              deferred_commit_slot_, protect_all_passes_);
+            if (ctier != EvictTier::Protected)
+                push(ctier, 2, p, 0, 0, (uint64_t) p);
         }
     }
     for (auto it = exec_bm_.begin(); it != exec_bm_.end(); ++it) {
@@ -4094,7 +4101,8 @@ bool Verifier::evict_tiered_graph(const std::vector<int>& keep_batch, int active
     if (e.kind == 0) exec_[e.p][e.t][e.s].destroy();
     else if (e.kind == 1) exec_nr_[e.p][e.t][e.s].destroy();
     else if (e.kind == 4) exec_dc_[e.p][e.t][e.s].destroy();
-    else if (e.kind == 2 && commit_exec_[e.p] != nullptr) {
+    else if (e.kind == 2 && commit_exec_[e.p] != nullptr &&
+             !(deferred_commit_n_ > 0 && e.p == deferred_commit_slot_)) {
         cudaGraphExecDestroy(commit_exec_[e.p]);
         commit_exec_[e.p] = nullptr;
     }
@@ -4643,6 +4651,13 @@ bool Verifier::capture_all(std::string& err) {
             }
         }
     } restore_passes{orig_passes, la.capable()};
+    if (deferred_commit_n_ > 0 && !flush_deferred_commit(true, err)) return false;
+    struct ProtectAllPasses {
+        bool& flag;
+        bool prev;
+        ~ProtectAllPasses() { flag = prev; }
+    } protect_all{protect_all_passes_, protect_all_passes_};
+    protect_all_passes_ = true;
     for (int p = 1; p <= p_max; ++p) {
         if (la.capable() && !strata::kernels::loop_adapter_set_passes(p, err)) return false;
         for (int T = 1; T <= max_t_; ++T) {
@@ -4948,12 +4963,38 @@ bool Verifier::flush_deferred_commit(bool sync, std::string& err) {
     const int n_keep = deferred_commit_n_;
     const int slot = deferred_commit_slot_;
     const int64_t pos0 = deferred_commit_pos0_;
+    if (slot < 0 || slot >= kMaxLoopGraphPasses) {
+        err = "verify: deferred commit slot out of range: " + std::to_string(slot);
+        return false;
+    }
+    const OnDevice on_device(device_);
+    // Defense-in-depth: never launch a nullptr commit_exec_[slot].
+    if (commit_exec_[slot] == nullptr) {
+        const auto& la = strata::kernels::loop_adapter();
+        const int saved_passes = la.num_passes;
+        const bool need_switch = la.capable() && (saved_passes - 1 != slot);
+        struct RestorePasses {
+            int saved;
+            bool active;
+            ~RestorePasses() {
+                if (active) {
+                    std::string dummy;
+                    strata::kernels::loop_adapter_set_passes(saved, dummy);
+                }
+            }
+        } restore{saved_passes, need_switch};
+        if (need_switch && !strata::kernels::loop_adapter_set_passes(slot + 1, err)) return false;
+        if (!capture_commit(err)) return false;
+        if (commit_exec_[slot] == nullptr) {
+            err = "verify: deferred commit graph missing after re-capture for slot " + std::to_string(slot);
+            return false;
+        }
+    }
     deferred_commit_n_ = 0;
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (pos0 + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const OnDevice on_device(device_);
     strata::core::GapTimer hg_gap(strata::core::kGapCommit);
     const cudaError_t le = cudaGraphLaunch(commit_exec_[slot], cs_);
     hg_gap.stop();

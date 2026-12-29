@@ -681,6 +681,7 @@ private:
     int deferred_commit_n_ = 0;
     int deferred_commit_slot_ = 0;
     int64_t deferred_commit_pos0_ = 0;
+    bool protect_all_passes_ = false;
     bool flush_deferred_commit(bool sync, std::string& err);
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };

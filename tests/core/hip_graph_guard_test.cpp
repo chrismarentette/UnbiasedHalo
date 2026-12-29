@@ -6,6 +6,7 @@
 //        -DSTRATA_NEGCTL_GRAPH_NODE_CAP[=N] : MUST fail closed (non-zero exit + "8192-node hang guard")
 //        -DSTRATA_NEGCTL_NO_CHUNK           : MUST fail closed (chunk planner unable to split)
 //        -DSTRATA_NEGCTL_BAD_EVICT          : MUST fail eviction order assertion
+//        -DSTRATA_NEGCTL_EVICT_DEFERRED_COMMIT : MUST fail deferred_commit_slot protection assertion
 #include "strata/core/hip_graph_guard.hpp"
 
 #include <cstdio>
@@ -205,12 +206,67 @@ void test_tiered_eviction() {
           "plan_eviction_order must be empty when only Protected entries remain");
 }
 
+void test_deferred_commit_protection() {
+    using namespace strata::core;
+
+    const int active_pass = 2;
+    const int deferred_slot = 0;
+    const int idle_slot = 1;
+
+    // With deferred_commit_n > 0 on slot 0 != active_pass (2), slot 0 MUST be Tier-4 Protected,
+    // while active_pass (2) is Protected and idle slot (1) remains Tier-2 InactiveBank.
+    const EvictTier t_def = classify_commit_exec_tier(deferred_slot, active_pass, 3, deferred_slot);
+    const EvictTier t_idle = classify_commit_exec_tier(idle_slot, active_pass, 3, deferred_slot);
+    const EvictTier t_act = classify_commit_exec_tier(active_pass, active_pass, 3, deferred_slot);
+    check(t_def == EvictTier::Protected,
+          "deferred_commit_slot must be Tier-4 Protected while deferred_commit_n > 0");
+    check(t_idle == EvictTier::InactiveBank,
+          "unrelated inactive commit_exec_ slot must remain Tier-2 InactiveBank");
+    check(t_act == EvictTier::Protected,
+          "active commit_exec_ slot must be Tier-4 Protected");
+
+    // Simulate eviction selection with deferred_slot having the oldest tick (0) so it would
+    // definitely be picked first if mistakenly classified as Tier-2.
+    const std::vector<EvictCandidate> cands = {
+        {t_def,  0, 1000},  // commit_exec_[deferred_slot] (oldest tick, MUST NOT be evicted)
+        {t_idle, 1, 1001},  // commit_exec_[idle_slot]
+        {t_act,  2, 1002},  // commit_exec_[active_pass]
+        {EvictTier::BatchLru, 5, 3000},
+    };
+    const auto order = plan_eviction_order(cands);
+    check(order.size() == 2,
+          "only idle commit_exec_ and BatchLru should be evictable when deferred commit is live");
+    bool saw_deferred = false;
+    for (int idx : order) {
+        if (cands[static_cast<size_t>(idx)].id == 1000) saw_deferred = true;
+    }
+    check(!saw_deferred, "commit_exec_[deferred_commit_slot] must NEVER be evicted while live");
+    const int first = select_next_eviction(cands);
+    check(first >= 0 && cands[static_cast<size_t>(first)].id == 1001,
+          "select_next_eviction must pick idle commit_exec_ slot, never deferred_commit_slot");
+
+    // Once flushed (deferred_commit_n == 0), deferred_slot becomes evictable as Tier-2 again.
+    check(classify_commit_exec_tier(deferred_slot, active_pass, 0, deferred_slot) == EvictTier::InactiveBank,
+          "flushed commit_exec_ slot must return to Tier-2 InactiveBank");
+
+    // During capture_all() (protect_all_passes == true), ALL commit_exec_ slots are Protected.
+    check(classify_commit_exec_tier(idle_slot, active_pass, 0, deferred_slot, true) == EvictTier::Protected,
+          "capture_all() must protect all commit_exec_ slots from eviction");
+    check(classify_commit_exec_tier(deferred_slot, active_pass, 0, deferred_slot, true) == EvictTier::Protected,
+          "capture_all() must protect earlier pass commit_exec_ slots from eviction");
+
+    // active_pass < 0 also keeps commit_exec_ Protected (matches existing contract).
+    check(classify_commit_exec_tier(idle_slot, -1, 0, deferred_slot) == EvictTier::Protected,
+          "commit_exec_ must stay Protected when active_pass < 0");
+}
+
 }  // namespace
 
 int main() {
     test_chunk_planner();
     test_node_validation();
     test_tiered_eviction();
+    test_deferred_commit_protection();
     std::printf("hip_graph_guard_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
 }
