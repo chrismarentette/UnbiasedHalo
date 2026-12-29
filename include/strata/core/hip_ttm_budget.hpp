@@ -99,6 +99,23 @@ inline uint64_t admit(uint64_t cap_bytes, uint64_t headroom_bytes, uint64_t used
     return request_bytes < room ? request_bytes : room;
 }
 
+/// Result of querying the TTM pin cap for a request of `bytes`: separates "capped" from "room remaining"
+/// so `capped == true && room_bytes == 0` can never collide with an uncapped `0` sentinel.
+struct TtmCapResult {
+    bool capped = false;
+    uint64_t room_bytes = 0;
+};
+
+/// Compute whether `cap` constrains a pin request of `bytes` and how many bytes remain.
+/// When `!cap.limited`, returns `{false, 0}` (uncapped pass-through).
+/// When `cap.limited` and `room < bytes`, returns `{true, room}` (including `{true, 0}` when exhausted).
+inline TtmCapResult compute_pin_cap(const TtmCap& cap, uint64_t headroom_bytes, uint64_t used_bytes, uint64_t bytes) {
+    if (!cap.limited) return TtmCapResult{false, 0};
+    const uint64_t room = cap.bytes == 0 ? 0 : admit(cap.bytes, headroom_bytes, used_bytes, bytes);
+    if (room < bytes) return TtmCapResult{true, room};
+    return TtmCapResult{false, 0};
+}
+
 /// The process-wide ledger of GPU-mapped pinned host bytes against the TTM cap. The cap is read ONCE, on
 /// first use (module parameters do not move under a running process).
 class PinnedBudget {
@@ -108,8 +125,17 @@ public:
         return b;
     }
 
+    /// Isolated budget with an explicit cap and headroom (for unit tests).
+    explicit PinnedBudget(TtmCap cap, uint64_t headroom_bytes = kTtmHeadroomBytes)
+        : cap_(cap), headroom_bytes_(headroom_bytes) {}
+
     const TtmCap& cap() const { return cap_; }
     uint64_t used() const { return used_.load(std::memory_order_relaxed); }
+
+    /// Query whether this budget constrains a pin request of `bytes`, keeping `capped` distinct from `room_bytes`.
+    TtmCapResult pin_cap(uint64_t bytes) const {
+        return compute_pin_cap(cap_, headroom_bytes_, used(), bytes);
+    }
 
     /// Charge `bytes` unconditionally (an allocation that was already made and registered).
     void charge(uint64_t bytes) {
@@ -125,23 +151,43 @@ public:
         }
     }
 
-    /// Admit as much of `request_bytes` as the budget holds, charge the admitted part, return it (the whole
-    /// request when unlimited). Callers that cannot pin partially compare the result against the request.
+    /// Admit as much of `request_bytes` as the budget holds, atomically charging the admitted part, and return
+    /// it (the whole request when unlimited). Callers that cannot pin partially must use `reserve_exact()`.
     uint64_t reserve(uint64_t request_bytes) {
-        const uint64_t got = admit(cap_.bytes, kTtmHeadroomBytes, used(), request_bytes);
-        if (got) charge(got);
-        return got;
+        if (request_bytes == 0) return 0;
+        uint64_t u = used_.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint64_t got = compute_admit(u, request_bytes);
+            if (got == 0) return 0;
+            if (used_.compare_exchange_weak(u, sat_add(u, got), std::memory_order_relaxed)) {
+                return got;
+            }
+        }
     }
 
-    /// All-or-nothing form: true (and charged) only when the WHOLE request fits. bytes == 0 is true, free.
+    /// All-or-nothing atomic reservation: true (and charged) only when the WHOLE request fits.
+    /// On failure, `used_` is completely unchanged (zero partial charge). `request_bytes == 0` is true, free.
     bool reserve_exact(uint64_t request_bytes) {
         if (request_bytes == 0) return true;
-        return reserve(request_bytes) == request_bytes;
+        uint64_t u = used_.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint64_t got = compute_admit(u, request_bytes);
+            if (got < request_bytes) return false;
+            if (used_.compare_exchange_weak(u, sat_add(u, request_bytes), std::memory_order_relaxed)) {
+                return true;
+            }
+        }
     }
 
 private:
-    PinnedBudget() : cap_(read_pages_limit()) {}
+    PinnedBudget() : cap_(read_pages_limit()), headroom_bytes_(kTtmHeadroomBytes) {}
+    uint64_t compute_admit(uint64_t u, uint64_t request_bytes) const {
+        if (!cap_.limited) return request_bytes;
+        if (cap_.bytes == 0) return 0;
+        return admit(cap_.bytes, headroom_bytes_, u, request_bytes);
+    }
     TtmCap cap_;
+    uint64_t headroom_bytes_;
     std::atomic<uint64_t> used_{0};
 };
 

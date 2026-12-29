@@ -372,19 +372,19 @@ bool clear_error() { (void) cudaGetLastError(); return true; }
 // ttm/pages_limit thrashes instead of failing (hip_ttm_budget.hpp).  An arena reports what it registered to
 // the process ledger (released in the destructor), and asks the ledger for a cap when nothing else set one.
 inline void ttm_charge_arena(PinnedArena& a) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__))
     a.ttm_charged = a.registered_bytes;
     if (a.ttm_charged) strata::core::ttm::budget_charge(a.ttm_charged);
-}
-inline uint64_t ttm_pin_cap(uint64_t bytes) {
-#ifdef _WIN32
-    (void) bytes;
-    return 0;   // WDDM has its own shared-segment budget; there is no TTM here
 #else
-    const strata::core::ttm::PinnedBudget& b = strata::core::ttm::PinnedBudget::instance();
-    const strata::core::ttm::TtmCap tc = b.cap();
-    if (!tc.limited) return 0;   // no amdgpu/ttm, or the module says "no cap": pass through
-    const uint64_t room = strata::core::ttm::admit(tc.bytes, strata::core::ttm::kTtmHeadroomBytes, b.used(), bytes);
-    return room < bytes ? room : 0;   // 0 = the TTM pool does not constrain this request
+    (void) a;
+#endif
+}
+inline strata::core::ttm::TtmCapResult ttm_pin_cap(uint64_t bytes) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__))
+    return strata::core::ttm::PinnedBudget::instance().pin_cap(bytes);
+#else
+    (void) bytes;
+    return strata::core::ttm::TtmCapResult{false, 0};   // non-Linux or non-HIP: no amdgpu TTM pool here
 #endif
 }
 }  // namespace
@@ -460,22 +460,26 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         // #243: STRATA_ARENA_PIN_GIB=N caps the registration from the start where the caller set no cap
         const int env_gib = arena_pin_cap_gib();
         uint64_t cap = max_pinned_bytes;
+        bool has_cap = cap > 0;
         std::string cap_why = "by the engine (multi-GPU under WDDM, or remote experts)";
-        if (cap == 0 && env_gib > 0) {
+        if (!has_cap && env_gib > 0) {
             cap = (uint64_t) env_gib << 30;
+            has_cap = true;
             cap_why = "by STRATA_ARENA_PIN_GIB";
         }
-        if (cap == 0) {   // f7ab8eb4 analog: an explicit TTM pages_limit caps the pin before it thrashes
-            const uint64_t ttm_cap = ttm_pin_cap(bytes);
-            if (ttm_cap > 0) {
-                cap = ttm_cap;
+        if (!has_cap) {   // f7ab8eb4 analog: an explicit TTM pages_limit caps the pin before it thrashes
+            const strata::core::ttm::TtmCapResult ttm_cap = ttm_pin_cap(bytes);
+            if (ttm_cap.capped) {
+                cap = ttm_cap.room_bytes;
+                has_cap = true;
                 cap_why = "by the TTM pages_limit budget (Linux pinned-memory guard)";
             }
         }
-        const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
-        const cudaError_t e = capped ? cudaSuccess :
+        const bool ttm_zero_cap = has_cap && cap == 0;
+        const bool capped = has_cap && cap < bytes && bounds.size() >= 2;
+        const cudaError_t e = (capped || ttm_zero_cap) ? cudaSuccess :
             cudaHostRegister(base, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
-        if (!capped && e == cudaSuccess) {
+        if (!capped && !ttm_zero_cap && e == cudaSuccess) {
             note = "cudaHostRegister PORTABLE ok; " + note;
 #ifndef _WIN32
             note = device_ptr_note(base) + "; " + memlock_note() + "; " + note;
@@ -529,8 +533,11 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                 }
             }
         } else {
-            note = std::string("cudaHostRegister FAILED (") + cudaGetErrorString(e) +
-                   ") - the arena is NOT pinned, so copies will be slow; " + note;
+            note = ttm_zero_cap
+                ? std::string("cudaHostRegister skipped (0 bytes remaining ") + cap_why +
+                      ") - the arena is NOT pinned; " + note
+                : std::string("cudaHostRegister FAILED (") + cudaGetErrorString(e) +
+                      ") - the arena is NOT pinned, so copies will be slow; " + note;
 #ifndef _WIN32
             note = memlock_note() + "; " + note;
 #endif
@@ -545,7 +552,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             //
             // It is the same trap `gr.cu` warns about for ASYNC faults, in the other direction: a synchronous
             // failure is sticky too, and it lies about where it happened just as convincingly.
-            (void) cudaGetLastError();
+            if (!ttm_zero_cap) (void) cudaGetLastError();
             // Plan v0.3 P0.1: keep it RESIDENT instead. Unpinned, Windows trims the arena under memory pressure
             // and the CPU pool's rate then depends on the OS; locking it through the working set needs no
             // special privilege. STRATA_ARENA_LOCK=0 is the A/B arm.
@@ -579,19 +586,21 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     // `max_pinned_bytes`, else STRATA_ARENA_PIN_GIB=N (> 0); "auto" (-2) is the sliced pin's and does not apply.
     const int env_gib = arena_pin_cap_gib();
     uint64_t cap = max_pinned_bytes;
-    if (cap == 0 && env_gib > 0) cap = (uint64_t) env_gib << 30;
-    if (cap == 0) {   // f7ab8eb4 analog: the TTM pages_limit budget caps the pin before it thrashes
-        const uint64_t ttm_cap = ttm_pin_cap(bytes);
-        if (ttm_cap > 0) cap = ttm_cap;
+    bool has_cap = cap > 0;
+    if (!has_cap && env_gib > 0) { cap = (uint64_t) env_gib << 30; has_cap = true; }
+    if (!has_cap) {   // f7ab8eb4 analog: the TTM pages_limit budget caps the pin before it thrashes
+        const strata::core::ttm::TtmCapResult ttm_cap = ttm_pin_cap(bytes);
+        if (ttm_cap.capped) { cap = ttm_cap.room_bytes; has_cap = true; }
     }
 #ifdef _WIN32
     // WDDM: the pin must leave margin (the budget is ~RAM/2 and later cudaMallocs need room).  Unset: 29 GiB;
     // "auto" (-2): the sliced pin's shared-memory-budget limit (29 GiB when it cannot be worked out);
     // STRATA_ARENA_PIN_GIB=0 ("the whole arena"): no cap, up to the driver's refusal.
-    if (cap == 0 && env_gib != 0) {
+    if (!has_cap && env_gib != 0) {
         uint64_t lim = 0;
         std::string why;
         cap = env_gib == -2 && sliced_pin_limit(lim, why) && lim > 0 ? lim : (29ull << 30);
+        has_cap = true;
     }
 #endif
     constexpr uint64_t kPage = 4096;
@@ -614,7 +623,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         }
         if (it != done.end() && it->first < b) b = it->first;
         if (a >= b) continue;
-        if (cap > 0 && total + (b - a) > cap) { capped = true; break; }
+        if (has_cap && (b - a > cap || total > cap - (b - a))) { capped = true; break; }
         if (cudaHostRegister((uint8_t*) base + a, (size_t) (b - a), cudaHostRegisterPortable | cudaHostRegisterMapped) !=
             cudaSuccess) {
             (void) cudaGetLastError();
@@ -704,10 +713,12 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
 }
 
 PinnedArena::~PinnedArena() {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__))
     if (ttm_charged) {   // hand the registered bytes back to the TTM ledger before anything else
         strata::core::ttm::budget_release(ttm_charged);
         ttm_charged = 0;
     }
+#endif
     if (base && by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) cudaHostUnregister((uint8_t*) base + r.first);

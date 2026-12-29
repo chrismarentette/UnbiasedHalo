@@ -530,6 +530,7 @@ uint64_t g_kv_host_bytes = 0;
 // is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
 // copy it lives as long as the process.
 uint8_t* kv_host_alloc(uint64_t bytes) {
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__))
     // f7ab8eb4 analog: host KV is GPU-mapped PINNED memory and counts against the Linux TTM page pool
     // (strata/core/hip_ttm_budget.hpp); the expert arena already charged its registered prefix to the same
     // ledger.  Pinning past ttm/pages_limit does not fail - it swaps a 128k-1M context into thrash and a
@@ -542,6 +543,7 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
                      (double)bytes / 1073741824.0);
         return nullptr;
     }
+#endif
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (cudaHostAlloc((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
@@ -549,9 +551,7 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         return nullptr;
     };
 #ifdef _WIN32
-    uint8_t* win = host_alloc(bytes);
-    if (win == nullptr) strata::core::ttm::budget_release(bytes);   // refused after all: the reservation stands down
-    return win;
+    return host_alloc(bytes);
 #else
     static const bool register_first = [] {
         const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
@@ -581,8 +581,10 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         p = host_alloc(bytes);
         if (p == nullptr) p = register_anon(bytes);
     }
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__))
     // both methods were refused AFTER all: the reserved TTM budget is never spent, hand it back
     if (p == nullptr) strata::core::ttm::budget_release(bytes);
+#endif
     return p;
 #endif
 }

@@ -19,10 +19,10 @@
 //     comparator (plain `lg[a] > lg[b]`) leaves the tie order up to the algorithm, and equal-probability
 //     tokens drawn against a cumulative threshold are NOT then reproducible: the tie order is part of the
 //     sample.  The total order is what makes the draw reproducible.
-//   * NaN/Inf guard: `topk_rank()` maps NaN to "below every value" so the comparator never sees a NaN
-//     (a NaN in a `<` chain breaks strict weak ordering and partial_sort's behaviour with it).  A NaN logit
-//     is ranked last and only surfaces when fewer than k finite logits exist; +Inf ranks first.  No branch
-//     on `!=` against NaN, no UB, deterministic on garbage input.
+//   * NaN/Inf guard: `topk_before()` / `topk_value_better()` use an explicit NaN-aware strict weak ordering
+//     so NaN sorts strictly after every non-NaN value including `-inf` (never mapped to `-inf`, which would
+//     let a lower-id NaN beat `-inf`).  A NaN logit is ranked last and only surfaces when fewer than k
+//     non-NaN logits exist; +Inf ranks first.  No UB, deterministic on garbage input.
 //
 // Complexity: one pass, O(n) compares; shifts are bounded by the k window.  For k beyond kDirectWindow
 // (or k >= n) the direct buffer would do O(n*k) adjacent shifts, so those paths sort a DIRECT (logit, id)
@@ -50,15 +50,22 @@ struct TopKPick {
 // chains never ask for a k near this in practice (top_k is 1..64).
 inline constexpr int kTopKDirectWindow = 256;
 
-/// NaN ranks below every finite value and below -inf; everything else ranks as itself.
-inline float topk_rank(float x) {
-    return std::isnan(x) ? -std::numeric_limits<float>::infinity() : x;
+/// True iff logit `a` strictly beats logit `b` in canonical order (any non-NaN, including -inf, beats NaN).
+inline bool topk_value_better(float a, float b) {
+    const bool a_nan = std::isnan(a);
+    const bool b_nan = std::isnan(b);
+    if (a_nan != b_nan) return !a_nan;
+    return !a_nan && a > b;
 }
 
-/// The canonical total order: logit descending (NaN-ranked last), id ascending on equal ranks.
+/// The canonical total order: logit descending (NaN strictly after every non-NaN including -inf),
+/// id ascending on equal values (including two NaNs or two -infs).
 inline bool topk_before(const TopKPick& a, const TopKPick& b) {
-    const float x = topk_rank(a.logit), y = topk_rank(b.logit);
-    return x != y ? x > y : a.id < b.id;
+    const bool a_nan = std::isnan(a.logit);
+    const bool b_nan = std::isnan(b.logit);
+    if (a_nan != b_nan) return !a_nan;
+    if (a_nan) return a.id < b.id;
+    return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
 }
 
 /// Extract the k highest (logit, id) pairs of `logits[0..n)` into `out` (capacity >= k), in canonical order.
@@ -83,9 +90,9 @@ inline int top_k_extract(const float* logits, int n, int k, TopKPick* out) {
     // ids arrive ascending, so every tie after the window's first pass is already decided).
     int cnt = 0;
     for (int i = 0; i < n; ++i) {
-        const float v = topk_rank(logits[i]);
-        if (cnt == k && !(v > topk_rank(out[k - 1].logit))) continue;
-        const TopKPick cand{logits[i], i};
+        const float v = logits[i];
+        if (cnt == k && !topk_value_better(v, out[k - 1].logit)) continue;
+        const TopKPick cand{v, i};
         int pos = cnt < k ? cnt : k - 1;
         while (pos > 0 && topk_before(cand, out[pos - 1])) {
             out[pos] = out[pos - 1];

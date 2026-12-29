@@ -1,33 +1,63 @@
 // tests/core/hip_ttm_budget_test.cpp - the Linux TTM pinned-memory budget (hip_ttm_budget.hpp), CPU only.
 //
 // Pins: cap enforcement, deduction of already-pinned bytes, the zero/missing-sysfs graceful fallback,
-// overflow safety, and the process ledger's charge/release/reserve accounting. No GPU, no root, no /sys:
-// the sysfs surface is exercised through fixture files under the temp directory.
+// overflow safety, atomic reserve_exact failure (no partial charge), explicit capped/room==0 separation,
+// and the process ledger's charge/release/reserve accounting. No GPU, no root, no /sys: the sysfs surface
+// is exercised through RAII fixture files under std::filesystem::temp_directory_path().
 #include "strata/core/hip_ttm_budget.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 using strata::core::ttm::admit;
+using strata::core::ttm::compute_pin_cap;
 using strata::core::ttm::parse_pages_limit;
 using strata::core::ttm::read_pages_limit;
 using strata::core::ttm::sat_add;
 using strata::core::ttm::PinnedBudget;
+using strata::core::ttm::TtmCap;
+using strata::core::ttm::TtmCapResult;
 
 namespace {
+namespace fs = std::filesystem;
+
 int g_fail = 0;
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_fail; }
 }
 
-std::string write_fixture(const char* name, const std::string& body) {
-    const std::string path = std::string("/tmp/hip_ttm_budget_test.") + name;
-    std::ofstream f(path);
-    f << body;
-    return path;
+fs::path unique_temp_path(const char* name) {
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+    const auto ticks = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    return fs::temp_directory_path() /
+           ("hip_ttm_budget_test." + std::to_string(ticks) + "." + std::to_string(id) + "." + name);
 }
+
+class TempFixture {
+public:
+    TempFixture(const char* name, const std::string& body) : path_(unique_temp_path(name)) {
+        std::ofstream f(path_);
+        f << body;
+    }
+    ~TempFixture() {
+        std::error_code ec;
+        fs::remove(path_, ec);
+    }
+    TempFixture(const TempFixture&) = delete;
+    TempFixture& operator=(const TempFixture&) = delete;
+    std::string str() const { return path_.string(); }
+
+private:
+    fs::path path_;
+};
 
 void test_parse() {
     constexpr uint64_t P = 4096;
@@ -63,16 +93,65 @@ void test_admit() {
     check(admit(100 * G, 4 * G, 10 * G, 0) == 0, "a zero request is admitted (0 bytes)");
 }
 
+void test_pin_cap_zero_room() {
+    constexpr uint64_t M = 1ull << 20;
+    // Uncapped pass-through
+    const TtmCapResult uncapped = compute_pin_cap(TtmCap{0, false}, 4 * M, 100 * M, 16 * M);
+    check(!uncapped.capped && uncapped.room_bytes == 0, "unlimited cap reports uncapped");
+    // Capped with enough room -> does not constrain this request
+    const TtmCapResult fits = compute_pin_cap(TtmCap{100 * M, true}, 4 * M, 20 * M, 16 * M);
+    check(!fits.capped, "capped request that fits is not constrained");
+    // Capped with partial room -> capped == true and exact remaining room
+    const TtmCapResult partial = compute_pin_cap(TtmCap{100 * M, true}, 4 * M, 90 * M, 16 * M);
+    check(partial.capped && partial.room_bytes == 6 * M, "partial room reports capped with exact bytes");
+    // B2: capped with 0 bytes remaining MUST report capped == true && room_bytes == 0 (never bypass as uncapped)
+    const TtmCapResult zero_room = compute_pin_cap(TtmCap{100 * M, true}, 4 * M, 96 * M, 16 * M);
+    check(zero_room.capped && zero_room.room_bytes == 0, "room == 0 stays capped (never bypasses)");
+    const TtmCapResult over_line = compute_pin_cap(TtmCap{100 * M, true}, 4 * M, 120 * M, 16 * M);
+    check(over_line.capped && over_line.room_bytes == 0, "used past line stays capped at 0");
+    // Same check through PinnedBudget::pin_cap()
+    PinnedBudget b(TtmCap{10 * M, true}, 4 * M);
+    b.charge(6 * M);
+    const TtmCapResult exhausted = b.pin_cap(M);
+    check(exhausted.capped && exhausted.room_bytes == 0, "PinnedBudget::pin_cap reports capped at 0 room");
+}
+
+void test_reserve_exact_no_partial_leak() {
+    constexpr uint64_t M = 1ull << 20;
+    // B1: 100 MiB cap, 40 MiB headroom -> 60 MiB usable
+    PinnedBudget b(TtmCap{100 * M, true}, 40 * M);
+    // Request larger than total room must fail WITHOUT charging anything
+    check(!b.reserve_exact(70 * M), "over-room reserve_exact fails");
+    check(b.used() == 0, "failed reserve_exact leaves used() unchanged (0)");
+    // Charge 50 MiB -> 10 MiB remaining; asking for 20 MiB must fail and leave used() at 50 MiB
+    b.charge(50 * M);
+    check(!b.reserve_exact(20 * M), "partial-fit reserve_exact fails");
+    check(b.used() == 50 * M, "failed partial reserve_exact leaks zero bytes");
+    // Subsequent valid reserve for the full remaining 10 MiB must succeed
+    check(b.reserve_exact(10 * M), "valid reserve_exact succeeds after failed attempt");
+    check(b.used() == 60 * M, "valid reserve_exact charges exact bytes");
+    // Budget now exhausted: 1 more byte fails cleanly with used() unchanged
+    check(!b.reserve_exact(1), "exhausted reserve_exact fails");
+    check(b.used() == 60 * M, "exhausted failed reserve_exact leaves used() unchanged");
+    // Partial reserve() also returns 0 when exhausted and leaves used() unchanged
+    check(b.reserve(16 * M) == 0 && b.used() == 60 * M, "exhausted reserve returns 0 without charging");
+    // Limited cap with 0 bytes fails closed
+    PinnedBudget zero_cap(TtmCap{0, true}, 0);
+    check(!zero_cap.reserve_exact(1) && zero_cap.used() == 0, "limited 0-byte cap refuses reserve_exact");
+    check(zero_cap.reserve(1) == 0 && zero_cap.used() == 0, "limited 0-byte cap refuses reserve");
+    check(zero_cap.reserve_exact(0), "0-byte reserve_exact still succeeds");
+}
+
 void test_sysfs_fallback() {
     constexpr uint64_t P = 4096;
-    const std::string ok = write_fixture("cap", "262144\n");
-    const auto c = read_pages_limit(ok, P);
+    const TempFixture ok("cap", "262144\n");
+    const auto c = read_pages_limit(ok.str(), P);
     check(c.limited && c.bytes == 262144ull * P, "fixture sysfs file is read");
     // a missing file is the no-amdgpu/CI/Windows case: unlimited, no error, no crash
-    const auto missing = read_pages_limit("/tmp/hip_ttm_budget_test.does-not-exist", P);
+    const auto missing = read_pages_limit(unique_temp_path("does-not-exist").string(), P);
     check(!missing.limited && missing.bytes == 0, "missing sysfs file degrades to unlimited");
-    const std::string garbage = write_fixture("garbage", "garbage-bytes\n");
-    check(!read_pages_limit(garbage, P).limited, "unreadable content degrades to unlimited");
+    const TempFixture garbage("garbage", "garbage-bytes\n");
+    check(!read_pages_limit(garbage.str(), P).limited, "unreadable content degrades to unlimited");
 }
 
 void test_ledger() {
@@ -104,6 +183,8 @@ void test_ledger() {
 int main() {
     test_parse();
     test_admit();
+    test_pin_cap_zero_room();
+    test_reserve_exact_no_partial_leak();
     test_sysfs_fallback();
     test_ledger();
     std::printf("hip_ttm_budget_test: %s\n", g_fail ? "FAILED" : "OK");

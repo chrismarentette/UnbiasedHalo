@@ -126,6 +126,21 @@ void test_greedy_and_edges() {
         check(top[0].id == 2 && top[1].id == 1 && top[2].id == 3 && top[3].id == 0 && top[4].id == 4,
               "+Inf first, finite next, NaNs last in id order");
     }
+    {
+        // B5: NaN must NEVER beat -inf, even when NaN has a lower token index
+        std::vector<float> lg = {kNaN, -kInf, 0.0f};
+        std::vector<TopKPick> top2(2);
+        const int m2 = top_k_extract(lg.data(), (int)lg.size(), 2, top2.data());
+        check(m2 == 2 && top2[0].id == 2 && top2[1].id == 1 && top2[1].logit == -kInf,
+              "{NaN, -inf, 0.0f} top_k=2 picks {2 (0.0f), 1 (-inf)}, never NaN");
+        std::vector<float> lg2 = {kNaN, -kInf};
+        std::vector<TopKPick> top1(1);
+        const int m1 = top_k_extract(lg2.data(), (int)lg2.size(), 1, top1.data());
+        check(m1 == 1 && top1[0].id == 1 && top1[0].logit == -kInf,
+              "{NaN, -inf} top_k=1 picks 1 (-inf), never NaN");
+        parity_against_reference(lg, "{NaN, -inf, 0.0f} full parity");
+        parity_against_reference(lg2, "{NaN, -inf} full parity");
+    }
     // edges: k = n_vocab is a full sort; empty and null inputs pick nothing; k <= 0 picks nothing
     {
         std::vector<float> lg = {2.f, 9.f, 2.f};

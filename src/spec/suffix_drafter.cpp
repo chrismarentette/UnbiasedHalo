@@ -104,11 +104,11 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
 // True when the continuation of `p_new` is the continuation of `p_old` with ONE bounded substitution run:
 // a (possibly empty) shared prefix, then 1..kMaxCarrySubst tokens replaced on each side, then at least
 // min_match_ re-aligned tokens. Everything is bounded: the old side reads only indices < p_new (past that,
-// the older text's continuation IS the newer occurrence, and any repeating block would "re-align" with
-// itself), and the new side only indices < hist_.size() - new_len (the current suffix's matched region is
-// prediction territory, not evidence of a past edit).
+// the older text's continuation IS the newer occurrence's matched region, and any repeating block would
+// "re-align" with itself), and the new side only indices < hist_.size() - new_len (the current suffix's
+// matched region is prediction territory, not evidence of a past edit).
 bool SuffixDrafter::edited_copy_of(size_t p_old, size_t p_new, size_t new_len) const {
-    const size_t old_bound = p_new;                    // exclusive
+    const size_t old_bound = p_new + 1 >= new_len ? p_new + 1 - new_len : 0;   // exclusive
     const size_t n = hist_.size();
     const size_t new_bound = n > new_len ? n - new_len : 0;   // exclusive
     size_t a = p_old + 1, b = p_new + 1;
