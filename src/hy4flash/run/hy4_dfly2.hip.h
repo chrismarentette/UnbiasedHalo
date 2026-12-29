@@ -223,6 +223,68 @@ __global__ void __launch_bounds__(256) k_dfly_cand_score(const uint8_t* __restri
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
     if (lane == 0) score[k] = acc;
 }
+// score[k] = lm_head row cand[k] . h   (lm_head GGUF [V][HID], block-wise fp32 dot matching k_linear_gguf + tensor_scale)
+__global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(int fmt, const uint8_t* __restrict__ W, int K, const int32_t* __restrict__ cand,
+                                                              const __half* __restrict__ h, float* __restrict__ score, int N, float tensor_scale) {
+    __shared__ __align__(16) uint4 sh[384];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const uint4* h4 = reinterpret_cast<const uint4*>(h);
+    const int n4 = K >> 3;
+    for (int i = tid; i < n4 && i < 384; i += 256) sh[i] = h4[i];
+    __syncthreads();
+    const int k = blockIdx.x * 8 + wave;
+    if (k >= N) return;
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    const int be = gguf_block_elems_for_fmt(fmt);
+    if (bb <= 0) {
+        if (lane == 0) score[k] = 0.0f;
+        return;
+    }
+    const __half* h_sh = reinterpret_cast<const __half*>(sh);
+    const uint8_t* row = W + (size_t)cand[k] * ((size_t)K / (size_t)be) * (size_t)bb;
+    float acc = 0.f;
+    if (be == 32 && (K & 31) == 0) {
+        const int nb = K >> 5;
+        for (int ib = lane; ib < nb; ib += 32) {
+            const uint8_t* blk = row + (size_t)ib * (size_t)bb;
+            const __half* xp = h_sh + (ib << 5);
+            float d = 1.0f;
+            float bsum = 0.f;
+            if (fmt == FMT_Q4_0) {
+                d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t b = blk[2 + j];
+                    bsum += (float)((int)(b & 0x0Fu) - 8) * __half2float(xp[j]);
+                    bsum += (float)((int)(b >> 4) - 8) * __half2float(xp[j + 16]);
+                }
+            } else if (fmt == FMT_Q8_0) {
+                d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+#pragma unroll
+                for (int j = 0; j < 32; ++j) bsum += (float)(int8_t)blk[2 + j] * __half2float(xp[j]);
+            } else if (fmt == FMT_ROCMFP4_FAST) {
+                d = ue4m3_to_f32_rocmfpx(blk[16]);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t b = blk[j];
+                    bsum += (float)rocmfp4_decode_nibble_hy4(b & 0x0Fu) * __half2float(xp[j]);
+                    bsum += (float)rocmfp4_decode_nibble_hy4(b >> 4) * __half2float(xp[j + 16]);
+                }
+            } else if (fmt == FMT_Q8_0_ROCMFPX) {
+                d = ue4m3_to_f32_rocmfpx(blk[32]);
+#pragma unroll
+                for (int j = 0; j < 32; ++j) bsum += (float)(int8_t)blk[j] * __half2float(xp[j]);
+            }
+            acc += d * bsum;
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) acc += gguf_decode_weight_elem(fmt, row, i, 1.0f) * __half2float(h_sh[i]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
+    if (lane == 0) score[k] = acc * tensor_scale;
+}
+
 __global__ void __launch_bounds__(1024) k_dfly_cand_argmax(const float* __restrict__ score, const int32_t* __restrict__ cand, int N, int32_t* __restrict__ out) {
     __shared__ float sv[32];
     __shared__ int si[32];
@@ -252,6 +314,8 @@ struct DFly2 {
     const Cfg& c;
     bool ok = false;
     int rv = 0;  // reduced-vocabulary chain: candidates per slot (0 = full lm_head per slot)
+    int mask_id = DFLY_MASK_ID;
+    bool split_kvb[5] = {};
     bool isolate = getenv("HY4_DRAFT_ISOLATE") != nullptr;  // debug: the drafter works on private copies of the target cache layers
     int skip = getenv("HY4_DRAFT_SKIP") ? atoi(getenv("HY4_DRAFT_SKIP")) : 0;  // debug bisect: 1 skip the 5 layers, 2 skip the base-logit pass, 4 skip the chain loop
     __half* shadow[5] = {};
@@ -301,9 +365,82 @@ struct DFly2 {
     template <class T> T* al(size_t n) { return r.dalloc<T>(n); }
     const float* wf(const std::string& n) const { return (const float*)r.tw(n); }
 
+    int cand_n_for(const TInfo& lm) const {
+        if (rv <= 0 || lm.cols() != HID) return 0;
+        if (lm.fmt == FMT_S8 || is_gguf_hy4_fmt(lm.fmt) || lm.fmt == HY4_FMT_F32) return std::min(rv, 1024);
+        return 0;
+    }
+
+    void launch_cand_score(const TInfo& lm, const void* lmw, const int32_t* cand_ptr, int N) {
+        if (lm.fmt == FMT_S8) {
+            hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, cand_ptr, (const __half*)hc_h, d_cscore, N);
+        } else {
+            hipLaunchKernelGGL(k_dfly_cand_score_gguf, dim3((N + 7) / 8), dim3(256), 0, st, lm.fmt, (const uint8_t*)lmw, (int)lm.cols(), cand_ptr, (const __half*)hc_h, d_cscore, N, lm.tensor_scale);
+        }
+    }
+
+    void prep_q_layer(int d, const std::string& pa, int B, int a, const int* p0_dev) {
+        if (split_kvb[d]) {
+            const TInfo& tk = r.ti(pa + ".k_b_proj.weight");
+            mla_prep_q_dec_gguf(st, tk.fmt, r.tw(pa + ".k_b_proj.weight"), tk.tensor_scale, F2, qa_h, B, 32, a, (float)c.theta_sparse, {}, p0_dev, nullptr);
+        } else {
+            const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
+            if (p0_dev) mla_prep_q_dec_d(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, p0_dev, (float)c.theta_sparse);
+            else mla_prep_q_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, a, (float)c.theta_sparse);
+        }
+    }
+
+    void vup_layer(int d, const std::string& pa, int B) {
+        if (split_kvb[d]) {
+            const TInfo& tv = r.ti(pa + ".v_b_proj.weight");
+            mla_vup_dec_gguf(st, tv.fmt, r.tw(pa + ".v_b_proj.weight"), tv.tensor_scale, ctx_h, F4, o_h, B, 32);
+        } else {
+            const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
+            mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
+        }
+    }
+
     bool init(std::string& err) {
-        if (!r.g.man.T.count("model.dfly_layers.0.self_attn.q_a_proj.weight")) {
-            err = "this .strata has no DFly2 drafter tensors";
+        const std::string pf = "model.dfly_layers.";
+        auto has = [&](const std::string& n) { return r.g.man.T.count(n) != 0; };
+        if (!has(pf + "0.self_attn.q_a_proj.weight")) {
+            err = "this model has no DFly2 drafter tensors (pass --dfly-override hy4-flash_dfly_Q8_0.gguf)";
+            return false;
+        }
+        const char* req_globals[] = {
+            "final_norm.weight", "mtp_fusion.eh_proj.weight", "mtp_fusion.enorm.weight",
+            "mtp_fusion.hnorm.weight", "mtp_fusion.gate", "hidden_correction.down_proj.weight",
+            "hidden_correction.gate_proj.weight", "hidden_correction.up_proj.weight",
+            "hidden_correction.embed_norm.weight", "hidden_correction.hidden_norm.weight",
+            "confidence_head.proj.weight", "confidence_head.proj.bias",
+        };
+        for (const char* gn : req_globals) {
+            if (!has(pf + gn)) { err = "DFly2 missing tensor: " + pf + gn; return false; }
+        }
+        for (int d = 0; d < 5; ++d) {
+            const std::string p = pf + std::to_string(d) + ".";
+            const char* req_blk[] = {
+                "input_layernorm.weight", "post_attention_layernorm.weight",
+                "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight",
+                "self_attn.q_a_proj.weight", "self_attn.q_a_layernorm.weight", "self_attn.q_b_proj.weight",
+                "self_attn.kv_a_proj_with_mqa.weight", "self_attn.kv_a_layernorm.weight",
+                "self_attn.o_proj.weight", "self_attn.linear_gate.weight",
+                "self_attn.post_proj_norm.weight", "self_attn.learnable_sink_param",
+            };
+            for (const char* bn : req_blk) {
+                if (!has(p + bn)) { err = "DFly2 missing tensor: " + p + bn; return false; }
+            }
+            const bool has_split = has(p + "self_attn.k_b_proj.weight") && has(p + "self_attn.v_b_proj.weight");
+            const bool has_fused = has(p + "self_attn.kv_b_proj.weight");
+            if (!has_split && !has_fused) {
+                err = "DFly2 layer " + std::to_string(d) + " missing kv_b_proj (or split k_b_proj + v_b_proj)";
+                return false;
+            }
+            split_kvb[d] = has_split;
+        }
+        mask_id = r.g.dfly_mask_id;
+        if (mask_id < 0 || (c.vocab > 0 && mask_id >= c.vocab)) {
+            err = "DFly2 mask_token_id out of vocab bounds: " + std::to_string(mask_id);
             return false;
         }
         r.dfly_capture_alloc();
@@ -348,43 +485,45 @@ struct DFly2 {
         HCK(hipHostMalloc((void**)&h_dargs, sizeof(DevDraftArgs), hipHostMallocDefault));
         d_dargs = al<DevDraftArgs>(1);
 #endif
-        // build LinMulti tables for drafter layers + hidden_correction
-        const std::string pf = "model.dfly_layers.";
+        // build LinMulti tables for drafter layers + hidden_correction (fused kernels are .strata S_K only)
         for (int d = 0; d < 5; ++d) {
             const std::string pa = pf + std::to_string(d) + ".self_attn";
             const TInfo& tq = r.ti(pa + ".q_a_proj.weight");
             const TInfo& tk = r.ti(pa + ".kv_a_proj_with_mqa.weight");
             const TInfo& tg = r.ti(pa + ".linear_gate.weight");
-            if (tq.fmt != FMT_Q8ROW && tq.fmt == tk.fmt && tq.cols() == HID && tk.cols() == HID) {
+            if (tq.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(tq.fmt) && tq.fmt != HY4_FMT_F32 &&
+                tq.fmt == tk.fmt && tq.cols() == HID && tk.cols() == HID) {
                 if (tg.fmt == tq.fmt && tg.cols() == HID) {
                     const void* W[3] = {r.tw(pa + ".q_a_proj.weight"), r.tw(pa + ".kv_a_proj_with_mqa.weight"), r.tw(pa + ".linear_gate.weight")};
                     float* Y[3] = {F1, F3, F4};
                     int N[3] = {(int)tq.rows(), (int)tk.rows(), (int)tg.rows()};
                     lm_attn[d] = linear_multi_build(tq.fmt, HID, 3, W, Y, N);
-                    attn_fuse[d] = 3;
+                    if (lm_attn[d].d_jobs) attn_fuse[d] = 3;
                 } else {
                     const void* W[2] = {r.tw(pa + ".q_a_proj.weight"), r.tw(pa + ".kv_a_proj_with_mqa.weight")};
                     float* Y[2] = {F1, F3};
                     int N[2] = {(int)tq.rows(), (int)tk.rows()};
                     lm_attn[d] = linear_multi_build(tq.fmt, HID, 2, W, Y, N);
-                    attn_fuse[d] = 2;
+                    if (lm_attn[d].d_jobs) attn_fuse[d] = 2;
                 }
             }
             const std::string pm = pf + std::to_string(d) + ".mlp";
             const TInfo& t0 = r.ti(pm + ".gate_proj.weight");
             const TInfo& t1 = r.ti(pm + ".up_proj.weight");
-            if (t0.fmt != FMT_Q8ROW && t0.fmt == t1.fmt && t0.cols() == HID && t1.cols() == HID) {
+            if (t0.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(t0.fmt) && t0.fmt != HY4_FMT_F32 &&
+                t0.fmt == t1.fmt && t0.cols() == HID && t1.cols() == HID) {
                 const void* W[2] = {r.tw(pm + ".gate_proj.weight"), r.tw(pm + ".up_proj.weight")};
                 float* Y[2] = {F1, F2};
                 int N[2] = {(int)t0.rows(), (int)t1.rows()};
                 lm_mlp[d] = linear_multi_build(t0.fmt, HID, 2, W, Y, N);
-                mlp_fuse[d] = 2;
+                if (lm_mlp[d].d_jobs) mlp_fuse[d] = 2;
             }
         }
         {
             const TInfo& tg = r.ti(pf + "hidden_correction.gate_proj.weight");
             const TInfo& tu = r.ti(pf + "hidden_correction.up_proj.weight");
-            if (tg.fmt != FMT_Q8ROW && tg.fmt == tu.fmt && tg.cols() == 2 * HID && tu.cols() == 2 * HID) {
+            if (tg.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(tg.fmt) && tg.fmt != HY4_FMT_F32 &&
+                tg.fmt == tu.fmt && tg.cols() == 2 * HID && tu.cols() == 2 * HID) {
                 const void* W[2] = {r.tw(pf + "hidden_correction.gate_proj.weight"), r.tw(pf + "hidden_correction.up_proj.weight")};
                 float* Y[2] = {G, U};
                 int N[2] = {(int)tg.rows(), (int)tu.rows()};
@@ -419,7 +558,7 @@ struct DFly2 {
         const int V = c.vocab;
         const int row = a - 1 - r.cap_p0;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = DFLY_MASK_ID;
+        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
         HCK(hipMemcpyAsync(d_chain, h_bids, 4, hipMemcpyHostToDevice, st));
 #if HY4_CUDA
@@ -458,10 +597,10 @@ struct DFly2 {
                 const TInfo& emb = r.ti("model.embed_tokens.weight");
                 const TInfo& lm = r.ti("lm_head.weight");
                 const void* lmw = r.tw("lm_head.weight");
-                const int N = std::min(rv, 1024);
+                const int N = cand_n_for(lm);
                 cudaGraph_t gr = nullptr;
                 HCK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-                embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
+                embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B, emb.tensor_scale);
                 hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
                 hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
                 r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
@@ -478,8 +617,7 @@ struct DFly2 {
                     r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
                     r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
                     mla_write_kv_d(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, &d_dargs->a, 0, (float)c.theta_sparse, c.rms_eps);
-                    const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-                    mla_prep_q_dec_d(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, &d_dargs->a, (float)c.theta_sparse);
+                    prep_q_layer(d, pa, B, a, &d_dargs->a);
                     r.lin(pa + ".linear_gate.weight", hn, F4, B);
                     MlaAttnArgs ma;
                     ma.M = B; ma.NH = 32; ma.p0 = a; ma.p0_dev = &d_dargs->a; ma.cache_slots = r.slots_sparse;
@@ -490,7 +628,7 @@ struct DFly2 {
                         ma.mode = MLA_CAUSAL;
                     }
                     mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-                    mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
+                    vup_layer(d, pa, B);
                     r.lin(pa + ".o_proj.weight", o_h, F1, B);
                     hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
                     hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
@@ -507,7 +645,7 @@ struct DFly2 {
                     hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
                 }
                 for (int j = 1; j <= K; ++j) {
-                    embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_chain + (j - 1), Ec, 1);
+                    embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_chain + (j - 1), Ec, 1, emb.tensor_scale);
                     hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
                                        wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
                     r.lin(pf + "hidden_correction.gate_proj.weight", hcin, G, 1);
@@ -517,7 +655,7 @@ struct DFly2 {
                     hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
                                        wf(pf + "confidence_head.proj.bias"), hc_h, d_conf + j);
                     if (N > 0) {
-                        hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
+                        launch_cand_score(lm, lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N);
                         hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N, d_chain + j);
                     } else {
                         linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1, lm.tensor_scale);
@@ -544,7 +682,7 @@ struct DFly2 {
 #endif
         const std::string pf = "model.dfly_layers.";
         const TInfo& emb = r.ti("model.embed_tokens.weight");
-        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B, emb.tensor_scale);
         // slot 0: mtp_fusion
         hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
         hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
@@ -572,8 +710,7 @@ struct DFly2 {
             if (!(skip & 32)) r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);  // [B][8192]
             if (daf == 0 && !(skip & 32)) r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);  // [B][576]
             if (!(skip & 8)) mla_write_kv(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps);
-            const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-            if (!(skip & 8)) mla_prep_q_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, a, (float)c.theta_sparse);
+            if (!(skip & 8)) prep_q_layer(d, pa, B, a, nullptr);
             if (daf < 3 && !(skip & 32)) r.lin(pa + ".linear_gate.weight", hn, F4, B);  // [B][8192]
             MlaAttnArgs ma;
             ma.M = B;
@@ -591,7 +728,7 @@ struct DFly2 {
             }
             if (!(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes(ma));
             if (!(skip & 8)) mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-            if (!(skip & 8)) mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
+            if (!(skip & 8)) vup_layer(d, pa, B);
             if (!(skip & 32)) r.lin(pa + ".o_proj.weight", o_h, F1, B);  // [B][3072]
             hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
             // dense SwiGLU
@@ -614,14 +751,14 @@ struct DFly2 {
         Runner::PS pc(&r, "dfly_chain");
         const TInfo& lm = r.ti("lm_head.weight");
         const void* lmw = r.tw("lm_head.weight");
-        const int N = std::min(rv, 1024);
+        const int N = cand_n_for(lm);
         if (N > 0 && !(skip & 2)) {
             // base logits of slots 1..K in ONE lm_head pass, candidate ids per slot
             linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K, lm.tensor_scale);
             hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
         }
         for (int j = 1; j <= ((skip & 4) ? 0 : K); ++j) {
-            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_chain + (j - 1), Ec, 1);
+            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_chain + (j - 1), Ec, 1, emb.tensor_scale);
             hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
                                wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
             if (lm_hc.d_jobs) {
@@ -635,7 +772,7 @@ struct DFly2 {
             hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
                                wf(pf + "confidence_head.proj.bias"), hc_h, d_conf + j);
             if (N > 0) {
-                hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
+                launch_cand_score(lm, lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N);
                 hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N, d_chain + j);
             } else {
                 linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1, lm.tensor_scale);
@@ -661,7 +798,7 @@ struct DFly2 {
         const int V = c.vocab;
         const int row = a - 1 - r.cap_p0;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = DFLY_MASK_ID;
+        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
 #if HY4_CUDA
         if (r.cuda_graph_on && !isolate && skip == 0 && !r.prof && !r.prof2 && !r.dump) {
@@ -675,7 +812,7 @@ struct DFly2 {
 #if HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
 #endif
-            const int N = std::min(rv, 1024);
+            const int N = cand_n_for(r.ti("lm_head.weight"));
             N_out = N;
             DgKey key{};
             key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = N;
@@ -703,7 +840,7 @@ struct DFly2 {
                 const void* lmw = r.tw("lm_head.weight");
                 cudaGraph_t gr = nullptr;
                 HCK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-                embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
+                embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B, emb.tensor_scale);
                 hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
                 hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
                 r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
@@ -720,8 +857,7 @@ struct DFly2 {
                     r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
                     r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
                     mla_write_kv_d(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, &d_dargs->a, 0, (float)c.theta_sparse, c.rms_eps);
-                    const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-                    mla_prep_q_dec_d(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, &d_dargs->a, (float)c.theta_sparse);
+                    prep_q_layer(d, pa, B, a, &d_dargs->a);
                     r.lin(pa + ".linear_gate.weight", hn, F4, B);
                     MlaAttnArgs ma;
                     ma.M = B; ma.NH = 32; ma.p0 = a; ma.p0_dev = &d_dargs->a; ma.cache_slots = r.slots_sparse;
@@ -732,7 +868,7 @@ struct DFly2 {
                         ma.mode = MLA_CAUSAL;
                     }
                     mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-                    mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
+                    vup_layer(d, pa, B);
                     r.lin(pa + ".o_proj.weight", o_h, F1, B);
                     hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
                     hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
@@ -763,7 +899,7 @@ struct DFly2 {
 #endif
         const std::string pf = "model.dfly_layers.";
         const TInfo& emb = r.ti("model.embed_tokens.weight");
-        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B, emb.tensor_scale);
         hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
         hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
         r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
@@ -789,8 +925,7 @@ struct DFly2 {
             if (!(skip & 32)) r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
             if (daf == 0 && !(skip & 32)) r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
             if (!(skip & 8)) mla_write_kv(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps);
-            const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-            if (!(skip & 8)) mla_prep_q_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, a, (float)c.theta_sparse);
+            if (!(skip & 8)) prep_q_layer(d, pa, B, a, nullptr);
             if (daf < 3 && !(skip & 32)) r.lin(pa + ".linear_gate.weight", hn, F4, B);
             MlaAttnArgs ma;
             ma.M = B;
@@ -808,7 +943,7 @@ struct DFly2 {
             }
             if (!(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes(ma));
             if (!(skip & 8)) mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-            if (!(skip & 8)) mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
+            if (!(skip & 8)) vup_layer(d, pa, B);
             if (!(skip & 32)) r.lin(pa + ".o_proj.weight", o_h, F1, B);
             hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
             hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
@@ -826,10 +961,10 @@ struct DFly2 {
         }
         hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
         pl.reset();
-        const int N = std::min(rv, 1024);
+        const TInfo& lm = r.ti("lm_head.weight");
+        const int N = cand_n_for(lm);
         N_out = N;
         if (N > 0 && !(skip & 2)) {
-            const TInfo& lm = r.ti("lm_head.weight");
             linear_h(st, lm.fmt, r.tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K, lm.tensor_scale);
             hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
             HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
@@ -846,7 +981,7 @@ struct DFly2 {
         const void* lmw = r.tw("lm_head.weight");
         h_chain[0] = prev_tok;
         HCK(hipMemcpyAsync(d_prev_one, h_chain, 4, hipMemcpyHostToDevice, st));
-        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_prev_one, Ec, 1);
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_prev_one, Ec, 1, emb.tensor_scale);
         hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
                            wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
         if (lm_hc.d_jobs) {
@@ -860,7 +995,7 @@ struct DFly2 {
         hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
                            wf(pf + "confidence_head.proj.bias"), hc_h, d_conf);
         if (N > 0) {
-            hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
+            launch_cand_score(lm, lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N);
             HCK(hipMemcpyAsync(h_cscore, d_cscore, (size_t)N * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
