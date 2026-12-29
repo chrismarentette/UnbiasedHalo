@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/native_rope_policy.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -113,6 +114,16 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
             const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
+#if defined(__HIP_DEVICE_COMPILE__)
+        // #796487: on AMD this fold MUST match what the unfused `apply` kernel above compiles to under
+        // AMD LLVM -ffp-contract=fast (`v_mul(a, s); v_fmac(b, c)` = fmaf(b, c, RN(a * s))). The pinned
+        // NVCC fold fmaf(a, s, RN(b * c)) differed from apply() by 1 ULP on ~34.3% of inputs (witness:
+        // include/strata/kernels/native_rope_policy.hpp). The CUDA branch below is byte-for-byte unchanged.
+        const float bs = b * s;
+        const float as_ = a * s;
+        out_row[pair] = fmaf(a, c, -bs);
+        out_row[pair + half_rot] = fmaf(b, c, as_);
+#else
         float bs = b * s;
         float bc = b * c;
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
@@ -121,6 +132,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
 #endif
         out_row[pair] = fmaf(a, c, -bs);
         out_row[pair + half_rot] = fmaf(a, s, bc);
+#endif
     }
 }
 }
@@ -174,13 +186,15 @@ void native_rope_set_enabled(bool value) { enabled.store(value, std::memory_orde
 bool native_rope_enabled() { return enabled.load(std::memory_order_relaxed); }
 bool native_norm_rope_usable(int head_dim, int n_rot) {
     static const bool on = [] {
+        // #796487: the exact pre-registered STRATA_NO_NORM_ROPE / STRATA_NORM_ROPE reads (no new env
+        // names) feed the pure policy in include/strata/kernels/native_rope_policy.hpp: CUDA unchanged
+        // (on unless STRATA_NO_NORM_ROPE), HIP now default-ON with STRATA_NORM_ROPE=0 as the explicit opt-out.
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
-        if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
 #if defined(__HIPCC__)
-        const char* v = std::getenv("STRATA_NORM_ROPE");   // AMD: opt in until rope_parity check 6 passes there
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        const char* v = std::getenv("STRATA_NORM_ROPE");
+        return strata::kernels::rope_fused_usable_decision(true, off, v);
 #else
-        return true;
+        return strata::kernels::rope_fused_usable_decision(false, off, nullptr);
 #endif
     }();
     return on && (head_dim == 128 || head_dim == 256) && n_rot == 64;

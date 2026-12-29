@@ -337,6 +337,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(test_q8_packed_grouped tests/kernels/test_q8_packed_grouped.cpp)
   target_include_directories(test_q8_packed_grouped PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   add_test(NAME test_q8_packed_grouped COMMAND test_q8_packed_grouped)
+  # unbiased-halo:796487: the pure-host fused norm+RoPE 0-ULP fold and enable policy behind #783 on gfx1151
+  # (include/strata/kernels/native_rope_policy.hpp, no GPU, no CUDA/HIP runtime - header-only, zero shadow copies)
+  add_executable(native_rope_policy_test tests/kernels/native_rope_policy_test.cpp)
+  target_include_directories(native_rope_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  add_test(NAME native_rope_policy_test COMMAND native_rope_policy_test)
+  set_tests_properties(native_rope_policy_test PROPERTIES TIMEOUT 60)
   # unbiased-halo:183b72: the pure-host plan behind the MTP drafter's dense Q8_0 packed copies
   # (include/strata/core/mtp_dense_pack_plan.hpp, no GPU, no CUDA runtime - header-only, zero shadow copies)
   add_executable(mtp_dense_pack_plan_test tests/core/mtp_dense_pack_plan_test.cpp)
