@@ -345,6 +345,11 @@ struct strata_context_impl {
         std::lock_guard<std::mutex> lk(telemetry_mtx);
         const uint64_t pt = telemetry.is_processing ? telemetry.n_prompt_tokens : telemetry.last_kv_tokens;
         const uint64_t pc = telemetry.is_processing ? telemetry.n_prompt_tokens_cache : telemetry.last_cache_tokens;
+        const uint64_t gen = telemetry.is_processing ? telemetry.n_generated_tokens : 0;
+        const uint64_t prefill_done = telemetry.is_processing
+            ? (gen > 0 ? pt : std::min(pt, telemetry.n_prompt_tokens_processed))
+            : 0;
+        const uint64_t ctx_used = pt + gen;
         json s = {
             {"id", 0},
             {"id_task", telemetry.id_task},
@@ -353,7 +358,9 @@ struct strata_context_impl {
             {"n_prompt_tokens", pt},
             {"n_prompt_tokens_processed", telemetry.is_processing ? telemetry.n_prompt_tokens_processed : 0},
             {"n_prompt_tokens_cache", pc},
-            {"n_generated_tokens", telemetry.is_processing ? telemetry.n_generated_tokens : 0},
+            {"prefill_done", prefill_done},
+            {"ctx_used", ctx_used},
+            {"n_generated_tokens", gen},
             // the --slots conversation the engine answered from (engine_slot -1: the engine has no slots)
             {"engine_slot", telemetry.engine_slot},
             {"engine_slot_n", telemetry.engine_slot_n},
@@ -2612,11 +2619,17 @@ void strata_context::init_routes(server_http_context & http) {
         if (batch_enabled) {
             json arr = json::array();
             for (const auto & e : snapshot) {
+                const uint64_t pt = e.n_prompt_tokens;
+                const uint64_t gen = e.produced > 0 ? (uint64_t) e.produced : 0;
+                const uint64_t pd = e.active() ? (gen > 0 ? pt : std::min(pt, e.prefill_done)) : 0;
                 arr.push_back({
                     {"id", e.id},
                     {"id_task", e.task_id},
                     {"n_ctx", I->n_ctx},
                     {"is_processing", e.active()},
+                    {"n_prompt_tokens", pt},
+                    {"prefill_done", pd},
+                    {"ctx_used", pt + gen},
                     {"n_generated_tokens", e.produced},
                     {"stop_sent", e.stop_sent},
                 });
@@ -2659,6 +2672,34 @@ void strata_context::init_routes(server_http_context & http) {
         if (hv_full >= 0) {
             res->data += "\n# HELP head_vocab_full_head_requests_total requests this engine answered from the full LM head while the compact subset stayed resident (--head-vocab-fallback)\n# TYPE head_vocab_full_head_requests_total counter\nhead_vocab_full_head_requests_total " + std::to_string(hv_full) + "\n";
         }
+        // Live aggregate KV cache usage ratio across active slots, clamped [0.0, 1.0], 0.0 when idle.
+        uint64_t kv_used = 0;
+        bool batch_enabled = false;
+        {
+            std::lock_guard<std::mutex> mlk(I->multislot_mtx);
+            batch_enabled = I->multislot_router.enabled();
+            if (batch_enabled) {
+                for (const auto & e : I->multislot_router.entries()) {
+                    if (e.active()) {
+                        const uint64_t gen = e.produced > 0 ? (uint64_t) e.produced : 0;
+                        kv_used += e.n_prompt_tokens + gen;
+                    }
+                }
+            }
+        }
+        if (!batch_enabled) {
+            std::lock_guard<std::mutex> lk(I->telemetry_mtx);
+            if (I->telemetry.is_processing) {
+                kv_used = I->telemetry.n_prompt_tokens + I->telemetry.n_generated_tokens;
+            }
+        }
+        double kv_ratio = 0.0;
+        if (I->n_ctx > 0 && kv_used > 0) {
+            kv_ratio = std::clamp((double) kv_used / (double) I->n_ctx, 0.0, 1.0);
+        }
+        char kv_buf[64];
+        std::snprintf(kv_buf, sizeof(kv_buf), "%.6f", kv_ratio);
+        res->data += "\n# HELP llamacpp:kv_cache_usage_ratio Ratio of KV cache used across active slots.\n# TYPE llamacpp:kv_cache_usage_ratio gauge\nllamacpp:kv_cache_usage_ratio " + std::string(kv_buf) + "\n";
         return res;
     };
 

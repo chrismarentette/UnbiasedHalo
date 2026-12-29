@@ -265,6 +265,39 @@ static void test_bdone_mtp_stats_and_2slot_overlap() {
     CHECK(r.active_count() == 0, "both slots freed after BDONE");
 }
 
+static void test_slots_kv_metrics_fields() {
+    // 89573e: verify MultiSlotEntry exposes n_prompt_tokens / prefill_done and KV ratio stays in [0, 1].
+    strata_frontend::MultiSlotEntry e;
+    CHECK(e.n_prompt_tokens == 0, "default n_prompt_tokens == 0");
+    CHECK(e.prefill_done == 0, "default prefill_done == 0");
+
+    // Prefill in progress: prefill_done < n_prompt_tokens, produced == 0
+    e.state           = MultiSlotState::ADMITTING;
+    e.n_prompt_tokens = 128;
+    e.prefill_done    = 64;
+    e.produced        = 0;
+    const uint64_t pd_prefill = e.active() ? (e.produced > 0 ? e.n_prompt_tokens : std::min(e.n_prompt_tokens, e.prefill_done)) : 0;
+    const uint64_t ctx_prefill = e.n_prompt_tokens + (uint64_t) e.produced;
+    CHECK(pd_prefill == 64, "prefill_done tracks progress during prefill");
+    CHECK(ctx_prefill == 128, "ctx_used == n_prompt_tokens during prefill");
+
+    // Decode: produced > 0 -> prefill_done == n_prompt_tokens, ctx_used == n_prompt_tokens + produced
+    e.state    = MultiSlotState::ACTIVE;
+    e.produced = 16;
+    const uint64_t pd_decode = e.active() ? (e.produced > 0 ? e.n_prompt_tokens : std::min(e.n_prompt_tokens, e.prefill_done)) : 0;
+    const uint64_t ctx_decode = e.n_prompt_tokens + (uint64_t) e.produced;
+    CHECK(pd_decode == 128, "prefill_done == n_prompt_tokens during decode");
+    CHECK(ctx_decode == 144, "ctx_used == n_prompt_tokens + produced during decode");
+
+    const double n_ctx = 1024.0;
+    const double kv_ratio = std::clamp((double) ctx_decode / n_ctx, 0.0, 1.0);
+#ifdef NEGCTL_KV
+    CHECK(kv_ratio == 0.0, "NEGCTL_KV: intentionally expects 0.0 kv_cache_usage_ratio while active");
+#else
+    CHECK(kv_ratio > 0.0 && kv_ratio <= 1.0, "kv_cache_usage_ratio non-zero and clamped in (0, 1]");
+#endif
+}
+
 int main() {
     test_admission_and_slots_accounting();
     test_badm_refusal_and_confirm();
@@ -275,6 +308,7 @@ int main() {
     test_badm_ok_preserves_stop_sent();
     test_longest_prefix_slot_routing();
     test_bdone_mtp_stats_and_2slot_overlap();
+    test_slots_kv_metrics_fields();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);

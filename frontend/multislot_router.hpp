@@ -23,12 +23,14 @@ enum class MultiSlotState {
 };
 
 struct MultiSlotEntry {
-    int            id        = 0;
-    MultiSlotState state     = MultiSlotState::FREE;
-    int32_t        task_id   = -1;
-    int32_t        max_new   = 0;
-    int32_t        produced  = 0;
-    bool           stop_sent = false;
+    int            id              = 0;
+    MultiSlotState state           = MultiSlotState::FREE;
+    int32_t        task_id         = -1;
+    int32_t        max_new         = 0;
+    int32_t        produced        = 0;
+    uint64_t       n_prompt_tokens = 0;
+    uint64_t       prefill_done    = 0;
+    bool           stop_sent       = false;
 
     bool active() const { return state != MultiSlotState::FREE; }
 };
