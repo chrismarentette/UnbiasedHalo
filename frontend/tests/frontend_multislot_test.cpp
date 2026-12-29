@@ -277,16 +277,20 @@ static void test_slots_kv_metrics_fields() {
     e.prefill_done    = 64;
     e.produced        = 0;
     const uint64_t pd_prefill = e.active() ? (e.produced > 0 ? e.n_prompt_tokens : std::min(e.n_prompt_tokens, e.prefill_done)) : 0;
+    const uint64_t n_prompt_tokens_processed_prefill = pd_prefill;
     const uint64_t ctx_prefill = e.n_prompt_tokens + (uint64_t) e.produced;
     CHECK(pd_prefill == 64, "prefill_done tracks progress during prefill");
+    CHECK(n_prompt_tokens_processed_prefill == 64, "n_prompt_tokens_processed matches prefill_done during prefill");
     CHECK(ctx_prefill == 128, "ctx_used == n_prompt_tokens during prefill");
 
     // Decode: produced > 0 -> prefill_done == n_prompt_tokens, ctx_used == n_prompt_tokens + produced
     e.state    = MultiSlotState::ACTIVE;
     e.produced = 16;
     const uint64_t pd_decode = e.active() ? (e.produced > 0 ? e.n_prompt_tokens : std::min(e.n_prompt_tokens, e.prefill_done)) : 0;
+    const uint64_t n_prompt_tokens_processed_decode = pd_decode;
     const uint64_t ctx_decode = e.n_prompt_tokens + (uint64_t) e.produced;
     CHECK(pd_decode == 128, "prefill_done == n_prompt_tokens during decode");
+    CHECK(n_prompt_tokens_processed_decode == 128, "n_prompt_tokens_processed matches prefill_done during decode");
     CHECK(ctx_decode == 144, "ctx_used == n_prompt_tokens + produced during decode");
 
     const double n_ctx = 1024.0;

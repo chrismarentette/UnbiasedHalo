@@ -2628,6 +2628,7 @@ void strata_context::init_routes(server_http_context & http) {
                     {"n_ctx", I->n_ctx},
                     {"is_processing", e.active()},
                     {"n_prompt_tokens", pt},
+                    {"n_prompt_tokens_processed", pd},
                     {"prefill_done", pd},
                     {"ctx_used", pt + gen},
                     {"n_generated_tokens", e.produced},
