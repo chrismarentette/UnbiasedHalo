@@ -661,13 +661,14 @@ __device__ __forceinline__ void warp_dot_q5_1(const uint8_t* const (&wr)[R], int
         for (int r = 0; r < R; ++r) {
             d[r]  = ld_f16_f32(wr[r] + base);
             mn[r] = ld_f16_f32(wr[r] + base + 2u);
-            const uint32_t qh = ld_u32_a2(wr[r] + base + 4u);
-            const uint8_t* qp = wr[r] + base + 8u + (size_t)(sub8 * 8);
+            const uint32_t qh = __ldg(reinterpret_cast<const uint32_t*>(wr[r] + base + 4u));
+            const uint64_t qp8 = __ldg(reinterpret_cast<const uint64_t*>(wr[r] + base + 8u + (size_t)(sub8 * 8)));
             int wl = 0, wh = 0;
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const int j0 = sub8 * 8 + k, j1 = j0 + 4;
-                const uint8_t b0 = __ldg(qp + k), b1 = __ldg(qp + 4 + k);
+                const uint8_t b0 = (uint8_t)(qp8 >> (8 * k));
+                const uint8_t b1 = (uint8_t)(qp8 >> (8 * (4 + k)));
                 const int q0 = hi_nib ? ((b0 >> 4) | ((qh >> (j0 + 12)) & 0x10u)) : ((b0 & 15u) | (((qh >> j0) << 4) & 0x10u));
                 const int q1 = hi_nib ? ((b1 >> 4) | ((qh >> (j1 + 12)) & 0x10u)) : ((b1 & 15u) | (((qh >> j1) << 4) & 0x10u));
                 wl |= q0 << (8 * k);
