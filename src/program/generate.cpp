@@ -12770,6 +12770,7 @@ int main(int argc, char** argv) {
                                     (long long) sl.draft_offered, (long long) sl.verify_steps);
                         sl.active = false;
                         sl.cached = false;
+                        sl.wm.reset();
                         sl.checks.clear();
                         ver.set_slot_head_vocab(gi * GS + t, true);   // f7e966: neutral for conservative AND once idle
                         nan_flush = true;
@@ -12796,6 +12797,7 @@ int main(int argc, char** argv) {
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        if (!sl.cached) sl.wm.reset();
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -12837,6 +12839,7 @@ int main(int argc, char** argv) {
                         G.pos[t] = sl.active ? sl.p : 0;
                         if (!sl.active) {
                             sl.cached = false;   // its pad row writes its state
+                            sl.wm.reset();
                             ver.set_slot_head_vocab(pick * GS + t, true);   // f7e966: pad row is neutral for AND
                         }
                     }

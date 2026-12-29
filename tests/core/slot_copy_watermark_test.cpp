@@ -7,6 +7,7 @@
 //   -DNEG_CTL=3: ignore rewind (resume < valid_upto) in main state (dirty prefix below watermark must fail).
 //   -DNEG_CTL=4: allow delta copy on checkpoint-target resume (at != nullptr must force full copy & invalidate).
 //   -DNEG_CTL=5: restore checkpoint BEFORE KV copy on at != nullptr (corrupts idx_pooled[row] with later slot row).
+//   -DNEG_CTL=6: skip slot watermark reset on pump() pad-row overwrite / nonfinite / uncached finish (corrupts page 0).
 
 #include "strata/core/slot_copy_watermark.hpp"
 
@@ -213,6 +214,66 @@ void test_checkpoint_resume_ordering_0ulp() {
     CHECK(main_pooled[kCkptRow] == ckpt_dead);
 }
 
+void test_pump_pad_row_and_nonfinite_reset() {
+    using namespace strata::core;
+    constexpr int64_t kUpto = 256;
+    constexpr int64_t kPage = 4;
+
+    auto on_slot_clobber = [](SlotCopyWatermark& wm, bool& cached) {
+        cached = false;
+#if !(defined(NEG_CTL) && NEG_CTL == 6)
+        wm.reset();
+#else
+        (void) wm;
+#endif
+    };
+
+    // Case 1: Pad row overwrites pos=0 of an idle slot in pump() (--batch-groups > 1).
+    {
+        SlotCopyMainState main;
+        SlotCopyWatermark slot;
+        slot_copy_record_out(main, slot, kUpto);
+
+        std::vector<uint8_t> main_kv(kUpto, 0xAA);
+        std::vector<uint8_t> slot_kv(kUpto, 0xAA);
+        bool cached = true;
+
+        // Pad row writes pos=0 of the idle slot, corrupting page 0.
+        slot_kv[0] = 0xFE;
+        on_slot_clobber(slot, cached);
+        CHECK(!cached);
+        CHECK(eval_out_keep(main, slot, kUpto) == 0);
+
+        const int64_t keep = eval_out_keep(main, slot, kUpto);
+        const int64_t aligned = (keep / kPage) * kPage;
+        std::memcpy(slot_kv.data() + aligned, main_kv.data() + aligned, static_cast<size_t>(kUpto - aligned));
+        CHECK(std::memcmp(slot_kv.data(), main_kv.data(), kUpto) == 0);
+    }
+
+    // Case 2: Non-finite logits abort in pump() invalidates cached flag and watermark.
+    {
+        SlotCopyMainState main;
+        SlotCopyWatermark slot;
+        slot_copy_record_out(main, slot, kUpto);
+        bool cached = true;
+        on_slot_clobber(slot, cached);
+        CHECK(!cached);
+        CHECK(eval_out_keep(main, slot, kUpto) == 0);
+        CHECK(eval_in_keep(main, slot, kUpto, false) == 0);
+    }
+
+    // Case 3: Uncached finish (!sl.cached) in pump() resets watermark.
+    {
+        SlotCopyMainState main;
+        SlotCopyWatermark slot;
+        slot_copy_record_out(main, slot, kUpto);
+        bool cached = false;
+        if (!cached) on_slot_clobber(slot, cached);
+        CHECK(eval_out_keep(main, slot, kUpto) == 0);
+        CHECK(eval_in_keep(main, slot, kUpto, false) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -220,6 +281,7 @@ int main() {
     test_invalidations_and_bounds();
     test_draft_keep_and_byte_exact_boundary();
     test_checkpoint_resume_ordering_0ulp();
+    test_pump_pad_row_and_nonfinite_reset();
     if (g_failures > 0) {
         std::fprintf(stderr, "slot_copy_watermark_test: FAILED (%d failures)\n", g_failures);
         return 1;
