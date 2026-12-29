@@ -14658,8 +14658,8 @@ int main(int argc, char** argv) {
                 in.kvg_on = kvg.on;
                 in.peer_valid = peer.valid();
                 in.remote_caches = remote_caches;
-                in.remote_opt = remote_opt;
-                in.fs_swap = fs_swap;
+                in.remote_opt = static_cast<bool>(remote_opt);
+                in.fs_swap = static_cast<bool>(fs_swap);
                 in.logpos_on = (std::getenv("STRATA_LOGPOS") != nullptr);
                 in.host_res_empty = host_res.empty();
                 in.pending_empty = pending.empty();
