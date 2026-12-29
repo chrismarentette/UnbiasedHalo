@@ -11,6 +11,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q6k_swar.hpp"   // Q6_K unpack: 2-op SWAR, bitwise the __vsubss4 form
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/iq_lds_gfx1151.hpp"
 #include "s26_tsum.cuh"
 #include "slots.cuh"
 
@@ -3602,7 +3603,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 
 // The AMD layouts below (STRATA_EXP_MODE) also build for CUDA: Volta takes mode 8 by default (exp_mode), every
 // other CUDA card keeps mode 0, the CUDA layout above.
-#if defined(STRATA_HIP_GFX906) || !defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_USE_HIP) || !defined(__HIPCC__)
 #define STRATA_EXP_LAYOUTS 1
 #else
 #define STRATA_EXP_LAYOUTS 0
@@ -3611,11 +3612,31 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 constexpr int kExpModeDefault = 7;
 constexpr int kExpFallback = 2;   // modes 5-8 on a format without an LDS kernel: R2
 constexpr bool kExpLds16 = false; // IQ2_XXS gate/up: R2 as measured on gfx906
+#elif defined(STRATA_USE_HIP)
+constexpr int kExpModeDefault = 7;
+constexpr int kExpFallback = 2;   // modes 5-8 on a format without an LDS kernel: R2
+constexpr bool kExpLds16 = true;  // IQ2_XXS gate/up in LDS on gfx1151 (64 KiB LDS)
 #else
 constexpr int kExpModeDefault = 0;
 constexpr int kExpFallback = 0;   // ... the CUDA layout (V100, IQ2_XXS gate/up: R2 183 us vs 113)
 constexpr bool kExpLds16 = true;  // IQ2_XXS gate/up in LDS too
 #endif
+static inline bool hip_is_gfx1151() {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static int per_dev[64] = {};   // 0 unknown, 1 false, 2 true
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+    const int cached = __atomic_load_n(&per_dev[dev], __ATOMIC_RELAXED);
+    if (cached != 0) return cached == 2;
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+    const int val = strata::kernels::iq_lds::is_gfx1151_arch_name(prop.gcnArchName) ? 2 : 1;
+    __atomic_store_n(&per_dev[dev], val, __ATOMIC_RELAXED);
+    return val == 2;
+#else
+    return false;
+#endif
+}
 #if STRATA_EXP_LAYOUTS
 // ---- AMD layouts for the grouped native experts (STRATA_EXP_MODE; 0 = the CUDA one above).
 // 1 (W64): a row per 64-lane wavefront - 4x the wavefronts, ~1-2 calls per lane, a 64-lane butterfly.
@@ -3624,18 +3645,31 @@ constexpr bool kExpLds16 = true;  // IQ2_XXS gate/up in LDS too
 template<int TY>
 __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
     using F = Fmt<TY>;
+#if defined(STRATA_HIP_GFX906)
     float s = 0.0f;
     for (int k = lane; k < nb * F::ipb; k += 64) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
     }
 #pragma unroll
-#if defined(__HIPCC__)
     for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
-#else
-    __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
-#endif
     return s;
+#elif defined(__HIPCC__)
+    // Wave32 (gfx1151): never stride by 64 on a 32-lane warp; sum ALL K elements with stride 32.
+    const int l32 = lane & 31;
+    float s = 0.0f;
+    for (int k = l32; k < nb * F::ipb; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+    return s;
+#else
+    (void) row; (void) x; (void) nb; (void) lane;
+    __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
+    return 0.0f;
+#endif
 }
 template<int TY>
 __device__ __forceinline__ void row_dot2(const uint8_t* r0, const uint8_t* r1, const block_q8_1* x, int nb, int lane,
@@ -4197,6 +4231,8 @@ int exp_mode() {
     if (m >= 0) return m;
 #if defined(STRATA_HIP_GFX906)
     return kExpModeDefault;
+#elif defined(STRATA_USE_HIP)
+    return hip_is_gfx1151() ? kExpModeDefault : 0;
 #else
     // Volta (sm_70): mode 8, the grid and the group's activations in shared memory with SwiGLU + q8_1 fused
     // (V100-SXM2, a verify window's VRAM call: 227 -> 159 us); every other CUDA card keeps the CUDA layout
@@ -4363,7 +4399,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type)) ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_USE_HIP)
     const int em0 = exp_mode();
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
@@ -4372,11 +4408,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
+    const size_t lds_sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+    const size_t gu_grid_bytes =
+        L.gu_type == 22 ? (size_t) GridOf<22>::N * sizeof(GridOf<22>::T) :
+        L.gu_type == 16 ? (size_t) GridOf<16>::N * sizeof(GridOf<16>::T) :
+        L.gu_type == 18 ? (size_t) GridOf<18>::N * sizeof(GridOf<18>::T) :
+        L.gu_type == 21 ? (size_t) GridOf<21>::N * sizeof(GridOf<21>::T) :
+        L.gu_type == 23 ? (size_t) GridOf<23>::N * sizeof(GridOf<23>::T) : 0;
+    const size_t gu_res_bytes = (size_t) LDS_NT * 64 * sizeof(float);
+    const bool fused_gu_lds_ok = strata::kernels::iq_lds::lds_fits(lds_sh, gu_grid_bytes + gu_res_bytes);
+    const bool lds_gu_lds_ok = strata::kernels::iq_lds::lds_fits(lds_sh, gu_grid_bytes);
+    const bool fused_gu = em0 == 8 && fused_gu_lds_ok && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        const size_t sh = lds_sh;
         switch (L.gu_type) {
             case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -4391,10 +4437,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (g_exp_phase != 2) {
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool lds_gu = (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
+    const bool lds_gu = (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && lds_gu_lds_ok &&
+                        ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        const size_t sh = lds_sh;
         switch (L.gu_type) {
             case 16: if (em0 >= 7) native_gu_lds_kernel<16, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
             case 18: if (em0 >= 7) native_gu_lds_kernel<18, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
@@ -4454,9 +4501,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
     const int em0d = sm75_down_em(em0, cap_groups);
-    if ((em0d == 7 || em0d == 8) && (L.d_type == 20 || L.d_type == 42)) {
+    const size_t down_lds_sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+    if ((em0d == 7 || em0d == 8) && strata::kernels::iq_lds::lds_fits(down_lds_sh, 0) &&
+        (L.d_type == 20 || L.d_type == 42)) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        const size_t sh = down_lds_sh;
         if (L.d_type == 20) native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/down");
