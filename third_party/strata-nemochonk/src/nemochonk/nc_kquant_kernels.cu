@@ -87,10 +87,10 @@ __device__ __forceinline__ uint32_t ld_u32_a2(const uint8_t* p) {
     return (uint32_t)__ldg(h) | ((uint32_t)__ldg(h + 1) << 16);
 }
 
-// Signed (x - 32) across all 4 bytes where each input byte is in 0..63
+// Signed (x - 32) across all 4 bytes where each input byte is in 0..63.
+// 2-op SWAR: (b + 96) ^ 128 == int8(b - 32); max b+96 = 159 < 256 (no cross-lane carry).
 __device__ __forceinline__ int bias32_bytes(uint32_t x) {
-    const uint32_t mk = (~x) & 0x20202020u;
-    return (int)((x & 0x1F1F1F1Fu) | (mk * 7u));
+    return (int)((x + 0x60606060u) ^ 0x80808080u);
 }
 
 // ============================================================================
