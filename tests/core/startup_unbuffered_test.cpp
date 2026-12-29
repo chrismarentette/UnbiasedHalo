@@ -753,6 +753,32 @@ void test_file_read_order_sort() {
     std::cout << "startup_unbuffered_test: file_read_order sort PASS\n";
 }
 
+void test_prefetch_advise_skip_predicate() {
+    // Mirrors FileExpertSource::prefetch, prefetch_pairs, and advise_pairs skip predicate:
+    // hybrid RAM+O_DIRECT mode must skip complement_ready_ RAM-resident and override_ lent entries.
+    const auto should_skip = [](bool complement_ready, const uint8_t* resident_blob,
+                                const std::vector<const uint8_t*>& overrides, size_t index) {
+        if (complement_ready && resident_blob != nullptr) return true;
+        if (!overrides.empty() && overrides[index] != nullptr) return true;
+        return false;
+    };
+    const uint8_t dummy_ram = 0x5A;
+    const uint8_t dummy_ovr = 0xA5;
+    std::vector<const uint8_t*> no_ovr;
+    std::vector<const uint8_t*> with_ovr = {nullptr, &dummy_ovr};
+
+    // Negative control: un-lent, non-resident expert must NOT be skipped.
+    require(!should_skip(false, nullptr, no_ovr, 0), "cold non-override expert must not be skipped");
+    require(!should_skip(true, nullptr, with_ovr, 0), "complement_ready with null resident_blob must not be skipped");
+    require(!should_skip(false, &dummy_ram, no_ovr, 0), "complement_ready=false must not skip resident_blob");
+
+    // Positive: complement_ready_ + resident_blob OR non-null override_ must be skipped.
+    require(should_skip(true, &dummy_ram, no_ovr, 0), "complement_ready resident expert must be skipped");
+    require(should_skip(false, nullptr, with_ovr, 1), "override expert must be skipped");
+    require(should_skip(true, &dummy_ram, with_ovr, 1), "resident+override expert must be skipped");
+    std::cout << "startup_unbuffered_test: prefetch/advise skip predicate PASS\n";
+}
+
 }  // namespace
 
 int main() {
@@ -764,6 +790,7 @@ int main() {
         test_tmpfs_graceful_fallback();
         test_per_layer_profile_prefilter();
         test_file_read_order_sort();
+        test_prefetch_advise_skip_predicate();
         std::cout << "startup_unbuffered_test: PASS\n";
         return 0;
     } catch (const std::exception& e) {
