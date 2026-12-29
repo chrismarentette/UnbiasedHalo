@@ -269,8 +269,9 @@ public:
     /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
     /// `fill_slot_queued` for a blob that is not in one piece: each `parts[i].n` bytes at `parts[i].p` go to byte `parts[i].at`
-    /// of the slot (the pieces tile the blob).  Same queue, same `sync_queued`.
-    bool fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err);
+    /// of the slot (the pieces tile the blob).  Same queue, same `sync_queued`.  If `any_queued` is non-null, it is
+    /// set true when at least one piece was accepted (even if a later piece fails), so the caller drains it.
+    bool fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err, bool* any_queued = nullptr);
     /// Wait for the queued fills.  With `drain_on_failure`, a failed stream wait is drained fail-closed (escalated
     /// to a device wait, and the process retires if even that fails): returning false then guarantees that no
     /// accepted copy is still in flight, so the caller may hand the slots over.  7d8f78, basalt@11ff19f7.

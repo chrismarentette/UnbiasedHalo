@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 
 #if defined(__linux__) && defined(__GLIBC__) && !defined(__ANDROID__)
 #ifndef _GNU_SOURCE
@@ -31,8 +32,11 @@ inline std::size_t static_tls_bytes() {
     dl_iterate_phdr([](dl_phdr_info* info, std::size_t, void* data) -> int {
         for (int i = 0; i < info->dlpi_phnum; ++i) {
             if (info->dlpi_phdr[i].p_type == PT_TLS) {
-                static_cast<Ctx*>(data)->bytes = info->dlpi_phdr[i].p_memsz;   // the first entry is the program itself
-                return 1;
+                auto& total = static_cast<Ctx*>(data)->bytes;
+                const std::size_t add = static_cast<std::size_t>(info->dlpi_phdr[i].p_memsz);
+                total = (add > std::numeric_limits<std::size_t>::max() - total)
+                        ? std::numeric_limits<std::size_t>::max()
+                        : total + add;
             }
         }
         return 0;
@@ -48,11 +52,13 @@ inline std::size_t static_tls_bytes() {
 /// minimum (glibc's PTHREAD_STACK_MIN _is_ sysconf(_SC_THREAD_STACK_MIN) on modern glibc, so the runtime query
 /// covers both spellings) and rounded up to a page, the way pthread_attr_setstacksize requires.
 inline std::size_t thread_stack_wanted(std::size_t tls_bytes) {
+    constexpr std::size_t kOverhead = (64u << 10) + (2u << 20);
+    constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
 #if defined(STRATA_NEGCTL_TLS_IGNORED)   // planted break (7d8f78 negctl): size as if the program had no static TLS
-    std::size_t wanted = 0 + (64u << 10) + (2u << 20);
+    std::size_t wanted = kOverhead;
     (void) tls_bytes;
 #else
-    std::size_t wanted = tls_bytes + (64u << 10) + (2u << 20);
+    std::size_t wanted = (tls_bytes > kMax - kOverhead) ? kMax : tls_bytes + kOverhead;
 #endif
 #if defined(PTHREAD_STACK_MIN) && !defined(__GLIBC__)
     if (wanted < static_cast<std::size_t>(PTHREAD_STACK_MIN)) wanted = static_cast<std::size_t>(PTHREAD_STACK_MIN);
@@ -61,7 +67,13 @@ inline std::size_t thread_stack_wanted(std::size_t tls_bytes) {
     const long min_sc = sysconf(_SC_THREAD_STACK_MIN);   // glibc's PTHREAD_STACK_MIN, at runtime
     if (min_sc > 0 && wanted < static_cast<std::size_t>(min_sc)) wanted = static_cast<std::size_t>(min_sc);
     const long page = sysconf(_SC_PAGESIZE);
-    if (page > 1) wanted = (wanted + static_cast<std::size_t>(page) - 1u) / static_cast<std::size_t>(page) * static_cast<std::size_t>(page);
+    if (page > 1) {
+        const std::size_t p = static_cast<std::size_t>(page);
+        if (wanted <= kMax - (p - 1u))
+            wanted = (wanted + p - 1u) / p * p;
+        else
+            wanted = kMax - (kMax % p);
+    }
 #endif
     return wanted;
 }

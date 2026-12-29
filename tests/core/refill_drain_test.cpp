@@ -5,8 +5,11 @@
 // could still be in flight, because the caller hands the slots to the next borrower on its return.
 //
 // Planted negative controls:
-//   -DSTRATA_NEGCTL_NO_DRAIN             : the drain confirms NOTHING => "stream failed" cases MUST fail (RED)
-//   -DSTRATA_NEGCTL_DRAIN_ALWAYS_IGNORED : a failed refill never needs a drain => its checks MUST fail (RED)
+//   -DSTRATA_NEGCTL_NO_DRAIN                : the drain confirms NOTHING => "stream failed" cases MUST fail (RED)
+//   -DSTRATA_NEGCTL_DRAIN_ALWAYS_IGNORED    : a failed refill never needs a drain => its checks MUST fail (RED)
+//   -DSTRATA_NEGCTL_PARTIAL_PIECE_SKIP_DRAIN: ignore pieces accepted on failing slot => C2-1 check MUST fail (RED)
+//   -DSTRATA_NEGCTL_MULTISTAGE_SKIP_DRAIN   : leave other stages undrained on failure => C2-2 checks MUST fail (RED)
+//   -DSTRATA_NEGCTL_COMMIT_BEFORE_SYNC      : commit state even on sync failure => C2-3 check MUST fail (RED)
 #include "strata/core/refill_drain.hpp"
 
 #include <cstdio>
@@ -22,8 +25,11 @@ void check(bool ok, const char* what) {
     }
 }
 
+using strata::core::refill_detail::commit_refill_if_synced;
 using strata::core::refill_detail::drain_failed_refill;
+using strata::core::refill_detail::partial_fill_needs_drain;
 using strata::core::refill_detail::refill_needs_drain;
+using strata::core::refill_detail::refill_stages;
 using strata::core::refill_detail::RefillDrain;
 
 struct FakeApi {
@@ -63,6 +69,54 @@ int main() {
     // 4. a failure before the first accepted copy queues nothing: nothing to drain
     check(!refill_needs_drain(false), "a refill that accepted no copy needs no drain");
     check(refill_needs_drain(true), "a refill that accepted a copy must drain before its slots are reused");
+
+    // 5. (C2-1) partial-piece failure on slot 0 still queues piece 0 and MUST drain
+    check(!partial_fill_needs_drain(false, 0), "no prior copy and zero pieces accepted needs no drain");
+    check(partial_fill_needs_drain(false, 1), "partial-piece fail on slot 0 with 1 piece accepted MUST drain");
+    check(partial_fill_needs_drain(true, 0), "prior accepted copy still requires drain even if failing slot queued 0");
+
+    // 6. (C2-2) multi-stage refill drains all already-issued stages on issue failure
+    {
+        struct Stage { int id; bool issue_ok; bool wait_ok; int drained = 0; };
+        Stage s[3] = {{0, true, true, 0}, {1, true, true, 0}, {2, false, true, 0}};
+        const bool ok = refill_stages(s, 3,
+            [](Stage& st) { return st.issue_ok; },
+            [](Stage& st) { return st.wait_ok; },
+            [](Stage& st) { ++st.drained; });
+        check(!ok, "multi-stage refill returns false on issue failure");
+        check(s[0].drained == 1 && s[1].drained == 1 && s[2].drained == 0,
+              "issue failure on stage 2 drains stages 0 and 1 exactly once");
+    }
+    // 7. (C2-2) multi-stage refill drains remaining issued stages on wait failure
+    {
+        struct Stage { int id; bool issue_ok; bool wait_ok; int drained = 0; };
+        Stage s[3] = {{0, true, false, 0}, {1, true, true, 0}, {2, true, true, 0}};
+        const bool ok = refill_stages(s, 3,
+            [](Stage& st) { return st.issue_ok; },
+            [](Stage& st) { return st.wait_ok; },
+            [](Stage& st) { ++st.drained; });
+        check(!ok, "multi-stage refill returns false on wait failure");
+        check(s[0].drained == 0 && s[1].drained == 1 && s[2].drained == 1,
+              "wait failure on stage 0 drains stages 1 and 2 exactly once");
+    }
+    // 8. (C2-3) staged residency/evicted state commits ONLY when sync_queued succeeds
+    {
+        int host_res_slot = -1;
+        int evicted_count = 2;
+        const bool failed = commit_refill_if_synced(false, [&] {
+            host_res_slot = 7;
+            evicted_count = 0;
+        });
+        check(!failed, "commit_refill_if_synced returns false when sync fails");
+        check(host_res_slot == -1 && evicted_count == 2,
+              "sync failure preserves host_res and vram_evicted intact");
+        const bool ok = commit_refill_if_synced(true, [&] {
+            host_res_slot = 7;
+            evicted_count = 0;
+        });
+        check(ok && host_res_slot == 7 && evicted_count == 0,
+              "sync success commits host_res and swaps vram_evicted");
+    }
 
     std::printf("refill_drain_test: %s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

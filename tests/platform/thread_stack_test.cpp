@@ -86,6 +86,9 @@ int main() {
     const long min_sc = sysconf(_SC_THREAD_STACK_MIN);
     check(min_sc <= 0 || wanted >= static_cast<std::size_t>(min_sc), "wanted is at least _SC_THREAD_STACK_MIN");
     check(thread_stack_wanted(0) >= (2u << 20), "a TLS-free program still gets 2 MiB");
+    const std::size_t sat = thread_stack_wanted(static_cast<std::size_t>(-1));
+    check(sat >= (2u << 20) && (page <= 1 || sat % static_cast<std::size_t>(page) == 0),
+          "overflowing tls_bytes saturates cleanly without wrapping around");
 
     // 2. the program sees its own static TLS: the 4 MiB scratch is in the executable's PT_TLS
     check(tls >= sizeof g_tls_scratch, "static_tls_bytes() covers this test's own thread_local scratch");

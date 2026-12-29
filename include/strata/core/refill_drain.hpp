@@ -14,6 +14,8 @@
 // both calls; expert_cache.cpp asserts the numeric mapping (0 == cudaSuccess == hipSuccess) at compile time.
 #pragma once
 
+#include <cstddef>
+
 namespace strata::core::refill_detail {
 
 /// The success code of a stream/device synchronisation on both CUDA and HIP.
@@ -48,6 +50,59 @@ inline constexpr bool refill_needs_drain(bool any_copy_accepted) {
     return false;
 #else
     return any_copy_accepted;
+#endif
+}
+
+/// Record whether a partial-piece fill queued at least one piece before failing, so the caller drains even when
+/// the very first slot fails mid-piece (7d8f78 R2 C2-1).
+inline constexpr bool partial_fill_needs_drain(bool prev_queued, int pieces_queued) {
+#if defined(STRATA_NEGCTL_PARTIAL_PIECE_SKIP_DRAIN)   // planted break: ignore pieces accepted on the failing slot
+    (void) pieces_queued;
+    return prev_queued;
+#else
+    return prev_queued || pieces_queued > 0;
+#endif
+}
+
+/// Multi-stage refill: issue every stage, then wait on every issued stage.  On any issue or wait failure, drain
+/// all other already-issued stages before returning false (7d8f78 R2 C2-2).
+template <class Stage, class IssueFn, class WaitFn, class DrainFn>
+inline bool refill_stages(Stage* stages, std::size_t count, IssueFn issue, WaitFn wait, DrainFn drain) {
+    std::size_t issued = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!issue(stages[i])) {
+#if !defined(STRATA_NEGCTL_MULTISTAGE_SKIP_DRAIN)   // planted break: leave earlier stages undrained
+            for (std::size_t j = 0; j < issued; ++j) drain(stages[j]);
+#else
+            (void) drain;
+#endif
+            return false;
+        }
+        ++issued;
+    }
+    for (std::size_t i = 0; i < issued; ++i) {
+        if (!wait(stages[i])) {
+#if !defined(STRATA_NEGCTL_MULTISTAGE_SKIP_DRAIN)   // planted break: leave remaining stages undrained
+            for (std::size_t j = i + 1; j < issued; ++j) drain(stages[j]);
+#else
+            (void) drain;
+#endif
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Commit staged residency updates and evicted-record swap only after sync_queued succeeds (7d8f78 R2 C2-3).
+template <class CommitFn>
+inline bool commit_refill_if_synced(bool synced, CommitFn commit) {
+#if defined(STRATA_NEGCTL_COMMIT_BEFORE_SYNC)   // planted break: mutate state even when sync fails
+    commit();
+    return synced;
+#else
+    if (!synced) return false;
+    commit();
+    return true;
 #endif
 }
 

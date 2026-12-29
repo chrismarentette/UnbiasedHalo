@@ -11472,6 +11472,7 @@ int main(int argc, char** argv) {
                 const int64_t live = xcache.slots();
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
+                std::vector<std::pair<size_t, int32_t>> pending_res;
                 bool queued = false;   // 7d8f78: has a copy been accepted and still be in flight?
                 for (const auto& [i, slot] : vram_evicted) {
                     if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
@@ -11500,11 +11501,17 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     srcp->note_async_read(b, nullptr);   // #1237: the queued copy reads a stage buffer; it is not recycled under it
-                    host_res[(size_t) pick] = slot;
+                    pending_res.emplace_back((size_t) pick, slot);
                     queued = true;
                 }
-                vram_evicted.swap(keep_out);
-                if (!xcache.sync_queued(ferr, /*drain_on_failure=*/true)) { e = "VRAM: " + ferr; return false; }
+                const bool synced = xcache.sync_queued(ferr, /*drain_on_failure=*/true);
+                if (!strata::core::refill_detail::commit_refill_if_synced(synced, [&] {
+                        for (const auto& [idx, slot] : pending_res) host_res[idx] = slot;
+                        vram_evicted.swap(keep_out);
+                    })) {
+                    e = "VRAM: " + ferr;
+                    return false;
+                }
                 res_upload();
             }
             relend();
@@ -13742,7 +13749,9 @@ int main(int argc, char** argv) {
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
-                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) {
+                        bool part_queued = false;
+                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e, &part_queued)) {
+                            queued = strata::core::refill_detail::partial_fill_needs_drain(queued, part_queued ? 1 : 0);
                             drain_queued(queued);
                             return false;
                         }
@@ -13789,10 +13798,20 @@ int main(int argc, char** argv) {
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
                 if (n_parts > 1 && !refill_serial) {
+                    std::vector<PfPart*> active;
+                    active.reserve(pf_parts.size());
                     for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_issue(p, e)) return false;
-                    for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_wait(p, e)) return false;
+                        if (!p.lent.empty()) active.push_back(&p);
+                    const bool ok = strata::core::refill_detail::refill_stages(
+                        active.data(), active.size(),
+                        [&](PfPart* p) { return refill_issue(*p, e); },
+                        [&](PfPart* p) { return refill_wait(*p, e); },
+                        [&](PfPart* p) {
+                            const strata::core::OnDevice on(p->dev);
+                            std::string derr;
+                            (void) p->cache->drain_after_failed_refill(derr);
+                        });
+                    if (!ok) return false;
                 } else {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
