@@ -455,11 +455,11 @@ void test_source_wiring_integrity() {
     check(eng_cu.find("impl_->mtp.cache") == std::string::npos, "no_global_mtp_cache");
     check(eng_cu.find("gl.d_saved_last_h") == std::string::npos, "no_global_saved_last_h");
     check(eng_cu.find("g.d_rb_desc") == std::string::npos, "no_gpu_global_rb_desc");
-    check(eng_cu.find("((uint64_t)slot_id << 28)") != std::string::npos, "cuda_graph_key_has_slot_id");
+    check(eng_cu.find("nc_make_segment_graph_key(") != std::string::npos, "cuda_graph_key_has_slot_id");
     check(eng_cu.find("STRATA_NEGCTL_NC_ALIAS_SLOT1_SSM") != std::string::npos, "negctl1_wired_in_cu");
     check(eng_cu.find("STRATA_NEGCTL_NC_ALIAS_DSA_KCACHE") != std::string::npos, "negctl2_wired_in_cu");
-    check(http_hpp.find("std::lock_guard<std::mutex> gen_lk(telem.gen_mu)") != std::string::npos,
-          "http_keeps_gen_mu_phase1");
+    check(http_hpp.find("gen_mu") == std::string::npos && http_hpp.find("slot_alloc") != std::string::npos,
+          "http_dropped_gen_mu_phase2");
     check(http_hpp.find("nc_format_props_json") != std::string::npos, "http_props_uses_formatter");
     check(http_hpp.find("nc_format_slots_json") != std::string::npos, "http_slots_uses_formatter");
     check(main_cpp.find("\"--batch\"") != std::string::npos, "main_has_batch_flag");

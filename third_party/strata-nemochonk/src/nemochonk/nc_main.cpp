@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_multislot.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -772,22 +773,10 @@ int run_check_batch(NcEngine& eng, const NcEngineOpts& opts, int check_n, int ge
         std::fprintf(stderr, "[check-batch] FAIL slot isolation: %s\n", err.c_str());
         return 1;
     }
-    const int vocab = std::max(32, eng.config().vocab_size);
-    auto make_seq = [&](int base, int len) {
-        std::vector<int> s;
-        s.reserve((size_t)len);
-        s.push_back(TekkenTokenizer::ID_BOS);
-        for (int i = 1; i < len; ++i) {
-            s.push_back(100 + ((base + i * 37) % std::max(1, vocab - 200)));
-        }
-        return s;
-    };
     const int max_steps = std::max(2, std::min(gen_n > 0 ? gen_n : 8, std::max(2, opts.max_ctx - 32)));
-    const std::vector<std::vector<int>> prompts = {
-        make_seq(17, 16),
-        make_seq(503, 20),
-    };
-    const int n_seqs = std::min(check_n, (int)prompts.size());
+    const std::vector<std::vector<int>> prompts =
+        nc_make_check_batch_prompts(check_n, eng.config().vocab_size, opts.max_ctx, TekkenTokenizer::ID_BOS);
+    const int n_seqs = (int)prompts.size();
     std::vector<NcBatchRunResult> solo((size_t)n_seqs), multi((size_t)n_seqs);
 
     auto run_step = [&](int sid, int tok, std::vector<int>& out_toks) -> bool {
@@ -1078,6 +1067,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         opts.batch_slots = std::max(opts.batch_slots, check_batch_n);
+    }
+    {
+        std::string combo_err;
+        if (!nc_validate_elastic_batch_combo(opts.elastic, opts.batch_slots, combo_err)) {
+            std::fprintf(stderr, "ERROR: %s\n", combo_err.c_str());
+            return 2;
+        }
     }
 
     // Load tokenizer when needed
