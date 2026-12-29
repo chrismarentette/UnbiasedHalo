@@ -232,7 +232,6 @@ __global__ void __launch_bounds__(256) k_dfly_b6_block_attn_combine(const __half
                                                                     __half* __restrict__ ctx_io) {
     if (j < 0 || j >= DFLY_BMAX) return;
     const int h = blockIdx.x;
-    const int NH = gridDim.x;
     __shared__ float sq[576], sh_acc[512], rsum[8], sh_m;
     const __half* qp = qa_ac + (size_t)h * 576;
     for (int i = threadIdx.x; i < 576; i += blockDim.x) sq[i] = __half2float(qp[i]);
@@ -691,7 +690,7 @@ struct DFly2 {
     int skip = getenv("HY4_DRAFT_SKIP") ? atoi(getenv("HY4_DRAFT_SKIP")) : 0;  // debug bisect: 1 skip the 5 layers, 2 skip the base-logit pass, 4 skip the chain loop
     __half* shadow[5] = {};
     // P2b ephemeral per-step scratch buffers (ZERO persistent draft KV cache!)
-    __half* b6_blk_kv = nullptr;   // [3][DFLY_BMAX][576] ephemeral draft-block latents (never written to target kcache)
+    __half* b6_blk_kv = nullptr;   // [DFLY_BMAX][576] ephemeral draft-block latents (reused per layer; never written to target kcache)
     __half* b6_ac_kv = nullptr;    // [DFLY_BMAX + 1][576] ephemeral attentive_correction block latents (0=anchor, u+1=tree node u)
     int32_t* d_b6_ac_chain = nullptr;  // [DFLY_BMAX + 1] device ancestor KV slot indices for current slot
     int32_t* h_b6_ac_chain = nullptr;  // [DFLY_BMAX + 1] pinned host ancestor KV slot indices
@@ -843,8 +842,8 @@ struct DFly2 {
             return false;
         }
         b6_kmax = std::max(1, std::min(r.g.dfly_cfg.block_size - 1, DFLY_KMAX));
-        // Reuse target index captures [33, 37, 41] + hidden captures [32, 36, 40]; ZERO persistent draft KV cache.
-        r.dfly_b6_capture_alloc();
+        // Reuse target index captures [33, 37, 41]; ZERO persistent draft KV cache.
+        r.dfly_capture_alloc();
         const size_t B = DFLY_BMAX;
         H = al<float>(B * HID);
         Hf = al<float>(B * HID);
