@@ -11,7 +11,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q6k_swar.hpp"   // Q6_K unpack: 2-op SWAR, bitwise the __vsubss4 form
 #include "strata/kernels/q8_1_finite.hpp"
-#include "iq_vec32_helpers.hpp"
+#include "strata/kernels/iq_lds_gfx1151.hpp"
 #include "s26_tsum.cuh"
 #include "slots.cuh"
 
@@ -3629,8 +3629,7 @@ static inline bool hip_is_gfx1151() {
     if (hipGetDevice(&dev) != hipSuccess) return false;
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
-    const char* a = prop.gcnArchName;
-    cached = (a[0] == 'g' && a[1] == 'f' && a[2] == 'x' && a[3] == '1' && a[4] == '1' && a[5] == '5') ? 1 : 0;
+    cached = strata::kernels::iq_lds::is_gfx1151_arch_name(prop.gcnArchName) ? 1 : 0;
     return cached != 0;
 #else
     return false;
@@ -3644,21 +3643,31 @@ static inline bool hip_is_gfx1151() {
 template<int TY>
 __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
     using F = Fmt<TY>;
+#if defined(STRATA_HIP_GFX906)
     float s = 0.0f;
     for (int k = lane; k < nb * F::ipb; k += 64) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
     }
-#if defined(STRATA_HIP_GFX906)
 #pragma unroll
     for (int o = 32; o > 0; o >>= 1) s += __shfl_xor(s, o, 64);
+    return s;
 #elif defined(__HIPCC__)
+    // Wave32 (gfx1151): never stride by 64 on a 32-lane warp; sum ALL K elements with stride 32.
+    const int l32 = lane & 31;
+    float s = 0.0f;
+    for (int k = l32; k < nb * F::ipb; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
+    }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
-#else
-    __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
-#endif
     return s;
+#else
+    (void) row; (void) x; (void) nb; (void) lane;
+    __trap();   // a 64-lane wavefront: mode 1 is gfx906's only
+    return 0.0f;
+#endif
 }
 template<int TY>
 __device__ __forceinline__ void row_dot2(const uint8_t* r0, const uint8_t* r1, const block_q8_1* x, int nb, int lane,
@@ -4400,8 +4409,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #if STRATA_EXP_LAYOUTS
     const size_t lds_sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-    const bool lds_fits = lds_sh <= 65536;
-    const bool fused_gu = em0 == 8 && lds_fits && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
+    const size_t gu_grid_bytes =
+        L.gu_type == 22 ? (size_t) GridOf<22>::N * sizeof(GridOf<22>::T) :
+        L.gu_type == 16 ? (size_t) GridOf<16>::N * sizeof(GridOf<16>::T) :
+        L.gu_type == 18 ? (size_t) GridOf<18>::N * sizeof(GridOf<18>::T) :
+        L.gu_type == 21 ? (size_t) GridOf<21>::N * sizeof(GridOf<21>::T) :
+        L.gu_type == 23 ? (size_t) GridOf<23>::N * sizeof(GridOf<23>::T) : 0;
+    const size_t gu_res_bytes = (size_t) LDS_NT * 64 * sizeof(float);
+    const bool fused_gu_lds_ok = strata::kernels::iq_lds::lds_fits(lds_sh, gu_grid_bytes + gu_res_bytes);
+    const bool lds_gu_lds_ok = strata::kernels::iq_lds::lds_fits(lds_sh, gu_grid_bytes);
+    const bool fused_gu = em0 == 8 && fused_gu_lds_ok && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
@@ -4420,9 +4437,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (g_exp_phase != 2) {
 #endif
 #if STRATA_EXP_LAYOUTS
-    // Reference RDNA3.5 verify/MoE dispatch threshold from iq_vec32_helpers.hpp (9f4a45e8).
-    const bool lds_gu = (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && lds_fits &&
-                        (cap_groups <= strata::iq_vec32::kRdna35SparseMoeMaxM || em0 >= 7) &&
+    const bool lds_gu = (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && lds_gu_lds_ok &&
                         ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
@@ -4486,9 +4501,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
     const int em0d = sm75_down_em(em0, cap_groups);
-    if ((em0d == 7 || em0d == 8) && (L.d_type == 20 || L.d_type == 42)) {
+    const size_t down_lds_sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+    if ((em0d == 7 || em0d == 8) && strata::kernels::iq_lds::lds_fits(down_lds_sh, 0) &&
+        (L.d_type == 20 || L.d_type == 42)) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        const size_t sh = down_lds_sh;
         if (L.d_type == 20) native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_lds_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/down");
