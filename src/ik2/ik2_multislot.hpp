@@ -322,5 +322,45 @@ inline BatchParityResult compare_batch_tokens(const std::vector<std::vector<int>
     return res;
 }
 
+/// Decides whether the prefill loop should save an early-prefix snapshot into the
+/// existing `snaps` ring before `prompt_done()` runs on the final chunk.
+/// Saves once after the first non-final chunk that advances past `cached`, so
+/// Turn-2 divergence before the Turn-1 prompt-end snapshot rolls back to a valid
+/// `sn.pos <= L` instead of falling through to `slot_reset(s), L = 0`.
+inline bool should_save_early_snap(int p0, int cached, int prompt_n, bool last_c, bool has_early_snap) {
+#ifdef STRATA_NEGCTL_IK2_EARLY_SNAP_DISABLE
+    (void) p0;
+    (void) cached;
+    (void) prompt_n;
+    (void) last_c;
+    (void) has_early_snap;
+    return false;
+#else
+    return !last_c && !has_early_snap && p0 > cached && p0 < prompt_n;
+#endif
+}
+
+/// Selects the latest valid snapshot for `slot` whose `pos <= L` and `pos < prompt_n`.
+/// Returns the index in `snaps`, or `-1` if no snapshot can be restored (forcing reset).
+template <class SnapT>
+inline int select_best_snap(const std::vector<SnapT>& snaps, int slot, size_t L, size_t prompt_n) {
+#ifdef STRATA_NEGCTL_IK2_SNAP_IGNORE_EARLY
+    (void) snaps;
+    (void) slot;
+    (void) L;
+    (void) prompt_n;
+    return -1;
+#else
+    int best = -1;
+    for (int i = 0; i < (int) snaps.size(); ++i) {
+        if (snaps[i].slot == slot && snaps[i].pos >= 0 && snaps[i].pos <= (int) L &&
+            snaps[i].pos < (int) prompt_n && (best < 0 || snaps[i].pos > snaps[best].pos)) {
+            best = i;
+        }
+    }
+    return best;
+#endif
+}
+
 }   // namespace ms
 }   // namespace ik2

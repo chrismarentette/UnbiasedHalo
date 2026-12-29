@@ -8270,6 +8270,7 @@ int main(int argc, char** argv) {
                 int cached = 0, n_out = 0, tok = -1;
                 double t0 = 0, t1 = 0;
                 bool cancel = false;
+                bool early_snap = false;
             };
             struct SlotH {
                 std::vector<int> hist;
@@ -8437,11 +8438,7 @@ int main(int argc, char** argv) {
                 SlotH& S = sh[s];
                 size_t L = bestL;
                 if (L < S.hist.size() || L == r.ids.size()) {
-                    int best = -1;
-                    for (int i = 0; i < (int) snaps.size(); ++i)
-                        if (snaps[i].slot == s && snaps[i].pos >= 0 && snaps[i].pos <= (int) L &&
-                            snaps[i].pos < (int) r.ids.size() && (best < 0 || snaps[i].pos > snaps[best].pos))
-                            best = i;
+                    const int best = ik2::ms::select_best_snap(snaps, s, L, r.ids.size());
                     if (L == S.hist.size() && L == r.ids.size() && !S.last.empty()) {
                         // (the same tokens again: the last logits answer)
                     } else if (best >= 0) {
@@ -8622,6 +8619,18 @@ int main(int argc, char** argv) {
                     }
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
+                    if (ik2::ms::should_save_early_snap((int) r.p0, r.cached, (int) r.ids.size(), last_c,
+                                                        r.early_snap)) {
+                        SlotH& S = sh[r.slot];
+                        S.hist.assign(r.ids.begin(), r.ids.begin() + r.p0);
+                        S.sig.assign(r.sig.begin(), r.sig.begin() + r.p0);
+                        Snap& sn = snaps[snap_next];
+                        snap_next = (snap_next + 1) % (int) snaps.size();
+                        sn.pos = (int) r.p0, sn.slot = r.slot;
+                        bind_slot(M, r.slot);
+                        snap_copy(sn, true);
+                        r.early_snap = true;
+                    }
                     const double ms = (now() - r.t0) * 1e3;
                     const double tps = (r.p0 - r.cached) / std::max(1e-3, ms / 1e3);
                     if (r.bgen) {
