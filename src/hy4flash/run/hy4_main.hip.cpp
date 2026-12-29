@@ -585,6 +585,7 @@ int main(int argc, char** argv) {
     r.prof = prof;
     r.prof2 = prof2;
     r.tail_skip = tail_skip_arg;
+    r.no_engram = no_engram;
     r.det_mix = det_flag || draft == "dfly2";
     const bool spec_mode = draft == "dfly2" && gen > 0 && !alloc_only;
     std::string err;

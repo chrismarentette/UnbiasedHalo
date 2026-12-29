@@ -2,6 +2,7 @@
 // Residual stream x is fp32 [T][4][3072]. GEMM inputs are fp16, GEMM outputs fp32.
 #pragma once
 #include "hy4_gpu.h"
+#include "hy4_gguf_quants.h"
 
 #include <cstdint>
 
@@ -41,6 +42,55 @@ __global__ void k_embed_hc(const uint8_t* __restrict__ W, const int32_t* __restr
         float v = (float)(int8_t)blk[6 + i] * eff;
 #pragma unroll
         for (int h = 0; h < NHC; ++h) x[((size_t)t * NHC + h) * HID + d] = v;
+    }
+}
+
+// ---- embedding: GGUF row (block-dequant, 1 scale decode per 32 elems) -> 4 identical hc streams (fp32).
+template <int FMT>
+__global__ void k_embed_hc_gguf(const uint8_t* __restrict__ W, const int32_t* __restrict__ ids, float* __restrict__ x, int T, float tensor_scale) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    constexpr int kBlockElems = (FMT == HY4_FMT_F16 || FMT == HY4_FMT_BF16 || FMT == HY4_FMT_F32) ? 1 : 32;
+    constexpr size_t kBlockBytes = (FMT == HY4_FMT_F16 || FMT == HY4_FMT_BF16) ? 2u
+                                 : (FMT == HY4_FMT_Q4_0) ? sizeof(block_q4_0_hy4)
+                                 : (FMT == HY4_FMT_Q8_0) ? sizeof(block_q8_0_hy4)
+                                 : (FMT == HY4_FMT_ROCMFP4_FAST) ? sizeof(block_rocmfp4_fast_hy4)
+                                 : (FMT == HY4_FMT_Q8_0_ROCMFPX) ? sizeof(block_rocmfp8_hy4)
+                                 : 4u;
+    const uint8_t* row = W + (size_t)ids[t] * ((size_t)HID / (size_t)kBlockElems) * kBlockBytes;
+    if constexpr (kBlockElems == 32) {
+        const int nb = HID >> 5;
+        for (int ib = threadIdx.x; ib < nb; ib += blockDim.x) {
+            float w[32];
+            gguf_dequant_block32(FMT, row + (size_t)ib * kBlockBytes, w);
+            const int d0 = ib << 5;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float v = w[j] * tensor_scale;
+#pragma unroll
+                for (int h = 0; h < NHC; ++h) x[((size_t)t * NHC + h) * HID + d0 + j] = v;
+            }
+        }
+    } else {
+        for (int d = threadIdx.x; d < HID; d += blockDim.x) {
+            const float v = gguf_decode_weight_elem(FMT, row, d, tensor_scale);
+#pragma unroll
+            for (int h = 0; h < NHC; ++h) x[((size_t)t * NHC + h) * HID + d] = v;
+        }
+    }
+}
+
+inline void embed_hc(hipStream_t s, int fmt, const void* W, const int32_t* ids, float* x, int T, float tensor_scale = 1.0f) {
+    const uint8_t* w = (const uint8_t*)W;
+    switch (fmt) {
+        case HY4_FMT_F32: hipLaunchKernelGGL((k_embed_hc_gguf<HY4_FMT_F32>), dim3(T), dim3(256), 0, s, w, ids, x, T, tensor_scale); break;
+        case HY4_FMT_F16: hipLaunchKernelGGL((k_embed_hc_gguf<HY4_FMT_F16>), dim3(T), dim3(256), 0, s, w, ids, x, T, tensor_scale); break;
+        case HY4_FMT_BF16: hipLaunchKernelGGL((k_embed_hc_gguf<HY4_FMT_BF16>), dim3(T), dim3(256), 0, s, w, ids, x, T, tensor_scale); break;
+        case HY4_FMT_Q4_0: hipLaunchKernelGGL((k_embed_hc_gguf<HY4_FMT_Q4_0>), dim3(T), dim3(256), 0, s, w, ids, x, T, tensor_scale); break;
+        case HY4_FMT_Q8_0: hipLaunchKernelGGL((k_embed_hc_gguf<HY4_FMT_Q8_0>), dim3(T), dim3(256), 0, s, w, ids, x, T, tensor_scale); break;
+        case HY4_FMT_ROCMFP4_FAST: hipLaunchKernelGGL((k_embed_hc_gguf<HY4_FMT_ROCMFP4_FAST>), dim3(T), dim3(256), 0, s, w, ids, x, T, tensor_scale); break;
+        case HY4_FMT_Q8_0_ROCMFPX: hipLaunchKernelGGL((k_embed_hc_gguf<HY4_FMT_Q8_0_ROCMFPX>), dim3(T), dim3(256), 0, s, w, ids, x, T, tensor_scale); break;
+        default: hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, s, w, ids, x, T); break;
     }
 }
 

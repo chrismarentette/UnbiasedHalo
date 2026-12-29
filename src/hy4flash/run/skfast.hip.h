@@ -296,6 +296,7 @@ inline void linear_h_gemv(hipStream_t s, int fmt, const void* W, int N, int K, c
 // ---- several GEMVs with the same activations and the same format in one launch. Build once at load time, call per token (1 <= M <= 16).
 inline LinMulti linear_multi_build(int fmt, int K, int n, const void* const* W, float* const* Y, const int* N) {
     LinMulti d;
+    if (fmt == FMT_Q8ROW || is_gguf_hy4_fmt(fmt) || fmt == FMT_F32) return d;
     d.fmt = fmt;
     d.K = K;
     d.njobs = n;

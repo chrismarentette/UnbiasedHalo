@@ -688,11 +688,313 @@ static void test_malformed_rejection(const fs::path& dir) {
         CHECK(write_gguf_file(p, good_kv, 4, ts));
         CHECK(!hy4::open_hy4_gguf_model(p.string(), idx, err));
     }
+    // Orphan companion .scale tensor with no matching weight
+    {
+        const fs::path p = dir / "orphan_scale.gguf";
+        std::vector<TensorSpec> ts{
+            TensorSpec{"blk.0.attn_q_a.scale", {1}, hy4::GGML_TYPE_F32_ID, std::vector<uint8_t>(4, 0)},
+        };
+        CHECK(write_gguf_file(p, good_kv, 4, ts));
+        CHECK(!hy4::open_hy4_gguf_model(p.string(), idx, err));
+    }
+}
+
+static void test_real_1926_tensor_mapping() {
+    // Exact 1926 tensor inventory matching Hy4-flash-Q4_0_STRIXFAST (1380 weights + 546 scales = 1926).
+    const int sparse_arr[] = {0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41};
+    const int engram_arr[] = {1, 11, 21, 31};
+    auto in_list = [](int v, const int* arr, size_t n) {
+        for (size_t i = 0; i < n; ++i) if (arr[i] == v) return true;
+        return false;
+    };
+
+    std::vector<std::string> all_names;
+    all_names.reserve(1926);
+    std::vector<std::string> scales;
+    scales.reserve(546);
+
+    auto add_w = [&](const std::string& n, bool has_scale) {
+        all_names.push_back(n);
+        if (has_scale) {
+            const std::string sn = n.substr(0, n.size() - 7) + ".scale";
+            all_names.push_back(sn);
+            scales.push_back(sn);
+        }
+    };
+
+    add_w("token_embd.weight", false);
+    add_w("output.weight", true);
+    all_names.push_back("output_norm.weight");
+    all_names.push_back("output_hc_fn.weight");
+    all_names.push_back("output_hc_scale.weight");
+    all_names.push_back("output_hc_base.weight");
+    all_names.push_back("per_layer_token_embd.weight");
+
+    for (int l = 0; l < 42; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        all_names.push_back(b + "attn_norm.weight");
+        all_names.push_back(b + "post_attention_norm.weight");
+        all_names.push_back(b + "ffn_norm.weight");
+        all_names.push_back(b + "post_ffw_norm.weight");
+        add_w(b + "attn_q_a.weight", true);
+        all_names.push_back(b + "attn_q_a_norm.weight");
+        add_w(b + "attn_q_b.weight", true);
+        add_w(b + "attn_kv_a_mqa.weight", true);
+        all_names.push_back(b + "attn_kv_a_norm.weight");
+        all_names.push_back(b + "attn_k_b.weight");
+        all_names.push_back(b + "attn_v_b.weight");
+        add_w(b + "attn_output.weight", true);
+        add_w(b + "attn_gate.weight", true);
+        all_names.push_back(b + "attn_sinks.weight");
+        all_names.push_back(b + "hc_attn_fn.weight");
+        all_names.push_back(b + "hc_attn_scale.weight");
+        all_names.push_back(b + "hc_attn_base.weight");
+        all_names.push_back(b + "hc_ffn_fn.weight");
+        all_names.push_back(b + "hc_ffn_scale.weight");
+        all_names.push_back(b + "hc_ffn_base.weight");
+        if (l == 0) {
+            add_w(b + "ffn_gate.weight", true);
+            add_w(b + "ffn_up.weight", true);
+            add_w(b + "ffn_down.weight", true);
+        } else {
+            all_names.push_back(b + "ffn_gate_inp.weight");
+            all_names.push_back(b + "exp_probs_b.bias");
+            add_w(b + "ffn_gate_shexp.weight", true);
+            add_w(b + "ffn_up_shexp.weight", true);
+            add_w(b + "ffn_down_shexp.weight", true);
+            add_w(b + "ffn_routed_up.weight", true);
+            add_w(b + "ffn_routed_down.weight", true);
+            add_w(b + "ffn_gate_exps.weight", true);
+            add_w(b + "ffn_up_exps.weight", true);
+            add_w(b + "ffn_down_exps.weight", true);
+        }
+        if (in_list(l, sparse_arr, sizeof(sparse_arr) / sizeof(sparse_arr[0]))) {
+            all_names.push_back(b + "indexer.attn_k.weight");
+            all_names.push_back(b + "indexer.k_norm.weight");
+            all_names.push_back(b + "indexer.attn_q_b.weight");
+            all_names.push_back(b + "indexer.proj.weight");
+            all_names.push_back(b + "indexer_compressor_ape.weight");
+            all_names.push_back(b + "indexer_compressor_gate.weight");
+            all_names.push_back(b + "indexer_compressor_norm.weight");
+            all_names.push_back(b + "indexer_compressor_value.weight");
+        }
+        if (in_list(l, engram_arr, sizeof(engram_arr) / sizeof(engram_arr[0]))) {
+            all_names.push_back(b + "engram_gate.weight");
+            all_names.push_back(b + "engram_hc_scale.weight");
+            add_w(b + "engram_kv.weight", true);
+            all_names.push_back(b + "engram_kv_b.weight");
+            all_names.push_back(b + "engram_lookup_norm.weight");
+            all_names.push_back(b + "engram_pre_gamma.weight");
+        }
+    }
+
+    CHECK(all_names.size() == 1926);
+    CHECK(scales.size() == 546);
+
+    std::unordered_map<std::string, int> raw_set;
+    for (const auto& n : all_names) raw_set[n] = 1;
+    std::unordered_map<std::string, int> mapped_set;
+    for (const auto& n : all_names) {
+        if (hy4::ends_with_scale_suffix(n)) {
+            CHECK(raw_set.count(hy4::scale_to_weight_name(n)) == 1);
+            continue;
+        }
+        const std::string mn = hy4::map_hy4_gguf_tensor_name(n);
+        if (n != "per_layer_token_embd.weight") CHECK(mn != n);
+        CHECK(mapped_set.count(mn) == 0);
+        mapped_set[mn] = 1;
+    }
+    CHECK(mapped_set.size() == 1380);
+
+    // Build exact expected set of canonical hy4_graph.hip.h names
+    std::vector<std::string> expected{
+        "model.embed_tokens.weight", "lm_head.weight", "model.norm.weight",
+        "model.hc_head.hc_head_fn", "model.hc_head.hc_head_scale", "model.hc_head.hc_head_base",
+        "per_layer_token_embd.weight",
+    };
+    for (int l = 0; l < 42; ++l) {
+        const std::string pf = "model.layers." + std::to_string(l) + ".";
+        expected.push_back(pf + "input_layernorm.weight");
+        expected.push_back(pf + "self_attn.post_proj_norm.weight");
+        expected.push_back(pf + "post_attention_layernorm.weight");
+        expected.push_back(pf + (l == 0 ? "mlp.post_fc2_norm.weight" : "mlp.combine_output_norm.weight"));
+        expected.push_back(pf + "self_attn.q_a_proj.weight");
+        expected.push_back(pf + "self_attn.q_a_layernorm.weight");
+        expected.push_back(pf + "self_attn.q_b_proj.weight");
+        expected.push_back(pf + "self_attn.kv_a_proj_with_mqa.weight");
+        expected.push_back(pf + "self_attn.kv_a_layernorm.weight");
+        expected.push_back(pf + "self_attn.k_b_proj.weight");
+        expected.push_back(pf + "self_attn.v_b_proj.weight");
+        expected.push_back(pf + "self_attn.o_proj.weight");
+        expected.push_back(pf + "self_attn.linear_gate.weight");
+        expected.push_back(pf + "self_attn.learnable_sink_param");
+        expected.push_back(pf + "hc_attn_layer.hc_pre.hc_fn");
+        expected.push_back(pf + "hc_attn_layer.hc_pre.hc_scale");
+        expected.push_back(pf + "hc_attn_layer.hc_pre.hc_base");
+        expected.push_back(pf + "hc_mlp_layer.hc_pre.hc_fn");
+        expected.push_back(pf + "hc_mlp_layer.hc_pre.hc_scale");
+        expected.push_back(pf + "hc_mlp_layer.hc_pre.hc_base");
+        if (l == 0) {
+            expected.push_back(pf + "mlp.gate_proj.weight");
+            expected.push_back(pf + "mlp.up_proj.weight");
+            expected.push_back(pf + "mlp.down_proj.weight");
+        } else {
+            expected.push_back(pf + "mlp.gate.weight");
+            expected.push_back(pf + "mlp.gate.e_score_correction_bias");
+            expected.push_back(pf + "mlp.shared_experts.gate_proj.weight");
+            expected.push_back(pf + "mlp.shared_experts.up_proj.weight");
+            expected.push_back(pf + "mlp.shared_experts.down_proj.weight");
+            expected.push_back(pf + "mlp.routed_expert_up_proj.weight");
+            expected.push_back(pf + "mlp.routed_expert_down_proj.weight");
+            expected.push_back(pf + "mlp.experts.gate_proj.weight");
+            expected.push_back(pf + "mlp.experts.up_proj.weight");
+            expected.push_back(pf + "mlp.experts.down_proj.weight");
+        }
+        if (in_list(l, sparse_arr, sizeof(sparse_arr) / sizeof(sparse_arr[0]))) {
+            const std::string cp = pf + "self_attn.compressed_indexer.";
+            expected.push_back(cp + "token_key_projection.weight");
+            expected.push_back(cp + "token_key_norm.weight");
+            expected.push_back(cp + "key_value_projection.weight");
+            expected.push_back(cp + "key_gate_projection.weight");
+            expected.push_back(cp + "intra_group_ape");
+            expected.push_back(cp + "key_norm.weight");
+            expected.push_back(cp + "query_projection.weight");
+            expected.push_back(cp + "head_weight_projection.weight");
+        }
+        if (in_list(l, engram_arr, sizeof(engram_arr) / sizeof(engram_arr[0]))) {
+            const std::string ep = pf + "engram_layer.";
+            expected.push_back(ep + "egate");
+            expected.push_back(ep + "unified_per_hc_scales");
+            expected.push_back(ep + "kv_proj.weight");
+            expected.push_back(ep + "kv_proj.bias");
+            expected.push_back(ep + "lookup_per_head_norms.weight");
+            expected.push_back(ep + "unified_pre_gamma");
+        }
+    }
+    CHECK(expected.size() == 1380);
+    for (const auto& en : expected) CHECK(mapped_set.count(en) == 1);
+}
+
+static void test_layout_plan_block32_moe_and_overflow() {
+    // 1. plan_gguf_layout upgrades hc_*_fn from Q8_0_ROCMFPX (103) to F32, separates 3D experts & excludes PLE table
+    hy4::GgufModelIndex gx;
+    gx.cfg.n_layers = 2;
+    gx.cfg.hidden = 32;
+    gx.cfg.vocab = 4;
+    gx.shard_paths.push_back("dummy.gguf");
+    auto add_te = [&](const std::string& gn, std::vector<uint64_t> dims, uint32_t gt, uint64_t bytes) {
+        hy4::GgufTensorEntry te;
+        te.gguf_name = gn;
+        te.mapped_name = hy4::map_hy4_gguf_tensor_name(gn);
+        te.dims = std::move(dims);
+        te.ggml_type = gt;
+        te.fmt = hy4::ggml_type_to_hy4_fmt(gt);
+        te.bytes = bytes;
+        gx.tensors[gn] = te;
+    };
+    add_te("output_hc_fn.weight", {32, 4}, hy4::GGML_TYPE_Q8_0_ROCMFPX_ID, 4 * 33);
+    add_te("blk.1.ffn_gate_exps.weight", {32, 32, 2}, hy4::GGML_TYPE_Q4_0_ROCMFP4_FAST_ID, 2 * 32 * 17);
+    add_te("per_layer_token_embd.weight", {96, 8}, hy4::GGML_TYPE_Q4_0_ID, 8 * 54);
+
+    hy4::Manifest m;
+    hy4::GgufLayoutPlan plan;
+    hy4::plan_gguf_layout(gx, m, plan);
+    const auto& hc = m.T.at("model.hc_head.hc_head_fn");
+    CHECK(hc.fmt == hy4::HY4_FMT_F32);
+    CHECK(hc.bytes == 32 * 4 * sizeof(float));
+    CHECK(plan.trunk_bytes == 4096);
+    CHECK(plan.expert_bytes == 4096);
+    CHECK(plan.trunk_names.size() == 1);
+    CHECK(plan.expert_names.size() == 1);
+
+    // 2. gguf_dequant_block32 bit-exact match with dequant_row_gguf
+    {
+        uint8_t blk_q4[18];
+        blk_q4[0] = 0x00u; blk_q4[1] = 0x38u;  // fp16 0.5
+        for (int j = 0; j < 16; ++j) blk_q4[2 + j] = (uint8_t)((j & 15) | (((15 - j) & 15) << 4));
+        float a[32], b[32];
+        hy4::gguf_dequant_block32(hy4::HY4_FMT_Q4_0, blk_q4, a);
+        CHECK(hy4::dequant_row_gguf(hy4::GGML_TYPE_Q4_0_ID, blk_q4, b, 32, 1.0f));
+        for (int i = 0; i < 32; ++i) CHECK(std::memcmp(&a[i], &b[i], 4) == 0);
+
+        uint8_t blk_q8[34];
+        blk_q8[0] = 0x00u; blk_q8[1] = 0x34u;  // fp16 0.25
+        for (int j = 0; j < 32; ++j) blk_q8[2 + j] = (uint8_t)(int8_t)(j - 16);
+        hy4::gguf_dequant_block32(hy4::HY4_FMT_Q8_0, blk_q8, a);
+        CHECK(hy4::dequant_row_gguf(hy4::GGML_TYPE_Q8_0_ID, blk_q8, b, 32, 1.0f));
+        for (int i = 0; i < 32; ++i) CHECK(std::memcmp(&a[i], &b[i], 4) == 0);
+
+        uint8_t blk_fp4[17];
+        for (int j = 0; j < 16; ++j) blk_fp4[j] = (uint8_t)((j & 15) | (((j * 3 + 1) & 15) << 4));
+        blk_fp4[16] = 0x3Cu;
+        hy4::gguf_dequant_block32(hy4::HY4_FMT_ROCMFP4_FAST, blk_fp4, a);
+        CHECK(hy4::dequant_row_gguf(hy4::GGML_TYPE_Q4_0_ROCMFP4_FAST_ID, blk_fp4, b, 32, 1.0f));
+        for (int i = 0; i < 32; ++i) CHECK(std::memcmp(&a[i], &b[i], 4) == 0);
+
+        uint8_t blk_fp8[33];
+        for (int j = 0; j < 32; ++j) blk_fp8[j] = (uint8_t)(int8_t)(j * 3 - 40);
+        blk_fp8[32] = 0x38u;
+        hy4::gguf_dequant_block32(hy4::HY4_FMT_Q8_0_ROCMFPX, blk_fp8, a);
+        CHECK(hy4::dequant_row_gguf(hy4::GGML_TYPE_Q8_0_ROCMFPX_ID, blk_fp8, b, 32, 1.0f));
+        for (int i = 0; i < 32; ++i) CHECK(std::memcmp(&a[i], &b[i], 4) == 0);
+    }
+
+    // 3. gguf_moe_eval_pair_ref with 3D ROCmFP4_FAST (101) + per-expert scales
+    {
+        constexpr int D = 32, E = 2;
+        std::vector<uint8_t> g(E * D * 17, 0), u(E * D * 17, 0), dn(E * D * 17, 0);
+        for (int e = 0; e < E; ++e) {
+            for (int r = 0; r < D; ++r) {
+                uint8_t* gb = g.data() + ((e * D + r) * 17);
+                uint8_t* ub = u.data() + ((e * D + r) * 17);
+                uint8_t* db = dn.data() + ((e * D + r) * 17);
+                for (int j = 0; j < 16; ++j) {
+                    gb[j] = (uint8_t)((e == 1 ? 0x11 : 0x22));  // codebook[1]=1, [2]=2
+                    ub[j] = 0x11;
+                    db[j] = 0x11;
+                }
+                gb[16] = ub[16] = db[16] = 0x40u;  // ue4m3(0x40) = 1.0
+            }
+        }
+        CHECK_NEAR(hy4::ue4m3_to_f32_rocmfpx(0x40u), 1.0f, 0.0f);
+        const float gs[2] = {0.5f, 0.25f};
+        const float us[2] = {2.0f, 1.0f};
+        const float ds[2] = {1.5f, 0.5f};
+        float z[D], out[D] = {};
+        for (int i = 0; i < D; ++i) z[i] = 0.1f;
+        CHECK(hy4::gguf_moe_eval_pair_ref(
+            hy4::GGML_TYPE_Q4_0_ROCMFP4_FAST_ID, g.data(), gs,
+            hy4::GGML_TYPE_Q4_0_ROCMFP4_FAST_ID, u.data(), us,
+            hy4::GGML_TYPE_Q4_0_ROCMFP4_FAST_ID, dn.data(), ds,
+            D, 1, z, 2.0f, out, 10.0f));
+        // For expert 1: every g_row = 32 * 0.1 * 1.0 * 0.25 = 0.8; u_row = 32 * 0.1 * 1.0 * 1.0 = 3.2
+        const float gv = 32.0f * 0.1f * 0.25f;
+        const float uv = 32.0f * 0.1f * 1.0f;
+        const float hv = (gv / (1.0f + std::exp(-gv))) * uv;
+        const float yv = 32.0f * hv * 0.5f;
+        const float exp_val = 2.0f * yv;
+        for (int i = 0; i < D; ++i) CHECK_NEAR(out[i], exp_val, 1e-4f);
+    }
+
+    // 4. Overflow guard in EngramIO::fetch_q4_0_f32 (also verify fetch_raw fails closed)
+    {
+        hy4::EngramIO eio;
+        std::string err;
+        float dummy_f = 0.0f;
+        uint8_t dummy_u = 0;
+        const size_t huge_n = std::numeric_limits<size_t>::max() / 10u;
+        CHECK(!eio.fetch_q4_0_f32(nullptr, huge_n, &dummy_f, err));
+        CHECK(err.find("overflow") != std::string::npos);
+        err.clear();
+        CHECK(!eio.fetch_raw(nullptr, huge_n, &dummy_u, err));
+    }
 }
 
 int main() {
     test_ue4m3_and_codebook();
     test_codec_dequant_and_dot();
+    test_real_1926_tensor_mapping();
+    test_layout_plan_block32_moe_and_overflow();
 
     const fs::path tmp_root = fs::temp_directory_path() / ("hy4_gguf_test_" + std::to_string((unsigned long long)(uintptr_t)&g_failures));
     std::error_code ec;

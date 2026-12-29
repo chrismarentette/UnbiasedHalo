@@ -93,6 +93,10 @@ void mla_prep_q_dec(hipStream_t s, int fmt, const void* kv_b, const float* q_b, 
 void mla_prep_q_dec_d(hipStream_t s, int fmt, const void* kv_b, const float* q_b, __half* qa, int M, int NH, const int* p0_dev, float theta, const TreePos* tp_dev = nullptr);
 void mla_vup_dec(hipStream_t s, int fmt, const void* kv_b, const __half* ctx, const float* gate, __half* o, int M, int NH);
 
+// 1d. Split GGUF decode variants (k_b [NH][512][192], v_b [NH][256][512] in F16/BF16/Q4_0/Q8_0/ROCMFP4_FAST=101/Q8_0_ROCMFPX=103).
+void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* k_b, float k_scale, const float* q_b, __half* qa, int M, int NH, int p0, float theta, TreePos tp = {}, const int* p0_dev = nullptr, const TreePos* tp_dev = nullptr);
+void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* v_b, float v_scale, const __half* ctx, const float* gate, __half* o, int M, int NH);
+
 // 2. KV cache write.  kv_a: fp32 [M][576] (output of kv_a_proj_with_mqa: 512 latent | 64 pe). Writes cache slot (p0+t) % ring (ring = 0: slot = p0+t):
 //    cache[slot][0:512] = half(kv_a[t][0:512] * rsqrt(mean(kv_a[t][0:512]^2) + eps) * norm_w[c]);  cache[slot][512:576] = rope(kv_a[t][512:576], pos, theta).
 void mla_write_kv(hipStream_t s, const float* kv_a, const float* norm_w, __half* cache, int cache_slots, int M, int p0, int ring, float theta, float eps, TreePos tp = {});

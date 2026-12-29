@@ -1619,4 +1619,130 @@ inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const Exper
     hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, 0);
 }
 
+// ---- Native GGUF 3D MoE expert dispatch (supports ROCmFP4_FAST=101, Q8_0_ROCMFPX=103, Q4_0, Q8_0, F16, BF16 + 512-scale) ----
+struct GgufMoeLayerDev {
+    const uint8_t* gate = nullptr;       // [512][1536][1536]
+    const uint8_t* up = nullptr;         // [512][1536][1536]
+    const uint8_t* down = nullptr;       // [512][1536][1536]
+    const float* gate_scale = nullptr;   // [512] or nullptr (1.0f)
+    const float* up_scale = nullptr;     // [512] or nullptr (1.0f)
+    const float* dn_scale = nullptr;     // [512] or nullptr (1.0f)
+    int fmt_gate = 0;
+    int fmt_up = 0;
+    int fmt_down = 0;
+    float swiglu_limit = 10.0f;
+};
+
+namespace skd {
+
+__device__ __forceinline__ float gguf_dot_row_half(int fmt, const uint8_t* row, const __half* x, int K) {
+    const int lane = threadIdx.x & 31;
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    const int be = gguf_block_elems_for_fmt(fmt);
+    float sum = 0.0f;
+    if (be == 32 && bb > 0) {
+        const int nb = K >> 5;
+        for (int ib = lane; ib < nb; ib += 32) {
+            float w[32];
+            gguf_dequant_block32(fmt, row + (size_t)ib * (size_t)bb, w);
+            const __half* xp = x + (ib << 5);
+            float bsum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) bsum += w[j] * __half2float(xp[j]);
+            sum += bsum;
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) sum += gguf_decode_weight_elem(fmt, row, k, 1.0f) * __half2float(x[k]);
+    }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off);
+    return sum;
+}
+
+__device__ __forceinline__ float gguf_dot_row_f32(int fmt, const uint8_t* row, const float* x, int K) {
+    const int lane = threadIdx.x & 31;
+    const int bb = gguf_block_bytes_for_fmt(fmt);
+    const int be = gguf_block_elems_for_fmt(fmt);
+    float sum = 0.0f;
+    if (be == 32 && bb > 0) {
+        const int nb = K >> 5;
+        for (int ib = lane; ib < nb; ib += 32) {
+            float w[32];
+            gguf_dequant_block32(fmt, row + (size_t)ib * (size_t)bb, w);
+            const float* xp = x + (ib << 5);
+            float bsum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) bsum += w[j] * xp[j];
+            sum += bsum;
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) sum += gguf_decode_weight_elem(fmt, row, k, 1.0f) * x[k];
+    }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off);
+    return sum;
+}
+
+__global__ void __launch_bounds__(256) k_moe_gguf_gu(GgufMoeLayerDev layer, const __half* __restrict__ z,
+                                                      const int32_t* __restrict__ topk_idx, float* __restrict__ h_out, int M) {
+    const int p = blockIdx.y;  // [0, M * MOE_TOPK)
+    if (p >= M * MOE_TOPK) return;
+    const int tok = p / MOE_TOPK;
+    const int e = topk_idx[p];
+    if ((unsigned)e >= (unsigned)MOE_E) return;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + wave;
+    if (row >= MOE_D) return;
+    const size_t g_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_gate)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_gate);
+    const size_t u_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_up)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_up);
+    const uint8_t* gp = layer.gate + ((size_t)e * MOE_D + (size_t)row) * g_rb;
+    const uint8_t* up = layer.up + ((size_t)e * MOE_D + (size_t)row) * u_rb;
+    const __half* zt = z + (size_t)tok * MOE_D;
+    const float gs = layer.gate_scale ? layer.gate_scale[e] : 1.0f;
+    const float us = layer.up_scale ? layer.up_scale[e] : 1.0f;
+    const float gv = gguf_dot_row_half(layer.fmt_gate, gp, zt, MOE_D) * gs;
+    const float uv = gguf_dot_row_half(layer.fmt_up, up, zt, MOE_D) * us;
+    if (lane == 0) {
+        const float lim = layer.swiglu_limit;
+        float sil = gv / (1.0f + __expf(-gv));
+        if (sil > lim) sil = lim;
+        float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
+        h_out[(size_t)p * MOE_D + row] = sil * uc;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_moe_gguf_dn_reduce(GgufMoeLayerDev layer, const float* __restrict__ h_in,
+                                                             const int32_t* __restrict__ topk_idx, const float* __restrict__ topk_w,
+                                                             float* __restrict__ z_out, int M) {
+    const int tok = blockIdx.y;
+    if (tok >= M) return;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + wave;
+    if (row >= MOE_D) return;
+    const size_t d_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_down)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_down);
+    float acc = 0.0f;
+    for (int s = 0; s < MOE_TOPK; ++s) {
+        const int p = tok * MOE_TOPK + s;
+        const int e = topk_idx[p];
+        if ((unsigned)e >= (unsigned)MOE_E) continue;
+        const uint8_t* dp = layer.down + ((size_t)e * MOE_D + (size_t)row) * d_rb;
+        const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
+        const float yv = gguf_dot_row_f32(layer.fmt_down, dp, h_in + (size_t)p * MOE_D, MOE_D) * ds;
+        if (lane == 0) acc += topk_w[p] * yv;
+    }
+    if (lane == 0) z_out[(size_t)tok * MOE_D + row] = acc;
+}
+
+}  // namespace skd
+
+inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const __half* z,
+                             const int32_t* topk_idx, const float* topk_w, float* z_out, int M, void* ws) {
+    if (!layer.gate || !layer.up || !layer.down || !ws || M <= 0) return;
+    const int P = M * MOE_TOPK;
+    const skd::MoeWs w = skd::moe_ws_split(ws, P);
+    // Reuse w.y (float[P][MOE_D]) as intermediate float h buffer
+    hipLaunchKernelGGL(skd::k_moe_gguf_gu, dim3(MOE_D / 8, P), dim3(256), 0, s, layer, z, topk_idx, w.y, M);
+    hipLaunchKernelGGL(skd::k_moe_gguf_dn_reduce, dim3(MOE_D / 8, M), dim3(256), 0, s, layer, w.y, topk_idx, topk_w, z_out, M);
+}
+
 }  // namespace hy4

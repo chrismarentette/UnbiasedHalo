@@ -266,30 +266,79 @@ __global__ void k_embed_q8row(const uint8_t* __restrict__ W, int N, int K, const
     for (int k = threadIdx.x; k < K; k += blockDim.x) out[(size_t)t * K + k] = (float)q[k] * scale;
 }
 
-// GGUF weights (F16, BF16, Q4_0, Q8_0, Q4_0_ROCMFP4_FAST=101, Q8_0_ROCMFPX=103) with companion scalar .scale
+// Vectorized/block-dequant GGUF weights (F16, BF16, Q4_0, Q8_0, Q4_0_ROCMFP4_FAST=101, Q8_0_ROCMFPX=103)
+// Decodes each 32-element block scale ONCE per block (32x fewer scale conversions than scalar per-element decode)
+// and applies companion scalar .scale ONCE per output row dot product.
 template <int FMT, int MT>
 __global__ void __launch_bounds__(256) k_linear_gguf(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X,
                                                       float* __restrict__ Y, int M, float tensor_scale) {
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + wave;
     if (row >= N) return;
-    constexpr size_t kRowUnit = (FMT == FMT_F16 || FMT == FMT_BF16) ? 2u
-                              : (FMT == FMT_Q4_0) ? sizeof(block_q4_0_hy4)
-                              : (FMT == FMT_Q8_0) ? sizeof(block_q8_0_hy4)
-                              : (FMT == FMT_ROCMFP4_FAST) ? sizeof(block_rocmfp4_fast_hy4)
-                              : (FMT == FMT_Q8_0_ROCMFPX) ? sizeof(block_rocmfp8_hy4)
-                              : 4u;
-    constexpr size_t kBlockElems = (FMT == FMT_F16 || FMT == FMT_BF16 || FMT == FMT_F32) ? 1u : 32u;
-    const uint8_t* rp = W + (size_t)row * ((size_t)K / kBlockElems) * kRowUnit;
+    constexpr int kBlockElems = (FMT == FMT_F16 || FMT == FMT_BF16 || FMT == FMT_F32) ? 1 : 32;
+    constexpr size_t kBlockBytes = (FMT == FMT_F16 || FMT == FMT_BF16) ? 2u
+                                 : (FMT == FMT_Q4_0) ? sizeof(block_q4_0_hy4)
+                                 : (FMT == FMT_Q8_0) ? sizeof(block_q8_0_hy4)
+                                 : (FMT == FMT_ROCMFP4_FAST) ? sizeof(block_rocmfp4_fast_hy4)
+                                 : (FMT == FMT_Q8_0_ROCMFPX) ? sizeof(block_rocmfp8_hy4)
+                                 : 4u;
+    const int nb = K >> 5;  // all GGUF quant weights have K % 32 == 0
+    const uint8_t* rp = W + (size_t)row * ((size_t)K / (size_t)kBlockElems) * kBlockBytes;
+    const bool aligned_blk = (kBlockElems == 32) && ((K & 31) == 0);
     for (int m0 = 0; m0 < M; m0 += MT) {
         float acc[MT];
 #pragma unroll
         for (int i = 0; i < MT; ++i) acc[i] = 0.f;
-        for (int k = lane; k < K; k += 32) {
-            const float w = gguf_decode_weight_elem(FMT, rp, k, tensor_scale);
+        if (aligned_blk) {
+            for (int ib = lane; ib < nb; ib += 32) {
+                const uint8_t* blk = rp + (size_t)ib * kBlockBytes;
+                const int k0 = ib << 5;
+                float d = 1.0f;
+                float wq[32];
+                if constexpr (FMT == FMT_Q4_0) {
+                    d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
 #pragma unroll
-            for (int mm = 0; mm < MT; ++mm) {
-                if (m0 + mm < M) acc[mm] += w * __half2float(X[(size_t)(m0 + mm) * K + k]);
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t b = blk[2 + j];
+                        wq[j] = (float)((int)(b & 0x0Fu) - 8);
+                        wq[j + 16] = (float)((int)(b >> 4) - 8);
+                    }
+                } else if constexpr (FMT == FMT_Q8_0) {
+                    d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) wq[j] = (float)(int8_t)blk[2 + j];
+                } else if constexpr (FMT == FMT_ROCMFP4_FAST) {
+                    d = ue4m3_to_f32_rocmfpx(blk[16]);
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t b = blk[j];
+                        wq[j] = (float)rocmfp4_decode_nibble_hy4(b & 0x0Fu);
+                        wq[j + 16] = (float)rocmfp4_decode_nibble_hy4(b >> 4);
+                    }
+                } else if constexpr (FMT == FMT_Q8_0_ROCMFPX) {
+                    d = ue4m3_to_f32_rocmfpx(blk[32]);
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) wq[j] = (float)(int8_t)blk[j];
+                }
+#pragma unroll
+                for (int mm = 0; mm < MT; ++mm) {
+                    if (m0 + mm < M) {
+                        const __half* xp = X + (size_t)(m0 + mm) * K + k0;
+                        float bsum = 0.f;
+#pragma unroll
+                        for (int j = 0; j < 32; ++j) bsum += wq[j] * __half2float(xp[j]);
+                        acc[mm] += d * bsum;
+                    }
+                }
+            }
+        } else {
+            // F16 / BF16 / F32 (or non-32-multiple K)
+            for (int k = lane; k < K; k += 32) {
+                const float w = gguf_decode_weight_elem(FMT, rp, k, 1.0f);
+#pragma unroll
+                for (int mm = 0; mm < MT; ++mm) {
+                    if (m0 + mm < M) acc[mm] += w * __half2float(X[(size_t)(m0 + mm) * K + k]);
+                }
             }
         }
 #pragma unroll
@@ -297,7 +346,7 @@ __global__ void __launch_bounds__(256) k_linear_gguf(const uint8_t* __restrict__
             float v = acc[mm];
 #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off);
-            if (lane == 0 && m0 + mm < M) Y[(size_t)(m0 + mm) * N + row] = v;
+            if (lane == 0 && m0 + mm < M) Y[(size_t)(m0 + mm) * N + row] = v * tensor_scale;
         }
     }
 }
@@ -306,16 +355,27 @@ template <int FMT>
 __global__ void k_embed_gguf(const uint8_t* __restrict__ W, int K, const int32_t* __restrict__ ids, float* __restrict__ out, float tensor_scale) {
     const int t = blockIdx.x;
     const int64_t id = ids[t];
-    constexpr size_t kRowUnit = (FMT == FMT_F16 || FMT == FMT_BF16) ? 2u
-                              : (FMT == FMT_Q4_0) ? sizeof(block_q4_0_hy4)
-                              : (FMT == FMT_Q8_0) ? sizeof(block_q8_0_hy4)
-                              : (FMT == FMT_ROCMFP4_FAST) ? sizeof(block_rocmfp4_fast_hy4)
-                              : (FMT == FMT_Q8_0_ROCMFPX) ? sizeof(block_rocmfp8_hy4)
-                              : 4u;
-    constexpr size_t kBlockElems = (FMT == FMT_F16 || FMT == FMT_BF16 || FMT == FMT_F32) ? 1u : 32u;
-    const uint8_t* rp = W + (size_t)id * ((size_t)K / kBlockElems) * kRowUnit;
-    for (int k = threadIdx.x; k < K; k += blockDim.x) {
-        out[(size_t)t * K + k] = gguf_decode_weight_elem(FMT, rp, k, tensor_scale);
+    constexpr int kBlockElems = (FMT == FMT_F16 || FMT == FMT_BF16 || FMT == FMT_F32) ? 1 : 32;
+    constexpr size_t kBlockBytes = (FMT == FMT_F16 || FMT == FMT_BF16) ? 2u
+                                 : (FMT == FMT_Q4_0) ? sizeof(block_q4_0_hy4)
+                                 : (FMT == FMT_Q8_0) ? sizeof(block_q8_0_hy4)
+                                 : (FMT == FMT_ROCMFP4_FAST) ? sizeof(block_rocmfp4_fast_hy4)
+                                 : (FMT == FMT_Q8_0_ROCMFPX) ? sizeof(block_rocmfp8_hy4)
+                                 : 4u;
+    const uint8_t* rp = W + (size_t)id * ((size_t)K / (size_t)kBlockElems) * kBlockBytes;
+    if constexpr (kBlockElems == 32) {
+        const int nb = K >> 5;
+        for (int ib = threadIdx.x; ib < nb; ib += blockDim.x) {
+            float w[32];
+            gguf_dequant_block32(FMT, rp + (size_t)ib * kBlockBytes, w);
+            float* dst = out + (size_t)t * K + (ib << 5);
+#pragma unroll
+            for (int j = 0; j < 32; ++j) dst[j] = w[j] * tensor_scale;
+        }
+    } else {
+        for (int k = threadIdx.x; k < K; k += blockDim.x) {
+            out[(size_t)t * K + k] = gguf_decode_weight_elem(FMT, rp, k, tensor_scale);
+        }
     }
 }
 

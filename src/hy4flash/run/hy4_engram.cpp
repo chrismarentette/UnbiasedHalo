@@ -24,6 +24,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -398,6 +399,11 @@ bool PageFile::open_impl(const std::string& path, std::string& err, bool direct)
     if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "open failed for " + path; return false; }
     off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz < 0) {
+        ::close(fd);
+        err = "lseek failed for " + path;
+        return false;
+    }
     h_ = (void*)(intptr_t)(fd + 1);
     size_ = (uint64_t)sz;
 #if defined(POSIX_FADV_RANDOM)
@@ -456,8 +462,13 @@ bool PageFile::read_at(uint64_t byte_off, void* dst, size_t nbytes, std::string&
     size_t done = 0;
     while (done < nbytes) {
         ssize_t g = pread(fd, out + done, nbytes - done, (off_t)(byte_off + done));
-        if (g <= 0) {
-            err = "short/failed pread at offset " + std::to_string(byte_off + done);
+        if (g < 0) {
+            if (errno == EINTR) continue;
+            err = "failed pread at offset " + std::to_string(byte_off + done) + " (errno " + std::to_string(errno) + ")";
+            return false;
+        }
+        if (g == 0) {
+            err = "short pread (EOF) at offset " + std::to_string(byte_off + done);
             return false;
         }
         done += (size_t)g;
@@ -715,6 +726,10 @@ bool EngramIO::fetch_q4_0_raw(const uint64_t* ids, size_t n, uint8_t* out_54b, s
 bool EngramIO::fetch_q4_0_f32(const uint64_t* ids, size_t n, float* out_f32, std::string& err) {
     if (n == 0) return true;
     if (!out_f32) { err = "fetch_q4_0_f32: null output"; return false; }
+    if (n > std::numeric_limits<size_t>::max() / ENGRAM_Q4_0_ROW_BYTES) {
+        err = "fetch_q4_0_f32: row count overflow";
+        return false;
+    }
     std::vector<uint8_t> raw(n * ENGRAM_Q4_0_ROW_BYTES);
     if (!fetch_q4_0_raw(ids, n, raw.data(), err)) return false;
     for (size_t i = 0; i < n; ++i) {
@@ -731,6 +746,11 @@ bool EngramIO::fetch_raw(const uint64_t* ids, size_t n, uint8_t* out, std::strin
     if (gguf_q4_mode_) {
         if (n == 0) return true;
         if (!out) { err = "fetch_raw: null output"; return false; }
+        if (n > std::numeric_limits<size_t>::max() / ENGRAM_Q4_0_ROW_BYTES ||
+            n > std::numeric_limits<size_t>::max() / ENGRAM_ROW_BYTES) {
+            err = "fetch_raw: row count overflow";
+            return false;
+        }
         std::vector<uint8_t> raw(n * ENGRAM_Q4_0_ROW_BYTES);
         if (!fetch_q4_0_raw(ids, n, raw.data(), err)) return false;
         float vals[ENGRAM_ROW_DIM];

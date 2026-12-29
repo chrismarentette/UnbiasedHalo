@@ -3032,6 +3032,10 @@ CpuExperts::CpuExperts() : p_(new Impl) {}
 CpuExperts::~CpuExperts() = default;
 
 bool CpuExperts::init(const std::string& path, int n_threads, const std::vector<std::vector<bool>>* mask, std::string& err) {
+    if (path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0) {
+        err = "CpuExperts::init supports .strata archives only; use gguf_moe_eval_pair_ref / moe_experts_gguf for GGUF 3D experts";
+        return false;
+    }
     if (n_threads <= 0) n_threads = default_threads();
     return p_->load(path, n_threads, mask, err);
 }

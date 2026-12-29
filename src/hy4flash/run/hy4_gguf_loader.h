@@ -425,9 +425,12 @@ inline std::string map_hy4_gguf_tensor_name(const std::string& g) {
                 const std::string suf = g.substr(dot2 + 1);
                 const std::string pf = "model.layers." + lstr + ".";
                 if (suf == "attn_norm.weight") return pf + "input_layernorm.weight";
-                if (suf == "post_attention_norm.weight") return pf + "post_attention_layernorm.weight";
-                if (suf == "ffn_norm.weight") return pf + "pre_feedforward_layernorm.weight";
-                if (suf == "post_ffw_norm.weight") return pf + "post_feedforward_layernorm.weight";
+                if (suf == "post_attention_norm.weight") return pf + "self_attn.post_proj_norm.weight";
+                if (suf == "ffn_norm.weight") return pf + "post_attention_layernorm.weight";
+                if (suf == "post_ffw_norm.weight") {
+                    return (lstr == "0") ? (pf + "mlp.post_fc2_norm.weight")
+                                         : (pf + "mlp.combine_output_norm.weight");
+                }
                 if (suf == "attn_q_a.weight") return pf + "self_attn.q_a_proj.weight";
                 if (suf == "attn_q_a_norm.weight") return pf + "self_attn.q_a_layernorm.weight";
                 if (suf == "attn_q_b.weight") return pf + "self_attn.q_b_proj.weight";
@@ -437,7 +440,7 @@ inline std::string map_hy4_gguf_tensor_name(const std::string& g) {
                 if (suf == "attn_v_b.weight") return pf + "self_attn.v_b_proj.weight";
                 if (suf == "attn_output.weight") return pf + "self_attn.o_proj.weight";
                 if (suf == "attn_gate.weight") return pf + "self_attn.linear_gate.weight";
-                if (suf == "attn_sinks.weight") return pf + "self_attn.sinks.weight";
+                if (suf == "attn_sinks.weight") return pf + "self_attn.learnable_sink_param";
                 if (suf == "hc_attn_fn.weight") return pf + "hc_attn_layer.hc_pre.hc_fn";
                 if (suf == "hc_attn_scale.weight") return pf + "hc_attn_layer.hc_pre.hc_scale";
                 if (suf == "hc_attn_base.weight") return pf + "hc_attn_layer.hc_pre.hc_base";
@@ -452,8 +455,8 @@ inline std::string map_hy4_gguf_tensor_name(const std::string& g) {
                 if (suf == "ffn_gate_shexp.weight") return pf + "mlp.shared_experts.gate_proj.weight";
                 if (suf == "ffn_up_shexp.weight") return pf + "mlp.shared_experts.up_proj.weight";
                 if (suf == "ffn_down_shexp.weight") return pf + "mlp.shared_experts.down_proj.weight";
-                if (suf == "ffn_routed_up.weight") return pf + "mlp.routed_up_proj.weight";
-                if (suf == "ffn_routed_down.weight") return pf + "mlp.routed_down_proj.weight";
+                if (suf == "ffn_routed_up.weight") return pf + "mlp.routed_expert_up_proj.weight";
+                if (suf == "ffn_routed_down.weight") return pf + "mlp.routed_expert_down_proj.weight";
                 if (suf == "ffn_gate_exps.weight") return pf + "mlp.experts.gate_proj.weight";
                 if (suf == "ffn_up_exps.weight") return pf + "mlp.experts.up_proj.weight";
                 if (suf == "ffn_down_exps.weight") return pf + "mlp.experts.down_proj.weight";
@@ -461,11 +464,11 @@ inline std::string map_hy4_gguf_tensor_name(const std::string& g) {
                 if (suf == "indexer.k_norm.weight") return pf + "self_attn.compressed_indexer.token_key_norm.weight";
                 if (suf == "indexer.attn_q_b.weight") return pf + "self_attn.compressed_indexer.query_projection.weight";
                 if (suf == "indexer.proj.weight") return pf + "self_attn.compressed_indexer.head_weight_projection.weight";
-                if (suf == "indexer_compressor_ape.weight") return pf + "self_attn.compressed_indexer.compressor.ape.weight";
-                if (suf == "indexer_compressor_gate.weight") return pf + "self_attn.compressed_indexer.compressor.gate_proj.weight";
-                if (suf == "indexer_compressor_norm.weight") return pf + "self_attn.compressed_indexer.compressor.norm.weight";
-                if (suf == "indexer_compressor_value.weight") return pf + "self_attn.compressed_indexer.compressor.value_proj.weight";
-                if (suf == "engram_gate.weight") return pf + "engram_layer.gate.weight";
+                if (suf == "indexer_compressor_ape.weight") return pf + "self_attn.compressed_indexer.intra_group_ape";
+                if (suf == "indexer_compressor_gate.weight") return pf + "self_attn.compressed_indexer.key_gate_projection.weight";
+                if (suf == "indexer_compressor_norm.weight") return pf + "self_attn.compressed_indexer.key_norm.weight";
+                if (suf == "indexer_compressor_value.weight") return pf + "self_attn.compressed_indexer.key_value_projection.weight";
+                if (suf == "engram_gate.weight") return pf + "engram_layer.egate";
                 if (suf == "engram_hc_scale.weight") return pf + "engram_layer.unified_per_hc_scales";
                 if (suf == "engram_kv.weight") return pf + "engram_layer.kv_proj.weight";
                 if (suf == "engram_kv_b.weight") return pf + "engram_layer.kv_proj.bias";
@@ -475,6 +478,21 @@ inline std::string map_hy4_gguf_tensor_name(const std::string& g) {
         }
     }
     return g;
+}
+
+inline bool is_gguf_expert_tensor_name(const std::string& gguf_name) {
+    return gguf_name.find(".ffn_gate_exps.weight") != std::string::npos ||
+           gguf_name.find(".ffn_up_exps.weight") != std::string::npos ||
+           gguf_name.find(".ffn_down_exps.weight") != std::string::npos;
+}
+
+inline bool is_gguf_hc_fn_mapped_name(const std::string& mapped_name) {
+    return mapped_name == "model.hc_head.hc_head_fn" ||
+           (mapped_name.size() > 6 && mapped_name.compare(mapped_name.size() - 6, 6, ".hc_fn") == 0);
+}
+
+inline bool is_gguf_engram_table_name(const std::string& gguf_name) {
+    return gguf_name == "per_layer_token_embd.weight";
 }
 
 // ---- Path detection & multi-shard discovery ----
@@ -1012,7 +1030,9 @@ inline bool open_hy4_gguf_model(const std::string& path, GgufModelIndex& idx, st
 
     if (!parse_hy4_gguf_metadata(kvs, idx, err)) return false;
 
-    // Bind companion F32 .scale tensors to their base weight tensors
+    // Bind companion F32 .scale tensors to their base weight tensors (fail closed on orphans).
+    // Group scalar .scale reads by shard_idx so each shard file is opened at most once (avoids 423x reopen).
+    std::vector<std::vector<GgufTensorEntry*>> scalar_scales_by_shard(idx.shard_paths.size());
     for (const auto& kv : idx.tensors) {
         if (!ends_with_scale_suffix(kv.first)) continue;
         const GgufTensorEntry& st = kv.second;
@@ -1022,10 +1042,19 @@ inline bool open_hy4_gguf_model(const std::string& path, GgufModelIndex& idx, st
         }
         const std::string wname = scale_to_weight_name(st.gguf_name);
         auto wit = idx.tensors.find(wname);
-        if (wit == idx.tensors.end()) continue;
+        if (wit == idx.tensors.end()) {
+            err = "orphan companion .scale tensor with no matching weight: " + st.gguf_name;
+            return false;
+        }
         GgufTensorEntry& wt = wit->second;
         uint64_t sc_elems = 1;
-        for (uint64_t d : st.dims) sc_elems *= d;
+        for (uint64_t d : st.dims) {
+            if (d == 0 || sc_elems > std::numeric_limits<uint64_t>::max() / d) {
+                err = "companion .scale element count overflow for " + st.gguf_name;
+                return false;
+            }
+            sc_elems *= d;
+        }
         const uint64_t expected = (wt.dims.size() == 3 && sc_elems > 1) ? wt.dims[2] : 1u;
         if (sc_elems != expected) {
             err = "companion .scale element count mismatch for " + wt.gguf_name +
@@ -1039,9 +1068,53 @@ inline bool open_hy4_gguf_model(const std::string& path, GgufModelIndex& idx, st
         wt.scale_bytes = st.bytes;
         wt.scale_count = sc_elems;
         if (load_scalar_scales && sc_elems == 1) {
-            std::vector<float> vals;
-            if (!read_gguf_scale_values(idx, wt, vals, err)) return false;
-            wt.tensor_scale = vals[0];
+            if (st.shard_idx >= scalar_scales_by_shard.size() || st.bytes != 4u) {
+                err = "invalid scalar .scale tensor descriptor: " + st.gguf_name;
+                return false;
+            }
+            scalar_scales_by_shard[st.shard_idx].push_back(&wt);
+        }
+    }
+    if (load_scalar_scales) {
+        for (size_t si = 0; si < scalar_scales_by_shard.size(); ++si) {
+            auto& list = scalar_scales_by_shard[si];
+            if (list.empty()) continue;
+            FILE* sf = std::fopen(idx.shard_paths[si].c_str(), "rb");
+            if (!sf) {
+                err = "cannot open shard for scalar .scale reads: " + idx.shard_paths[si];
+                return false;
+            }
+            uint64_t fsz = 0;
+            if (!gguf_detail::file_size_of(sf, fsz)) {
+                std::fclose(sf);
+                err = "cannot stat shard for scalar .scale reads: " + idx.shard_paths[si];
+                return false;
+            }
+            // Sort by file offset for sequential seek locality
+            std::sort(list.begin(), list.end(), [](const GgufTensorEntry* a, const GgufTensorEntry* b) {
+                return a->scale_file_offset < b->scale_file_offset;
+            });
+            for (GgufTensorEntry* wt : list) {
+                if (4u > fsz || wt->scale_file_offset > fsz - 4u) {
+                    std::fclose(sf);
+                    err = "scalar .scale out of bounds: " + wt->scale_name;
+                    return false;
+                }
+                uint8_t raw[4];
+                if (gguf_detail::seek_abs(sf, wt->scale_file_offset) != 0 || std::fread(raw, 1, 4, sf) != 4) {
+                    std::fclose(sf);
+                    err = "short read for scalar .scale: " + wt->scale_name;
+                    return false;
+                }
+                const float v = hy4_u32_as_f32(hy4_ld_u32_le(raw));
+                if (!std::isfinite(v)) {
+                    std::fclose(sf);
+                    err = "non-finite scalar .scale in " + wt->scale_name;
+                    return false;
+                }
+                wt->tensor_scale = v;
+            }
+            std::fclose(sf);
         }
     }
 
@@ -1067,15 +1140,32 @@ inline bool open_hy4_gguf_model(const std::string& path, GgufModelIndex& idx, st
 }
 
 // Populate a Manifest compatible with hy4 runner lookups from a parsed GgufModelIndex.
-inline void fill_manifest_from_gguf(const GgufModelIndex& idx, Manifest& m) {
+// Also computes aligned trunk and expert-arena byte footprints (with hc_*_fn upgraded to F32).
+struct GgufLayoutPlan {
+    uint64_t trunk_bytes = 0;
+    uint64_t expert_bytes = 0;
+    std::vector<std::string> trunk_names;   // sorted deterministic order
+    std::vector<std::string> expert_names;  // 3D ffn_*_exps.weight tensors
+};
+
+inline void plan_gguf_layout(const GgufModelIndex& idx, Manifest& m, GgufLayoutPlan& plan) {
     m = Manifest{};
+    plan = GgufLayoutPlan{};
     m.c = idx.cfg;
     m.e = idx.engram_cfg;
     m.chat_template = idx.chat_template;
     m.is_gguf = true;
     m.shard_paths = idx.shard_paths;
-    for (const auto& kv : idx.tensors) {
-        const GgufTensorEntry& te = kv.second;
+
+    std::vector<std::string> keys;
+    keys.reserve(idx.tensors.size());
+    for (const auto& kv : idx.tensors) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());
+
+    auto align4k = [](uint64_t x) -> uint64_t { return (x + 4095ull) & ~4095ull; };
+    uint64_t trunk_off = 0;
+    for (const std::string& gname : keys) {
+        const GgufTensorEntry& te = idx.tensors.at(gname);
         if (ends_with_scale_suffix(te.gguf_name)) continue;
         TInfo ti;
         ti.name = te.mapped_name;
@@ -1086,14 +1176,40 @@ inline void fill_manifest_from_gguf(const GgufModelIndex& idx, Manifest& m) {
         for (size_t i = 0; i < te.dims.size(); ++i) {
             ti.shape[i] = (int64_t)te.dims[te.dims.size() - 1 - i];
         }
-        ti.off = te.file_offset;
         ti.file_off = te.file_offset;
         ti.shard_idx = te.shard_idx;
         ti.bytes = te.bytes;
         ti.has_scale = te.has_scale;
         ti.tensor_scale = te.tensor_scale;
+
+        if (is_gguf_engram_table_name(te.gguf_name)) {
+            ti.off = te.file_offset;  // streamed directly from shard by EngramIO::open_gguf
+        } else if (is_gguf_expert_tensor_name(te.gguf_name)) {
+            ti.off = plan.expert_bytes;
+            plan.expert_bytes += align4k(te.bytes);
+            plan.expert_names.push_back(te.gguf_name);
+        } else {
+            // Dequantize quantized hc_*_fn tensors (Q8_0_ROCMFPX=103 in Q4_0_STRIXFAST) to FP32 on load
+            // so k_hc_mix / k_hc_mix_part* read exact float* weights directly.
+            if (is_gguf_hc_fn_mapped_name(ti.name) && is_gguf_hy4_fmt(ti.fmt)) {
+                uint64_t elems = 1;
+                for (uint64_t d : te.dims) elems *= d;
+                ti.bytes = elems * sizeof(float);
+                ti.fmt = HY4_FMT_F32;
+                ti.tensor_scale = 1.0f;
+            }
+            ti.off = trunk_off;
+            trunk_off += align4k(ti.bytes);
+            plan.trunk_names.push_back(te.gguf_name);
+        }
         m.T[ti.name] = std::move(ti);
     }
+    plan.trunk_bytes = trunk_off;
+}
+
+inline void fill_manifest_from_gguf(const GgufModelIndex& idx, Manifest& m) {
+    GgufLayoutPlan plan;
+    plan_gguf_layout(idx, m, plan);
 }
 
 }  // namespace hy4
