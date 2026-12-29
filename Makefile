@@ -109,6 +109,7 @@ test: frontend
 	$(BUILD_DIR)-frontend/bin/frontend_multislot_test
 	$(BUILD_DIR)-frontend/bin/picture_cache_test
 	frontend/tests/e2e.sh $(BUILD_DIR)-frontend/bin/unbiased-strata
+	frontend/tests/bgen_multislot_e2e.sh $(BUILD_DIR)-frontend/bin/unbiased-strata
 
 clean:
 	rm -rf $(BUILD_DIR) $(HIP_STRATA_DIR) $(HIP_Q4_DIR) $(HIP_BUILD_DIR) $(HIP_NEMO_DIR) $(BUILD_DIR)-frontend

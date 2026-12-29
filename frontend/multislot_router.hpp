@@ -148,6 +148,16 @@ public:
         return true;
     }
 
+    void record_token(int slot) {
+        if (slot < 0 || slot >= static_cast<int>(slots_.size())) {
+            return;
+        }
+        auto & s = slots_[static_cast<size_t>(slot)];
+        if (s.active()) {
+            ++s.produced;
+        }
+    }
+
     void release(int slot) {
         if (slot < 0 || slot >= static_cast<int>(slots_.size())) {
             return;

@@ -156,12 +156,37 @@ static void test_badm_refused_during_stopping() {
     CHECK(!r.get(0)->stop_sent, "stop_sent cleared after release");
 }
 
+static void test_record_token_includes_token0() {
+    MultiSlotRouter r(2);
+    CHECK(r.try_admit(0, 600, 16), "admit slot 0 for record_token test");
+    r.record_token(0); // token 0 from T line
+    CHECK(r.get(0)->produced == 1, "produced == 1 after token 0");
+    r.route_line("BADM 0 1");
+    r.route_line("BT 0 42");
+    CHECK(r.get(0)->produced == 2, "produced == 2 after token 0 + BT");
+    r.route_line("BDONE 0 2 stop 5.0");
+    CHECK(r.active_count() == 0, "slot 0 released after BDONE");
+}
+
+static void test_badm_ok_preserves_stop_sent() {
+    MultiSlotRouter r(2);
+    CHECK(r.try_admit(0, 700, 16), "admit slot 0 for BADM 1 stop_sent test");
+    CHECK(r.mark_stop_sent(0), "mark_stop_sent(0) during prefill");
+    MultiSlotEvent ev = r.route_line("BADM 0 1");
+    CHECK(ev.kind == MultiSlotEventKind::ADM_OK, "BADM 0 1 -> ADM_OK");
+    CHECK(r.get(0)->stop_sent, "stop_sent stays true on BADM 1 so frontend can re-send BSTOP");
+    r.route_line("BDONE 0 1 cancel 1.0");
+    CHECK(r.active_count() == 0, "slot 0 released after BDONE cancel");
+}
+
 int main() {
     test_admission_and_slots_accounting();
     test_badm_refusal_and_confirm();
     test_multiplexed_bt_bdone_and_0ulp_identity();
     test_bstop_and_formatters();
     test_badm_refused_during_stopping();
+    test_record_token_includes_token0();
+    test_badm_ok_preserves_stop_sent();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);
