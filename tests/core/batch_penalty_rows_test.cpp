@@ -170,6 +170,11 @@ void test_edge_cases() {
         check(b.hist.empty() && b.hist_len.empty(), "no rows: nothing built");
         const auto z = build_batch_penalty_rows(nullptr, 0, nullptr, 4, 0);   // cap <= 0
         check(z.hist.empty() && z.hist_len.empty(), "cap <= 0: nothing built");
+        // null slots/rows with n_rows > 0 && cap > 0 must not crash and must yield hist_len 0
+        const auto np = build_batch_penalty_rows(nullptr, 0, nullptr, 4, 8);
+        check(np.hist_len.size() == 4 && np.hist_len[0] == 0 && np.hist_len[3] == 0,
+              "null slots/rows with n_rows > 0 && cap > 0: safe zeroed rows");
+        for (int32_t v : np.hist) { if (v != -1) { check(false, "null slots/rows: unused slot is not -1"); break; } }
     }
     // out-of-range rows and null windows yield hist_len 0
     {

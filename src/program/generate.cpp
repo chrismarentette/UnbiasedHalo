@@ -11754,8 +11754,30 @@ int main(int argc, char** argv) {
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         // bfeafd: the batch windows' penalty histories stage here; the vectors keep their capacity across windows
-        // (zero allocation in steady state) and upload into d_hist, itself allocated once at startup.
+        // (zero allocation in steady state) and upload into d_hist, itself allocated once at startup.  Shared by
+        // both batch_step and pump() (--batch-groups > 1) so neither path ever passes stale slot_histories.
         strata::core::BatchPenaltyRows b_pen;
+        auto stage_batch_penalties = [&](strata::core::Verifier& target_ver,
+                                         const strata::core::BatchPenaltySlot* slots, int n_slots,
+                                         const strata::core::BatchPenaltyRow* pen_rows, int n_rows) -> bool {
+            int b_pen_cap = 0;   // this window's history stride: its largest effective penalty window
+            for (int a = 0; a < n_slots; ++a)
+                b_pen_cap = std::max(b_pen_cap, std::min(slots[a].penalty_last_n, kPenaltyWindowCap));
+            if (b_pen_cap > 0 && n_rows > 0) {
+                strata::core::build_batch_penalty_rows(slots, n_slots, pen_rows, n_rows, b_pen_cap, b_pen);
+                const strata::core::OnDevice on_h(hist_dev);
+                if (cudaMemcpy(d_hist, b_pen.hist.data(),
+                               (size_t) n_rows * (size_t) b_pen_cap * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                    cudaSuccess) {
+                    std::printf("ERR batch penalties: the history upload failed\n");
+                    return false;
+                }
+                target_ver.set_slot_histories(d_hist, b_pen_cap, b_pen.hist_len.data(), n_rows);
+            } else {
+                target_ver.set_slot_histories(nullptr, 0, nullptr, 0);   // no penalties: neutral window
+            }
+            return true;
+        };
         auto batch_step = [&]() -> bool {
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -11788,38 +11810,19 @@ int main(int argc, char** argv) {
             }
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
-            // bfeafd: the per-row penalty histories of this window.  `sample_rows` used to drop a penalized
-            // request's penalties silently (sp.penalty_last_n = 0), so its batch picks diverged from its solo
-            // ones.  When any slot in the window asks for penalties, build exactly what solo penalty_rows would
-            // stage at each row's position (draft rows include the slot's earlier window tokens), upload it to
-            // the startup-allocated d_hist, and hand the per-row pointers and lengths to the Verifier.  A window
-            // without penalties stages and uploads nothing and the sampler calls stay byte-for-byte neutral.
-            int b_pen_cap = 0;   // this window's history stride: its largest effective penalty window
-            for (int a = 0; a < A; ++a)
-                b_pen_cap = std::max(b_pen_cap, std::min(bs[(size_t) active[a]].penalty_last_n, kPenaltyWindowCap));
-            if (b_pen_cap > 0) {
-                strata::core::BatchPenaltySlot b_slots[strata::kernels::kVerifyMaxT];
-                strata::core::BatchPenaltyRow b_bpen_rows[strata::kernels::kVerifyMaxT];
-                for (int t = 0; t < S; ++t) b_bpen_rows[t] = strata::core::BatchPenaltyRow{-1, 0};
-                for (int a = 0; a < A; ++a) {
-                    const BSlot& sl = bs[(size_t) active[a]];   // tail: the tokens the slot's state consumed
-                    b_slots[a] = strata::core::BatchPenaltySlot{sl.ids.data(), (long long) sl.ids.size(),
-                                                                tok + first[a], batch_mtp ? 2 : 1,
-                                                                sl.penalty_last_n};
-                    b_bpen_rows[first[a]] = strata::core::BatchPenaltyRow{a, 0};
-                    if (batch_mtp) b_bpen_rows[first[a] + 1] = strata::core::BatchPenaltyRow{a, 1};
-                }
-                strata::core::build_batch_penalty_rows(b_slots, A, b_bpen_rows, S, b_pen_cap, b_pen);
-                const strata::core::OnDevice on_h(hist_dev);
-                if (cudaMemcpy(d_hist, b_pen.hist.data(),
-                               (size_t) S * (size_t) b_pen_cap * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
-                    std::printf("ERR batch penalties: the history upload failed\n");
-                    return false;
-                }
-                ver.set_slot_histories(d_hist, b_pen_cap, b_pen.hist_len.data(), S);
-            } else
-                ver.set_slot_histories(nullptr, 0, nullptr, 0);   // no penalties: the neutral window, unchanged
+            // bfeafd: stage per-row penalty histories for this window (shared helper with pump()).
+            strata::core::BatchPenaltySlot b_slots[strata::kernels::kVerifyMaxT];
+            strata::core::BatchPenaltyRow b_bpen_rows[strata::kernels::kVerifyMaxT];
+            for (int t = 0; t < S; ++t) b_bpen_rows[t] = strata::core::BatchPenaltyRow{-1, 0};
+            for (int a = 0; a < A; ++a) {
+                const BSlot& sl = bs[(size_t) active[a]];   // tail: the tokens the slot's state consumed
+                b_slots[a] = strata::core::BatchPenaltySlot{sl.ids.data(), (long long) sl.ids.size(),
+                                                            tok + first[a], batch_mtp ? 2 : 1,
+                                                            sl.penalty_last_n};
+                b_bpen_rows[first[a]] = strata::core::BatchPenaltyRow{a, 0};
+                if (batch_mtp) b_bpen_rows[first[a] + 1] = strata::core::BatchPenaltyRow{a, 1};
+            }
+            if (!stage_batch_penalties(ver, b_slots, A, b_bpen_rows, S)) return false;
 
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
@@ -12170,6 +12173,21 @@ int main(int argc, char** argv) {
                 }
                 PGroup& G = pg[(size_t) pick];
                 strata::core::progress().busy.store(true);
+                if (k == n_pipe - 1) {
+                    // bfeafd: stage per-row penalty histories before launching on the last stage (which calls
+                    // sample_rows).  Safe and race-free: stage_group[k] < 0 means the previous group on this stage
+                    // has already finished batch_poll, so d_hist and b_pen are idle.  Zero allocation.
+                    strata::core::BatchPenaltySlot b_slots[strata::kernels::kVerifyMaxT];
+                    strata::core::BatchPenaltyRow b_bpen_rows[strata::kernels::kVerifyMaxT];
+                    for (int t = 0; t < G.S; ++t) {
+                        const BSlot& sl = bs[(size_t) (pick * GS + t)];
+                        b_slots[t] = strata::core::BatchPenaltySlot{
+                            sl.ids.data(), (long long) sl.ids.size(), &G.tok[t], 1, sl.active ? sl.penalty_last_n : 0};
+                        b_bpen_rows[t] = sl.active ? strata::core::BatchPenaltyRow{t, 0}
+                                                   : strata::core::BatchPenaltyRow{-1, 0};
+                    }
+                    if (!stage_batch_penalties(stage_verifier(k), b_slots, G.S, b_bpen_rows, G.S)) return false;
+                }
                 if (!stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;

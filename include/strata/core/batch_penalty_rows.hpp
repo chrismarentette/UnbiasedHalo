@@ -76,6 +76,7 @@ inline void build_batch_penalty_rows(const BatchPenaltySlot* slots, int n_slots,
     if (n_rows <= 0 || cap <= 0) return;
     out.hist.assign((size_t) n_rows * (size_t) cap, -1);
     out.hist_len.assign((size_t) n_rows, 0);
+    if (rows == nullptr || slots == nullptr || n_slots <= 0) return;
 #if defined(STRATA_NEGCTL_BATCH_PENALTY_ZERO)   // planted break (bfeafd negctl): penalties dropped, as pre-bfeafd
     (void) slots;
     (void) n_slots;
@@ -98,10 +99,10 @@ inline void build_batch_penalty_rows(const BatchPenaltySlot* slots, int n_slots,
 #if defined(STRATA_NEGCTL_BATCH_PENALTY_LEAK)   // planted break: read the PREVIOUS slot's tail into this row
         const BatchPenaltySlot& leak = slots[(size_t) ((s + n_slots - 1) % n_slots)];
         const int32_t* ltail = leak.n_tail > 0 && leak.tail != nullptr ? leak.tail : nullptr;
-        const long long lcount = ltail != nullptr ? std::min<long long>(leak.n_tail, avail) : 0;
-        for (int i = 0; i < lcount; ++i) row[cap - lcount + i] = ltail[(size_t) (leak.n_tail - lcount + i)];
+        const long long lcount = ltail != nullptr ? std::min<long long>({leak.n_tail, avail, (long long) cap}) : 0;
+        for (long long i = 0; i < lcount; ++i) row[cap - lcount + i] = ltail[(size_t) (leak.n_tail - lcount + i)];
         const int32_t* lwin = ltail != nullptr ? nullptr : leak.window;
-        const int lk = leak.n_window > 0 ? std::min(k_eff, leak.n_window - 1) : -1;
+        const int lk = leak.n_window > 0 ? std::min({k_eff, leak.n_window - 1, cap - 1}) : -1;
         if (lwin != nullptr && lk >= 0)
             for (int i = 0; i <= lk; ++i) row[cap - 1 - i] = lwin[(size_t) i];
         out.hist_len[(size_t) t] = take;
