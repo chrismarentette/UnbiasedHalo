@@ -327,9 +327,11 @@ public:
     /// for its doorbell, #31); batch_poll then makes no CUDA call before every layer is served.
     int batch_serve(PoolMultiFn pool, void* user);
     void set_external_serve(bool on) { ext_serve_.store(on, std::memory_order_release); }
-    /// A slot's sampling (temperature / top_p / top_k / min_p / seed; penalties are not applied in batch windows):
-    /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
-    /// default.  Set on the first stage, it reaches the last.
+    /// A slot's sampling (temperature / top_p / top_k / min_p / seed): its row is drawn again on the last stage
+    /// with Philox(seed, position), as a solo window draws it.  Repetition penalties apply per row once the
+    /// caller stages the window's per-row histories with set_slot_histories (bfeafd); until it does, a row's
+    /// penalty_last_n stays 0 - the byte-for-byte neutral call.  Greedy by default.  Set on the first stage,
+    /// it reaches the last.
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
@@ -341,6 +343,19 @@ public:
         if (slot >= 0 && slot < (int) slot_head_subset_.size())
             slot_head_subset_[(size_t) slot] = use_subset ? (uint8_t) 1 : (uint8_t) 0;
         if (next_) next_->set_slot_head_vocab(slot, use_subset);
+    }
+    /// The batch window's per-row penalty histories (core/batch_penalty_rows.hpp, bfeafd): a device matrix of
+    /// `n_rows` rows x `cap` int32 slots, row t the trailing token window of window row t (most recent LAST),
+    /// `row_hist_len[t]` the penalty_last_n that row applies (0: none, the sampler call stays byte-for-byte
+    /// the neutral one).  The caller uploads the matrix before every window (build it with
+    /// `build_batch_penalty_rows`) and hands the SAME device buffer here; nothing is allocated on this call.
+    /// Null (the default) keeps every row penalty-free, exactly like before.  Mirrored onto a pipelined twin.
+    void set_slot_histories(const int32_t* d_hist, int cap, const int* row_hist_len, int n_rows) {
+        b_hist_d_ = d_hist;
+        b_hist_cap_ = d_hist != nullptr && cap > 0 ? cap : 0;
+        const int n = d_hist != nullptr && row_hist_len != nullptr ? (n_rows < 8 ? n_rows : 8) : 0;
+        for (int t = 0; t < 8; ++t) b_hist_len_[t] = t < n && row_hist_len[t] > 0 ? row_hist_len[t] : 0;
+        if (next_) next_->set_slot_histories(d_hist, cap, row_hist_len, n_rows);
     }
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
@@ -523,6 +538,12 @@ private:
     std::chrono::steady_clock::time_point ext_checked_{};   ///< batch_poll's last check with external serving
     int32_t b_out_[8] = {};
     std::vector<strata::kernels::SamplerParams> slot_sp_;
+    // set_slot_histories: the batch window's per-row penalty histories (device matrix, rows of b_hist_cap_;
+    // b_hist_len_[t] the effective penalty_last_n of window row t, 0 = none).  All-default: no penalties,
+    // sample_rows' calls are exactly what they were.
+    const int32_t* b_hist_d_ = nullptr;
+    int b_hist_cap_ = 0;
+    int b_hist_len_[8] = {};
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;

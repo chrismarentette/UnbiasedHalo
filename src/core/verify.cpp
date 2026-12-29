@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/batch_penalty_rows.hpp"   // bfeafd: the batch rows' per-row penalty windows (clamp helper)
 #include "strata/core/verify_release.hpp"   // 7d8f78 (basalt@1b756af7): the released-window verdicts, host-tested pure
 #include "strata/core/defer_commit_policy.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -4454,9 +4455,21 @@ bool Verifier::sample_rows(int S, std::string& err) {
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         if (sp.greedy || sp.temperature <= 0.0f) continue;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-        sp.penalty_last_n = 0;
+        // bfeafd: the row's real repetition penalties.  The engine staged this window's per-row histories with
+        // set_slot_histories (core/batch_penalty_rows.hpp): the row's last `n_pen` stored tokens are exactly the
+        // trailing window solo `penalty_rows` would stage at this position, so the pick is the solo pick.  No
+        // history staged (or the slot has no penalties): n_pen stays 0 and the call below is byte-for-byte the
+        // neutral one it always was (the pre-bfeafd behavior for greedy and unpenalized rows).
+        const int32_t* hist = nullptr;
+        int n_pen = 0;
+        if (b_hist_cap_ > 0 && t < 8 && b_hist_len_[t] > 0) {
+            n_pen = strata::core::batch_row_effective_penalty_n(sp.penalty_last_n, b_hist_len_[t], b_hist_cap_);
+            if (n_pen > 0)
+                hist = b_hist_d_ + (size_t) t * (size_t) b_hist_cap_ + (size_t) (b_hist_cap_ - n_pen);
+        }
+        sp.penalty_last_n = n_pen;
         map_head_sampling(sp);
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) srows, 1, (int) srows, nullptr, 0, sp,
+        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) srows, 1, (int) srows, hist, n_pen, sp,
                                        m_out_ + t, cs_);
         any = true;
     }
