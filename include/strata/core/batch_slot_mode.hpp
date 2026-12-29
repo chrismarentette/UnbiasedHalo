@@ -46,6 +46,14 @@ inline bool batch_window_use_subset_head(const bool* slot_use_subset, const int*
 #endif
 }
 
+/// Effective head mode for a batch window after applying the compact-only clamp: when only the compact subset head
+/// is loaded (`has_full_head == false`), the window MUST run the subset head even if a slot requested full.
+inline bool batch_window_effective_subset_head(const bool* slot_use_subset, const int* row_slots, int n_rows,
+                                               int max_slots, bool fallback_subset, bool has_full_head) {
+    if (!has_full_head) return true;
+    return batch_window_use_subset_head(slot_use_subset, row_slots, n_rows, max_slots, fallback_subset);
+}
+
 /// Why batch admission must refuse a request whose windows would share the batch graph banks with the slots that
 /// are already live (`Ok` = admit).  A request may join the batch windows only when its graph bank is the one the
 /// live slots' windows use:

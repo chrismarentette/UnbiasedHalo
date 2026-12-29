@@ -111,6 +111,33 @@ int main() {
     check(batch_admit_check(2, 2, true, true, false) == BatchAdmit::NeedsFullHeadUnavailable,
           "passes match but only the compact head is loaded: refuse");
 
+    // ---- R2 blocker regression tests -------------------------------------------------
+    // Blocker 1: pre-mutation admission gate contract leaves active loop passes untouched on refusal.
+    {
+        int global_loop_passes = 2;
+        const int req_loop_passes = 4;
+        if (batch_admit_check(req_loop_passes, global_loop_passes, true, false, true) == BatchAdmit::Ok)
+            global_loop_passes = req_loop_passes;
+        check(global_loop_passes == 2, "pre-mutation gate refuses mismatch without mutating global loop passes");
+    }
+    // Blocker 2: pad / released / idle slots reset to true (neutral for conservative AND) do not force full head.
+    {
+        bool modes[] = {true, false, true};   // slot 1 was full-head
+        modes[1] = true;                      // reset on BDONE / BYIELD / init_slots / pad row
+        const int rows_with_pad[] = {0, 1, 2};
+        check(batch_window_use_subset_head(modes, rows_with_pad, 3, 3, false),
+              "pad/released slot reset to neutral true keeps subset window on subset head");
+    }
+    // Blocker 3: compact-only head (has_full_head == false) forces subset head even when a slot requests full.
+    {
+        const bool modes[] = {false, true};
+        const int rows[] = {0, 1};
+        check(strata::core::batch_window_effective_subset_head(modes, rows, 2, 2, false, /*has_full_head=*/false),
+              "compact-only head clamps window to subset even when a slot requests full");
+        check(!strata::core::batch_window_effective_subset_head(modes, rows, 2, 2, true, /*has_full_head=*/true),
+              "full head available preserves conservative AND when a slot requests full");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "batch_slot_mode_test: %d FAILED\n", failures);
         return 1;

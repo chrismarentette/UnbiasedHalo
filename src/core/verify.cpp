@@ -722,7 +722,8 @@ bool Verifier::window_head_subset(const int* rows, int S) const {
                                                                   : head_vocab_subset_;
         ids[t] = t;
     }
-    return strata::core::batch_window_use_subset_head(modes, ids, S, S, head_vocab_subset_);
+    const bool has_full = head_ == nullptr || head_->has_full() || !head_->has_subset();
+    return strata::core::batch_window_effective_subset_head(modes, ids, S, S, head_vocab_subset_, has_full);
 }
 
 void Verifier::set_head_vocab_subset(bool on) {
@@ -3812,7 +3813,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
-    slot_head_subset_.assign(slots.size(), head_vocab_subset_ ? (uint8_t) 1 : (uint8_t) 0);   // f7e966: until set_slot_head_vocab
+    slot_head_subset_.assign(slots.size(), (uint8_t) 1);   // f7e966: neutral for conservative AND until set_slot_head_vocab
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     return true;
@@ -4278,15 +4279,19 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // subset slot never runs over a vocabulary whose rows lost its request's excluded tokens and vice versa).  The
     // mode is window-scoped: bkey()/stage_batch/capture take it, and the global flag is restored below so a solo
     // request whose prompt read interleaves with these windows keeps the head its own request asked for.
-    const bool saved_head = head_vocab_subset_;
+    struct ScopedHeadSubset {
+        bool& ref;
+        bool saved;
+        ~ScopedHeadSubset() { ref = saved; }
+    };
+    const ScopedHeadSubset head_guard{head_vocab_subset_, head_vocab_subset_};
     head_vocab_subset_ = window_head_subset(rows, S);
     win_head_slot_ = head_slot();   // the bank this window and its commit graph key on
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) { win_head_slot_ = -1; head_vocab_subset_ = saved_head; return false; }
+    if (!stage_batch(rows, S, 0, tokens, pos, err)) { win_head_slot_ = -1; return false; }
     strata::core::GapTimer hg_gap(strata::core::kGapVerify);
     const cudaError_t le = exec_bm_[bkey(rows, S, 0)].launch(cs_);
     hg_gap.stop();
     last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows came out of
-    head_vocab_subset_ = saved_head;
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
@@ -4467,15 +4472,19 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     // f7e966: same window-scoped head mode as run_slot_rows (see the note there); this window's commit graph is
     // launched with the same key right below, and batch_poll's sample_rows reads last_head_vocab_subset_.
-    const bool saved_head = head_vocab_subset_;
+    struct ScopedHeadSubset {
+        bool& ref;
+        bool saved;
+        ~ScopedHeadSubset() { ref = saved; }
+    };
+    const ScopedHeadSubset head_guard{head_vocab_subset_, head_vocab_subset_};
     head_vocab_subset_ = window_head_subset(rows, S);
     win_head_slot_ = head_slot();
-    if (!stage_batch(rows, S, base, tokens, pos, err)) { win_head_slot_ = -1; head_vocab_subset_ = saved_head; return false; }
+    if (!stage_batch(rows, S, base, tokens, pos, err)) { win_head_slot_ = -1; return false; }
     cudaError_t le = cudaSuccess;
     { const strata::core::GapTimer hg_gap(strata::core::kGapVerify);
       le = exec_bm_[bkey(rows, S, base)].launch(cs_); }
     last_head_vocab_subset_ = head_slot() != 0;   // the head this window's rows come out of
-    head_vocab_subset_ = saved_head;
     if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
         const strata::core::GapTimer hg_gapc(strata::core::kGapCommit);
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
