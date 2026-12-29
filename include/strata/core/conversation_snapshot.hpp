@@ -29,8 +29,12 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 // The copies are complete on return; the residency refresh is queued on the legacy stream like the restore's.
 // `queued`: the copies are only queued on the private copy stream, the refresh is ordered after them on the device,
 // and the caller synchronizes the device before it reads or writes either state.
+// `keep_prefix_tokens`: nonzero only when the destination already holds byte-identical K/V pages strictly below
+// floor(keep_prefix_tokens / page_size) * page_size (and completed indexer blocks strictly below
+// floor(keep_prefix_tokens / idx_block)), matching conversation_kv_save's unchanged_tokens contract.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool include_index, std::string& error, bool queued = false);
+                          int64_t upto, bool include_index, std::string& error, bool queued = false,
+                          int64_t keep_prefix_tokens = 0);
 // The first `upto` tokens of an image captured at `captured` tokens: the leading bytes of each buffer (cells come
 // first in the identity layout, as conversation_kv_save takes them), the image untouched.  Cells and indexer rows
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole

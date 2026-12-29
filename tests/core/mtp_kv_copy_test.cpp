@@ -8,6 +8,8 @@
 //   -DNEG_CTL=4: assert overlapping src/dst buffer alias is ACCEPTED (must fail RED rc=1).
 //   -DNEG_CTL=5: assert mixed kv_mode 0->2 sets use_device_to_device=true (must fail RED rc=1).
 //   -DNEG_CTL=6: reverse slot -> main copy direction (must fail direction check RED rc=1).
+//   -DNEG_CTL=7: ceil-align keep_cells instead of floor-aligning (skips partial boundary page, must fail RED rc=1).
+//   -DNEG_CTL=8: zero ring_b0/ring_b1 on delta ring copy (must fail ring invariant check RED rc=1).
 
 #include "strata/core/mtp_kv_copy.hpp"
 
@@ -462,6 +464,146 @@ void test_slot_to_main_direction() {
     CHECK(p.ring_b0 == 9);  // max(0, 25 - 16), using destination (main) n_slots!
 }
 
+void test_delta_keep_cells_0ulp() {
+    using namespace strata::core;
+    const int64_t max_cells = 256;
+    const int64_t page_size = 4;
+    const int64_t n_head_kv = 2;
+    const int64_t head_dim = 256;
+
+    struct Fmt {
+        const char* name;
+        bool q4, int8, hybrid, rot;
+        size_t per_k, per_v, per_ks, per_vs;
+    };
+    const Fmt fmts[] = {
+        {"f16", false, false, false, false, 512, 512, 0, 0},
+        {"int8", false, true, false, false, 256, 256, 8, 8},
+        {"int8_rot", false, true, false, true, 256, 256, 8, 8},
+        {"q4", true, false, false, false, 144, 144, 0, 0},
+        {"hybrid", false, false, true, false, 256, 144, 8, 0},
+    };
+    const int64_t uptos[] = {0, 1, 3, 4, 5, 63, 64, 65, 255, 256};
+    for (const Fmt& f : fmts) {
+        const size_t full_k = static_cast<size_t>(max_cells * n_head_kv) * f.per_k;
+        const size_t max_buf = full_k + 64;
+        for (int64_t upto : uptos) {
+            const int64_t keeps[] = {0, upto / 2, upto > 0 ? upto - 1 : 0, upto};
+            for (int64_t kc : keeps) {
+                MockPools src_p, dst_p;
+                src_p.init(max_buf, 0xAA);
+                src_p.fill_pattern(0x41);
+                dst_p.init(max_buf, 0xD5);
+
+                MtpKvCopyDesc from = make_desc(max_cells, page_size, n_head_kv, head_dim);
+                MtpKvCopyDesc to = make_desc(max_cells, page_size, n_head_kv, head_dim);
+                from.kv_q4 = to.kv_q4 = f.q4;
+                from.kv_int8 = to.kv_int8 = f.int8;
+                from.kv_hybrid = to.kv_hybrid = f.hybrid;
+                from.kv_rot = to.kv_rot = f.rot;
+                from.keep_cells = to.keep_cells = kc;
+                src_p.fill_ptrs(from);
+                dst_p.fill_ptrs(to);
+                if (!f.per_ks) { from.pools[2] = to.pools[2] = nullptr; }
+                if (!f.per_vs) { from.pools[3] = to.pools[3] = nullptr; }
+
+                MtpKvCopyPlan full_plan{}, delta_plan{};
+                std::string err;
+                MtpKvCopyDesc full_from = from, full_to = to;
+                full_from.keep_cells = full_to.keep_cells = 0;
+                CHECK(plan_mtp_kv_copy(full_from, full_to, upto, full_plan, &err));
+                CHECK(plan_mtp_kv_copy(from, to, upto, delta_plan, &err));
+
+                const int64_t exp_keep = (kc / page_size) * page_size;
+#if defined(NEG_CTL) && NEG_CTL == 7
+                const int64_t bad_keep = ((kc + page_size - 1) / page_size) * page_size;
+                const int64_t copy_keep = bad_keep <= delta_plan.cells ? bad_keep : exp_keep;
+#else
+                const int64_t copy_keep = exp_keep;
+#endif
+                CHECK(delta_plan.keep_cells == exp_keep);
+                CHECK(delta_plan.cells == full_plan.cells);
+
+                // Pre-populate ONLY the guaranteed-synced prefix [0, exp_keep) in dst; leave [exp_keep, ...) poisoned.
+                const size_t per_cell[4] = {
+                    static_cast<size_t>(n_head_kv) * f.per_k,
+                    static_cast<size_t>(n_head_kv) * f.per_v,
+                    static_cast<size_t>(n_head_kv) * f.per_ks,
+                    static_cast<size_t>(n_head_kv) * f.per_vs,
+                };
+                for (int i = 0; i < 4; ++i) {
+                    const size_t exp_skip = static_cast<size_t>(exp_keep) * per_cell[i];
+                    CHECK(delta_plan.skip_bytes[i] == exp_skip);
+                    CHECK(delta_plan.bytes[i] == full_plan.bytes[i] - exp_skip);
+                    if (full_plan.bytes[i] == 0) continue;
+                    std::memcpy(dst_p.buf[i].data(), src_p.buf[i].data(), exp_skip);
+                    const size_t sim_skip = static_cast<size_t>(copy_keep) * per_cell[i];
+                    if (full_plan.bytes[i] > sim_skip) {
+                        std::memcpy(dst_p.buf[i].data() + sim_skip, src_p.buf[i].data() + sim_skip,
+                                    full_plan.bytes[i] - sim_skip);
+                    }
+                    // 0-ULP byte-exact match across the full [0, full_plan.bytes[i]) extent.
+                    CHECK(std::memcmp(dst_p.buf[i].data(), src_p.buf[i].data(), full_plan.bytes[i]) == 0);
+                    // Bytes past full_plan.bytes[i] remain untouched sentinel poison.
+                    CHECK(dst_p.buf[i][full_plan.bytes[i]] == 0xD5);
+                }
+            }
+        }
+    }
+
+    // Ring and streaming residency refresh remain active even when 0 delta bytes remain.
+    {
+        MockPools src_p, dst_p;
+        src_p.init(256 * 2 * 512, 0x11);
+        dst_p.init(256 * 2 * 512, 0x22);
+        MtpKvCopyDesc f = make_desc(256, 4, 2, 256);
+        MtpKvCopyDesc t = make_desc(256, 4, 2, 256);
+        f.kv_mode = t.kv_mode = 2;
+        f.n_slots = t.n_slots = 8;
+        f.keep_cells = t.keep_cells = 64;
+        src_p.fill_ptrs(f);
+        dst_p.fill_ptrs(t);
+        MtpKvCopyPlan p{};
+        std::string err;
+        CHECK(plan_mtp_kv_copy(f, t, 64, p, &err));
+        CHECK(!p.needs_copy());
+        CHECK(p.need_ring_restore);
+        CHECK(p.needs_work());
+#if defined(NEG_CTL) && NEG_CTL == 8
+        p.ring_b0 = 0;
+        p.ring_b1 = 0;
+#endif
+        CHECK(p.ring_b1 == 16 && p.ring_b0 == 8);
+
+        // Streaming mode: need_stream_reset stays true with 0 delta bytes.
+        f.kv_mode = t.kv_mode = 1;
+        CHECK(plan_mtp_kv_copy(f, t, 64, p, &err));
+        CHECK(!p.needs_copy());
+        CHECK(p.need_stream_reset);
+        CHECK(p.needs_work());
+    }
+
+    // Reject mismatched, negative, and out-of-range keep_cells.
+    {
+        MockPools src_p, dst_p;
+        src_p.init(256 * 2 * 512, 0x11);
+        dst_p.init(256 * 2 * 512, 0x22);
+        MtpKvCopyDesc f = make_desc(256, 4, 2, 256);
+        MtpKvCopyDesc t = make_desc(256, 4, 2, 256);
+        src_p.fill_ptrs(f);
+        dst_p.fill_ptrs(t);
+        MtpKvCopyPlan p{};
+        std::string err;
+
+        f.keep_cells = 8; t.keep_cells = 4;
+        CHECK(!plan_mtp_kv_copy(f, t, 16, p, &err));
+        f.keep_cells = t.keep_cells = -1;
+        CHECK(!plan_mtp_kv_copy(f, t, 16, p, &err));
+        f.keep_cells = t.keep_cells = 17;
+        CHECK(!plan_mtp_kv_copy(f, t, 16, p, &err));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -470,6 +612,7 @@ int main() {
     test_rejections_and_format_guards();
     test_format_ids_match_snapshot_spec();
     test_slot_to_main_direction();
+    test_delta_keep_cells_0ulp();
     if (g_failures > 0) {
         std::fprintf(stderr, "mtp_kv_copy_test: FAILED (%d failures)\n", g_failures);
         return 1;

@@ -45,15 +45,18 @@ struct MtpKvCopyDesc {
     bool has_host_pools = false;
     bool has_ring_pools = false;
     bool stream_map_matches = false;
-    void* pools[4] = {};  ///< Authoritative pools (host.* when kv_mode != 0): {k, v, k_scale, v_scale}.
+    int64_t keep_cells = 0;  ///< Unchanged prefix token/cell watermark (floored to page_size; 0 = full copy).
+    void* pools[4] = {};     ///< Authoritative pools (host.* when kv_mode != 0): {k, v, k_scale, v_scale}.
 };
 
 struct MtpKvCopyPlan {
     int format = 0;
     int64_t upto = 0;
     int64_t cells = 0;
+    int64_t keep_cells = 0;
     int64_t ring_b0 = 0;
     int64_t ring_b1 = 0;
+    std::array<size_t, 4> skip_bytes = {};
     std::array<size_t, 4> bytes = {};
     std::array<const void*, 4> src = {};
     std::array<void*, 4> dst = {};
@@ -188,6 +191,14 @@ inline bool plan_mtp_kv_copy(const MtpKvCopyDesc& from, const MtpKvCopyDesc& to,
         mtp_kv_detail::set_err(err, "mtp kv copy: direct K/V copy between different layouts");
         return false;
     }
+    if (from.keep_cells != to.keep_cells) {
+        mtp_kv_detail::set_err(err, "mtp kv copy: mismatched keep_cells");
+        return false;
+    }
+    if (from.keep_cells < 0 || from.keep_cells > upto) {
+        mtp_kv_detail::set_err(err, "mtp kv copy: invalid keep_cells extent");
+        return false;
+    }
     for (size_t i = 0; i < 4; ++i) {
         if (lf.bytes[i] == 0) continue;
         if (from.pools[i] == nullptr || to.pools[i] == nullptr) {
@@ -206,15 +217,21 @@ inline bool plan_mtp_kv_copy(const MtpKvCopyDesc& from, const MtpKvCopyDesc& to,
         }
     }
 
+    const int64_t aligned_keep = (from.keep_cells / from.page_size) * from.page_size;
     MtpKvCopyPlan p{};
     p.format = lf.format;
     p.upto = upto;
     p.cells = lf.cells;
-    p.bytes = lf.bytes;
+    p.keep_cells = aligned_keep;
     for (size_t i = 0; i < 4; ++i) {
         if (lf.bytes[i] == 0) continue;
-        p.src[i] = from.pools[i];
-        p.dst[i] = to.pools[i];
+        const size_t skip =
+            lf.cells > 0 ? (lf.bytes[i] / static_cast<size_t>(lf.cells)) * static_cast<size_t>(aligned_keep) : 0;
+        p.skip_bytes[i] = skip;
+        p.bytes[i] = lf.bytes[i] - skip;
+        if (p.bytes[i] == 0) continue;
+        p.src[i] = static_cast<const uint8_t*>(from.pools[i]) + skip;
+        p.dst[i] = static_cast<uint8_t*>(to.pools[i]) + skip;
     }
     p.use_device_to_device = (from.kv_mode == 0 && to.kv_mode == 0);
     p.need_stream_reset = (to.kv_mode == 1);

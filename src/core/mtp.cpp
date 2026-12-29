@@ -1684,7 +1684,7 @@ MtpKvCopyDesc make_mtp_kv_copy_desc(const QsaState& st, const ModelGeometry& g,
 }
 }  // namespace
 
-bool MtpDrafter::copy_kv_from(MtpDrafter& src, int64_t upto, std::string& err) {
+bool MtpDrafter::copy_kv_from(MtpDrafter& src, int64_t upto, std::string& err, int64_t keep_prefix_tokens) {
     if (&src == this) { err = "mtp kv copy: source and destination are identical"; return false; }
     if (src.device_ != device_) { err = "mtp kv copy: source and destination are on different devices"; return false; }
     if (src.chain_live_ || chain_live_) { err = "mtp kv copy: a pipelined chain is still in flight"; return false; }
@@ -1694,8 +1694,10 @@ bool MtpDrafter::copy_kv_from(MtpDrafter& src, int64_t upto, std::string& err) {
     const OnDevice on_device(device_);
     const strata::kernels::QsaShapes s_src = shapes_of(*src.g_);
     const strata::kernels::QsaShapes s_dst = shapes_of(*g_);
-    const MtpKvCopyDesc from = make_mtp_kv_copy_desc(src.st_, *src.g_, s_src);
-    const MtpKvCopyDesc to = make_mtp_kv_copy_desc(st_, *g_, s_dst);
+    MtpKvCopyDesc from = make_mtp_kv_copy_desc(src.st_, *src.g_, s_src);
+    MtpKvCopyDesc to = make_mtp_kv_copy_desc(st_, *g_, s_dst);
+    from.keep_cells = keep_prefix_tokens;
+    to.keep_cells = keep_prefix_tokens;
     MtpKvCopyPlan plan{};
     if (!plan_mtp_kv_copy(from, to, upto, plan, &err)) return false;
     if (!plan.needs_work()) return true;

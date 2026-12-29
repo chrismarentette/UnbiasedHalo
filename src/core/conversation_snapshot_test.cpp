@@ -363,6 +363,40 @@ int main() {
                 SessionKvSource none;
                 check(!conversation_kv_source(none,f.state,f.g,-1,index,err),"K/V source rejects an invalid extent");
             }
+            {
+                // unbiased-halo:5a3089: delta conversation_kv_copy into a salted destination matches full copy byte-for-byte;
+                // invalid keep_prefix_tokens fails closed; dirtying below watermark with keep=0 restores exact match.
+                Fixture dst(fmt, mode);
+                dst.fill(13);
+                check(conversation_kv_copy(f.state, dst.state, f.g, upto, index, err, false, 0),
+                      "full direct K/V copy baseline");
+                check(!conversation_kv_copy(f.state, dst.state, f.g, upto, index, err, false, -1),
+                      "reject negative keep_prefix_tokens");
+                check(!conversation_kv_copy(f.state, dst.state, f.g, upto, index, err, false, upto + 1),
+                      "reject keep_prefix_tokens > upto");
+                const int64_t keep_tok = upto > 0 ? upto / 2 : 0;
+                if (upto > 0) {
+                    dst.fill_after(0xD5, keep_tok);
+                    f.fill_after(91, keep_tok);
+                }
+                check(conversation_kv_copy(f.state, dst.state, f.g, upto, index, err, false, keep_tok),
+                      "delta direct K/V copy");
+                cuda_check(cudaDeviceSynchronize());
+                ConversationKv want, got;
+                check(conversation_kv_save(want, f.state, f.g, upto, index, err) &&
+                      conversation_kv_save(got, dst.state, f.g, upto, index, err) && equal(want, got),
+                      "delta direct K/V copy is byte-exact vs source");
+                if (upto > 0) {
+                    f.fill(47);  // dirty bytes strictly below the old watermark
+                    check(conversation_kv_copy(f.state, dst.state, f.g, upto, index, err, false, 0),
+                          "invalidated watermark forces full direct K/V copy");
+                    cuda_check(cudaDeviceSynchronize());
+                    check(conversation_kv_save(want, f.state, f.g, upto, index, err) &&
+                          conversation_kv_save(got, dst.state, f.g, upto, index, err) && equal(want, got),
+                          "full direct K/V copy repairs dirtied prefix below watermark");
+                }
+                f.fill(13);
+            }
             if (mode==1) {
                 std::vector<int32_t> table((size_t)f.state.n_pages);
                 cuda_check(cudaMemcpy(table.data(),f.state.page_table,table.size()*4,cudaMemcpyDeviceToHost));

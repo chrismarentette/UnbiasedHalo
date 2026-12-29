@@ -221,10 +221,15 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 } // namespace
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool index, std::string& error, bool queued) {
+                          int64_t upto, bool index, std::string& error, bool queued,
+                          int64_t keep_prefix_tokens) {
     Layout lf{}, lt{};
     if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error) ||
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
+    if (keep_prefix_tokens < 0 || keep_prefix_tokens > upto) {
+        error = "conversation snapshot: invalid unchanged prefix";
+        return false;
+    }
     if (lf.format != lt.format || lf.cells != lt.cells || lf.page_size != lt.page_size ||
         lf.pooled_rows != lt.pooled_rows || lf.data != lt.data || lf.value_data != lt.value_data ||
         lf.scales != lt.scales || lf.value_scales != lt.value_scales || lf.pooled != lt.pooled) {
@@ -235,13 +240,25 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
     // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
+    // When `keep_prefix_tokens` > 0, skip completed pages/indexer blocks strictly before it (same formula as
+    // conversation_kv_save); partial boundary pages and the moving spare row are always recopied.
+    const int64_t whole_cells = (keep_prefix_tokens / lf.page_size) * lf.page_size;
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-        const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
+        const size_t keep =
+            i == 4 ? (index ? size_t(keep_prefix_tokens / strata::kernels::qsa_real_shapes().idx_block) *
+                                  g.idx_key_dim * 4
+                            : 0)
+                   : (lf.cells ? (sizes[i] / size_t(lf.cells)) * size_t(whole_cells) : 0);
+        if (keep > sizes[i]) { error = "conversation snapshot: unchanged prefix exceeds K/V payload"; return false; }
+        const size_t n = sizes[i] - keep;
+        if (!n) continue;
+        const cudaError_t e = conversation_detail::copy_nonblocking(
+            static_cast<uint8_t*>(dst[i]) + keep, static_cast<const uint8_t*>(src[i]) + keep, n, queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
     if (queued && to.kv_mode != 0) {

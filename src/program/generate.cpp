@@ -26,6 +26,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/refill_drain.hpp"   // 7d8f78 (basalt@11ff19f7): drain a failed refill before slot reuse
 #include "strata/core/batch_penalty_rows.hpp"   // bfeafd: the batch windows' per-row penalty histories (pure host)
+#include "strata/core/slot_copy_watermark.hpp"  // 5a3089: per-slot sync watermark for delta direct slot copies (pure host)
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
@@ -11686,9 +11687,11 @@ int main(int argc, char** argv) {
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
+            strata::core::SlotCopyWatermark wm;   ///< 5a3089: last direct sync watermark with main (invalidated on mismatch)
             ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        strata::core::SlotCopyMainState main_wm;   ///< 5a3089: main session epoch/gen for delta direct slot copies
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -11760,6 +11763,7 @@ int main(int argc, char** argv) {
             BSlot& sl = bs[(size_t) b];
             sl.cached = false;
             sl.partial = false;
+            sl.wm.reset();
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
             sl.checks.clear();
@@ -12076,6 +12080,7 @@ int main(int argc, char** argv) {
                 slot_mtp[(size_t) b]->set_ple_session(bslot_ss[0][(size_t) b].get());
             }
             bslot_lazy.mark_allocated(b);
+            bs[(size_t) b].wm.reset();
             std::fprintf(stderr, "strata batch: lazy slot %d allocated (%d/%d live, %.2f GiB each, "
                                  "%llu allocs total, %.2f GiB borrowed)\n",
                          b, bslot_lazy.allocated_count(), bslot_lazy.max_slots(),
@@ -12084,12 +12089,14 @@ int main(int argc, char** argv) {
                          (double) bslot_lazy.total_borrowed_bytes() / 1073741824.0);
             return true;
         };
-        auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+        auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e,
+                                    int64_t keep_tokens, const ConvCheckpoint* at = nullptr) -> bool {
             if (!slot_all_stages_allocated(b)) {
                 e = "batch slot " + std::to_string(b) + " is not allocated on every stage";
                 return false;
             }
             const int64_t upto = (int64_t) ids.size();
+            const int64_t kv_keep = at != nullptr ? 0 : keep_tokens;
             auto sync_all = [&]() {
                 bool ok = true;
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -12110,13 +12117,25 @@ int main(int argc, char** argv) {
                 strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
                 strata::core::SessionState& to = into_slot ? slot_ss : main_ss;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (!strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued)) return failed();
+                if (at == nullptr && !strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued))
+                    return failed();
                 for (int64_t j = 0; j < from.qsa_alloc; ++j)
                     if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                            to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued))
+                                                            to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued,
+                                                            kv_keep))
                         return failed();
             }
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
+            // Checkpoint-target resume (at != nullptr): restore the checkpoint's running state and spare pooled row
+            // AFTER all KV copies have drained so idx_pooled[row] holds the checkpoint's dead row (5a3089).
+            if (at != nullptr) {
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
+                        return false;
+                }
+            }
             return true;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
@@ -12126,28 +12145,52 @@ int main(int argc, char** argv) {
                 return false;
             }
             const int64_t upto = (int64_t) ids.size();
+            const int64_t keep =
+                slot_copy_direct ? strata::core::slot_copy_out_keep_tokens(main_wm, bs[(size_t) b].wm, upto) : 0;
+            const int64_t draft_keep = strata::core::slot_copy_draft_keep_tokens(keep);
             if (slot_copy_direct) {
-                if (!direct_slot_copy(true, b, ids, e)) return false;
+                if (!direct_slot_copy(true, b, ids, e, keep)) {
+                    bs[(size_t) b].wm.reset();
+                    return false;
+                }
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
                 strata::core::SessionState& to = *bslot_ss[k][(size_t) b];
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    bs[(size_t) b].wm.reset();
+                    e = "batch admission: device sync failed";
+                    return false;
+                }
                 strata::core::ConversationCheckpoint ck;
                 ck.ids = ids;
                 if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                    !strata::core::conversation_checkpoint_restore(ck, to, g, e))
+                    !strata::core::conversation_checkpoint_restore(ck, to, g, e)) {
+                    bs[(size_t) b].wm.reset();
                     return false;
+                }
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                     strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e)) {
+                        bs[(size_t) b].wm.reset();
                         return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                        bs[(size_t) b].wm.reset();
+                        e = "batch admission: device sync failed";
                         return false;
+                    }
+                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e)) {
+                        bs[(size_t) b].wm.reset();
+                        return false;
+                    }
                 }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    bs[(size_t) b].wm.reset();
+                    e = "batch admission: device sync failed";
+                    return false;
+                }
             }
             if (batch_mtp) {
                 // Admission first builds the solo draft KV; copy it into the slot before drafting.  Both drafters' K/V
@@ -12156,17 +12199,33 @@ int main(int argc, char** argv) {
                 // slot drafter's stream without host staging or cudaDeviceSynchronize().
                 const strata::core::OnDevice on_mtp(mtp.device());
                 if (slot_copy_direct) {
-                    if (!slot_mtp[(size_t) b]->copy_kv_from(mtp, upto, e)) return false;
+                    if (!slot_mtp[(size_t) b]->copy_kv_from(mtp, upto, e, draft_keep)) {
+                        bs[(size_t) b].wm.reset();
+                        return false;
+                    }
                 } else {
                     strata::core::ConversationKv image;
                     if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
                         !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
                         !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
                                                                draft_geometry, upto, false, e) ||
-                        cudaDeviceSynchronize() != cudaSuccess)
+                        cudaDeviceSynchronize() != cudaSuccess) {
+                        bs[(size_t) b].wm.reset();
                         return false;
+                    }
                 }
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
+            }
+            if (slot_copy_direct) {
+                strata::core::slot_copy_record_out(main_wm, bs[(size_t) b].wm, upto);
+                if (trace) {
+                    const int km = (ss.qsa_states && ss.qsa_alloc > 0) ? ss.qsa_states[ss.qsa_ord0].kv_mode : 0;
+                    std::fprintf(stderr, "strata trace: slot %d copy out upto=%lld keep=%lld draft_keep=%lld kv_mode=%d\n",
+                                 b, (long long) upto, (long long) keep, (long long) draft_keep, km);
+                }
+            } else {
+                bs[(size_t) b].wm.reset();
+                main_wm.invalidate();
             }
             return true;
         };
@@ -12180,33 +12239,68 @@ int main(int argc, char** argv) {
             }
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
-            if (slot_copy_direct && at == nullptr) {
-                if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
+            const int64_t keep =
+                slot_copy_direct ? strata::core::slot_copy_in_keep_tokens(main_wm, bs[(size_t) b].wm, upto, at != nullptr)
+                                 : 0;
+            const int64_t draft_keep = strata::core::slot_copy_draft_keep_tokens(keep);
+            if (slot_copy_direct) {
+                if (!direct_slot_copy(false, b, at != nullptr ? at->ids : bs[(size_t) b].ids, e, keep, at)) {
+                    main_wm.invalidate();
+                    bs[(size_t) b].wm.reset();
+                    return false;
+                }
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    main_wm.invalidate();
+                    bs[(size_t) b].wm.reset();
+                    e = "batch slot restore: device sync failed";
+                    return false;
+                }
                 if (at != nullptr) {
-                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
+                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e)) {
+                        main_wm.invalidate();
+                        bs[(size_t) b].wm.reset();
                         return false;
+                    }
                 } else {
                     strata::core::ConversationCheckpoint ck;
                     ck.ids = bs[(size_t) b].ids;
                     if (!strata::core::conversation_checkpoint_save(ck, from, g, e) ||
-                        !strata::core::conversation_checkpoint_restore(ck, to, g, e))
+                        !strata::core::conversation_checkpoint_restore(ck, to, g, e)) {
+                        main_wm.invalidate();
+                        bs[(size_t) b].wm.reset();
                         return false;
+                    }
                 }
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                     strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e)) {
+                        main_wm.invalidate();
+                        bs[(size_t) b].wm.reset();
                         return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
-                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                        main_wm.invalidate();
+                        bs[(size_t) b].wm.reset();
+                        e = "batch slot restore: device sync failed";
                         return false;
+                    }
+                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e)) {
+                        main_wm.invalidate();
+                        bs[(size_t) b].wm.reset();
+                        return false;
+                    }
                 }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    main_wm.invalidate();
+                    bs[(size_t) b].wm.reset();
+                    e = "batch slot restore: device sync failed";
+                    return false;
+                }
             }
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above):
@@ -12215,17 +12309,35 @@ int main(int argc, char** argv) {
                 // cudaDeviceSynchronize().
                 const strata::core::OnDevice on_mtp(mtp.device());
                 if (slot_copy_direct) {
-                    if (!mtp.copy_kv_from(*slot_mtp[(size_t) b], upto, e)) return false;
+                    if (!mtp.copy_kv_from(*slot_mtp[(size_t) b], upto, e, draft_keep)) {
+                        main_wm.invalidate();
+                        bs[(size_t) b].wm.reset();
+                        return false;
+                    }
                 } else {
                     strata::core::ConversationKv image;
                     if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
                         !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
                                                             draft_geometry, upto, false, e) ||
                         !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                        cudaDeviceSynchronize() != cudaSuccess)
+                        cudaDeviceSynchronize() != cudaSuccess) {
+                        main_wm.invalidate();
+                        bs[(size_t) b].wm.reset();
                         return false;
+                    }
                 }
                 mtp.set_prompt_len(upto);
+            }
+            if (slot_copy_direct) {
+                strata::core::slot_copy_record_in(main_wm, bs[(size_t) b].wm, upto, at != nullptr);
+                if (trace) {
+                    const int km = (ss.qsa_states && ss.qsa_alloc > 0) ? ss.qsa_states[ss.qsa_ord0].kv_mode : 0;
+                    std::fprintf(stderr, "strata trace: slot %d copy in upto=%lld keep=%lld draft_keep=%lld ckpt=%d kv_mode=%d\n",
+                                 b, (long long) upto, (long long) keep, (long long) draft_keep, at != nullptr ? 1 : 0, km);
+                }
+            } else {
+                bs[(size_t) b].wm.reset();
+                main_wm.invalidate();
             }
             return true;
         };
@@ -12428,6 +12540,7 @@ int main(int argc, char** argv) {
                                 (long long) sl.verify_steps);
                     sl.active = false;
                     sl.cached = false;
+                    sl.wm.reset();
                     sl.checks.clear();
                     bslot_lazy.mark_active(b, false);
                     bslot_lazy.mark_cached(b, false);
@@ -12455,6 +12568,7 @@ int main(int argc, char** argv) {
                         sl.active = false;
                         ver.set_slot_head_vocab(b, true);   // f7e966: neutral for conservative AND once idle
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        if (!sl.cached) sl.wm.reset();
                         bslot_lazy.mark_active(b, false);
                         bslot_lazy.mark_cached(b, sl.cached);
                         if (bslot_lazy.enabled() && !sl.cached) reclaim_now.push_back(b);
@@ -13103,6 +13217,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
+                    main_wm.invalidate();
                     live_ok = false;
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
@@ -13537,6 +13652,7 @@ int main(int argc, char** argv) {
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
                 nan_flush = false;
+                main_wm.invalidate();
                 const size_t n_checks = checks.size();
                 live_ok = false;
                 checks.clear();
@@ -13551,6 +13667,7 @@ int main(int argc, char** argv) {
                     BSlot& sl = bs[b_i];
                     if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
                         sl.tainted = true;
+                        sl.wm.reset();
                         ++n_running;
                         // STRATA_SLOT_CKPT_MOVE reads a running slot's checkpoints (and a finished one's: lent_slot):
                         // they predate the flush, so they go now
@@ -13562,6 +13679,7 @@ int main(int argc, char** argv) {
                     } else if (sl.cached) {
                         sl.cached = false;
                         sl.partial = false;
+                        sl.wm.reset();
                         sl.checks.clear();
                         bslot_lazy.mark_cached((int) b_i, false);
                         ++n_slots;
@@ -13921,6 +14039,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (borrow) {
+                main_wm.invalidate();
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
                 if (donor == nullptr ||
@@ -13950,6 +14069,7 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes(), conversations.borrowed());
             }
             if (incoming) {
+                main_wm.invalidate();
                 const auto t0 = Clock::now();
                 if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
                         use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
@@ -14011,6 +14131,7 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes());
             }
             if (disk_better && spilled) {
+                main_wm.invalidate();
                 // the file was read and validated whole BEFORE parking or any device write above
                 const auto t0s = Clock::now();
                 strata::core::SavedConversation& img = *spilled;
@@ -14069,6 +14190,7 @@ int main(int argc, char** argv) {
                 spilled.reset();
             }
             if (want_cvec != cvec_cached || req_loop_passes != loop_passes_cached) {
+                main_wm.invalidate();
                 live_ok = false;
                 checks.clear();
                 tail_ckpt_len = -1;
@@ -14097,6 +14219,7 @@ int main(int argc, char** argv) {
             // the elastic K/V: the outgoing session is parked and this request rewrites every cell from `resume` on,
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
+                main_wm.invalidate();
                 kv_quiesce();
                 // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
                 static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
@@ -14107,7 +14230,9 @@ int main(int argc, char** argv) {
                 }
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+            if (!req_imgs.empty()) main_wm.invalidate();
             if (resume == 0) {
+                main_wm.invalidate();
                 strata::core::session_zero(ss, g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
                 for (auto& st : stages) {
@@ -14117,6 +14242,7 @@ int main(int argc, char** argv) {
                 }
                 checks.clear();
             } else if (!from_live) {
+                main_wm.invalidate();
                 ConvCheckpoint* c = nullptr;
                 for (ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;
                 bool lent = false;   // STRATA_SLOT_CKPT_MOVE: the one a slot keeps (found above)
@@ -14168,6 +14294,7 @@ int main(int argc, char** argv) {
                                  (long long) resume, lent_slot >= 0 ? lent_slot : admit_slot,
                                  lent_slot >= 0 ? "" : " (moved back into the chain)");
             }
+            main_wm.on_main_continue(resume, from_live);
             // --prefill-pipe: going on from a periodic checkpoint taken inside a planned segment (whatever restored it:
             // a checkpoint of this session, of a slot or of a parked conversation), the rest of that segment is read
             // in its chunks.  STRATA_CKPT_REREAD reads [0, resume) again in the chunks the saving read had, which it
@@ -14716,7 +14843,9 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
                     if (can && copy_to_slot(ys, pre, ye)) {
                         BSlot& sl = bs[(size_t) ys];
+                        const auto saved_wm = sl.wm;
                         sl = BSlot{};
+                        sl.wm = saved_wm;
                         sl.ids = std::move(pre);
                         sl.cached = true;
                         bslot_lazy.mark_cached(ys, true);
@@ -14740,6 +14869,7 @@ int main(int argc, char** argv) {
                     if (can) {
                         bs[(size_t) ys].cached = false;   // half written
                         bs[(size_t) ys].partial = false;
+                        bs[(size_t) ys].wm.reset();
                         bslot_lazy.mark_cached(ys, false);
                         if (bslot_lazy.enabled() && !bs[(size_t) ys].active &&
                             bslot_lazy.is_allocated(ys)) {
@@ -16763,6 +16893,7 @@ int main(int argc, char** argv) {
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
+                    bs[(size_t) admit_slot].wm.reset();
                     bslot_lazy.mark_cached(admit_slot, false);
                     if (bslot_lazy.enabled() && !bs[(size_t) admit_slot].active &&
                         bslot_lazy.is_allocated(admit_slot)) {
@@ -16780,7 +16911,9 @@ int main(int argc, char** argv) {
                     BSlot& sl = bs[(size_t) admit_slot];
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                    const auto saved_wm = sl.wm;
                     sl = BSlot{};
+                    sl.wm = saved_wm;
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     bslot_lazy.mark_active(admit_slot, true);

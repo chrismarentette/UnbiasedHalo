@@ -82,8 +82,9 @@ public:
     /// Direct event-ordered async D2D copy of draft K/V prefix [0, upto) from `src` onto this drafter's stream
     /// (unbiased-halo:203db9).  Copies the exact same bytes as conversation_kv_save + conversation_kv_restore
     /// (include_index = false) without host staging or cudaDeviceSynchronize(), ordering dst after src (RAW) and
-    /// src after dst (WAR) via per-drafter events.
-    bool copy_kv_from(MtpDrafter& src, int64_t upto, std::string& err);
+    /// src after dst (WAR) via per-drafter events.  When `keep_prefix_tokens > 0`, completed pages strictly below
+    /// floor(keep_prefix_tokens / page_size) * page_size are skipped (unbiased-halo:5a3089).
+    bool copy_kv_from(MtpDrafter& src, int64_t upto, std::string& err, int64_t keep_prefix_tokens = 0);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
     /// `head_sub` (S27) is the head's compact vocab when one is applied: the reservation shrinks with the
