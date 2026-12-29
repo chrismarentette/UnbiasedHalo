@@ -2563,7 +2563,7 @@ bool Verifier::capture_slot(int T, int slot, std::string& err) {
     const size_t n_steps = loop_plan.size();
     const int G = (split_ && T >= 2) ? 2 : 1;
     static const int dummy_nodes = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
-    const int extra_per_step = (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().lora_rank > 0) ? 21 : 0;
+    const int extra_per_step = (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().total_lora_hooks > 0) ? 21 : 0;
     const size_t est_nodes = estimate_window_nodes(n_steps, T, G, ar_on(), prof_on_ || trace_m_ != nullptr,
                                                    g_->n_expert == 256, dummy_nodes, extra_per_step);
     int min_chunks = 1;
@@ -2935,7 +2935,7 @@ bool Verifier::capture_dc_slot(int T, int slot, std::string& err) {
     const size_t n_steps = loop_plan.size();
     const int G = (split_ && T >= 2) ? 2 : 1;
     static const int dummy_nodes = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
-    const int extra_per_step = (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().lora_rank > 0) ? 21 : 0;
+    const int extra_per_step = (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().total_lora_hooks > 0) ? 21 : 0;
     const size_t est_nodes = estimate_window_nodes(n_steps, T, G, true, prof_on_ || trace_m_ != nullptr,
                                                    g_->n_expert == 256, dummy_nodes, extra_per_step) + 16u;
     int min_chunks = 1;
@@ -3798,7 +3798,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     const auto loop_plan = strata::kernels::build_loop_schedule(g_->n_layers, g_->qsa_interval, lb_, le_);
     const size_t n_steps = loop_plan.size();
     static const int dummy_nodes = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
-    const int extra_per_step = (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().lora_rank > 0) ? 21 : 0;
+    const int extra_per_step = (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().total_lora_hooks > 0) ? 21 : 0;
     const size_t est_nodes = estimate_window_nodes(n_steps, S, 1, ar_on(), prof_on_ || trace_m_ != nullptr,
                                                    g_->n_expert == 256, dummy_nodes, extra_per_step);
     int min_chunks = 1;
