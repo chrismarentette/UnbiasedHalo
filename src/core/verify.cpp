@@ -573,6 +573,10 @@ Verifier::~Verifier() {
         for (auto& slot : pbank)
             for (auto& e : slot)
                 e.destroy();
+    for (auto& pbank : exec_dc_)
+        for (auto& slot : pbank)
+            for (auto& e : slot)
+                e.destroy();
     for (cudaGraphExec_t ce : commit_exec_)
         if (ce) cudaGraphExecDestroy(ce);
     for (auto& kv : exec_bm_)
@@ -2721,9 +2725,7 @@ bool Verifier::capture_slot(int T, int slot, std::string& err) {
     return true;
 }
 
-bool Verifier::capture_commit(std::string& err) {
-    cudaGraphExec_t& cexec = commit_exec_[pass_slot()];
-    if (cexec != nullptr) return true;
+bool Verifier::record_commit(cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -2733,74 +2735,100 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin commit capture failed";
-        return false;
-    }
     bool ok = true;
     try {
-        copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-        // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
-        // state in two launches instead of two per layer (~70 graph nodes fewer; the same arithmetic per layer, bitwise).
-        // The commit runs between a window and the draft round, which on HIP waits for it.
-        static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
-        const bool commit_batch_eff = commit_batch && !loop_adapter().loaded();
-        bool gdn_batched = false;
-        if (commit_batch_eff) {
-            int64_t n_gdn = 0;
-            bool norms_ok = true;   // the per-layer loop checks each layer's ssm_norm.weight: keep that check
-            for (int64_t l = lb_; l < le_ && norms_ok; ++l)
-                if (!is_qsa_layer(g, l)) {
-                    ++n_gdn;
-                    norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
-                }
-            if (!norms_ok) ok = false;
-            else if (n_gdn > 0)
-                gdn_batched = gdn_commit_layers(
-                    ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
-                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
-                    MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
-                    beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
-                    (int) n_gdn, commit_, cs_);
-        }
-        // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
-        bool qsa_batched = false;
-        if (commit_batch_eff && ok && !g_no_batch_kv) {
-            QsaIndexerLayers il;
-            int nq = 0;
-            int64_t mc = -1;
-            bool fits = true;
-            for (int64_t l = lb_, qi = qsa_index; l < le_ && fits; ++l) {
-                if (!is_qsa_layer(g, l)) continue;
-                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
-                if (!wikn) { ok = false; fits = false; break; }
-                const QsaState& st = ss.qsa_states[qi];
-                if (nq >= QsaIndexerLayers::kMax || (mc >= 0 && st.max_cells != mc)) { fits = false; break; }
-                mc = st.max_cells;
-                il.gamma[nq] = (const float*) wikn->data;
-                il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
-                il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
-                il.block_pos[nq] = st.idx_block_pos;
-                ++nq;
-                ++qi;
-            }
-            if (ok && fits && nq > 0) {
-                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, commit_ + 2, 1,
-                                                       (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
-                qsa_batched = true;
-            }
-        }
+        copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs);
         const auto commit_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        // STRATA_COMMIT_BATCH (default on; =0 keeps the per-layer loop): batch contiguous GDN and QSA commit slots
+        // (including loop_adapter().loaded() contiguous extra slots, preserving pass_slot() isolation).
+        static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
+        bool gdn_batched = false;
+        if (commit_batch) {
+            std::vector<std::pair<int64_t, int64_t>> gdn_entries;
+            gdn_entries.reserve(commit_plan.size());
+            bool norms_ok = true;
+            for (const LoopStep& stp : commit_plan) {
+                if (is_qsa_layer(g, stp.layer)) continue;
+                norms_ok = need(LayerView(*wt_, stp.layer), "ssm_norm.weight", err) != nullptr;
+                if (!norms_ok) break;
+                gdn_entries.push_back({stp.gdn_slot, stp.layer});
+            }
+            if (!norms_ok) {
+                ok = false;
+            } else if (!gdn_entries.empty()) {
+                std::sort(gdn_entries.begin(), gdn_entries.end());
+                bool contiguous = true;
+                for (size_t i = 1; i < gdn_entries.size(); ++i) {
+                    if (gdn_entries[i].first != gdn_entries[i - 1].first + 1) {
+                        contiguous = false;
+                        break;
+                    }
+                }
+                if (contiguous) {
+                    const int64_t gdn_lo = gdn_entries.front().first;
+                    const int64_t n_gdn = (int64_t) gdn_entries.size();
+                    gdn_batched = gdn_commit_layers(
+                        ss.gdn_state + (size_t) (gdn_lo - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                        (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                        qkv_L_ + (size_t) gdn_lo * MT * C, MT * C,
+                        h_L_ + (size_t) gdn_lo * MT * C, MT * C,
+                        gate_L_ + (size_t) gdn_lo * MT * HV, beta_L_ + (size_t) gdn_lo * MT * HV,
+                        MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
+                        (int) n_gdn, commit_, cs);
+                }
+            }
+        }
+        // Batch QSA tail restore + indexer append in contiguous chunks of up to QsaIndexerLayers::kMax (16),
+        // covering both base and loop_adapter extra QSA slots (e.g. alesha-v3 loop=3 = 18 slots -> 2 launches).
+        bool qsa_batched = false;
+        if (commit_batch && ok && !g_no_batch_kv) {
+            std::vector<std::pair<int64_t, int64_t>> qsa_entries;
+            qsa_entries.reserve(commit_plan.size());
+            for (const LoopStep& stp : commit_plan) {
+                if (!is_qsa_layer(g, stp.layer)) continue;
+                qsa_entries.push_back({stp.qsa_slot, stp.layer});
+            }
+            if (!qsa_entries.empty()) {
+                std::sort(qsa_entries.begin(), qsa_entries.end());
+                bool all_ok = true;
+                size_t i = 0;
+                while (i < qsa_entries.size() && all_ok) {
+                    QsaIndexerLayers il;
+                    int nq = 0;
+                    int64_t mc = -1;
+                    const int64_t qi_base = qsa_entries[i].first;
+                    while (i < qsa_entries.size() && nq < QsaIndexerLayers::kMax) {
+                        const int64_t qi = qsa_entries[i].first;
+                        const int64_t l = qsa_entries[i].second;
+                        if (nq > 0 && qi != qi_base + nq) break;
+                        const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                        if (!wikn) { ok = false; all_ok = false; break; }
+                        const QsaState& st = ss.qsa_states[qi];
+                        if (mc >= 0 && st.max_cells != mc) break;
+                        mc = st.max_cells;
+                        il.gamma[nq] = (const float*) wikn->data;
+                        il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
+                        il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+                        il.block_pos[nq] = st.idx_block_pos;
+                        ++nq;
+                        ++i;
+                    }
+                    if (!all_ok || nq == 0) { all_ok = false; break; }
+                    native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qi_base * MT * ID, MT * ID,
+                                                           commit_ + 2, 1, (int) MT, 0, EPS, il, nq, s, mc,
+                                                           rope_scaling(), cs);
+                }
+                qsa_batched = ok && all_ok;
+            }
+        }
         for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
             const LoopStep& stp = commit_plan[sidx];
             const int64_t l = stp.layer;
             const LayerView v(*wt_, l);
             if (is_qsa_layer(g, l) && qsa_batched) {
-                ++qsa_index;
+                continue;
             } else if (!is_qsa_layer(g, l) && gdn_batched) {
-                ++gdn_index;
+                continue;
             } else if (!is_qsa_layer(g, l)) {
                 const int64_t gi = stp.gdn_slot;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
@@ -2808,36 +2836,45 @@ bool Verifier::capture_commit(std::string& err) {
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                 const float* qkv = qkv_L_ + (size_t) gi * MT * C;
-                gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
+                gdn_conv_commit(conv, qkv, (int) C, commit_, cs);
                 gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C, (int) C, gate_L_ + (size_t) gi * MT * HV,
                                     beta_L_ + (size_t) gi * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
-                                    (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
+                                    (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs,
                                     (int) MT);   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
-                ++gdn_index;
             } else {
                 const int64_t qi = stp.qsa_slot;
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_);
+                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs);
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 if (!g_no_batch_kv) {
                     native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qi * MT * ID, commit_ + 2, 1, (int) MT, 0,
-                                                    (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs_);
+                                                    (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs);
                 } else {
                     for (int64_t t = 0; t < MT; ++t)
                         native_qsa_indexer_append(idx_raw_L_ + (size_t) (qi * MT + t) * ID, commit_ + 2 + t, 0,
                                                   (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                  rope_scaling(), cs_);
+                                                  rope_scaling(), cs);
                 }
-                ++qsa_index;
             }
         }
-        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs);
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
+    return ok;
+}
+
+bool Verifier::capture_commit(std::string& err) {
+    cudaGraphExec_t& cexec = commit_exec_[pass_slot()];
+    if (cexec != nullptr) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin commit capture failed";
+        return false;
+    }
+    const bool ok = record_commit(cs_, err);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -2865,6 +2902,94 @@ bool Verifier::capture_commit(std::string& err) {
     const bool made = instantiate_evicting(cexec, graph, {}, "verify: commit instantiate: ", err, pass_slot(), -1, -1);
     cudaGraphDestroy(graph);
     return made;
+}
+
+bool Verifier::capture_dc_slot(int T, int slot, std::string& err) {
+    if (slot != 0 && !head_vocab_active()) slot = 0;
+    if (dc_oom_ || !ar_on() || batch_rec_) return false;
+    rec_head_slot_ = slot;
+    const int ps = pass_slot();
+    GraphSeq& dc_t = exec_dc_[ps][T][slot];
+    if (dc_t.valid()) return true;
+    const auto loop_plan = strata::kernels::build_loop_schedule(g_->n_layers, g_->qsa_interval, lb_, le_);
+    const size_t n_steps = loop_plan.size();
+    const int G = (split_ && T >= 2) ? 2 : 1;
+    static const int dummy_nodes = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
+    const int extra_per_step = (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_adapter().lora_rank > 0) ? 21 : 0;
+    const size_t est_nodes = estimate_window_nodes(n_steps, T, G, true, prof_on_ || trace_m_ != nullptr,
+                                                   g_->n_expert == 256, dummy_nodes, extra_per_step) + 16u;
+    int min_chunks = 1;
+    bool retried = false;
+    GraphSeq staged;
+    for (;;) {
+        staged.destroy();
+        const GraphChunkPlan plan = plan_graph_chunks(est_nodes, n_steps, kHipGraphMaxNodes, kHipGraphChunkTarget, min_chunks);
+        if (!plan.valid()) return false;
+        bool need_retry = false;
+        size_t max_nn = 0;
+        for (int c = 0; c < plan.n_chunks; ++c) {
+            const GraphChunkRange& cr = plan.chunks[c];
+            if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                staged.destroy();
+                return false;
+            }
+            std::string rerr;
+            bool ok = (c == 0) ? record_commit(cs_, rerr) : true;
+            if (ok) ok = record_window_range(T, cr.begin, cr.end, cr.with_prologue, cr.with_epilogue, cs_, rerr);
+            cudaGraph_t graph = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+            if (!ok || ce != cudaSuccess) {
+                if (graph) cudaGraphDestroy(graph);
+                staged.destroy();
+                return false;
+            }
+            size_t nn = 0;
+            if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) {
+                cudaGraphDestroy(graph);
+                staged.destroy();
+                return false;
+            }
+            if (nn > max_nn) max_nn = nn;
+            const auto val = validate_captured_node_count(nn);
+            if (!val.ok) {
+                cudaGraphDestroy(graph);
+                staged.destroy();
+                bool splittable = false;
+                for (int k = 0; k < plan.n_chunks; ++k)
+                    if (plan.chunks[k].end - plan.chunks[k].begin > 1) { splittable = true; break; }
+                if (!retried && plan.n_chunks < kHipGraphMaxChunks && splittable) {
+                    const int next_chunks = std::min(kHipGraphMaxChunks, plan.n_chunks * 2);
+                    if (next_chunks > plan.n_chunks) {
+                        min_chunks = next_chunks;
+                        retried = true;
+                        need_retry = true;
+                        break;
+                    }
+                }
+                err = val.error;
+                return false;
+            }
+            // PR#12076: if optional exec_dc_ hits OOM even after eviction, fall back to separate commit + window.
+            std::string ierr;
+            const bool made = instantiate_evicting(staged.chunks[c], graph, {}, "verify: dc instantiate: ", ierr, ps, T, slot);
+            cudaGraphDestroy(graph);
+            if (!made) {
+                staged.destroy();
+                dc_oom_ = true;
+                return false;
+            }
+            staged.n_chunks = c + 1;
+        }
+        if (need_retry) continue;
+        staged.max_chunk_nodes = max_nn;
+        break;
+    }
+    dc_t = staged;
+    dc_t.upload(cs_);
+    cudaStreamSynchronize(cs_);
+    std::fprintf(stderr, "strata verify: captured fused commit+window %d-token graph (%d chunk%s, max %zu nodes)\n",
+                 T, dc_t.n_chunks, dc_t.n_chunks == 1 ? "" : "s", dc_t.max_chunk_nodes);
+    return true;
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
@@ -3057,7 +3182,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_host += ms_since(t0);
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-        if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0; if (!flush_deferred_commit(false, err)) return false;
+        if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        const int ps_run = pass_slot();
+        const int hs_run = head_slot();
+        bool use_dc = false;
+        if (deferred_commit_n_ > 0 && deferred_commit_slot_ == ps_run && ar_on() && !dc_oom_) {
+            std::string dc_err;
+            if (capture_dc_slot(T, hs_run, dc_err)) {
+                const int n_keep = deferred_commit_n_;
+                const int64_t pos0_dc = deferred_commit_pos0_;
+                deferred_commit_n_ = 0;
+                h_commit_[0] = n_keep;
+                h_commit_[1] = n_keep - 1;
+                for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (pos0_dc + t) : -1;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                use_dc = true;
+            }
+        }
+        if (!use_dc && !flush_deferred_commit(false, err)) return false;
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
@@ -3068,7 +3210,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return value != nullptr && value[0] == '1';
         }();
         strata::core::GapTimer hg_gap(strata::core::kGapVerify);
-        const GraphSeq& launch_seq = ar_off_ ? exec_nr_[pass_slot()][T][head_slot()] : exec_[pass_slot()][T][head_slot()];
+        const GraphSeq& launch_seq = use_dc ? exec_dc_[ps_run][T][hs_run]
+                                            : (ar_off_ ? exec_nr_[ps_run][T][hs_run] : exec_[ps_run][T][hs_run]);
         launch_o.emplace(launch_seq.chunks[0], cs_,
                          device_, threaded_launch, [this] { (void) release_gpu_waits(5000); });
         cudaError_t le = launch_o->status();
@@ -3080,8 +3223,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         hg_gap.stop();
 #else
         strata::core::GapTimer hg_gap(strata::core::kGapVerify);
-        const cudaError_t le =
-            (ar_off_ ? exec_nr_[pass_slot()][T][head_slot()] : exec_[pass_slot()][T][head_slot()]).launch(cs_);
+        const GraphSeq& launch_seq = use_dc ? exec_dc_[ps_run][T][hs_run]
+                                            : (ar_off_ ? exec_nr_[ps_run][T][hs_run] : exec_[ps_run][T][hs_run]);
+        const cudaError_t le = launch_seq.launch(cs_);
         hg_gap.stop();
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -3302,6 +3446,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+        const strata::core::GapTimer hg_sampler(strata::core::kGapSampler);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // S27: re-sampling reads the SAME logits the graph computed, so its width and its mapping tables are the
@@ -3888,7 +4033,7 @@ bool Verifier::evict_tiered_graph(const std::vector<int>& keep_batch, int active
     //   Tier 4: Active (active_pass, active_t, active_head) window + commit_exec_[active_pass] (never evicted)
     struct Entry {
         EvictTier tier;
-        int kind;   // 0=exec_, 1=exec_nr_, 2=commit_exec_, 3=batch_lru
+        int kind;   // 0=exec_, 1=exec_nr_, 2=commit_exec_, 3=batch_lru, 4=exec_dc_
         int p, t, s;
     };
     std::vector<EvictCandidate> cands;
@@ -3908,6 +4053,9 @@ bool Verifier::evict_tiered_graph(const std::vector<int>& keep_batch, int active
                 const bool is_active = (p == active_pass && t == active_t && s == active_head);
                 const bool is_inactive_bank = (active_pass >= 0 && p != active_pass) ||
                                               (active_head >= 0 && s != active_head);
+                if (exec_dc_[p][t][s].valid() && !is_active) {
+                    push(EvictTier::OptionalOrSplit, 4, p, t, s, (uint64_t) (p * 32 + t * 2 + s));
+                }
                 if (exec_[p][t][s].valid()) {
                     const bool is_fallback = use_nr;
                     const bool is_split_nonactive = !is_active && exec_[p][t][s].n_chunks > 1;
@@ -3945,6 +4093,7 @@ bool Verifier::evict_tiered_graph(const std::vector<int>& keep_batch, int active
     }
     if (e.kind == 0) exec_[e.p][e.t][e.s].destroy();
     else if (e.kind == 1) exec_nr_[e.p][e.t][e.s].destroy();
+    else if (e.kind == 4) exec_dc_[e.p][e.t][e.s].destroy();
     else if (e.kind == 2 && commit_exec_[e.p] != nullptr) {
         cudaGraphExecDestroy(commit_exec_[e.p]);
         commit_exec_[e.p] = nullptr;

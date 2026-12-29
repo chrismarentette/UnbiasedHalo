@@ -591,6 +591,8 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
+    bool record_commit(cudaStream_t cs, std::string& err);
+    bool capture_dc_slot(int T, int slot, std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     bool record_window_range(int T, size_t sidx_begin, size_t sidx_end, bool with_prologue, bool with_epilogue,
                              cudaStream_t cs, std::string& err);
@@ -633,6 +635,9 @@ private:
     int pass_slot() const;   // 0..kMaxLoopGraphPasses-1 (loop_passes - 1 when loop_adapter capable, else 0)
     GraphSeq exec_[kMaxLoopGraphPasses][9][2] = {};      ///< [pass_slot][window T][head slot]
     GraphSeq exec_nr_[kMaxLoopGraphPasses][9][2] = {};   // #871: doorbell variant
+    /// Optional Tier-1 evictable fused commit+window graph (STRATA_DEFER_COMMIT=1 only; never captured when =0).
+    GraphSeq exec_dc_[kMaxLoopGraphPasses][9][2] = {};
+    bool dc_oom_ = false;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
