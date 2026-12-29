@@ -12,8 +12,10 @@
 //   -DSTRATA_NEGCTL_COMMIT_BEFORE_SYNC      : commit state even on sync failure => C2-3 check MUST fail (RED)
 //   -DSTRATA_NEGCTL_PICK_FROM_HOST_RES      : pick from raw host_res => R3 C2-3 dup-pick check MUST fail (RED)
 //   -DSTRATA_NEGCTL_REFILL_ONLY_UNDER_FULL  : skip refill when mapped == full => R3 C2-3 retry check MUST fail (RED)
+//   -DSTRATA_NEGCTL_SWAP_HOST_RES           : swap host_res with next_res => R4 pointer-stability check MUST fail (RED)
 #include "strata/core/refill_drain.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -139,6 +141,23 @@ int main() {
         check(should_refill_cache(100, 200, false), "under-full cache triggers refill");
         check(should_refill_cache(200, 200, true), "full cache with orphaned vram_evicted still triggers refill");
         check(!should_refill_cache(200, 200, false), "full cache with no vram_evicted skips refill");
+    }
+    // 11. (R4) committing next_res into host_res MUST preserve host_res.data() pointer identity
+    //     (cached pointers held by drive.d.host_res, sp m.host_res, and ver.h_res_ must not be invalidated)
+    {
+        std::vector<int32_t> host_res = {10, 11, -1, -1};
+        std::vector<int32_t> next_res = {10, 11, 20, 21};
+        const int32_t* const orig_ptr = host_res.data();
+        const bool ok = commit_refill_if_synced(true, [&] {
+#ifdef STRATA_NEGCTL_SWAP_HOST_RES
+            host_res.swap(next_res);
+#else
+            std::copy(next_res.begin(), next_res.end(), host_res.begin());
+#endif
+        });
+        check(ok, "commit_refill_if_synced returns true on sync success");
+        check(host_res.data() == orig_ptr, "host_res.data() pointer identity preserved across refill commit");
+        check(host_res[2] == 20 && host_res[3] == 21, "host_res updated in-place from next_res");
     }
 
     std::printf("refill_drain_test: %s\n", g_fail == 0 ? "PASS" : "FAIL");
