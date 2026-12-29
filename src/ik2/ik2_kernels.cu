@@ -6442,7 +6442,11 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
         const uint32_t qa0 = ld4_a2(pa + 2 + 8 * t), qa1 = ld4_a2(pa + 6 + 8 * t);
         const uint32_t qb0 = ld4_a2(pb + 2 + 8 * t), qb1 = ld4_a2(pb + 6 + 8 * t);
         const uint32_t qha = ld4_a2(pa + 34 + 4 * t), qhb = ld4_a2(pb + 34 + 4 * t);
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t qa = (qshfl((ib & 1) ? qa1 : qa0, ib >> 1) >> (8 * t)) & 0xFFu;
             const uint32_t qb = (qshfl((ib & 1) ? qb1 : qb0, ib >> 1) >> (8 * t)) & 0xFFu;
@@ -6478,7 +6482,11 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
         const uint32_t qha = __ldg((const uint32_t*) (pa + 32 + 4 * t));
         const uint32_t qhb = __ldg((const uint32_t*) (pb + 32 + 4 * t));
         const uint2 sca_w = __ldg((const uint2*) (pa + 48)), scb_w = __ldg((const uint2*) (pb + 48));
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t q_a = (qshfl((ib & 1) ? qa.y : qa.x, ib >> 1) >> (8 * t)) & 0xFFu;
             const uint32_t q_b = (qshfl((ib & 1) ? qb.y : qb.x, ib >> 1) >> (8 * t)) & 0xFFu;
@@ -6515,7 +6523,11 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
     } else if constexpr (TY == kIQ2_XXS) {
         da = h2f((uint16_t) ld2_a2(pa)) * 0.125f, db = h2f((uint16_t) ld2_a2(pb)) * 0.125f;
         uint32_t wa = ld2_a2(pa + 2 + 2 * t), wb = ld2_a2(pb + 2 + 2 * t);
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t nwa = wa, nwb = wb;
             if (ib + 1 < 8) nwa = ld2_a2(pa + 2 + 8 * (ib + 1) + 2 * t), nwb = ld2_a2(pb + 2 + 8 * (ib + 1) + 2 * t);
@@ -6552,7 +6564,11 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
         da = h2f((uint16_t) ld2_a2(pa)) * 0.125f, db = h2f((uint16_t) ld2_a2(pb)) * 0.125f;
         const uint32_t sca_p = ld2_a2(pa + 66 + 2 * t), scb_p = ld2_a2(pb + 66 + 2 * t);
         uint32_t qa = ld2_a2(pa + 2 + 2 * t), qb = ld2_a2(pb + 2 + 2 * t);
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t nqa = qa, nqb = qb;
             if (ib + 1 < 8) nqa = ld2_a2(pa + 2 + 8 * (ib + 1) + 2 * t), nqb = ld2_a2(pb + 2 + 8 * (ib + 1) + 2 * t);
@@ -6586,7 +6602,11 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
         const uint32_t sca_p = ld2_a2(pa + 74 + 2 * t), scb_p = ld2_a2(pb + 74 + 2 * t);
         const int off0 = (t < 2 ? 2 : 34) + 2 * (t & 1);
         uint32_t wa = ld2_a2(pa + off0), wb = ld2_a2(pb + off0);
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t nwa = wa, nwb = wb;
             if (ib + 1 < 8) nwa = ld2_a2(pa + off0 + 4 * (ib + 1)), nwb = ld2_a2(pb + off0 + 4 * (ib + 1));
@@ -6624,7 +6644,11 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
         da = h2f((uint16_t) ld2_a2(pa)) * 0.25f, db = h2f((uint16_t) ld2_a2(pb)) * 0.25f;
         const uint8_t* paux0 = ((t < 2) ? pa : pb) + 66 + 2 * (t & 1);
         uint32_t qa = ld2_a2(pa + 2 + 2 * t), qb = ld2_a2(pb + 2 + 2 * t), aux = ld2_a2(paux0);
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t nqa = qa, nqb = qb, naux = aux;
             if (ib + 1 < 8) {
@@ -6666,7 +6690,11 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
         const uint32_t sc_p = ld2_a2(((t < 2) ? pa : pb) + 106 + 2 * (t & 1));
         const uint8_t* psg0 = ((t < 2) ? pa : pb) + 74 + 2 * (t & 1);
         uint32_t qa = ld2_a2(pa + 2 + 2 * t), qb = ld2_a2(pb + 2 + 2 * t), sg = ld2_a2(psg0);
+#ifdef STRATA_USE_HIP
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ib = 0; ib < 8; ++ib) {
             uint32_t nqa = qa, nqb = qb, nsg = sg;
             if (ib + 1 < 8) {
@@ -6846,8 +6874,18 @@ experts_down_q2_mma_kernel(const uint8_t* const* __restrict__ blob, size_t off_d
 // Grouped verify-window IQ / Q2_0 expert kernels (T = 2..8): share iq_superblock_mma and the exact same SPLIT and
 // reduction order as the T = 1 kernels above, so every member's h and y match the one-token path bit-for-bit while
 // reading each expert's weights once for all members in its group.
+// id:968258 (7f7ed7 Wave-4 fatbin triage, gfx1151): this kernel spilled 252-279 dwords per lane at
+// <29/22/21, SPLIT 3/6/9, NT 1> with the bare hint below.  On HIP/RDNA3.5 only, it takes
+// ik2_block_gu_iq_min_blocks(SPLIT) = 1 (full 256-VGPR headroom) and iq_superblock_mma's 8-iteration superblock
+// ib loops relax to `#pragma unroll 1` (retiring one dequant live set per iteration; the bs[j][0..3] mma chains
+// are sequential in source order, so neither change alters FP evaluation order - bit-exact by construction).
+// The CUDA build keeps __launch_bounds__(SPLIT * 32) and full `#pragma unroll` byte-for-byte untouched.
 template <int TY, int SPLIT, int NT>
+#ifdef STRATA_USE_HIP
+__global__ void __launch_bounds__(SPLIT * 32, ik2_block_gu_iq_min_blocks(SPLIT))
+#else
 __global__ void __launch_bounds__(SPLIT * 32)
+#endif
 experts_block_gu_iq_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
                            const int* __restrict__ tok_g, const int* __restrict__ row_g, size_t off_up, int C, int F,
                            const uint16_t* __restrict__ limbs, const float* __restrict__ sg,
