@@ -220,12 +220,12 @@ int main() {
         check(std::strcmp(mtp_stub.name(), "mtp") == 0 && mtp_stub.caps().supports_slots &&
                   !mtp_stub.caps().supports_chain,
               "MtpAdapter name and caps");
-        check(std::strcmp(dspark_stub.name(), "dspark") == 0 && dspark_stub.caps().supports_chain &&
-                  !dspark_stub.caps().supports_tree,
-              "DSparkAdapter name and caps");
+        check(std::strcmp(dspark_stub.name(), "dspark") == 0 && !dspark_stub.caps().supports_chain &&
+                  !dspark_stub.caps().supports_tree && dspark_stub.caps().supports_slots,
+              "DSparkAdapter name and caps (supports_chain=false)");
         check(std::strcmp(dfly2_stub.name(), "dfly2") == 0 && dfly2_stub.caps().supports_tree &&
-                  dfly2_stub.caps().supports_slots,
-              "DFly2Adapter name and caps");
+                  !dfly2_stub.caps().supports_chain && !dfly2_stub.caps().supports_slots,
+              "DFly2Adapter name and caps (supports_chain=false, supports_slots=false)");
 
         MtpAdapter mtp_bound([](const int32_t*, int, int, int max_k, int32_t* buf, int* match) {
             if (max_k < 2) return 0;
@@ -238,6 +238,57 @@ int main() {
         check(r.count == 2 && r.match == 4 && r.source_index == 0 &&
                   std::strcmp(r.source_name, "mtp") == 0 && out[0] == 42 && out[1] == 43,
               "bound MtpAdapter integrates with propose_from_sources");
+    }
+
+    // 9. R2 rework tests: min_match==0 with m==0, out==nullptr, adapter bounds & null-safety.
+    {
+        // min_match == 0 accepts first valid proposal with m == 0
+        StubSource zero_m("zero_m", 0, 3, 77);
+        int32_t out[4] = {-1, -1, -1, -1};
+        int m = 99, src = 99;
+        const int k0 = propose_from_sources(zero_m, nullptr, 0, 0, 4, 0, out, &m, &src);
+        check(k0 == 3 && m == 0 && src == 0 && out[0] == 77 && out[2] == 79,
+              "min_match == 0 accepts k > 0, m == 0 proposal");
+
+        // out == nullptr returns 0 safely
+        const DraftResult r_null = propose_from_sources(zero_m, nullptr, 0, 0, 4, 0, nullptr, nullptr);
+        check(r_null.count == 0 && r_null.tokens == nullptr && r_null.source_index == -1,
+              "negctl: propose_from_sources with out == nullptr returns 0");
+
+        // Adapter ctor clamps negative max_k to 0
+        MtpAdapter neg_k_adapter([](const int32_t*, int, int, int, int32_t*, int*) { return 1; }, -5);
+        check(neg_k_adapter.caps().max_k == 0, "adapter ctor clamps negative max_k to 0");
+        int m2 = 99;
+        check(neg_k_adapter.propose(nullptr, 0, 0, 4, out, &m2) == 0 && m2 == 0,
+              "negctl: adapter with clamped max_k_ == 0 returns 0 and clears match");
+
+        // Adapter propose() enforces max_k_ cap on both input and returned k
+        int seen_max_k = -1;
+        DSparkAdapter cap_adapter([&](const int32_t*, int, int, int max_k, int32_t* buf, int* match) {
+            seen_max_k = max_k;
+            for (int i = 0; i < max_k; ++i) buf[i] = 50 + i;
+            *match = 3;
+            return max_k + 5;  // intentionally exceed eff_max_k
+        }, 2);
+        int m3 = 0;
+        const int kc = cap_adapter.propose(nullptr, 0, 0, 4, out, &m3);
+        check(seen_max_k == 2 && kc == 2 && m3 == 3,
+              "adapter propose() caps eff_max_k and clamps returned k");
+
+        // Adapter null out / null match safety
+        check(cap_adapter.propose(nullptr, 0, 0, 4, nullptr, &m3) == 0 && m3 == 0,
+              "negctl: adapter null out returns 0 and clears match");
+        check(cap_adapter.propose(nullptr, 0, 0, 4, out, nullptr) == 0,
+              "negctl: adapter null match returns 0 safely");
+
+        // Adapter clears stale *match to 0 on k <= 0
+        DFly2Adapter zero_adapter([](const int32_t*, int, int, int, int32_t*, int* match) {
+            *match = 77;
+            return 0;
+        }, 4);
+        int m4 = 55;
+        check(zero_adapter.propose(nullptr, 0, 0, 4, out, &m4) == 0 && m4 == 0,
+              "negctl: adapter clears stale *match to 0 on k <= 0");
     }
 
     std::printf(g_fail ? "FAIL\n" : "PASS\n");

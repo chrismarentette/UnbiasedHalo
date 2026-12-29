@@ -20,7 +20,7 @@ using DraftAdapterFn = std::function<int(const int32_t* tail, int n_tail, int n_
 class MtpAdapter final : public DraftSource {
 public:
     explicit MtpAdapter(DraftAdapterFn fn = {}, int max_k = 0)
-        : fn_(std::move(fn)), max_k_(max_k) {}
+        : fn_(std::move(fn)), max_k_(max_k > 0 ? max_k : 0) {}
 
     const char* name() const override { return "mtp"; }
     DraftCaps caps() const noexcept override {
@@ -33,11 +33,20 @@ public:
         return c;
     }
     int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) override {
-        if (!fn_ || max_k <= 0) {
+        if (!fn_ || max_k <= 0 || max_k_ <= 0 || !out || !match) {
             if (match) *match = 0;
             return 0;
         }
-        return fn_(tail, n_tail, n_pending, max_k, out, match);
+        const int eff_max_k = max_k < max_k_ ? max_k : max_k_;
+        int m = 0;
+        int k = fn_(tail, n_tail, n_pending, eff_max_k, out, &m);
+        if (k <= 0) {
+            *match = 0;
+            return 0;
+        }
+        if (k > eff_max_k) k = eff_max_k;
+        *match = m;
+        return k;
     }
 
 private:
@@ -49,24 +58,33 @@ private:
 class DSparkAdapter final : public DraftSource {
 public:
     explicit DSparkAdapter(DraftAdapterFn fn = {}, int max_k = 0)
-        : fn_(std::move(fn)), max_k_(max_k) {}
+        : fn_(std::move(fn)), max_k_(max_k > 0 ? max_k : 0) {}
 
     const char* name() const override { return "dspark"; }
     DraftCaps caps() const noexcept override {
         DraftCaps c;
         c.max_k = max_k_;
-        c.supports_chain = true;
+        c.supports_chain = false;
         c.supports_confidence = true;
         c.supports_tree = false;
         c.supports_slots = true;
         return c;
     }
     int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) override {
-        if (!fn_ || max_k <= 0) {
+        if (!fn_ || max_k <= 0 || max_k_ <= 0 || !out || !match) {
             if (match) *match = 0;
             return 0;
         }
-        return fn_(tail, n_tail, n_pending, max_k, out, match);
+        const int eff_max_k = max_k < max_k_ ? max_k : max_k_;
+        int m = 0;
+        int k = fn_(tail, n_tail, n_pending, eff_max_k, out, &m);
+        if (k <= 0) {
+            *match = 0;
+            return 0;
+        }
+        if (k > eff_max_k) k = eff_max_k;
+        *match = m;
+        return k;
     }
 
 private:
@@ -78,24 +96,33 @@ private:
 class DFly2Adapter final : public DraftSource {
 public:
     explicit DFly2Adapter(DraftAdapterFn fn = {}, int max_k = 0)
-        : fn_(std::move(fn)), max_k_(max_k) {}
+        : fn_(std::move(fn)), max_k_(max_k > 0 ? max_k : 0) {}
 
     const char* name() const override { return "dfly2"; }
     DraftCaps caps() const noexcept override {
         DraftCaps c;
         c.max_k = max_k_;
-        c.supports_chain = true;
+        c.supports_chain = false;
         c.supports_confidence = true;
         c.supports_tree = true;
-        c.supports_slots = true;
+        c.supports_slots = false;
         return c;
     }
     int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) override {
-        if (!fn_ || max_k <= 0) {
+        if (!fn_ || max_k <= 0 || max_k_ <= 0 || !out || !match) {
             if (match) *match = 0;
             return 0;
         }
-        return fn_(tail, n_tail, n_pending, max_k, out, match);
+        const int eff_max_k = max_k < max_k_ ? max_k : max_k_;
+        int m = 0;
+        int k = fn_(tail, n_tail, n_pending, eff_max_k, out, &m);
+        if (k <= 0) {
+            *match = 0;
+            return 0;
+        }
+        if (k > eff_max_k) k = eff_max_k;
+        *match = m;
+        return k;
     }
 
 private:

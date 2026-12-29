@@ -14,15 +14,15 @@ std::vector<std::unique_ptr<DraftSource>>& extra_draft_sources() {
 int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int n_pending, int max_k, int min_match,
                          int32_t* out, int* match, int* source) {
     DraftResult res = propose_from_sources(own, tail, n_tail, n_pending, max_k, min_match, out, nullptr);
-    *match = res.match;
-    *source = res.source_index;
+    if (match) *match = res.match;
+    if (source) *source = res.source_index;
     return res.count;
 }
 
 DraftResult propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int n_pending, int max_k,
                                  int min_match, int32_t* out, SpecTelemetry* telemetry) {
     DraftResult res;
-    if (max_k <= 0) {
+    if (max_k <= 0 || out == nullptr) {
         if (telemetry) telemetry->record_proposal(0);
         return res;
     }
@@ -37,7 +37,8 @@ DraftResult propose_from_sources(DraftSource& own, const int32_t* tail, int n_ta
     auto ask = [&](DraftSource& s, int index) {
         int m = 0;
         const int k = s.propose(tail, n_tail, n_pending, max_k, buf, &m);
-        if (k <= 0 || m < min_match || m <= res.match) return;
+        if (k <= 0 || m < min_match) return;
+        if (res.source_index >= 0 && m <= res.match) return;
         const int n = k < max_k ? k : max_k;
         for (int i = 0; i < n; ++i) out[i] = buf[i];
         res.tokens = out;
