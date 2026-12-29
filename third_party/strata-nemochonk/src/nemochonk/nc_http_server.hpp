@@ -736,6 +736,16 @@ inline int run_openai_http_server(NcEngine& eng,
     }
     std::fflush(stderr);
 
+    const int total_slots = std::max(1, eng.batch_slots());
+    struct SlotTelemetry {
+        std::atomic<int>      busy{0};
+        std::atomic<int>      n_prompt{0};
+        std::atomic<int>      n_prompt_done{0};
+        std::atomic<int>      n_decoded{0};
+        std::atomic<int>      kv_used{0};
+        std::atomic<int>      n_cache{0};
+        std::atomic<uint64_t> last_used_tick{0};
+    };
     struct NcLiveTelemetry {
         std::atomic<uint64_t> req_counter{0};
         std::atomic<uint64_t> prompt_tokens_total{0};
@@ -743,17 +753,17 @@ inline int run_openai_http_server(NcEngine& eng,
         std::atomic<uint64_t> predicted_tokens_total{0};
         std::atomic<uint64_t> predicted_us_total{0};
         std::atomic<uint64_t> n_decode_total{0};
-        std::atomic<int>      slot_busy{0};
-        std::atomic<int>      slot_n_prompt{0};
-        std::atomic<int>      slot_n_prompt_done{0};
-        std::atomic<int>      slot_n_decoded{0};
-        std::atomic<int>      slot_kv_used{0};
-        std::atomic<int>      slot_n_cache{0};
+        std::atomic<uint64_t> slot_tick{1};
+        std::vector<std::unique_ptr<SlotTelemetry>> slots;
         std::atomic<uint64_t> spec_draft_total{0};
         std::atomic<uint64_t> spec_accept_total{0};
         std::mutex            gen_mu;
     };
     NcLiveTelemetry telem;
+    telem.slots.reserve((size_t)total_slots);
+    for (int si = 0; si < total_slots; ++si) {
+        telem.slots.push_back(std::make_unique<SlotTelemetry>());
+    }
 
     auto handle_client = [&](nc_sock_t cli) {
         HttpRequest req;
@@ -794,33 +804,33 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         if (req.method == "GET" && req.path == "/props") {
-            std::ostringstream oss;
-            oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
-                << "},\"total_slots\":1,\"arch\":\"nemochonk\",\"model_path\":\""
-                << json_escape(model_id) << "\"}";
-            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+            send_json_response(cli, 200, "OK",
+                               nc_format_props_json(opts.max_ctx, total_slots, json_escape(model_id)),
+                               cors_hdrs);
             nc_close_sock(cli);
             return;
         }
 
         if (req.method == "GET" && req.path == "/slots") {
-            const bool busy = telem.slot_busy.load(std::memory_order_relaxed) != 0;
-            const int n_p = telem.slot_n_prompt.load(std::memory_order_relaxed);
-            const int n_pp = telem.slot_n_prompt_done.load(std::memory_order_relaxed);
-            const int n_gen = telem.slot_n_decoded.load(std::memory_order_relaxed);
-            const int kv = telem.slot_kv_used.load(std::memory_order_relaxed);
-            const int n_c = telem.slot_n_cache.load(std::memory_order_relaxed);
+            std::vector<NcHttpSlotSnapshot> snaps;
+            snaps.reserve((size_t)total_slots);
+            for (int si = 0; si < total_slots; ++si) {
+                const auto& st = *telem.slots[(size_t)si];
+                NcHttpSlotSnapshot snap;
+                snap.id = si;
+                snap.n_ctx = opts.max_ctx;
+                snap.is_processing = st.busy.load(std::memory_order_relaxed) != 0;
+                snap.n_prompt_tokens = st.n_prompt.load(std::memory_order_relaxed);
+                snap.n_prompt_tokens_cache = st.n_cache.load(std::memory_order_relaxed);
+                snap.n_prompt_tokens_processed = st.n_prompt_done.load(std::memory_order_relaxed);
+                snap.n_generated_tokens = st.n_decoded.load(std::memory_order_relaxed);
+                snap.kv_used = st.kv_used.load(std::memory_order_relaxed);
+                snaps.push_back(snap);
+            }
             const NcConversationCacheTelemetry ct = eng.cache_telemetry();
-            std::ostringstream oss;
-            oss << "[{\"id\":0,\"n_ctx\":" << opts.max_ctx
-                << ",\"is_processing\":" << (busy ? "true" : "false")
-                << ",\"n_prompt_tokens\":" << std::max(kv, n_p)
-                << ",\"n_prompt_tokens_cache\":" << n_c
-                << ",\"n_prompt_tokens_processed\":" << n_pp
-                << ",\"n_generated_tokens\":" << n_gen
-                << ",\"conversation_cache\":" << nc_format_cache_slots_json(ct)
-                << ",\"next_token\":[{\"n_decoded\":" << n_gen << "}]}]";
-            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+            send_json_response(cli, 200, "OK",
+                               nc_format_slots_json(snaps, nc_format_cache_slots_json(ct)),
+                               cors_hdrs);
             nc_close_sock(cli);
             return;
         }
@@ -831,9 +841,15 @@ inline int run_openai_http_server(NcEngine& eng,
             const uint64_t gt = telem.predicted_tokens_total.load(std::memory_order_relaxed);
             const double   gs = (double)telem.predicted_us_total.load(std::memory_order_relaxed) * 1e-6;
             const uint64_t nd = telem.n_decode_total.load(std::memory_order_relaxed);
-            const int      busy = telem.slot_busy.load(std::memory_order_relaxed);
-            const int      kv = telem.slot_kv_used.load(std::memory_order_relaxed);
-            const double   kv_ratio = (opts.max_ctx > 0) ? std::min(1.0, (double)kv / (double)opts.max_ctx) : 0.0;
+            int busy = 0;
+            int kv = 0;
+            for (int si = 0; si < total_slots; ++si) {
+                const auto& st = *telem.slots[(size_t)si];
+                busy += (st.busy.load(std::memory_order_relaxed) != 0) ? 1 : 0;
+                kv += st.kv_used.load(std::memory_order_relaxed);
+            }
+            const double   cap_ctx = (double)opts.max_ctx * (double)total_slots;
+            const double   kv_ratio = (cap_ctx > 0.0) ? std::min(1.0, (double)kv / cap_ctx) : 0.0;
             const uint64_t sd = telem.spec_draft_total.load(std::memory_order_relaxed);
             const uint64_t sa = telem.spec_accept_total.load(std::memory_order_relaxed);
             const NcConversationCacheTelemetry ct = eng.cache_telemetry();
@@ -895,11 +911,18 @@ inline int run_openai_http_server(NcEngine& eng,
             return;
         }
 
+        // Phase 1 keeps gen_mu serialized (Phase 2 drops gen_mu for concurrent per-slot decode).
         std::lock_guard<std::mutex> gen_lk(telem.gen_mu);
+        int active_sid = 0;
         struct BusyReset {
             NcLiveTelemetry& t;
-            ~BusyReset() { t.slot_busy.store(0, std::memory_order_relaxed); }
-        } busy_reset{telem};
+            int* sid;
+            ~BusyReset() {
+                if (*sid >= 0 && (size_t)*sid < t.slots.size()) {
+                    t.slots[(size_t)*sid]->busy.store(0, std::memory_order_relaxed);
+                }
+            }
+        } busy_reset{telem, &active_sid};
         JVal jreq;
         JParser parser{req.body, 0};
         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
@@ -1007,27 +1030,42 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::string err;
         const bool has_images = !image_urls.empty() && eng.has_mmproj();
+        if (total_slots > 1) {
+            std::vector<std::vector<int>> stoks((size_t)total_slots);
+            std::vector<uint64_t> sticks((size_t)total_slots, 0);
+            for (int si = 0; si < total_slots; ++si) {
+                stoks[(size_t)si] = eng.slot_active_tokens(si);
+                sticks[(size_t)si] = telem.slots[(size_t)si]->last_used_tick.load(std::memory_order_relaxed);
+            }
+            active_sid = nc_select_sticky_slot(stoks, sticks, prompt_ids.data(), (int)prompt_ids.size(), has_images);
+        }
+        SlotTelemetry& stelem = *telem.slots[(size_t)active_sid];
+        stelem.last_used_tick.store(telem.slot_tick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
         // Pictures are not in prompt_ids, so a reused text prefix would skip them (the image path needs cache_n == 0): start a picture request fresh (#11017).
-        const int cache_n = nc_http_should_reuse_prefix(has_images)
-                                ? eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err)
-                                : (eng.reset_state(), 0);
+        int cache_n = 0;
+        if (nc_http_should_reuse_prefix(has_images)) {
+            cache_n = eng.reuse_prefix_slot(active_sid, prompt_ids.data(), (int)prompt_ids.size(), err);
+        } else {
+            if (!eng.reset_slot_state(active_sid, err)) cache_n = -1;
+        }
         if (cache_n < 0) {
             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             return;
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
-        telem.slot_busy.store(1, std::memory_order_relaxed);
-        telem.slot_n_prompt.store((int)prompt_ids.size(), std::memory_order_relaxed);
-        telem.slot_n_cache.store(cache_n, std::memory_order_relaxed);
-        telem.slot_n_prompt_done.store(cache_n, std::memory_order_relaxed);
-        telem.slot_n_decoded.store(0, std::memory_order_relaxed);
-        telem.slot_kv_used.store(cache_n, std::memory_order_relaxed);
+        stelem.busy.store(1, std::memory_order_relaxed);
+        stelem.n_prompt.store((int)prompt_ids.size(), std::memory_order_relaxed);
+        stelem.n_cache.store(cache_n, std::memory_order_relaxed);
+        stelem.n_prompt_done.store(cache_n, std::memory_order_relaxed);
+        stelem.n_decoded.store(0, std::memory_order_relaxed);
+        stelem.kv_used.store(cache_n, std::memory_order_relaxed);
         struct PpCbCtx {
             NcLiveTelemetry* t;
+            SlotTelemetry* st;
             int reported_toks = 0;
             int base_cache = 0;
-        } pp_cb_ctx{&telem, 0, cache_n};
+        } pp_cb_ctx{&telem, &stelem, 0, cache_n};
         struct PpCbGuard {
             NcEngine& e;
             ~PpCbGuard() { e.set_prefill_progress_cb(nullptr, nullptr); }
@@ -1035,12 +1073,12 @@ inline int run_openai_http_server(NcEngine& eng,
         eng.set_prefill_progress_cb([](int c_toks, double c_ms, void* u) {
             auto* c = static_cast<PpCbCtx*>(u);
             c->reported_toks += c_toks;
-            c->t->slot_n_prompt_done.store(c->base_cache + c->reported_toks, std::memory_order_relaxed);
-            c->t->slot_kv_used.store(c->base_cache + c->reported_toks, std::memory_order_relaxed);
+            c->st->n_prompt_done.store(c->base_cache + c->reported_toks, std::memory_order_relaxed);
+            c->st->kv_used.store(c->base_cache + c->reported_toks, std::memory_order_relaxed);
             c->t->prompt_tokens_total.fetch_add((uint64_t)c_toks, std::memory_order_relaxed);
             c->t->prompt_us_total.fetch_add((uint64_t)std::max(1.0, c_ms * 1000.0), std::memory_order_relaxed);
         }, &pp_cb_ctx);
-        eng.reset_stats();
+        eng.reset_slot_stats(active_sid);
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
         int next_id = 0;
@@ -1059,25 +1097,25 @@ inline int run_openai_http_server(NcEngine& eng,
         if (nc_http_should_split_prefix(has_images, branch_split, cache_n, (int)prompt_ids.size())) {
             int cur_off = cache_n;
             if (split_plan.first > cur_off) {
-                if (!eng.forward_tokens(prompt_ids.data() + cur_off, split_plan.first - cur_off, false, nullptr, nullptr, err)) {
+                if (!eng.forward_tokens_slot(active_sid, prompt_ids.data() + cur_off, split_plan.first - cur_off, false, nullptr, nullptr, err)) {
                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                     nc_close_sock(cli);
                     return;
                 }
-                eng.save_prefix_checkpoint(/*pinned=*/true);
+                eng.save_prefix_checkpoint_slot(active_sid, /*pinned=*/true);
                 cur_off = split_plan.first;
             }
             if (split_plan.second > cur_off) {
-                if (!eng.forward_tokens(prompt_ids.data() + cur_off, split_plan.second - cur_off, false, nullptr, nullptr, err)) {
+                if (!eng.forward_tokens_slot(active_sid, prompt_ids.data() + cur_off, split_plan.second - cur_off, false, nullptr, nullptr, err)) {
                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                     nc_close_sock(cli);
                     return;
                 }
-                eng.save_prefix_checkpoint(/*pinned=*/true);
+                eng.save_prefix_checkpoint_slot(active_sid, /*pinned=*/true);
                 cur_off = split_plan.second;
             }
-            if (!eng.forward_and_sample(prompt_ids.data() + cur_off, (int)prompt_ids.size() - cur_off,
-                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+            if (!eng.forward_and_sample_slot(active_sid, prompt_ids.data() + cur_off, (int)prompt_ids.size() - cur_off,
+                                             temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 return;
@@ -1088,29 +1126,29 @@ inline int run_openai_http_server(NcEngine& eng,
                 for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
                     if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
                 }
-                bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
+                bool img_ok = eng.forward_tokens_slot(active_sid, prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
                 for (const auto& u : image_urls) {
                     if (!img_ok) break;
                     std::vector<uint16_t> img_bf16;
                     int img_toks = 0;
                     img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
-                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
+                             eng.forward_embeddings_bf16_slot(active_sid, img_bf16.data(), img_toks, false, nullptr, nullptr, err);
                     if (img_ok) {
                         const int img_end_id = 13; // [IMG_END]
-                        img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
+                        img_ok = eng.forward_tokens_slot(active_sid, &img_end_id, 1, false, nullptr, nullptr, err);
                     }
                 }
                 if (img_ok) {
-                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
-                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
+                    img_ok = eng.forward_and_sample_slot(active_sid, prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
+                                                         temp, top_p, min_p, top_k, rng(), &next_id, err);
                 }
                 if (!img_ok) {
                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                     nc_close_sock(cli);
                     return;
                 }
-            } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
-                                               temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+            } else if (!eng.forward_and_sample_slot(active_sid, prompt_ids.data() + cache_n, delta_n,
+                                                    temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 return;
@@ -1119,15 +1157,15 @@ inline int run_openai_http_server(NcEngine& eng,
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
         eng.set_prefill_progress_cb(nullptr, nullptr);
-        telem.slot_n_prompt_done.store((int)prompt_ids.size(), std::memory_order_relaxed);
-        telem.slot_kv_used.store(eng.cur_pos(), std::memory_order_relaxed);
+        stelem.n_prompt_done.store((int)prompt_ids.size(), std::memory_order_relaxed);
+        stelem.kv_used.store(eng.slot_cur_pos(active_sid), std::memory_order_relaxed);
         if (delta_n > pp_cb_ctx.reported_toks) {
             const int rem = delta_n - pp_cb_ctx.reported_toks;
             telem.prompt_tokens_total.fetch_add((uint64_t)rem, std::memory_order_relaxed);
             telem.prompt_us_total.fetch_add((uint64_t)std::max(1.0, pp_ms * 1000.0), std::memory_order_relaxed);
         }
         auto t_step_prev = std::chrono::steady_clock::now();
-        if (!has_images && (int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint(/*pinned=*/false);
+        if (!has_images && (int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint_slot(active_sid, /*pinned=*/false);
 
         bool client_alive = true;
         if (stream) {
@@ -1148,7 +1186,7 @@ inline int run_openai_http_server(NcEngine& eng,
             }
         }
 
-        eng.reset_stats();
+        eng.reset_slot_stats(active_sid);
         auto t_tg0 = std::chrono::steady_clock::now();
         bool in_think = false;
         bool in_tool_call = false;
@@ -1334,9 +1372,9 @@ inline int run_openai_http_server(NcEngine& eng,
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 std::vector<int> step_toks;
                 const bool step_ok = temp <= 0.0f
-                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                    : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
-                                          step_toks, err);
+                    ? eng.step_mtp_greedy_slot(active_sid, next_id, opts.mtp_depth, step_toks, err)
+                    : eng.step_mtp_sample_slot(active_sid, next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
+                                               step_toks, err);
                 if (!step_ok) {
                     std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
                     break;
@@ -1348,7 +1386,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
                 next_id = step_toks.back();
             } else {
-                if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                if (!eng.forward_and_sample_slot(active_sid, &next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                     std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
                     break;
                 }
@@ -1361,10 +1399,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 telem.predicted_tokens_total.fetch_add((uint64_t)dtok, std::memory_order_relaxed);
                 telem.predicted_us_total.fetch_add(step_us, std::memory_order_relaxed);
                 telem.n_decode_total.fetch_add(1, std::memory_order_relaxed);
-                telem.slot_n_decoded.store(gen_cnt, std::memory_order_relaxed);
-                telem.slot_kv_used.store(eng.cur_pos(), std::memory_order_relaxed);
-                telem.spec_draft_total.store(eng.stats().mtp_drafted + eng.stats().lookup_drafted, std::memory_order_relaxed);
-                telem.spec_accept_total.store(eng.stats().mtp_accepted + eng.stats().lookup_accepted, std::memory_order_relaxed);
+                stelem.n_decoded.store(gen_cnt, std::memory_order_relaxed);
+                stelem.kv_used.store(eng.slot_cur_pos(active_sid), std::memory_order_relaxed);
+                const auto& sst = eng.slot_stats(active_sid);
+                telem.spec_draft_total.store(sst.mtp_drafted + sst.lookup_drafted, std::memory_order_relaxed);
+                telem.spec_accept_total.store(sst.mtp_accepted + sst.lookup_accepted, std::memory_order_relaxed);
             }
         }
         if (client_alive && !hit_stop_seq) {
@@ -1385,14 +1424,16 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
-        if (!has_images && gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint(/*pinned=*/false);
+        if (!has_images && gen_cnt > 0 && eng.slot_cur_pos(active_sid) >= 16) {
+            eng.save_prefix_checkpoint_slot(active_sid, /*pinned=*/false);
+        }
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
         const int pp_total_n = (int)prompt_ids.size();
         const int pp_n = delta_n;
         const int pred_n = std::max(0, gen_cnt - 1);
         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
-        const auto& st = eng.stats();
+        const auto& st = eng.slot_stats(active_sid);
         const double hit_pct = st.total_expert_lookups > 0
             ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
         const double mtp_pct = st.mtp_drafted > 0

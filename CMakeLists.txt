@@ -433,6 +433,15 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME ik2_multislot_test COMMAND ik2_multislot_test)
   set_tests_properties(ik2_multislot_test PROPERTIES TIMEOUT 60)
 
+  # NemoChonk multi-slot Phase 1 per-slot isolation + SHA-256 parity + 3 negctls (unbiased-halo:6cc0d7)
+  add_executable(test_nc_multislot_p1 tests/test_nc_multislot_p1.cpp)
+  target_include_directories(test_nc_multislot_p1 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  target_compile_definitions(test_nc_multislot_p1 PRIVATE
+    NC_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  add_test(NAME test_nc_multislot_p1 COMMAND test_nc_multislot_p1)
+  set_tests_properties(test_nc_multislot_p1 PROPERTIES TIMEOUT 60)
+
   # ik2 per-slot lookup + DSpark drafting under --parallel > 1 (unbiased-halo:216033)
   add_executable(ik2_par_spec_test tests/core/ik2_par_spec_test.cpp src/spec/suffix_drafter.cpp)
   target_include_directories(ik2_par_spec_test PRIVATE

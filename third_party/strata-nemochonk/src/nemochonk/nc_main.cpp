@@ -162,6 +162,8 @@ void print_usage() {
         "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
+        "  --batch N              Isolated per-slot sequence states for /props and /slots (default: 1)\n"
+        "  --check-batch N        Run 0-ULP token + KV/GDP SHA-256 solo-vs-interleaved parity test on N slots\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
         "  --conversation-cache-mib N       RAM budget for parked conversations in MiB (default: 0 = off)\n"
         "  --conversation-cache-slots N     Max parked conversations in RAM (default: 4)\n"
@@ -755,6 +757,138 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     return 0;
 }
 
+int run_check_batch(NcEngine& eng, const NcEngineOpts& opts, int check_n, int gen_n) {
+    if (check_n < 2) {
+        std::fprintf(stderr, "ERROR: --check-batch requires N >= 2 (got %d)\n", check_n);
+        return 2;
+    }
+    if (eng.batch_slots() < check_n) {
+        std::fprintf(stderr, "ERROR: engine loaded with batch_slots=%d < --check-batch %d\n",
+                     eng.batch_slots(), check_n);
+        return 2;
+    }
+    std::string err;
+    if (!eng.verify_slot_isolation(err)) {
+        std::fprintf(stderr, "[check-batch] FAIL slot isolation: %s\n", err.c_str());
+        return 1;
+    }
+    const int vocab = std::max(32, eng.config().vocab_size);
+    auto make_seq = [&](int base, int len) {
+        std::vector<int> s;
+        s.reserve((size_t)len);
+        s.push_back(TekkenTokenizer::ID_BOS);
+        for (int i = 1; i < len; ++i) {
+            s.push_back(100 + ((base + i * 37) % std::max(1, vocab - 200)));
+        }
+        return s;
+    };
+    const int max_steps = std::max(2, std::min(gen_n > 0 ? gen_n : 8, std::max(2, opts.max_ctx - 32)));
+    const std::vector<std::vector<int>> prompts = {
+        make_seq(17, 16),
+        make_seq(503, 20),
+    };
+    const int n_seqs = std::min(check_n, (int)prompts.size());
+    std::vector<NcBatchRunResult> solo((size_t)n_seqs), multi((size_t)n_seqs);
+
+    auto run_step = [&](int sid, int tok, std::vector<int>& out_toks) -> bool {
+        out_toks.clear();
+        if (opts.load_mtp || opts.lookup_min_match > 0) {
+            return eng.step_mtp_greedy_slot(sid, tok, opts.mtp_depth, out_toks, err);
+        }
+        int nxt = 0;
+        if (!eng.forward_tokens_slot(sid, &tok, 1, false, nullptr, &nxt, err)) return false;
+        out_toks.push_back(nxt);
+        return true;
+    };
+
+    // 1. Solo golden runs on slot 0.
+    for (int k = 0; k < n_seqs; ++k) {
+        if (!eng.reset_slot_state(0, err)) {
+            std::fprintf(stderr, "[check-batch] FAIL solo reset seq=%d: %s\n", k, err.c_str());
+            return 1;
+        }
+        int next_id = 0;
+        if (!eng.forward_tokens_slot(0, prompts[(size_t)k].data(), (int)prompts[(size_t)k].size(),
+                                     false, nullptr, &next_id, err)) {
+            std::fprintf(stderr, "[check-batch] FAIL solo prefill seq=%d: %s\n", k, err.c_str());
+            return 1;
+        }
+        (void)eng.save_prefix_checkpoint_slot(0, /*pinned=*/false);
+        solo[(size_t)k].tokens.push_back(next_id);
+        for (int step = 1; step < max_steps; ++step) {
+            std::vector<int> step_toks;
+            if (!run_step(0, next_id, step_toks)) {
+                std::fprintf(stderr, "[check-batch] FAIL solo step seq=%d step=%d: %s\n", k, step, err.c_str());
+                return 1;
+            }
+            for (int t : step_toks) {
+                solo[(size_t)k].tokens.push_back(t);
+                next_id = t;
+            }
+            if ((int)solo[(size_t)k].tokens.size() >= max_steps) {
+                solo[(size_t)k].tokens.resize((size_t)max_steps);
+                break;
+            }
+        }
+        solo[(size_t)k].final_pos = eng.slot_cur_pos(0);
+        solo[(size_t)k].final_mtp_pos = eng.slot_mtp_pos(0);
+        if (!eng.compute_slot_state_sha256(0, solo[(size_t)k].state_sha256, err)) {
+            std::fprintf(stderr, "[check-batch] FAIL solo sha256 seq=%d: %s\n", k, err.c_str());
+            return 1;
+        }
+    }
+
+    // 2. Interleaved multi-slot runs (prefill A->slot0, B->slot1, then interleave step-by-step).
+    std::vector<int> next_ids((size_t)n_seqs, 0);
+    std::vector<int> step_counts((size_t)n_seqs, 1);
+    for (int k = 0; k < n_seqs; ++k) {
+        if (!eng.reset_slot_state(k, err)) {
+            std::fprintf(stderr, "[check-batch] FAIL multi reset slot=%d: %s\n", k, err.c_str());
+            return 1;
+        }
+    }
+    for (int k = 0; k < n_seqs; ++k) {
+        if (!eng.forward_tokens_slot(k, prompts[(size_t)k].data(), (int)prompts[(size_t)k].size(),
+                                     false, nullptr, &next_ids[(size_t)k], err)) {
+            std::fprintf(stderr, "[check-batch] FAIL multi prefill slot=%d: %s\n", k, err.c_str());
+            return 1;
+        }
+        (void)eng.save_prefix_checkpoint_slot(k, /*pinned=*/false);
+        multi[(size_t)k].tokens.push_back(next_ids[(size_t)k]);
+    }
+    for (int step = 1; step < max_steps; ++step) {
+        for (int k = 0; k < n_seqs; ++k) {
+            if (step_counts[(size_t)k] >= max_steps) continue;
+            std::vector<int> step_toks;
+            if (!run_step(k, next_ids[(size_t)k], step_toks)) {
+                std::fprintf(stderr, "[check-batch] FAIL multi step slot=%d step=%d: %s\n", k, step, err.c_str());
+                return 1;
+            }
+            for (int t : step_toks) {
+                multi[(size_t)k].tokens.push_back(t);
+                next_ids[(size_t)k] = t;
+                step_counts[(size_t)k]++;
+                if (step_counts[(size_t)k] >= max_steps) break;
+            }
+        }
+    }
+    bool all_ok = true;
+    for (int k = 0; k < n_seqs; ++k) {
+        multi[(size_t)k].final_pos = eng.slot_cur_pos(k);
+        multi[(size_t)k].final_mtp_pos = eng.slot_mtp_pos(k);
+        if (!eng.compute_slot_state_sha256(k, multi[(size_t)k].state_sha256, err)) {
+            std::fprintf(stderr, "[check-batch] FAIL multi sha256 slot=%d: %s\n", k, err.c_str());
+            return 1;
+        }
+        const std::string lbl = "slot" + std::to_string(k);
+        const auto v = nc_verify_batch_parity(lbl.c_str(), solo[(size_t)k], multi[(size_t)k]);
+        std::fprintf(stderr, "[check-batch] %s\n", v.detail.c_str());
+        if (!v.ok) all_ok = false;
+    }
+    std::fprintf(stderr, "[check-batch] %s (%d slots, %d steps)\n", all_ok ? "PASS" : "FAIL", n_seqs, max_steps);
+    return all_ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -774,6 +908,7 @@ int main(int argc, char** argv) {
     bool do_info = false, do_bench = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
+    int check_batch_n = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -789,6 +924,8 @@ int main(int argc, char** argv) {
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
+        else if (a == "--batch") opts.batch_slots = std::atoi(nx().c_str());
+        else if (a == "--check-batch") check_batch_n = std::atoi(nx().c_str());
         else if (a == "--model") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
@@ -931,10 +1068,22 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (opts.batch_slots < 1) {
+        std::fprintf(stderr, "ERROR: --batch must be >= 1 (got %d)\n", opts.batch_slots);
+        return 2;
+    }
+    if (check_batch_n > 0) {
+        if (check_batch_n < 2) {
+            std::fprintf(stderr, "ERROR: --check-batch must be >= 2 (got %d)\n", check_batch_n);
+            return 2;
+        }
+        opts.batch_slots = std::max(opts.batch_slots, check_batch_n);
+    }
+
     // Load tokenizer when needed
     TekkenTokenizer tok;
     std::string err;
-    if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
+    if (!do_serve && check_batch_n == 0 && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load_auto(opts.model_dir, err)) {
             std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
@@ -950,6 +1099,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (check_batch_n > 0) return run_check_batch(eng, opts, check_batch_n, gen_n);
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {
         http_cfg.port = http_port;
