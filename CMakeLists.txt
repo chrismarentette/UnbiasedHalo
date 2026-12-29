@@ -350,6 +350,16 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(hip_graph_guard_test PRIVATE include)
   add_test(NAME hip_graph_guard_test COMMAND hip_graph_guard_test)
   set_tests_properties(hip_graph_guard_test PROPERTIES TIMEOUT 60)
+  # ik2 hot-kernel __launch_bounds__ policy (id:6b9ddf): host-only, both default/CUDA and HIP branches
+  add_executable(ik2_launch_policy_test tests/core/ik2_launch_policy_test.cpp)
+  target_include_directories(ik2_launch_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+  add_test(NAME ik2_launch_policy_test COMMAND ik2_launch_policy_test)
+  set_tests_properties(ik2_launch_policy_test PROPERTIES TIMEOUT 60)
+  add_executable(ik2_launch_policy_hip_test tests/core/ik2_launch_policy_test.cpp)
+  target_include_directories(ik2_launch_policy_hip_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+  target_compile_definitions(ik2_launch_policy_hip_test PRIVATE STRATA_USE_HIP=1)
+  add_test(NAME ik2_launch_policy_hip_test COMMAND ik2_launch_policy_hip_test)
+  set_tests_properties(ik2_launch_policy_hip_test PROPERTIES TIMEOUT 60)
   # the same container read from the other side: tools/kld_bench.py (which scores the A/B arms) writes STPK with its
   # own struct layout, and this requires the two encoders to produce the SAME BYTES.  A width or order drift between
   # them parses fine and scores the wrong row, so value equality would not be enough.  Needs python3 + numpy.

@@ -9,6 +9,12 @@
 // can pin them on the host under both platform branches.
 #pragma once
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define IK2_LAUNCH_POLICY_HD __host__ __device__
+#else
+#define IK2_LAUNCH_POLICY_HD
+#endif
+
 namespace ik2::k {
 
 /// experts_gu_iq_mma_kernel's __launch_bounds__ minBlocksPerCU hint (id:6b9ddf Pillar C C1).  The old hints
@@ -18,9 +24,9 @@ namespace ik2::k {
 /// keeps 4 (it already allocates the ceiling).  The kernel's LDS (part[SPLIT][8] float2 = SPLIT * 64 bytes)
 /// is never the binding resource.
 #ifdef STRATA_USE_HIP
-constexpr int ik2_gu_iq_min_blocks(int split) { return split == 9 ? 4 : (split == 6 ? 3 : 4); }
+IK2_LAUNCH_POLICY_HD constexpr int ik2_gu_iq_min_blocks(int split) { return split == 9 ? 4 : (split == 6 ? 3 : 4); }
 #else
-constexpr int ik2_gu_iq_min_blocks(int split) { return split == 9 ? 4 : (split == 6 ? 6 : 12); }
+IK2_LAUNCH_POLICY_HD constexpr int ik2_gu_iq_min_blocks(int split) { return split == 9 ? 4 : (split == 6 ? 6 : 12); }
 #endif
 
 /// attn_block_mma_kernel's __launch_bounds__ minBlocksPerCU hint (id:6b9ddf Pillar C C2).  NT 2/3 spilled
@@ -28,9 +34,11 @@ constexpr int ik2_gu_iq_min_blocks(int split) { return split == 9 ? 4 : (split =
 /// 2 -> 1 on HIP/RDNA3.5 (NT 1 keeps 4, untouched).  The kernel's per-step query-fragment reload (the QK
 /// tile loop) retires the held qf[NT][8][2] live range that pushed NT 2/3 past the ceiling.
 #ifdef STRATA_USE_HIP
-constexpr int ik2_attn_block_min_blocks(int nt) { return nt == 1 ? 4 : 1; }
+IK2_LAUNCH_POLICY_HD constexpr int ik2_attn_block_min_blocks(int nt) { return nt == 1 ? 4 : 1; }
 #else
-constexpr int ik2_attn_block_min_blocks(int nt) { return nt == 1 ? 4 : 2; }
+IK2_LAUNCH_POLICY_HD constexpr int ik2_attn_block_min_blocks(int nt) { return nt == 1 ? 4 : 2; }
 #endif
 
 }  // namespace ik2::k
+
+#undef IK2_LAUNCH_POLICY_HD

@@ -5549,11 +5549,9 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
     const int per = (n_steps + n_act - 1) / n_act;
     const int st0 = min(n_steps, w * per), st1 = min(n_steps, st0 + per);
     const int qlast = pos0 + T - 1;
-#ifndef STRATA_USE_HIP
-    uint32_t qf[NT][kFaD / 16][2];   // (CUDA: the query fragments held across the step loop)
-#endif
+    uint32_t qf[NT][kFaD / 16][2];   // (CUDA and HIP NT==1: query fragments held across the step loop)
 #ifdef STRATA_USE_HIP
-    const uint2* qr_a[NT];   // (id:6b9ddf C2: the tile's query row pointer - the fragments reload per step in the QK loop)
+    const uint2* qr_a[NT];   // (id:6b9ddf C2, HIP NT>=2: query row pointer - fragments reload per step in the QK loop)
 #endif
     int qpa[NT], qpb[NT];             // the positions of the lane's columns a = 2 tq, b = 2 tq + 1 (-1: none)
     const float* ra[NT];
@@ -5566,7 +5564,15 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
         const int tqq = q_ok[j] ? cq / R : 0, hq = q_ok[j] ? cq % R : 0;
         const uint2* qr = (const uint2*) (q16 + ((size_t) tqq * H + g * R + hq) * kFaD);
 #ifdef STRATA_USE_HIP
-        qr_a[j] = qr;
+        if constexpr (NT >= 2) {
+            qr_a[j] = qr;
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < kFaD / 16; ++kk) {
+                const uint2 v = qr[kk * 4 + tq];
+                qf[j][kk][0] = q_ok[j] ? v.x : 0u, qf[j][kk][1] = q_ok[j] ? v.y : 0u;
+            }
+        }
 #else
 #pragma unroll
         for (int kk = 0; kk < kFaD / 16; ++kk) {
@@ -5634,18 +5640,21 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
         for (int j = 0; j < NT; ++j) {
             float sa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #ifdef STRATA_USE_HIP
-            // id:6b9ddf Pillar C C2: the tile's query fragments reload from the (const __restrict__, L1/L2-hot)
-            // q16 row every step - the same recompute-per-use trade 654ec7 used to clear block_topk_reg_kernel's
-            // spills - so qf[NT][8][2] (48 VGPRs at NT 3) need not stay live across the whole step loop.  The
-            // reload returns the identical bits (q16 is never written here) and the mma order per tile is
-            // unchanged: bit-exact.
-            {
+            if constexpr (NT >= 2) {
+                // id:6b9ddf Pillar C C2: for NT >= 2 the tile's query fragments reload from the (const __restrict__,
+                // L1/L2-hot) q16 row every step - the same recompute-per-use trade 654ec7 used to clear
+                // block_topk_reg_kernel's spills - so qf[NT][8][2] (48 VGPRs at NT 3) need not stay live across the
+                // whole step loop.  NT == 1 keeps the original register-held qf.  The reload returns the identical
+                // bits (q16 is never written here) and the mma order per tile is unchanged: bit-exact.
                 const uint2* qr = qr_a[j];
 #pragma unroll
                 for (int kk = 0; kk < kFaD / 16; ++kk) {
                     const uint2 v = __ldg(qr + kk * 4 + tq);
                     mma16816((kk & 1) ? sb : sa, ka[kk], q_ok[j] ? v.x : 0u, q_ok[j] ? v.y : 0u);
                 }
+            } else {
+#pragma unroll
+                for (int kk = 0; kk < kFaD / 16; ++kk) mma16816((kk & 1) ? sb : sa, ka[kk], qf[j][kk][0], qf[j][kk][1]);
             }
 #else
 #pragma unroll
