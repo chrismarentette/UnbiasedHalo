@@ -756,6 +756,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(hip_ttm_budget_test PROPERTIES TIMEOUT 60)
   endif()
 
+  # fd36a77c port: direct-logit top-k extraction for the host samplers, bit-exact against the full-sort
+  # reference (sampler_topk.hpp) - pure CPU
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/sampler_topk_test.cpp")
+    add_executable(sampler_topk_test tests/core/sampler_topk_test.cpp)
+    target_include_directories(sampler_topk_test PRIVATE include)
+    add_test(NAME sampler_topk_test COMMAND sampler_topk_test)
+    set_tests_properties(sampler_topk_test PROPERTIES TIMEOUT 60)
+  endif()
+
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
     enable_testing()
     add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
