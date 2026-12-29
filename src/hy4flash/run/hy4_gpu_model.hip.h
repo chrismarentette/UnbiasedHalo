@@ -146,6 +146,11 @@ struct GpuModel {
     std::vector<int> peer_devs;   // secondary GPU device ids for multi-GPU expert split (--gpus 0,1,...)
     std::vector<PeerGpu> peers;
     uint8_t* d_trunk = nullptr;   // Section 1
+    uint8_t* d_dfly = nullptr;    // Optional sidecar DFly2 GGUF weights
+    uint64_t dfly_bytes = 0;
+    int dfly_mask_id = 120009;
+    bool dfly_is_gguf = false;
+    GgufModelIndex dfly_gguf;
     uint8_t* d_sec4 = nullptr;    // Section 4 (expert bodies), 4 KiB aligned bodies, same offsets as the file's directory
     uint64_t trunk_bytes = 0, sec4_bytes = 0;
     std::vector<ExpertRef> experts;  // [41*512] indexed by moe_layer*512 + expert_id
@@ -175,7 +180,8 @@ struct GpuModel {
 
     const uint8_t* tensor_dev(const std::string& name) const {
         if (d_embed_mapped && name == "model.embed_tokens.weight") return d_embed_mapped;
-        return d_trunk + man.get(name).off;
+        const TInfo& ti = man.get(name);
+        return (ti.in_dfly ? d_dfly : d_trunk) + ti.off;
     }
 };
 
@@ -1065,10 +1071,129 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
     return true;
 }
 
-// Overlay distilled DFly2 weights directly into `g.d_trunk` (never touches target model weights).
-// Supports BOTH flat override formats: `DFLYOVR1` (uint16 nlen, uint64 blen, name, payload) and `DFOV0001` (uint32 nlen, name, uint64 blen, payload).
+// Load a sidecar DFly2 GGUF (general.architecture == "hy_v4_next_dfly", 92 tensors) into GpuModel::d_dfly.
+inline bool load_dfly_gguf(GpuModel& g, const std::string& path, std::string& err) {
+    GgufModelIndex dx;
+    if (!open_hy4_gguf_model(path, dx, err, /*load_scalar_scales=*/true)) return false;
+    if (!dx.is_dfly) {
+        err = "dfly GGUF has unsupported architecture '" + dx.architecture + "' (expected 'hy_v4_next_dfly'): " + path;
+        return false;
+    }
+    const DflyCfg& dc = dx.dfly_cfg;
+    if (dc.hidden != g.man.c.hidden || dc.q_lora != g.man.c.q_lora || dc.kv_lora != g.man.c.kv_lora ||
+        dc.qk_rope != g.man.c.qk_rope || dc.qk_head != g.man.c.qk_head || dc.v_head != g.man.c.v_head) {
+        err = "dfly GGUF geometry mismatch against target model";
+        return false;
+    }
+    for (int L : dc.target_kv_layers) {
+        if (L < 0 || L >= g.man.c.n_layers) {
+            err = "dfly GGUF target_kv_layer " + std::to_string(L) + " out of range for target n_layers=" + std::to_string(g.man.c.n_layers);
+            return false;
+        }
+    }
+    if (g.man.c.vocab > 0 && dc.mask_token_id >= g.man.c.vocab) {
+        err = "dfly GGUF mask_token_id " + std::to_string(dc.mask_token_id) + " >= target vocab " + std::to_string(g.man.c.vocab);
+        return false;
+    }
+
+    std::vector<std::pair<std::string, TInfo>> planned;
+    uint64_t total_bytes = 0;
+    if (!plan_hy4_dfly_gguf_layout(dx, planned, total_bytes, err)) return false;
+
+    double t0 = now_s();
+    const bool uma_mapped = gpu_is_uma() && getenv("HY4_UMA_MAPPED") && atoi(getenv("HY4_UMA_MAPPED")) != 0;
+    const uint64_t alloc_bytes = (total_bytes + 4095ull) & ~4095ull;
+    uint8_t* new_d_dfly = nullptr;
+    uint8_t* h_stage = nullptr;
+    uint8_t* h_pin = nullptr;
+    size_t h_pin_cap = 0;
+    bool owned_host_stage = false;
+
+    auto cleanup = [&]() {
+        if (h_pin) { (void)hipHostFree(h_pin); h_pin = nullptr; }
+        if (owned_host_stage && h_stage) { (void)hipHostFree(h_stage); h_stage = nullptr; new_d_dfly = nullptr; }
+        else if (new_d_dfly) { (void)hipFree(new_d_dfly); new_d_dfly = nullptr; }
+    };
+
+    if (uma_mapped) {
+        void* hp = nullptr;
+        if (hipHostMalloc(&hp, alloc_bytes ? alloc_bytes : 4096, hipHostMallocMapped) != hipSuccess) {
+            (void)hipGetLastError();
+            err = "dfly GGUF hipHostMalloc failed (" + std::to_string(alloc_bytes) + " B)";
+            return false;
+        }
+        owned_host_stage = true;
+        h_stage = (uint8_t*)hp;
+        if (hipHostGetDevicePointer((void**)&new_d_dfly, hp, 0) != hipSuccess) {
+            (void)hipGetLastError();
+            err = "dfly GGUF hipHostGetDevicePointer failed";
+            cleanup();
+            return false;
+        }
+    } else {
+        if (hipMalloc((void**)&new_d_dfly, alloc_bytes ? alloc_bytes : 4096) != hipSuccess) {
+            (void)hipGetLastError();
+            err = "dfly GGUF hipMalloc failed (" + std::to_string(alloc_bytes) + " B)";
+            return false;
+        }
+        uint64_t max_tb = 0;
+        for (const auto& kv : planned) max_tb = std::max(max_tb, kv.second.bytes);
+        h_pin_cap = (size_t)std::min<uint64_t>(64ull << 20, max_tb);
+        if (h_pin_cap > 0 && hipHostMalloc((void**)&h_pin, h_pin_cap, hipHostMallocDefault) != hipSuccess) {
+            (void)hipGetLastError();
+            err = "dfly GGUF staging hipHostMalloc failed (" + std::to_string(h_pin_cap) + " B)";
+            cleanup();
+            return false;
+        }
+    }
+
+    size_t raw_bytes = 0;
+    for (const auto& kv : planned) {
+        const TInfo& ti = kv.second;
+        const std::string& sp = dx.shard_paths[ti.shard_idx];
+        if (h_stage) {
+            if (!read_gguf_range(sp, ti.file_off, h_stage + ti.off, (size_t)ti.bytes, err)) {
+                cleanup();
+                return false;
+            }
+        } else {
+            uint64_t off = 0;
+            while (off < ti.bytes) {
+                const size_t n = (size_t)std::min<uint64_t>(h_pin_cap, ti.bytes - off);
+                if (!read_gguf_range(sp, ti.file_off + off, h_pin, n, err)) {
+                    cleanup();
+                    return false;
+                }
+                HCK(hipMemcpy(new_d_dfly + ti.off + off, h_pin, n, hipMemcpyHostToDevice));
+                off += n;
+            }
+        }
+        raw_bytes += (size_t)ti.bytes;
+    }
+    if (h_pin) { HCK(hipHostFree(h_pin)); h_pin = nullptr; }
+
+    // Replace any previous DFly2 entries (including stale fused kv_b_proj when overriding a .strata model).
+    for (int d = 0; d < dc.block_count; ++d) {
+        g.man.T.erase("model.dfly_layers." + std::to_string(d) + ".self_attn.kv_b_proj.weight");
+    }
+    for (auto& kv : planned) {
+        g.man.T[kv.second.name] = std::move(kv.second);
+    }
+    g.d_dfly = new_d_dfly;
+    g.dfly_bytes = total_bytes;
+    g.dfly_mask_id = dc.mask_token_id;
+    g.dfly_is_gguf = true;
+    g.dfly_gguf = std::move(dx);
+    fprintf(stderr, "[dfly-gguf] loaded %zu tensors (%.2f MB raw / %.2f MB aligned, block_size=%d, mask_id=%d) from %s in %.2f s\n",
+            planned.size(), raw_bytes / 1e6, total_bytes / 1e6, dc.block_size, dc.mask_token_id, path.c_str(), now_s() - t0);
+    return true;
+}
+
+// Overlay distilled DFly2 weights from a sidecar GGUF (hy_v4_next_dfly) or flat binary into VRAM (never touches target weights).
+// Supports GGUF (.gguf), `DFLYOVR1` (uint16 nlen, uint64 blen, name, payload), and `DFOV0001` (uint32 nlen, name, uint64 blen, payload).
 inline bool load_dfly_override(GpuModel& g, const std::string& path, std::string& err) {
     if (path.empty()) return true;
+    if (is_gguf_path(path)) return load_dfly_gguf(g, path, err);
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open dfly-override: " + path; return false; }
     char magic[8] = {};

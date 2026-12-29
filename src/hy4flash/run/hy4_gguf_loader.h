@@ -244,7 +244,9 @@ inline bool should_keep_array_kv(const std::string& key) {
            key == "hy_v4_flash.ple.layer_multipliers" ||
            key == "hy_v4_flash.ple.head_offsets" ||
            key == "hy_v4_flash.ple.head_vocab_sizes" ||
-           key == "hy_v4_flash.engram.token_map";
+           key == "hy_v4_flash.engram.token_map" ||
+           key == "hy_v4_next_dfly.target_kv_layers" ||
+           key == "hy_v4_next_dfly.target_index_layers";
 }
 
 inline bool read_kv_val(BoundedReader& br, const std::string& key, uint32_t t, KvVal& out, bool& keep, std::string& err, int depth = 0) {
@@ -495,6 +497,83 @@ inline bool is_gguf_engram_table_name(const std::string& gguf_name) {
     return gguf_name == "per_layer_token_embd.weight";
 }
 
+// ---- Canonical DFly2 (hy_v4_next_dfly) GGUF -> model.dfly_layers.* tensor name mapping ----
+inline std::string map_hy4_dfly_gguf_tensor_name(const std::string& g) {
+    if (g == "output_norm.weight") return "model.dfly_layers.final_norm.weight";
+    if (g == "dfly_fusion_eh.weight") return "model.dfly_layers.mtp_fusion.eh_proj.weight";
+    if (g == "dfly_fusion_enorm.weight") return "model.dfly_layers.mtp_fusion.enorm.weight";
+    if (g == "dfly_fusion_hnorm.weight") return "model.dfly_layers.mtp_fusion.hnorm.weight";
+    if (g == "dfly_fusion_gate.weight") return "model.dfly_layers.mtp_fusion.gate";
+    if (g == "dfly_correction_down.weight") return "model.dfly_layers.hidden_correction.down_proj.weight";
+    if (g == "dfly_correction_gate.weight") return "model.dfly_layers.hidden_correction.gate_proj.weight";
+    if (g == "dfly_correction_up.weight") return "model.dfly_layers.hidden_correction.up_proj.weight";
+    if (g == "dfly_correction_enorm.weight") return "model.dfly_layers.hidden_correction.embed_norm.weight";
+    if (g == "dfly_correction_hnorm.weight") return "model.dfly_layers.hidden_correction.hidden_norm.weight";
+    if (g == "dfly_confidence.weight") return "model.dfly_layers.confidence_head.proj.weight";
+    if (g == "dfly_confidence.bias") return "model.dfly_layers.confidence_head.proj.bias";
+
+    if (g.rfind("blk.", 0) == 0) {
+        const size_t dot2 = g.find('.', 4);
+        if (dot2 != std::string::npos) {
+            const std::string lstr = g.substr(4, dot2 - 4);
+            bool all_digits = !lstr.empty();
+            for (char ch : lstr) {
+                if (!std::isdigit((unsigned char)ch)) { all_digits = false; break; }
+            }
+            if (all_digits) {
+                const std::string suf = g.substr(dot2 + 1);
+                const std::string pf = "model.dfly_layers." + lstr + ".";
+                if (suf == "attn_norm.weight") return pf + "input_layernorm.weight";
+                if (suf == "post_attention_norm.weight") return pf + "self_attn.post_proj_norm.weight";
+                if (suf == "ffn_norm.weight") return pf + "post_attention_layernorm.weight";
+                if (suf == "ffn_gate.weight") return pf + "mlp.gate_proj.weight";
+                if (suf == "ffn_up.weight") return pf + "mlp.up_proj.weight";
+                if (suf == "ffn_down.weight") return pf + "mlp.down_proj.weight";
+                if (suf == "attn_q_a.weight") return pf + "self_attn.q_a_proj.weight";
+                if (suf == "attn_q_a_norm.weight") return pf + "self_attn.q_a_layernorm.weight";
+                if (suf == "attn_q_b.weight") return pf + "self_attn.q_b_proj.weight";
+                if (suf == "attn_kv_a_mqa.weight") return pf + "self_attn.kv_a_proj_with_mqa.weight";
+                if (suf == "attn_kv_a_norm.weight") return pf + "self_attn.kv_a_layernorm.weight";
+                if (suf == "attn_k_b.weight") return pf + "self_attn.k_b_proj.weight";
+                if (suf == "attn_v_b.weight") return pf + "self_attn.v_b_proj.weight";
+                if (suf == "attn_output.weight") return pf + "self_attn.o_proj.weight";
+                if (suf == "attn_gate.weight") return pf + "self_attn.linear_gate.weight";
+                if (suf == "attn_sinks.weight") return pf + "self_attn.learnable_sink_param";
+            }
+        }
+    }
+    return g;
+}
+
+struct DflyCfg {
+    int schema_version = 0;
+    int block_size = 8;
+    int block_count = 5;
+    int context_length = 0;
+    int hidden = 3072;
+    int ffn_hidden = 9216;
+    int heads = 32;
+    int heads_kv = 1;
+    int q_lora = 1024;
+    int kv_lora = 512;
+    int key_len = 576;
+    int value_len = 512;
+    int qk_head = 256;
+    int v_head = 256;
+    int qk_rope = 64;
+    double rope_theta = 1e7;
+    float rms_eps = 1e-5f;
+    std::vector<int> target_kv_layers;
+    std::vector<int> target_index_layers;
+    int target_index_top_k = 2048;
+    int hidden_corr_len = 3072;
+    bool has_confidence_head = true;
+    bool causal = true;
+    std::string mtp_fusion = "slot0";
+    std::string rope_layout = "norm_adjacent";
+    int mask_token_id = 120009;
+};
+
 // ---- Path detection & multi-shard discovery ----
 inline bool is_gguf_path(const std::string& path) {
     namespace fs = std::filesystem;
@@ -649,6 +728,8 @@ struct GgufModelIndex {
     std::string chat_template;
 
     Cfg cfg;
+    DflyCfg dfly_cfg;
+    bool is_dfly = false;
     EngramCfg engram_cfg;
     EngramMeta engram_meta;
     bool has_engram_meta = false;
@@ -725,6 +806,97 @@ inline bool read_gguf_scale_values(const GgufModelIndex& idx, const GgufTensorEn
     return true;
 }
 
+inline bool parse_hy4_dfly_gguf_metadata(const std::map<std::string, gguf_detail::KvVal>& kvs, GgufModelIndex& idx, std::string& err) {
+    auto get = [&](const std::string& k) -> const gguf_detail::KvVal* {
+        auto it = kvs.find(k);
+        return it == kvs.end() ? nullptr : &it->second;
+    };
+    idx.is_dfly = true;
+    DflyCfg& d = idx.dfly_cfg;
+    d = DflyCfg{};
+    if (const auto* v = get("hy_v4_next_dfly.schema_version"); v && v->is_int()) d.schema_version = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.block_size"); v && v->is_int()) d.block_size = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.block_count"); v && v->is_int()) d.block_count = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.context_length"); v && v->is_int()) d.context_length = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.embedding_length"); v && v->is_int()) d.hidden = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.feed_forward_length"); v && v->is_int()) d.ffn_hidden = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.head_count"); v && v->is_int()) d.heads = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.head_count_kv"); v && v->is_int()) d.heads_kv = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.q_lora_rank"); v && v->is_int()) d.q_lora = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.kv_lora_rank"); v && v->is_int()) d.kv_lora = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.key_length"); v && v->is_int()) d.key_len = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.value_length"); v && v->is_int()) d.value_len = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.key_length_mla"); v && v->is_int()) d.qk_head = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.value_length_mla"); v && v->is_int()) d.v_head = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.rope.dimension_count"); v && v->is_int()) d.qk_rope = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.rope.freq_base")) d.rope_theta = v->as_f64();
+    if (const auto* v = get("hy_v4_next_dfly.attention.layer_norm_rms_epsilon")) d.rms_eps = (float)v->as_f64();
+    if (const auto* v = get("hy_v4_next_dfly.target_index_top_k"); v && v->is_int()) d.target_index_top_k = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.hidden_correction_length"); v && v->is_int()) d.hidden_corr_len = (int)v->as_i64();
+    if (const auto* v = get("hy_v4_next_dfly.has_confidence_head"); v && v->type == gguf_detail::GV_BOOL) d.has_confidence_head = v->b;
+    if (const auto* v = get("hy_v4_next_dfly.attention.causal"); v && v->type == gguf_detail::GV_BOOL) d.causal = v->b;
+    if (const auto* v = get("hy_v4_next_dfly.mtp_fusion"); v && v->type == gguf_detail::GV_STRING) d.mtp_fusion = v->s;
+    if (const auto* v = get("hy_v4_next_dfly.rope_layout"); v && v->type == gguf_detail::GV_STRING) d.rope_layout = v->s;
+    if (const auto* v = get("tokenizer.ggml.mask_token_id"); v && v->is_int()) d.mask_token_id = (int)v->as_i64();
+
+    auto read_iarr = [&](const char* key, std::vector<int>& out) {
+        const auto* a = get(key);
+        if (!a || a->type != gguf_detail::GV_ARRAY) return;
+        const size_t n = !a->ai.empty() ? a->ai.size() : a->au.size();
+        out.resize(n);
+        for (size_t i = 0; i < n; ++i) out[i] = !a->ai.empty() ? (int)a->ai[i] : (int)a->au[i];
+    };
+    read_iarr("hy_v4_next_dfly.target_kv_layers", d.target_kv_layers);
+    read_iarr("hy_v4_next_dfly.target_index_layers", d.target_index_layers);
+
+    if (d.block_count != 5) { err = "DFly2 GGUF block_count must be 5 (got " + std::to_string(d.block_count) + ")"; return false; }
+    if (d.block_size < 2 || d.block_size > 8) { err = "DFly2 GGUF block_size must be in [2, 8] (got " + std::to_string(d.block_size) + ")"; return false; }
+    if (d.hidden <= 0 || d.ffn_hidden <= 0 || d.heads != 32 || d.heads_kv != 1) {
+        err = "DFly2 GGUF invalid attention/hidden dimensions";
+        return false;
+    }
+    if (d.q_lora != 1024 || d.kv_lora != 512 || d.key_len != 576 || d.value_len != 512 || d.qk_head != 256 || d.v_head != 256 || d.qk_rope != 64) {
+        err = "DFly2 GGUF unsupported MLA geometry";
+        return false;
+    }
+    if (d.hidden_corr_len != d.hidden) { err = "DFly2 GGUF hidden_correction_length must equal embedding_length"; return false; }
+    if (!d.has_confidence_head) { err = "DFly2 GGUF missing confidence_head"; return false; }
+    if (!d.causal) { err = "DFly2 GGUF requires causal intra-block attention"; return false; }
+    if (!d.mtp_fusion.empty() && d.mtp_fusion != "slot0") {
+        err = "DFly2 GGUF unsupported mtp_fusion '" + d.mtp_fusion + "' (expected 'slot0')";
+        return false;
+    }
+    if (!d.rope_layout.empty() && d.rope_layout != "norm_adjacent") {
+        err = "DFly2 GGUF unsupported rope_layout '" + d.rope_layout + "' (expected 'norm_adjacent')";
+        return false;
+    }
+    const std::vector<int> want_layers = {25, 29, 33, 37, 41};
+    if (d.target_kv_layers != want_layers) {
+        err = "DFly2 GGUF target_kv_layers must be [25, 29, 33, 37, 41]";
+        return false;
+    }
+    if (!d.target_index_layers.empty() && d.target_index_layers != want_layers) {
+        err = "DFly2 GGUF target_index_layers must match [25, 29, 33, 37, 41]";
+        return false;
+    }
+    if (d.mask_token_id < 0) { err = "DFly2 GGUF invalid mask_token_id"; return false; }
+
+    // Mirror key dimensions into idx.cfg so generic readers (--info etc.) see coherent values
+    idx.cfg.n_layers = d.block_count;
+    idx.cfg.hidden = d.hidden;
+    idx.cfg.q_lora = d.q_lora;
+    idx.cfg.kv_lora = d.kv_lora;
+    idx.cfg.qk_head = d.qk_head;
+    idx.cfg.v_head = d.v_head;
+    idx.cfg.qk_rope = d.qk_rope;
+    idx.cfg.qk_nope = d.qk_head - d.qk_rope;
+    idx.cfg.rms_eps = d.rms_eps;
+    idx.cfg.theta_sparse = d.rope_theta;
+    idx.cfg.heads_sparse = d.heads;
+    idx.cfg.index_topk = d.target_index_top_k;
+    return true;
+}
+
 inline bool parse_hy4_gguf_metadata(const std::map<std::string, gguf_detail::KvVal>& kvs, GgufModelIndex& idx, std::string& err) {
     auto get = [&](const std::string& k) -> const gguf_detail::KvVal* {
         auto it = kvs.find(k);
@@ -736,13 +908,16 @@ inline bool parse_hy4_gguf_metadata(const std::map<std::string, gguf_detail::KvV
         return false;
     }
     idx.architecture = arch->s;
-    if (idx.architecture != "hy_v4_flash") {
-        err = "GGUF unsupported architecture '" + idx.architecture + "' (expected 'hy_v4_flash')";
-        return false;
-    }
     if (const auto* nm = get("general.name"); nm && nm->type == gguf_detail::GV_STRING) idx.model_name = nm->s;
     if (const auto* ft = get("general.file_type"); ft && ft->is_int()) idx.file_type = (uint32_t)ft->as_u64();
     if (const auto* ct = get("tokenizer.chat_template"); ct && ct->type == gguf_detail::GV_STRING) idx.chat_template = ct->s;
+    if (idx.architecture == "hy_v4_next_dfly") {
+        return parse_hy4_dfly_gguf_metadata(kvs, idx, err);
+    }
+    if (idx.architecture != "hy_v4_flash") {
+        err = "GGUF unsupported architecture '" + idx.architecture + "' (expected 'hy_v4_flash' or 'hy_v4_next_dfly')";
+        return false;
+    }
 
     Cfg& c = idx.cfg;
     if (const auto* v = get("hy_v4_flash.block_count"); v && v->is_int()) c.n_layers = (int)v->as_i64();
@@ -1030,6 +1205,15 @@ inline bool open_hy4_gguf_model(const std::string& path, GgufModelIndex& idx, st
 
     if (!parse_hy4_gguf_metadata(kvs, idx, err)) return false;
 
+    // Remap tensor names using the DFly2 mapping when general.architecture == "hy_v4_next_dfly".
+    if (idx.is_dfly) {
+        idx.by_mapped_name.clear();
+        for (auto& kv : idx.tensors) {
+            kv.second.mapped_name = map_hy4_dfly_gguf_tensor_name(kv.second.gguf_name);
+            idx.by_mapped_name[kv.second.mapped_name] = kv.second.gguf_name;
+        }
+    }
+
     // Bind companion F32 .scale tensors to their base weight tensors (fail closed on orphans).
     // Group scalar .scale reads by shard_idx so each shard file is opened at most once (avoids 423x reopen).
     std::vector<std::vector<GgufTensorEntry*>> scalar_scales_by_shard(idx.shard_paths.size());
@@ -1210,6 +1394,107 @@ inline void plan_gguf_layout(const GgufModelIndex& idx, Manifest& m, GgufLayoutP
 inline void fill_manifest_from_gguf(const GgufModelIndex& idx, Manifest& m) {
     GgufLayoutPlan plan;
     plan_gguf_layout(idx, m, plan);
+}
+
+// Validate all 92 DFly2 tensors and build a 4 KiB-aligned device layout plan (all marked TInfo::in_dfly = true).
+inline bool plan_hy4_dfly_gguf_layout(const GgufModelIndex& idx, std::vector<std::pair<std::string, TInfo>>& out_tensors, uint64_t& out_bytes, std::string& err) {
+    out_tensors.clear();
+    out_bytes = 0;
+    if (!idx.is_dfly) {
+        err = "plan_hy4_dfly_gguf_layout: GGUF architecture is '" + idx.architecture + "' (expected 'hy_v4_next_dfly')";
+        return false;
+    }
+    const DflyCfg& d = idx.dfly_cfg;
+    const uint64_t H = (uint64_t)d.hidden;
+    const uint64_t FF = (uint64_t)d.ffn_hidden;
+    const uint64_t NH = (uint64_t)d.heads;
+    const uint64_t QL = (uint64_t)d.q_lora;
+    const uint64_t KL = (uint64_t)d.kv_lora;
+    const uint64_t NOPE = (uint64_t)(d.qk_head - d.qk_rope);
+    const uint64_t VH = (uint64_t)d.v_head;
+    const uint64_t KVL = (uint64_t)d.key_len;
+
+    struct Req { std::string gguf_name; std::vector<uint64_t> dims; bool require_f32; };
+    std::vector<Req> reqs = {
+        {"output_norm.weight", {H}, true},
+        {"dfly_fusion_eh.weight", {2 * H, H}, false},
+        {"dfly_fusion_enorm.weight", {H}, true},
+        {"dfly_fusion_hnorm.weight", {H}, true},
+        {"dfly_fusion_gate.weight", {H}, true},
+        {"dfly_correction_down.weight", {H, H}, false},
+        {"dfly_correction_gate.weight", {2 * H, H}, false},
+        {"dfly_correction_up.weight", {2 * H, H}, false},
+        {"dfly_correction_enorm.weight", {H}, true},
+        {"dfly_correction_hnorm.weight", {H}, true},
+        {"dfly_confidence.weight", {H, 1}, true},
+        {"dfly_confidence.bias", {1}, true},
+    };
+    for (int l = 0; l < d.block_count; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        reqs.push_back({p + "attn_norm.weight", {H}, true});
+        reqs.push_back({p + "post_attention_norm.weight", {H}, true});
+        reqs.push_back({p + "ffn_norm.weight", {H}, true});
+        reqs.push_back({p + "ffn_gate.weight", {H, FF}, false});
+        reqs.push_back({p + "ffn_up.weight", {H, FF}, false});
+        reqs.push_back({p + "ffn_down.weight", {FF, H}, false});
+        reqs.push_back({p + "attn_q_a.weight", {H, QL}, false});
+        reqs.push_back({p + "attn_q_a_norm.weight", {QL}, true});
+        reqs.push_back({p + "attn_q_b.weight", {QL, NH * d.qk_head}, false});
+        reqs.push_back({p + "attn_kv_a_mqa.weight", {H, KVL}, false});
+        reqs.push_back({p + "attn_kv_a_norm.weight", {KL}, true});
+        reqs.push_back({p + "attn_k_b.weight", {NOPE, KL, NH}, false});
+        reqs.push_back({p + "attn_v_b.weight", {KL, VH, NH}, false});
+        reqs.push_back({p + "attn_output.weight", {NH * VH, H}, false});
+        reqs.push_back({p + "attn_gate.weight", {H, NH * VH}, false});
+        reqs.push_back({p + "attn_sinks.weight", {NH}, true});
+    }
+
+    auto align4k = [](uint64_t x) -> uint64_t { return (x + 4095ull) & ~4095ull; };
+    std::sort(reqs.begin(), reqs.end(), [](const Req& a, const Req& b) { return a.gguf_name < b.gguf_name; });
+
+    uint64_t off = 0;
+    out_tensors.reserve(reqs.size());
+    for (const Req& rq : reqs) {
+        const GgufTensorEntry* te = idx.find_gguf(rq.gguf_name);
+        if (!te) {
+            err = "DFly2 GGUF missing required tensor: " + rq.gguf_name;
+            return false;
+        }
+        if (te->dims != rq.dims) {
+            err = "DFly2 GGUF shape mismatch for tensor: " + rq.gguf_name;
+            return false;
+        }
+        if (rq.require_f32 && te->ggml_type != GGML_TYPE_F32_ID) {
+            err = "DFly2 GGUF tensor must be F32: " + rq.gguf_name;
+            return false;
+        }
+        if (!rq.require_f32 && !is_gguf_hy4_fmt(te->fmt)) {
+            err = "DFly2 GGUF unsupported linear tensor fmt for: " + rq.gguf_name + " (type " + std::to_string(te->ggml_type) + ")";
+            return false;
+        }
+        TInfo ti;
+        ti.name = te->mapped_name;
+        ti.fmt = te->fmt;
+        ti.ggml_type = (int)te->ggml_type;
+        ti.shape.resize(te->dims.size());
+        for (size_t i = 0; i < te->dims.size(); ++i) ti.shape[i] = (int64_t)te->dims[te->dims.size() - 1 - i];
+        ti.file_off = te->file_offset;
+        ti.shard_idx = te->shard_idx;
+        ti.bytes = te->bytes;
+        ti.has_scale = te->has_scale;
+        ti.in_dfly = true;
+        ti.tensor_scale = te->tensor_scale;
+        ti.off = off;
+        const uint64_t aligned = align4k(te->bytes);
+        if (aligned < te->bytes || off > std::numeric_limits<uint64_t>::max() - aligned) {
+            err = "DFly2 GGUF buffer size overflow at tensor: " + rq.gguf_name;
+            return false;
+        }
+        off += aligned;
+        out_tensors.emplace_back(rq.gguf_name, std::move(ti));
+    }
+    out_bytes = off;
+    return true;
 }
 
 }  // namespace hy4

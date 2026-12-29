@@ -23,6 +23,7 @@ struct TInfo {
     uint32_t shard_idx = 0;       // shard index for multi-shard GGUF
     uint64_t file_off = 0;        // absolute byte offset inside shard for GGUF
     bool has_scale = false;       // true when paired with companion F32 .scale tensor
+    bool in_dfly = false;         // true when stored in GpuModel::d_dfly (sidecar DFly2 GGUF)
     float tensor_scale = 1.0f;    // scalar .scale value (or 1.0f if unscaled)
     int64_t rows() const { return shape.size() > 1 ? shape[0] : 1; }
     int64_t cols() const { return shape.back(); }

@@ -54,6 +54,13 @@ static int print_info(const std::string& file, const std::string& vision) {
             fprintf(stderr, "gguf open: %s\n", err.c_str());
             return 1;
         }
+        if (gx.is_dfly) {
+            const DflyCfg& d = gx.dfly_cfg;
+            printf("arch=hy4flash-dfly2 format=gguf layers=%d block_size=%d hidden=%d tensors=%zu mask_id=%d rope_layout=%s mtp_fusion=%s\n",
+                   d.block_count, d.block_size, d.hidden, gx.tensors.size(), d.mask_token_id,
+                   d.rope_layout.c_str(), d.mtp_fusion.c_str());
+            return 0;
+        }
         printf("arch=hy4flash format=gguf layers=%d hidden=%d vocab=%d experts=%d eos=%d shards=%zu tensors=%zu engram_table=%s\n",
                gx.cfg.n_layers, gx.cfg.hidden, gx.cfg.vocab, gx.cfg.n_experts, gx.cfg.eos,
                gx.shard_paths.size(), gx.tensors.size(),

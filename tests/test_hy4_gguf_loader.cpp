@@ -990,6 +990,196 @@ static void test_layout_plan_block32_moe_and_overflow() {
     }
 }
 
+static void test_dfly2_92_tensor_map_and_layout(const fs::path& dir) {
+    // 1. Verify all 92 hy_v4_next_dfly tensor mappings (12 global + 5 * 16 per-block)
+    constexpr uint64_t H = 3072, FF = 9216, NH = 32, QL = 1024, KL = 512, NOPE = 192, VH = 256, KVL = 576, QKH = 256;
+    struct DflySpec { std::string gn; std::string mn; std::vector<uint64_t> dims; uint32_t gt; };
+    std::vector<DflySpec> specs = {
+        {"output_norm.weight", "model.dfly_layers.final_norm.weight", {H}, hy4::GGML_TYPE_F32_ID},
+        {"dfly_fusion_eh.weight", "model.dfly_layers.mtp_fusion.eh_proj.weight", {2 * H, H}, hy4::GGML_TYPE_Q8_0_ID},
+        {"dfly_fusion_enorm.weight", "model.dfly_layers.mtp_fusion.enorm.weight", {H}, hy4::GGML_TYPE_F32_ID},
+        {"dfly_fusion_hnorm.weight", "model.dfly_layers.mtp_fusion.hnorm.weight", {H}, hy4::GGML_TYPE_F32_ID},
+        {"dfly_fusion_gate.weight", "model.dfly_layers.mtp_fusion.gate", {H}, hy4::GGML_TYPE_F32_ID},
+        {"dfly_correction_down.weight", "model.dfly_layers.hidden_correction.down_proj.weight", {H, H}, hy4::GGML_TYPE_Q8_0_ID},
+        {"dfly_correction_gate.weight", "model.dfly_layers.hidden_correction.gate_proj.weight", {2 * H, H}, hy4::GGML_TYPE_Q8_0_ID},
+        {"dfly_correction_up.weight", "model.dfly_layers.hidden_correction.up_proj.weight", {2 * H, H}, hy4::GGML_TYPE_Q8_0_ID},
+        {"dfly_correction_enorm.weight", "model.dfly_layers.hidden_correction.embed_norm.weight", {H}, hy4::GGML_TYPE_F32_ID},
+        {"dfly_correction_hnorm.weight", "model.dfly_layers.hidden_correction.hidden_norm.weight", {H}, hy4::GGML_TYPE_F32_ID},
+        {"dfly_confidence.weight", "model.dfly_layers.confidence_head.proj.weight", {H, 1}, hy4::GGML_TYPE_F32_ID},
+        {"dfly_confidence.bias", "model.dfly_layers.confidence_head.proj.bias", {1}, hy4::GGML_TYPE_F32_ID},
+    };
+    for (int l = 0; l < 5; ++l) {
+        const std::string gp = "blk." + std::to_string(l) + ".";
+        const std::string mp = "model.dfly_layers." + std::to_string(l) + ".";
+        specs.push_back({gp + "attn_norm.weight", mp + "input_layernorm.weight", {H}, hy4::GGML_TYPE_F32_ID});
+        specs.push_back({gp + "post_attention_norm.weight", mp + "self_attn.post_proj_norm.weight", {H}, hy4::GGML_TYPE_F32_ID});
+        specs.push_back({gp + "ffn_norm.weight", mp + "post_attention_layernorm.weight", {H}, hy4::GGML_TYPE_F32_ID});
+        specs.push_back({gp + "ffn_gate.weight", mp + "mlp.gate_proj.weight", {H, FF}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "ffn_up.weight", mp + "mlp.up_proj.weight", {H, FF}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "ffn_down.weight", mp + "mlp.down_proj.weight", {FF, H}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_q_a.weight", mp + "self_attn.q_a_proj.weight", {H, QL}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_q_a_norm.weight", mp + "self_attn.q_a_layernorm.weight", {QL}, hy4::GGML_TYPE_F32_ID});
+        specs.push_back({gp + "attn_q_b.weight", mp + "self_attn.q_b_proj.weight", {QL, NH * QKH}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_kv_a_mqa.weight", mp + "self_attn.kv_a_proj_with_mqa.weight", {H, KVL}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_kv_a_norm.weight", mp + "self_attn.kv_a_layernorm.weight", {KL}, hy4::GGML_TYPE_F32_ID});
+        specs.push_back({gp + "attn_k_b.weight", mp + "self_attn.k_b_proj.weight", {NOPE, KL, NH}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_v_b.weight", mp + "self_attn.v_b_proj.weight", {KL, VH, NH}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_output.weight", mp + "self_attn.o_proj.weight", {NH * VH, H}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_gate.weight", mp + "self_attn.linear_gate.weight", {H, NH * VH}, hy4::GGML_TYPE_Q8_0_ID});
+        specs.push_back({gp + "attn_sinks.weight", mp + "self_attn.learnable_sink_param", {NH}, hy4::GGML_TYPE_F32_ID});
+    }
+    CHECK(specs.size() == 92u);
+
+    hy4::GgufModelIndex gx;
+    gx.is_dfly = true;
+    gx.architecture = "hy_v4_next_dfly";
+    gx.dfly_cfg.target_kv_layers = {25, 29, 33, 37, 41};
+    gx.dfly_cfg.target_index_layers = {25, 29, 33, 37, 41};
+    for (const auto& s : specs) {
+        const std::string mapped = hy4::map_hy4_dfly_gguf_tensor_name(s.gn);
+        CHECK(mapped == s.mn);
+        CHECK(mapped.rfind("model.dfly_layers.", 0) == 0);
+        CHECK(mapped.find("kv_b_proj") == std::string::npos);
+        uint64_t bytes = 0;
+        CHECK(hy4::gguf_hy4_tensor_bytes(s.gt, s.dims.data(), s.dims.size(), bytes));
+        hy4::GgufTensorEntry te;
+        te.gguf_name = s.gn;
+        te.mapped_name = mapped;
+        te.dims = s.dims;
+        te.ggml_type = s.gt;
+        te.fmt = hy4::ggml_type_to_hy4_fmt(s.gt);
+        te.bytes = bytes;
+        gx.tensors[s.gn] = te;
+        gx.by_mapped_name[mapped] = s.gn;
+    }
+    CHECK(gx.tensors.size() == 92u);
+    CHECK(gx.by_mapped_name.size() == 92u);
+
+    std::vector<std::pair<std::string, hy4::TInfo>> planned;
+    uint64_t total_bytes = 0;
+    std::string err;
+    CHECK(hy4::plan_hy4_dfly_gguf_layout(gx, planned, total_bytes, err));
+    CHECK(planned.size() == 92u);
+    CHECK(total_bytes > 800ull * 1000ull * 1000ull);
+    CHECK((total_bytes & 4095ull) == 0ull);
+    for (const auto& kv : planned) {
+        CHECK(kv.second.in_dfly);
+        CHECK((kv.second.off & 4095ull) == 0ull);
+        if (kv.first == "blk.0.attn_k_b.weight") {
+            CHECK(kv.second.shape.size() == 3u && kv.second.shape[0] == 32 && kv.second.shape[1] == 512 && kv.second.shape[2] == 192);
+        }
+        if (kv.first == "blk.0.attn_v_b.weight") {
+            CHECK(kv.second.shape.size() == 3u && kv.second.shape[0] == 32 && kv.second.shape[1] == 256 && kv.second.shape[2] == 512);
+        }
+    }
+
+    // 2. Negative controls on plan_hy4_dfly_gguf_layout
+    {
+        hy4::GgufModelIndex bad = gx;
+        bad.tensors.erase("blk.4.attn_v_b.weight");
+        CHECK(!hy4::plan_hy4_dfly_gguf_layout(bad, planned, total_bytes, err));
+        CHECK(err.find("blk.4.attn_v_b.weight") != std::string::npos);
+
+        bad = gx;
+        bad.tensors["blk.0.attn_k_b.weight"].dims = {128, 512, 32};
+        CHECK(!hy4::plan_hy4_dfly_gguf_layout(bad, planned, total_bytes, err));
+        CHECK(err.find("shape mismatch") != std::string::npos);
+
+        bad = gx;
+        bad.tensors["blk.0.attn_norm.weight"].ggml_type = hy4::GGML_TYPE_Q8_0_ID;
+        bad.tensors["blk.0.attn_norm.weight"].fmt = hy4::HY4_FMT_Q8_0;
+        CHECK(!hy4::plan_hy4_dfly_gguf_layout(bad, planned, total_bytes, err));
+        CHECK(err.find("must be F32") != std::string::npos);
+
+        bad = gx;
+        bad.tensors["blk.0.ffn_gate.weight"].ggml_type = hy4::GGML_TYPE_F32_ID;
+        bad.tensors["blk.0.ffn_gate.weight"].fmt = hy4::HY4_FMT_F32;
+        CHECK(!hy4::plan_hy4_dfly_gguf_layout(bad, planned, total_bytes, err));
+        CHECK(err.find("unsupported linear tensor fmt") != std::string::npos);
+
+        bad = gx;
+        bad.is_dfly = false;
+        CHECK(!hy4::plan_hy4_dfly_gguf_layout(bad, planned, total_bytes, err));
+    }
+
+    // 3. Synthetic on-disk hy_v4_next_dfly GGUF v3 header parse + metadata negative controls
+    fs::create_directories(dir);
+    auto kv_bool = [](std::vector<uint8_t>& b, const std::string& k, bool v) {
+        wb_str(b, k);
+        wb_u32(b, hy4::gguf_detail::GV_BOOL);
+        wb_u8(b, v ? 1u : 0u);
+    };
+    auto make_dfly_kvs = [&](const std::string& rope_layout, const std::string& mtp_fusion,
+                             uint32_t block_size, uint32_t block_count,
+                             const std::vector<int32_t>& target_kv, bool has_conf, bool causal) {
+        std::vector<uint8_t> kv;
+        wb_kv_str(kv, "general.architecture", "hy_v4_next_dfly");
+        wb_kv_u32(kv, "hy_v4_next_dfly.schema_version", 1);
+        wb_kv_u32(kv, "hy_v4_next_dfly.block_size", block_size);
+        wb_kv_u32(kv, "hy_v4_next_dfly.block_count", block_count);
+        wb_kv_u32(kv, "hy_v4_next_dfly.embedding_length", 3072);
+        wb_kv_u32(kv, "hy_v4_next_dfly.feed_forward_length", 9216);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.head_count", 32);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.head_count_kv", 1);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.q_lora_rank", 1024);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.kv_lora_rank", 512);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.key_length", 576);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.value_length", 512);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.key_length_mla", 256);
+        wb_kv_u32(kv, "hy_v4_next_dfly.attention.value_length_mla", 256);
+        wb_kv_u32(kv, "hy_v4_next_dfly.rope.dimension_count", 64);
+        wb_kv_f32(kv, "hy_v4_next_dfly.rope.freq_base", 10000000.0f);
+        wb_kv_f32(kv, "hy_v4_next_dfly.attention.layer_norm_rms_epsilon", 1e-5f);
+        wb_kv_arr_i32(kv, "hy_v4_next_dfly.target_kv_layers", target_kv);
+        wb_kv_arr_i32(kv, "hy_v4_next_dfly.target_index_layers", target_kv);
+        wb_kv_u32(kv, "hy_v4_next_dfly.target_index_top_k", 2048);
+        wb_kv_u32(kv, "hy_v4_next_dfly.hidden_correction_length", 3072);
+        kv_bool(kv, "hy_v4_next_dfly.has_confidence_head", has_conf);
+        kv_bool(kv, "hy_v4_next_dfly.attention.causal", causal);
+        wb_kv_str(kv, "hy_v4_next_dfly.mtp_fusion", mtp_fusion);
+        wb_kv_str(kv, "hy_v4_next_dfly.rope_layout", rope_layout);
+        wb_kv_u32(kv, "tokenizer.ggml.mask_token_id", 120009);
+        return kv;
+    };
+    auto write_dfly_file = [&](const fs::path& fp, const std::vector<uint8_t>& kvs) {
+        std::vector<TensorSpec> ts;
+        ts.push_back({"dfly_confidence.bias", {1}, hy4::GGML_TYPE_F32_ID, std::vector<uint8_t>(4, 0)});
+        ts.push_back({"blk.0.attn_k_b.weight", {32, 1, 1}, hy4::GGML_TYPE_Q8_0_ID, std::vector<uint8_t>(34, 0)});
+        CHECK(write_gguf_file(fp, kvs, 26, ts));
+    };
+    const fs::path good_p = dir / "dfly_ok.gguf";
+    write_dfly_file(good_p, make_dfly_kvs("norm_adjacent", "slot0", 8, 5, {25, 29, 33, 37, 41}, true, true));
+    hy4::GgufModelIndex parsed;
+    CHECK(hy4::open_hy4_gguf_model(good_p.string(), parsed, err));
+    CHECK(parsed.is_dfly);
+    CHECK(parsed.dfly_cfg.block_size == 8);
+    CHECK(parsed.dfly_cfg.block_count == 5);
+    CHECK(parsed.dfly_cfg.mask_token_id == 120009);
+    CHECK(parsed.dfly_cfg.target_kv_layers == (std::vector<int>{25, 29, 33, 37, 41}));
+    CHECK(parsed.find_mapped("model.dfly_layers.confidence_head.proj.bias") != nullptr);
+    CHECK(parsed.find_mapped("model.dfly_layers.0.self_attn.k_b_proj.weight") != nullptr);
+
+    const fs::path bad_rope = dir / "dfly_bad_rope.gguf";
+    write_dfly_file(bad_rope, make_dfly_kvs("split_half", "slot0", 8, 5, {25, 29, 33, 37, 41}, true, true));
+    CHECK(!hy4::open_hy4_gguf_model(bad_rope.string(), parsed, err));
+
+    const fs::path bad_bs = dir / "dfly_bad_bs.gguf";
+    write_dfly_file(bad_bs, make_dfly_kvs("norm_adjacent", "slot0", 12, 5, {25, 29, 33, 37, 41}, true, true));
+    CHECK(!hy4::open_hy4_gguf_model(bad_bs.string(), parsed, err));
+
+    const fs::path bad_layers = dir / "dfly_bad_layers.gguf";
+    write_dfly_file(bad_layers, make_dfly_kvs("norm_adjacent", "slot0", 8, 5, {1, 2, 3, 4, 5}, true, true));
+    CHECK(!hy4::open_hy4_gguf_model(bad_layers.string(), parsed, err));
+
+    const fs::path bad_conf = dir / "dfly_bad_conf.gguf";
+    write_dfly_file(bad_conf, make_dfly_kvs("norm_adjacent", "slot0", 8, 5, {25, 29, 33, 37, 41}, false, true));
+    CHECK(!hy4::open_hy4_gguf_model(bad_conf.string(), parsed, err));
+
+    const fs::path bad_causal = dir / "dfly_bad_causal.gguf";
+    write_dfly_file(bad_causal, make_dfly_kvs("norm_adjacent", "slot0", 8, 5, {25, 29, 33, 37, 41}, true, false));
+    CHECK(!hy4::open_hy4_gguf_model(bad_causal.string(), parsed, err));
+}
+
 int main() {
     test_ue4m3_and_codebook();
     test_codec_dequant_and_dot();
@@ -1000,6 +1190,7 @@ int main() {
     std::error_code ec;
     fs::remove_all(tmp_root, ec);
     test_multishard_and_inline_engram(tmp_root / "valid");
+    test_dfly2_92_tensor_map_and_layout(tmp_root / "dfly");
     test_malformed_rejection(tmp_root / "bad");
     fs::remove_all(tmp_root, ec);
 
