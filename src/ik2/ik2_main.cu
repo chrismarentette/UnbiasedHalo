@@ -26,6 +26,7 @@
 #include "ik2_draft.hpp"
 #include "ik2_head_vocab.hpp"   // (the path gates' head term, and the guard that a head mode may not move it)
 #include "ik2_multislot.hpp"    // (bind_slot Q4 KV fix, BGEN protocol adapter, --check-batch comparator)
+#include "ik2_par_spec.hpp"     // (per-slot lookup + DSpark drafting under --parallel > 1)
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -3834,11 +3835,13 @@ struct BlockBufs {
     float *sg = nullptr, *su = nullptr, *wt = nullptr;
     float* lp_msg = nullptr;     // a pass's messages, [n_core][4][kBlockMax][C]
     k::ConvRec* recs = nullptr;  // every visit's four convs (rollback_block)
+    std::vector<k::ConvRec*> slot_recs;   // (--parallel > 1) per-slot ConvRec tables (slot 0 aliases recs)
     int n_recs = 0;
     int *cand_d = nullptr, *cand_h = nullptr;   // kCand: each row's k::cand_topk out, [kBlockMax][2 + 2 kCandCap]
 };
 BlockBufs g_blk;
 FastGraph g_bgraph[kBlockMax + 1][2][4];   // by window size, head (--head-vocab) and OutMode
+std::map<int, FastGraph> g_bgraph_par;     // (--parallel > 1) keyed by par_block_graph_key(slot, T, head, out_mode)
 
 void block_init(Model& M) {
     if (g_blk.ready) return;
@@ -3855,8 +3858,15 @@ void block_init(Model& M) {
     g_blk.sg = dalloc<float>(S), g_blk.su = dalloc<float>(S), g_blk.wt = dalloc<float>(S);
     if (c.n_pass > 1) g_blk.lp_msg = dalloc<float>((size_t) (c.core1 - c.core0) * 4 * kBlockMax * C);
     std::vector<k::ConvRec> recs;
-    for (auto& Vi : M.V) {
-        float* hist[4] = {Vi.h_k, Vi.h_v, Vi.h_attn, Vi.h_mlp};
+    for (size_t vi = 0; vi < M.V.size(); ++vi) {
+        auto& Vi = M.V[vi];
+        // Always anchor g_blk.recs to slot 0's conv histories even if a higher slot triggers block_init() first.
+        float* hist[4] = {
+            g_slots.empty() ? Vi.h_k : g_slots[0][vi].h_k,
+            g_slots.empty() ? Vi.h_v : g_slots[0][vi].h_v,
+            g_slots.empty() ? Vi.h_attn : g_slots[0][vi].h_attn,
+            g_slots.empty() ? Vi.h_mlp : g_slots[0][vi].h_mlp,
+        };
         const int cc[4] = {KD, KD, C, C};
         for (int i = 0; i < 4; ++i) {
             if (!Vi.rec_old[i] || !Vi.rec_x[i]) die("the block path: the convs' records are not allocated");
@@ -4238,6 +4248,17 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     }
     if (!g_graph || g_kv_streaming) {   // (the swing visit's rows move between RAM and VRAM: no recorded pointers)
         fast_block_launches(M, W, T, out_mode);
+    } else if (!g_slots.empty()) {
+        const int key = ik2::par_spec::par_block_graph_key(g_slot_cur, T, g_head, (int) out_mode);
+        if (key < 0) die("fast_block: invalid parallel graph key");
+        FastGraph& G = g_bgraph_par[key];
+        if (!G.exec) {
+            CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
+            fast_block_launches(M, W, T, out_mode);
+            CU(cudaStreamEndCapture(g_s, &G.graph));
+            CU(cudaGraphInstantiate(&G.exec, G.graph, 0));
+        }
+        CU(cudaGraphLaunch(G.exec, g_s));
     } else {
         FastGraph& G = g_bgraph[T][g_head][(int) out_mode];
         if (!G.exec) {
@@ -4271,6 +4292,34 @@ bool block_cands(const Model& M, int t, std::vector<std::pair<float, int>>& cd) 
 // every conv's history as after the first n tokens of the last window (fast_block's records)
 void block_rollback(int n) {
     k::rollback_block(g_blk.recs, g_blk.n_recs, n, g_s);
+}
+k::ConvRec* block_slot_recs(Model& M, int slot) {
+    if (slot <= 0 || g_slots.empty()) return g_blk.recs;
+    if ((size_t) slot >= g_slots.size()) die("block_slot_recs: slot out of range");
+    if (g_blk.slot_recs.size() < g_slots.size()) g_blk.slot_recs.assign(g_slots.size(), nullptr);
+    if (!g_blk.slot_recs[(size_t) slot]) {
+        const Config& c = M.c;
+        const int C = c.C, KD = c.KV * c.D;
+        std::vector<k::ConvRec> recs;
+        recs.reserve(M.V.size() * 4);
+        for (size_t vi = 0; vi < M.V.size(); ++vi) {
+            const Visit& Vi = M.V[vi];
+            const SlotVisit& S = g_slots[(size_t) slot][vi];
+            float* hist[4] = {S.h_k, S.h_v, S.h_attn, S.h_mlp};
+            const int cc[4] = {KD, KD, C, C};
+            for (int i = 0; i < 4; ++i) {
+                if (!Vi.rec_old[i] || !Vi.rec_x[i]) die("the block path: the convs' records are not allocated");
+                recs.push_back({Vi.rec_old[i], Vi.rec_x[i], hist[i], cc[i]});
+            }
+        }
+        k::ConvRec* d_recs = dalloc<k::ConvRec>(recs.size());
+        CU(cudaMemcpy(d_recs, recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
+        g_blk.slot_recs[(size_t) slot] = d_recs;
+    }
+    return g_blk.slot_recs[(size_t) slot];
+}
+void block_rollback_slot(Model& M, int n, int slot) {
+    k::rollback_block(block_slot_recs(M, slot), g_blk.n_recs, n, g_s);
 }
 
 
@@ -4437,6 +4486,11 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
             }
         }
         if (M.V[vis].pass > 0) msg = g_parb.lp_msg + (size_t) (l - c.core0) * 4 * TC;   // [4][T][C]: q, k, v, MoE
+        if (g_taps) {
+            const int tap = draft_tap(c, l, vis);
+            if (tap >= 0)
+                CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+        }
         float* x3[3] = {W.xq, W.xk, W.xv};
         uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
         const float* nw[3] = {Ly.sliding ? Ly.attn_norm : Ly.q_in_norm, Ly.sliding ? Ly.attn_norm : Ly.k_in_norm,
@@ -4622,6 +4676,8 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         k::RmsOuts outs{};
         outs.w[0] = M.out_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
+        if (g_taps)
+            CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, TCb, cudaMemcpyDeviceToDevice, g_s));
         exact_rows(*hv.mat, 0, hv.rows, W.xq, C, T, W.logits, hv.rows);
         k::argmax_rows(W.logits, hv.rows, T, hv.scan, W.argmax_d, g_s);
         CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, (size_t) T * 4, cudaMemcpyDeviceToHost, g_s));
@@ -4827,7 +4883,7 @@ bool g_lookup = false;   // the prompt lookup (src/spec/suffix_drafter): drafts 
 // windowed layers' rings (F32, 2048 positions) and the target's taps (4 rows of a chunk, F32).  (The head's FP16 copy
 // its fold is made from is gone again before the work buffers take the plan's reserve.)  tools/ik2_fit.py's
 // draft_gib has the same figures.
-size_t draft_room(const std::string& path, int ctx, int chunk, const Config& c, int n_rows) {
+size_t draft_room(const std::string& path, int ctx, int chunk, const Config& c, int n_rows, int n_par = 1) {
     const size_t C = c.C, KD = (size_t) c.KV * c.D;
     size_t b = (size_t) c.n_visit * (2 * KD + 2 * C) * (3 + 8) * 4 + ((size_t) 16 << 20);
     if (path.empty()) return b;
@@ -4835,6 +4891,10 @@ size_t draft_room(const std::string& path, int ctx, int chunk, const Config& c, 
     const size_t file = f ? (size_t) f.tellg() : ((size_t) 640 << 20);
     b += file + (size_t) n_rows * 258 * 2 + (size_t) ctx * (4096 + 768) + (size_t) 4 * 2048 * 8 * 128 * 8 +
          (size_t) 4 * std::max(chunk, 8) * C * 4 + ((size_t) 32 << 20);
+    if (n_par > 1) {
+        const size_t local_cap = (size_t) std::min(ctx / n_par, 2048);
+        b += (size_t) (n_par - 1) * ((size_t) 4 * local_cap * 8 * 128 * 8 + C * 4);
+    }
     return b;
 }
 
@@ -4859,8 +4919,16 @@ uint64_t g_window_rows = 0, g_window_same = 0;   // (rows checked, rows the same
 // given: the B - 1 drafts from elsewhere (the prompt lookup's), else the drafter's.  t_draft: the drafter's seconds.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, const int* given = nullptr,
-               double* t_draft = nullptr) {
+               double* t_draft = nullptr, int slot = -1) {
     const Config& c = M.c;
+    if (slot >= 0) {
+        bind_slot(M, slot);
+        if (drafter) ik2::draft::bind_slot(drafter, slot);
+    }
+    auto do_rollback = [&](int n) {
+        if (slot >= 0) block_rollback_slot(M, n, slot);
+        else block_rollback(n);
+    };
     int dr[kBlockMax];
     if (given) {
         for (int j = 0; j + 1 < B; ++j) dr[j] = given[j];
@@ -4884,7 +4952,7 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         --g_window_check;
         std::vector<float> lb, lt;
         fast_block(M, tk, B, P, OutMode::kLogits, lb, nullptr);
-        block_rollback(0);
+        do_rollback(0);
         for (int j = 0; j < B; ++j) fast_token(M, tk[j], P + j, OutMode::kLogits, lt, nullptr);
         int same = 0;
         double mx = 0;
@@ -4897,15 +4965,12 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
         g_window_rows += B, g_window_same += same;
         std::fprintf(stderr, "window check: %d tokens at %d, %d of %d rows the one-token path's to the bit "
                      "(max |dlogit| %.3g)\n", B, P, same, B, mx);
-        block_rollback(0);   // (and the window again: its records and the drafter's taps)
+        do_rollback(0);   // (and the window again: its records and the drafter's taps)
     }
     if (sc.temp <= 0) {
         std::vector<int> g;
         fast_block(M, tk, B, P, OutMode::kArgmax, lo, &g);
-        int n = 0;
-        while (n < B - 1 && dr[n] == g[n]) ++n;
-        for (int j = 0; j < n; ++j) next.push_back(dr[j]);
-        next.push_back(g[n]);
+        ik2::par_spec::verify_draft_window_greedy(dr, B - 1, g.data(), stops, next);
     } else {
         // the drafts are the drafter's argmax (a point mass): accept draft d with the target's probability of it,
         // else sample the target's distribution without d - the target's distribution exactly
@@ -4936,7 +5001,7 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
             break;
         }
     const int m = (int) next.size();   // (the anchor and next[0 .. m - 2] are kept: m positions)
-    if (m < B) block_rollback(m);
+    if (m < B) do_rollback(m);
     if (drafter) {   // (its context for the kept positions, whichever drafted)
         ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, m, P);
         ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, m - 1);
@@ -6148,10 +6213,6 @@ int main(int argc, char** argv) {
     if (drafting.empty()) drafting = draft_path.empty() ? "off" : "on";   // (--draft alone: as before, drafting on)
     if (drafting == "off") draft_path.clear();
     g_lookup = drafting != "off" && !(getenv("IK2_LOOKUP") && !std::atoi(getenv("IK2_LOOKUP")));
-    if (g_par > 1 && (serve || check_batch_k > 0) && (!draft_path.empty() || g_lookup)) {   // (a drafter's state is one conversation's)
-        std::printf("NOTE maya-ik2: drafting off with --parallel %d (several conversations decode together)\n", g_par);
-        draft_path.clear(), g_lookup = false, drafting = "off";
-    }
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
 #ifdef STRATA_USE_HIP
@@ -6658,7 +6719,7 @@ int main(int argc, char** argv) {
             if (model_drafter ? draft_path.empty() : !g_lookup) continue;
             const auto* head = S.info("output.weight");
             const int head_rows = head ? (int) (head->elements() / c.C) : 201024;
-            const size_t need = draft_room(model_drafter ? draft_path : std::string(), ctx, chunk, c, head_rows);
+            const size_t need = draft_room(model_drafter ? draft_path : std::string(), ctx, chunk, c, head_rows, g_par);
             std::string why;
             if (room_ok(need, why)) {
                 std::printf("drafting: %s, %.2f GiB of VRAM beside the model (the plan as without it)\n",
@@ -7300,7 +7361,7 @@ int main(int argc, char** argv) {
         } else if (g_hv.on) {   // (an FP16 head: the drafter reads the subset's rows from here on)
             draft_head = g_hv.mat.f16;
         }
-        g_taps_ld = std::max(chunk, ik2::draft::kBlock);
+        g_taps_ld = std::max({chunk, ik2::draft::kBlock, kParMax});
         g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
         std::printf("drafter: %s, %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
                     ik2::draft::bytes(drafter) / 1073741824.0, now() - t0);
@@ -8045,6 +8106,7 @@ int main(int argc, char** argv) {
         if (g_par > 1) {
             ctx_s = ctx / g_par;
             slot_extra = slots_init(M, g_par, ctx, ctx_s);
+            if (drafter) slot_extra += ik2::draft::init_slots(drafter, g_par, ctx_s);
             std::printf("parallel: %d conversations at once, %d positions each (%.2f GiB more for their rings and "
                         "convs)\n", g_par, ctx_s, slot_extra / 1073741824.0);
         }
@@ -8173,8 +8235,12 @@ int main(int argc, char** argv) {
         if (g_par > 1) {
             // ---- --parallel N: supports both unbiased-strata's BGEN/BGENI/T/DONE/BADM/BT/BDONE/BSTOP/BYIELD
             // protocol (INFO batch_slots=N) and legacy rid= (GEN/GENI/T <rid>/PP <rid>/DONE <rid>/STOP <rid>).
-            // Arrival order: each turn the earliest reader runs one prompt pass, then every writing slot's next
-            // token runs together in one par_step().  Drafting is off (a drafter's state is one conversation's).
+            // Arrival order: each turn the earliest reader runs one prompt pass; plain writers batch together in
+            // par_step(), while speculative writers (per-slot lookup + DSpark) verify via exact fast_block() +
+            // block_rollback_slot().
+            const bool spec_on = (drafter || g_lookup) && g_fast && g_block;
+            const int par_wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : 5;
+            const bool par_adapt = !(getenv("IK2_DRAFT_ADAPT") && !atoi(getenv("IK2_DRAFT_ADAPT")));
             struct Req {
                 bool bgen = false;
                 int bgen_slot = -1;
@@ -8197,8 +8263,17 @@ int main(int argc, char** argv) {
                 std::vector<float> last;
                 double used = 0;
                 bool busy = false;
+                strata::spec::SuffixDrafter lk;
+                SpecCtl sctl;
+                ik2::par_spec::SlotDraftState dstate;
             };
             std::vector<SlotH> sh(g_par);
+            for (int s = 0; s < g_par; ++s) {
+                sh[s].sctl.wmax = par_wmax;
+                sh[s].sctl.adapt = par_adapt;
+                sh[s].sctl.use_model = drafter != nullptr;
+                sh[s].sctl.use_lookup = g_lookup;
+            }
             std::deque<Req> waiting;
             std::list<Req> act;
             std::mt19937_64 rng_g(1234);
@@ -8216,6 +8291,8 @@ int main(int argc, char** argv) {
                 for (auto& sn : snaps)
                     if (sn.slot == s) sn.pos = -1;
                 sh[s].hist.clear(), sh[s].sig.clear(), sh[s].last.clear();
+                sh[s].lk.reset();
+                sh[s].dstate.reset();
             };
             auto sample = [&](Req& r, std::vector<std::pair<float, int>>& cd) -> int {   // (as the one-at-a-time loop's)
                 const int kk = std::min((int) cd.size(), r.top_k > 0 ? std::min(r.top_k, kCandK) : kCandK);
@@ -8282,6 +8359,10 @@ int main(int argc, char** argv) {
                     sn.pos = (int) S.hist.size(), sn.slot = r.slot;
                     bind_slot(M, r.slot);
                     snap_copy(sn, true);
+                }
+                if (g_lookup && spec_on) {
+                    S.lk.reset();
+                    S.lk.append(r.ids.data(), r.ids.size());
                 }
                 r.t1 = now();
                 r.phase = 2;
@@ -8357,6 +8438,8 @@ int main(int argc, char** argv) {
                         S.hist.resize(sp);
                         if (S.sig.size() > (size_t) sp) S.sig.resize(sp);
                         S.last.clear();
+                        S.lk.reset();
+                        S.dstate.on_snapshot_restore();
                         L = sp;
                     } else {
                         slot_reset(s), L = 0;
@@ -8517,6 +8600,12 @@ int main(int argc, char** argv) {
                     forward(M, r.ids.data() + r.p0, n, (int) r.p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                             std::string(), lo, nullptr, t_exp);
                     std::swap(g_img, r.img);
+                    if (drafter && spec_on) {
+                        ik2::draft::bind_slot(drafter, r.slot);
+                        ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) r.p0);
+                        if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+                        sh[r.slot].dstate.on_prompt_chunk((int) r.p0, n, last_c);
+                    }
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
                     const double ms = (now() - r.t0) * 1e3;
@@ -8568,50 +8657,148 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!go.empty()) {
-                    const int T = (int) go.size();
-                    int tk[kParMax], ps[kParMax], sl[kParMax], am[kParMax];
-                    bool cand = false;
-                    for (int t = 0; t < T; ++t) {
-                        tk[t] = go[t]->tok, ps[t] = (int) sh[go[t]->slot].hist.size(), sl[t] = go[t]->slot;
-                        cand = cand || go[t]->temp > 0;
-                    }
-                    beat("a decode step (--parallel, the conversations' tokens together)");
-                    par_step(M, T, tk, ps, sl, cand, am);
-                    for (int t = 0; t < T; ++t) {
-                        Req& r = *go[t];
-                        sh[r.slot].hist.push_back(r.tok);
-                        int next_tok = 0;
-                        if (r.temp <= 0) {
-                            next_tok = am[t];
-                        } else {
-                            std::vector<std::pair<float, int>> cd;
-                            par_cands(M, t, cd);
-                            next_tok = sample(r, cd);
+                    const int n_go = (int) go.size();
+                    std::vector<int> chosen_B((size_t) n_go, 1);
+                    std::vector<int> chosen_src((size_t) n_go, 0);
+                    std::vector<std::vector<int32_t>> lk_drafts((size_t) n_go);
+                    if (spec_on) {
+                        for (int i = 0; i < n_go; ++i) {
+                            Req* r = go[(size_t) i];
+                            SlotH& S = sh[r->slot];
+                            const int P = (int) S.hist.size();
+                            if (g_lookup) S.lk.append(r->tok);
+                            const int room = ik2::par_spec::slot_verify_room(r->max_new, r->n_out, S.hist.size(),
+                                                                             ctx_s, kBlockMax);
+                            int k = 0;
+                            if (g_lookup && room >= 2) {
+                                lk_drafts[(size_t) i].resize((size_t) kBlockMax);
+                                k = S.lk.propose(std::min(room, kBlockMax) - 1, lk_drafts[(size_t) i].data());
+                            }
+                            const bool can_dspark = S.dstate.can_use_dspark(drafter != nullptr, P);
+                            S.sctl.use_model = can_dspark;
+                            S.sctl.use_lookup = g_lookup;
+                            int B = 1;
+                            int src = S.sctl.pick(room, k, B);
+                            if (src == 1 && !can_dspark) src = 0, B = 1;
+                            chosen_B[(size_t) i] = B;
+                            chosen_src[(size_t) i] = src;
                         }
-                        r.tok = next_tok;
-                        if (r.bgen) {
-                            ++r.n_out;
-                            const std::string btl = ik2::ms::format_bt(r.slot, next_tok);
-                            std::fputs(btl.c_str(), stdout);
-                            const bool is_eos = std::find(eos_ids.begin(), eos_ids.end(), next_tok) != eos_ids.end();
-                            const char* fin = ik2::ms::decide_bgen_step_finish(is_eos, r.cancel, r.n_out, r.max_new,
-                                                                               sh[r.slot].hist.size(), ctx_s);
-                            if (fin) {
-                                const double tn = now();
-                                const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, fin, (tn - r.t1) * 1e3);
-                                std::fputs(bdl.c_str(), stdout);
-                                sh[r.slot].busy = false, sh[r.slot].used = tn;
-                                r.phase = 3;
+                    }
+                    std::vector<int> plain_idx, spec_idx;
+                    ik2::par_spec::partition_par_slots(chosen_B, plain_idx, spec_idx);
+                    int step_toks = 0;
+                    if (!plain_idx.empty()) {
+                        const int T = (int) plain_idx.size();
+                        int tk[kParMax], ps[kParMax], sl[kParMax], am[kParMax];
+                        bool cand = false;
+                        for (int t = 0; t < T; ++t) {
+                            Req* r = go[(size_t) plain_idx[(size_t) t]];
+                            tk[t] = r->tok, ps[t] = (int) sh[r->slot].hist.size(), sl[t] = r->slot;
+                            cand = cand || r->temp > 0;
+                        }
+                        const double ts = now();
+                        beat("a decode step (--parallel, the conversations' tokens together)");
+                        par_step(M, T, tk, ps, sl, cand, am);
+                        const double dt = now() - ts;
+                        for (int t = 0; t < T; ++t) {
+                            Req& r = *go[(size_t) plain_idx[(size_t) t]];
+                            SlotH& S = sh[r.slot];
+                            if (drafter && spec_on) {
+                                ik2::draft::bind_slot(drafter, r.slot);
+                                ik2::draft::write_context(drafter, g_taps, g_taps_ld, t, 1, ps[t]);
+                                ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, t);
+                                S.dstate.on_plain_commit(ps[t]);
+                            }
+                            if (spec_on) S.sctl.took_plain(dt / T);
+                            S.hist.push_back(r.tok);
+                            int next_tok = 0;
+                            if (r.temp <= 0) {
+                                next_tok = am[t];
+                            } else {
+                                std::vector<std::pair<float, int>> cd;
+                                par_cands(M, t, cd);
+                                next_tok = sample(r, cd);
+                            }
+                            r.tok = next_tok;
+                            if (r.bgen) {
+                                ++r.n_out;
+                                const std::string btl = ik2::ms::format_bt(r.slot, next_tok);
+                                std::fputs(btl.c_str(), stdout);
+                                const bool is_eos = std::find(eos_ids.begin(), eos_ids.end(), next_tok) != eos_ids.end();
+                                const char* fin = ik2::ms::decide_bgen_step_finish(is_eos, r.cancel, r.n_out, r.max_new,
+                                                                                   S.hist.size(), ctx_s);
+                                if (fin) {
+                                    const double tn = now();
+                                    const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, fin, (tn - r.t1) * 1e3);
+                                    std::fputs(bdl.c_str(), stdout);
+                                    S.busy = false, S.used = tn;
+                                    r.phase = 3;
+                                }
                             }
                         }
+                        step_toks += T;
                     }
-                    stat_tok += T;
+                    for (int idx : spec_idx) {
+                        Req& r = *go[(size_t) idx];
+                        SlotH& S = sh[r.slot];
+                        const int B = chosen_B[(size_t) idx];
+                        const int src = chosen_src[(size_t) idx];
+                        const int P = (int) S.hist.size();
+                        int given[kBlockMax];
+                        if (src == 2) {
+                            for (int j = 0; j + 1 < B; ++j) given[j] = lk_drafts[(size_t) idx][(size_t) j];
+                        }
+                        SampleCfg sc;
+                        sc.temp = r.temp, sc.top_p = r.top_p, sc.top_k = r.top_k, sc.rng = &r.rng;
+                        std::vector<int> next;
+                        const double ts = now();
+                        beat("a speculative verify step (--parallel)");
+                        spec_step(M, drafter, r.tok, P, B, sc, eos_ids, next, src == 2 ? given : nullptr, nullptr,
+                                  r.slot);
+                        const double dt = now() - ts;
+                        const int m = (int) next.size();
+                        if (src == 2) S.sctl.took_lookup(B, m - 1, dt);
+                        else S.sctl.took_spec(B, m - 1, dt);
+                        S.hist.push_back(r.tok);
+                        for (int j = 0; j + 1 < m; ++j) {
+                            S.hist.push_back(next[(size_t) j]);
+                            if (g_lookup) S.lk.append(next[(size_t) j]);
+                        }
+                        if (drafter) S.dstate.on_verify_commit(P, m);
+                        if (r.bgen) {
+                            const auto ep = ik2::par_spec::plan_spec_emit_bgen(next, eos_ids, r.cancel, r.n_out,
+                                                                               r.max_new, S.hist.size(), ctx_s);
+                            for (int j = 0; j < ep.emit_count; ++j) {
+                                ++r.n_out;
+                                const std::string btl = ik2::ms::format_bt(r.slot, next[(size_t) j]);
+                                std::fputs(btl.c_str(), stdout);
+                            }
+                            if (ep.finish) {
+                                const double tn = now();
+                                const std::string bdl = ik2::ms::format_bdone(r.slot, r.n_out, ep.finish, (tn - r.t1) * 1e3);
+                                std::fputs(bdl.c_str(), stdout);
+                                S.busy = false, S.used = tn;
+                                r.phase = 3;
+                            } else {
+                                r.tok = ep.next_tok;
+                            }
+                        } else {
+                            const int emit_now = ik2::par_spec::legacy_spec_emit_now_count(next.size());
+                            for (int j = 0; j < emit_now; ++j) {
+                                ++r.n_out;
+                                std::printf("T %d %d\n", r.rid, next[(size_t) j]);
+                            }
+                            r.tok = next.back();
+                        }
+                        step_toks += m;
+                    }
+                    stat_tok += step_toks;
                     if (++steps % 16 == 0) {
                         long long held = 0;
                         for (const auto& S : sh) held += (long long) S.hist.size();
                         const double tn = now();
                         std::printf("STAT tok_s=%.1f ms_tok=%.2f active=%d %s\n", stat_tok / std::max(1e-9, tn - stat_t),
-                                    stat_tok ? (tn - stat_t) * 1e3 / stat_tok * T : 0.0, T,
+                                    stat_tok ? (tn - stat_t) * 1e3 / stat_tok * (int) go.size() : 0.0, (int) go.size(),
                                     tier_kv(stat_tok, held).c_str());
                         stat_tok = 0, stat_t = tn;
                     }
@@ -9153,6 +9340,8 @@ int main(int argc, char** argv) {
         if ((int) prompt.size() + gen > cb_ctx_s)
             die("--check-batch: prompt + gen exceeds ctx / K (" + std::to_string(cb_ctx_s) + ")");
         slots_init(M, check_batch_k, ctx, cb_ctx_s);
+        const bool cb_spec_on = (drafter || g_lookup) && g_fast && g_block;
+        if (drafter && cb_spec_on) ik2::draft::init_slots(drafter, check_batch_k, cb_ctx_s);
         const size_t cb_KD = (size_t) c.KV * c.D, cb_C = (size_t) c.C;
         const auto prompts = ik2::ms::make_check_batch_prompts(prompt, check_batch_k);
         const HeadView hv = head_view(M);
@@ -9160,7 +9349,7 @@ int main(int argc, char** argv) {
             const int v = (int) (std::max_element(lo.begin(), lo.begin() + hv.scan) - lo.begin());
             return hv.map ? hv.map[v] : v;
         };
-        auto read_slot_prompt = [&](int slot, const std::vector<int>& p, std::vector<float>& lo) {
+        auto read_slot_prompt = [&](int slot, const std::vector<int>& p, std::vector<float>& lo, bool write_draft) {
             bind_slot(M, slot);
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
@@ -9177,13 +9366,18 @@ int main(int argc, char** argv) {
                 lo.clear();
                 forward(M, p.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                         std::string(), lo, nullptr, t_exp_cb);
+                if (write_draft && drafter && cb_spec_on) {
+                    ik2::draft::bind_slot(drafter, slot);
+                    ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
+                    if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+                }
             }
         };
         std::vector<std::vector<int>> want((size_t) check_batch_k), got((size_t) check_batch_k);
         std::vector<float> lo;
         std::vector<int> ag;
         for (int j = 0; j < check_batch_k; ++j) {
-            read_slot_prompt(0, prompts[(size_t) j], lo);
+            read_slot_prompt(0, prompts[(size_t) j], lo, false);
             int tok = argmax_hv(lo);
             want[(size_t) j].push_back(tok);
             for (int n = 1; n < gen; ++n) {
@@ -9194,25 +9388,111 @@ int main(int argc, char** argv) {
         }
         std::vector<int> tk((size_t) check_batch_k), ps((size_t) check_batch_k),
             sl((size_t) check_batch_k), am((size_t) check_batch_k);
+        std::vector<strata::spec::SuffixDrafter> cb_lk((size_t) check_batch_k);
+        std::vector<SpecCtl> cb_ctl((size_t) check_batch_k);
+        std::vector<ik2::par_spec::SlotDraftState> cb_ds((size_t) check_batch_k);
         for (int j = 0; j < check_batch_k; ++j) {
-            read_slot_prompt(j, prompts[(size_t) j], lo);
+            read_slot_prompt(j, prompts[(size_t) j], lo, cb_spec_on);
             tk[(size_t) j] = argmax_hv(lo);
             ps[(size_t) j] = (int) prompts[(size_t) j].size();
             sl[(size_t) j] = j;
             got[(size_t) j].push_back(tk[(size_t) j]);
+            if (cb_spec_on) {
+                if (g_lookup) cb_lk[(size_t) j].append(prompts[(size_t) j].data(), prompts[(size_t) j].size());
+                if (drafter) cb_ds[(size_t) j].on_prompt_chunk(0, (int) prompts[(size_t) j].size(), true);
+                cb_ctl[(size_t) j].wmax = std::min(kBlockMax, 5);
+                cb_ctl[(size_t) j].adapt = false;
+                cb_ctl[(size_t) j].use_model = drafter != nullptr;
+                cb_ctl[(size_t) j].use_lookup = g_lookup;
+            }
         }
-        for (int n = 1; n < gen; ++n) {
-            par_step(M, check_batch_k, tk.data(), ps.data(), sl.data(), false, am.data());
-            for (int j = 0; j < check_batch_k; ++j) {
-                tk[(size_t) j] = am[(size_t) j];
-                ps[(size_t) j] += 1;
-                got[(size_t) j].push_back(tk[(size_t) j]);
+        if (!cb_spec_on) {
+            for (int n = 1; n < gen; ++n) {
+                par_step(M, check_batch_k, tk.data(), ps.data(), sl.data(), false, am.data());
+                for (int j = 0; j < check_batch_k; ++j) {
+                    tk[(size_t) j] = am[(size_t) j];
+                    ps[(size_t) j] += 1;
+                    got[(size_t) j].push_back(tk[(size_t) j]);
+                }
+            }
+        } else {
+            const SampleCfg sc_greedy;
+            while (true) {
+                std::vector<int> active;
+                for (int j = 0; j < check_batch_k; ++j)
+                    if ((int) got[(size_t) j].size() < gen) active.push_back(j);
+                if (active.empty()) break;
+                std::vector<int> chosen_B(active.size(), 1), chosen_src(active.size(), 0);
+                std::vector<std::vector<int32_t>> lk_d(active.size());
+                for (size_t i = 0; i < active.size(); ++i) {
+                    const int j = active[i];
+                    if (g_lookup) cb_lk[(size_t) j].append(tk[(size_t) j]);
+                    const int room = ik2::par_spec::slot_verify_room(gen, (int) got[(size_t) j].size(),
+                                                                     (size_t) ps[(size_t) j], cb_ctx_s, kBlockMax);
+                    int k = 0;
+                    if (g_lookup && room >= 2) {
+                        lk_d[i].resize((size_t) kBlockMax);
+                        k = cb_lk[(size_t) j].propose(std::min(room, kBlockMax) - 1, lk_d[i].data());
+                    }
+                    const bool can_d = cb_ds[(size_t) j].can_use_dspark(drafter != nullptr, ps[(size_t) j]);
+                    cb_ctl[(size_t) j].use_model = can_d;
+                    cb_ctl[(size_t) j].use_lookup = g_lookup;
+                    int B = 1;
+                    int src = cb_ctl[(size_t) j].pick(room, k, B);
+                    if (src == 1 && !can_d) src = 0, B = 1;
+                    chosen_B[i] = B;
+                    chosen_src[i] = src;
+                }
+                std::vector<int> plain_idx, spec_idx;
+                ik2::par_spec::partition_par_slots(chosen_B, plain_idx, spec_idx);
+                if (!plain_idx.empty()) {
+                    const int T = (int) plain_idx.size();
+                    int ptk[kParMax], pps[kParMax], psl[kParMax], pam[kParMax];
+                    for (int t = 0; t < T; ++t) {
+                        const int j = active[(size_t) plain_idx[(size_t) t]];
+                        ptk[t] = tk[(size_t) j], pps[t] = ps[(size_t) j], psl[t] = j;
+                    }
+                    par_step(M, T, ptk, pps, psl, false, pam);
+                    for (int t = 0; t < T; ++t) {
+                        const int j = active[(size_t) plain_idx[(size_t) t]];
+                        if (drafter) {
+                            ik2::draft::bind_slot(drafter, j);
+                            ik2::draft::write_context(drafter, g_taps, g_taps_ld, t, 1, pps[t]);
+                            ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, t);
+                            cb_ds[(size_t) j].on_plain_commit(pps[t]);
+                        }
+                        ps[(size_t) j] += 1;
+                        tk[(size_t) j] = pam[t];
+                        got[(size_t) j].push_back(tk[(size_t) j]);
+                    }
+                }
+                for (int idx : spec_idx) {
+                    const int j = active[(size_t) idx];
+                    const int B = chosen_B[(size_t) idx];
+                    const int src = chosen_src[(size_t) idx];
+                    int given[kBlockMax];
+                    if (src == 2)
+                        for (int d = 0; d + 1 < B; ++d) given[d] = lk_d[(size_t) idx][(size_t) d];
+                    std::vector<int> next;
+                    spec_step(M, drafter, tk[(size_t) j], ps[(size_t) j], B, sc_greedy, std::vector<int>{}, next,
+                              src == 2 ? given : nullptr, nullptr, j);
+                    const int m = (int) next.size();
+                    for (int d = 0; d < m; ++d) {
+                        got[(size_t) j].push_back(next[(size_t) d]);
+                        if (g_lookup && d + 1 < m) cb_lk[(size_t) j].append(next[(size_t) d]);
+                    }
+                    if (drafter) cb_ds[(size_t) j].on_verify_commit(ps[(size_t) j], m);
+                    ps[(size_t) j] += m;
+                    tk[(size_t) j] = next.back();
+                }
             }
         }
         const auto res = ik2::ms::compare_batch_tokens(want, got, gen);
         for (int j = 0; j < check_batch_k; ++j) {
-            std::fprintf(stderr, "check-batch (kv=%s): slot %d: the first %zu of %d tokens as on its own\n",
-                         g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"), j, res.matched[(size_t) j], gen);
+            std::fprintf(stderr, "check-batch (kv=%s, dspark=%d, lookup=%d): slot %d: the first %zu of %d tokens as on its own\n",
+                         g_kv_q4 ? "q4" : (g_kv_fp8 ? "fp8" : "f16"),
+                         (cb_spec_on && drafter) ? 1 : 0, (cb_spec_on && g_lookup) ? 1 : 0,
+                         j, res.matched[(size_t) j], gen);
         }
         if (!res.ok) {
             std::fprintf(stderr, "check-batch: FAIL (first divergence slot=%d pos=%zu)\n",
