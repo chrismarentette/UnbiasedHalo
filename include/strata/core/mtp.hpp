@@ -19,6 +19,7 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "strata/core/batch_mtp_plan.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
@@ -211,33 +212,43 @@ private:
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err);
     bool record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err);
-    bool record_batch_greedy_body(int T, const QsaState* const* slot_states, cudaStream_t cs, std::string& err);
-    bool capture_batch_greedy_step(int T, uint64_t gkey, const QsaState* const* slot_states,
-                                   cudaGraphExec_t& out_exec, std::string& err);
+    bool record_batch_body(int T, int step_j, bool any_coupled, const QsaState* const* slot_states,
+                           const MtpDrafter* const* slot_drafters, const bool* slot_coupled,
+                           cudaStream_t cs, std::string& err);
+    bool capture_batch_step(int T, int step_j, bool any_coupled, const BatchMtpGraphKey& gkey,
+                            const QsaState* const* slot_states, const MtpDrafter* const* slot_drafters,
+                            const bool* slot_coupled, cudaGraphExec_t& out_exec, std::string& err);
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
     bool capture_chain(int T, int max_steps, bool coupled, std::string& err);
     bool capture_tail(int max_steps, bool coupled, std::string& err);
     bool use_baked_src_R() const { return !force_on_ && src_R_ != nullptr && src_R_ != window_R_; }
     struct BatchStepGraphEntry {
-        uint64_t key = 0;
+        BatchMtpGraphKey key{};
         cudaGraphExec_t exec = nullptr;
         uint64_t last_use = 0;
         int active_count = 0;
-        const void* k_pool[8] = {};
-        const void* v_pool[8] = {};
-        const void* k_q[8] = {};
-        const void* v_q[8] = {};
-        const void* k_scale[8] = {};
-        const void* v_scale[8] = {};
-        const void* k_q4[8] = {};
-        const void* v_q4[8] = {};
-        const void* page_table[8] = {};
-        const void* cos_tab[8] = {};
-        const void* sin_tab[8] = {};
-        const void* host[8] = {};
+        const void* k_pool[kBatchMtpMaxSlots] = {};
+        const void* v_pool[kBatchMtpMaxSlots] = {};
+        const void* k_q[kBatchMtpMaxSlots] = {};
+        const void* v_q[kBatchMtpMaxSlots] = {};
+        const void* k_scale[kBatchMtpMaxSlots] = {};
+        const void* v_scale[kBatchMtpMaxSlots] = {};
+        const void* k_q4[kBatchMtpMaxSlots] = {};
+        const void* v_q4[kBatchMtpMaxSlots] = {};
+        const void* page_table[kBatchMtpMaxSlots] = {};
+        const void* cos_tab[kBatchMtpMaxSlots] = {};
+        const void* sin_tab[kBatchMtpMaxSlots] = {};
+        const void* host[kBatchMtpMaxSlots] = {};
+        bool slot_coupled[kBatchMtpMaxSlots] = {};
+        const void* cparams[kBatchMtpMaxSlots] = {};
+        const void* m_cparams[kBatchMtpMaxSlots] = {};
+        const void* m_chist[kBatchMtpMaxSlots] = {};
+        const void* cring[kBatchMtpMaxSlots] = {};
+        const void* cscratch[kBatchMtpMaxSlots] = {};
+        const void* dinv[kBatchMtpMaxSlots] = {};
     };
-    static constexpr int kBatchStepGraphCacheCap = 16;
+    static constexpr int kBatchStepGraphCacheCap = 32;
     BatchStepGraphEntry batch_graph_cache_[kBatchStepGraphCacheCap] = {};
     uint64_t batch_graph_clock_ = 0;
     cudaGraphExec_t step_exec_[9] = {};

@@ -31,6 +31,7 @@ struct BatchMtpStepPlan {
     int active_count = 0;
     int slot_indices[kBatchMtpMaxSlots] = {};  ///< Indices into the caller's BatchMtpSlotInput array, sorted by ascending slot_id.
     uint64_t slot_mask = 0;                    ///< Bitmask of active logical slot_ids (bit slot_id set when slot_id < 59).
+    uint64_t coupled_mask = 0;                 ///< Bitmask of active coupled logical slot_ids (subset of slot_mask).
     bool slot_mask_valid = true;               ///< False if any active slot_id >= kBatchMtpMaxMaskSlotId (skip graph cache).
     bool any_coupled = false;                  ///< True if at least one active slot uses coupled sampling.
     bool all_coupled = false;                  ///< True if every active slot uses coupled sampling.
@@ -66,6 +67,73 @@ inline int64_t batch_mtp_coupled_cell(int64_t pos, int accept_idx, int step_j) {
 /// never alias across different per-slot QsaState pool pointers.
 inline uint64_t batch_mtp_graph_key(int active_count, bool any_coupled, uint64_t slot_mask) {
     return (slot_mask << 5) | (((uint64_t) (active_count & 0xF)) << 1) | (any_coupled ? 1ull : 0ull);
+}
+
+/// Exact collision-free graph cache key for a batched multi-slot MTP draft step.
+/// Pure-greedy steps use step_j == -1 (step-invariant, no coupled_draft_stage baked in).
+/// Coupled/mixed steps bake step_j (ring offset cap + j and j == 0 staging) and coupled_mask
+/// (so greedy/coupled row epilogues never alias on the same slot_mask).
+struct BatchMtpGraphKey {
+    uint64_t base_key = 0;      ///< batch_mtp_graph_key(active_count, any_coupled, slot_mask).
+    uint64_t coupled_mask = 0;  ///< Canonical logical slot_id bitmask of coupled active slots.
+    int step_j = -1;            ///< -1 for pure-greedy, >= 0 for coupled/mixed draft step j.
+
+    bool operator==(const BatchMtpGraphKey& o) const {
+        return base_key == o.base_key && coupled_mask == o.coupled_mask && step_j == o.step_j;
+    }
+    bool operator!=(const BatchMtpGraphKey& o) const { return !(*this == o); }
+};
+
+inline BatchMtpGraphKey make_batch_mtp_graph_key(const BatchMtpStepPlan& step, int step_j) {
+    BatchMtpGraphKey k;
+    k.base_key = batch_mtp_graph_key(step.active_count, step.any_coupled, step.slot_mask);
+    k.coupled_mask = step.any_coupled ? step.coupled_mask : 0ull;
+    k.step_j = step.any_coupled ? step_j : -1;
+    return k;
+}
+
+/// Per-slot coupled sampler buffer pointers checked for completeness and pairwise non-aliasing
+/// before entering the shared-weight batched coupled MTP path.
+struct BatchMtpCoupledBufs {
+    const void* cparams = nullptr;
+    const void* m_cparams = nullptr;
+    const void* m_chist = nullptr;
+    const void* cring = nullptr;
+    const void* cscratch = nullptr;
+    const void* dinv = nullptr;
+};
+
+/// Validate that every coupled slot in a batch owns complete, pairwise-disjoint mutable coupled
+/// sampling buffers (and dinv when a subset draft head is active).
+inline bool batch_mtp_coupled_bufs_valid(const BatchMtpCoupledBufs* bufs, const bool* is_coupled, int n,
+                                         bool has_subset_head, const char** err = nullptr) {
+    if (n <= 0) return true;
+    if (!bufs || !is_coupled) {
+        if (err) *err = "batch_mtp_plan: null coupled buffer descriptor array";
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!is_coupled[i]) continue;
+        const BatchMtpCoupledBufs& b = bufs[i];
+        if (!b.cparams || !b.m_cparams || !b.m_chist || !b.cring || !b.cscratch) {
+            if (err) *err = "batch_mtp_plan: coupled slot missing required buffer";
+            return false;
+        }
+        if (has_subset_head && !b.dinv) {
+            if (err) *err = "batch_mtp_plan: coupled slot missing subset inverse map";
+            return false;
+        }
+        for (int k = 0; k < i; ++k) {
+            if (!is_coupled[k]) continue;
+            const BatchMtpCoupledBufs& a = bufs[k];
+            if (a.cparams == b.cparams || a.m_cparams == b.m_cparams || a.m_chist == b.m_chist ||
+                a.cring == b.cring || a.cscratch == b.cscratch) {
+                if (err) *err = "batch_mtp_plan: coupled slots alias mutable sampler buffer";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /// Plan a batched multi-slot MTP draft round from S slot descriptors.
@@ -131,6 +199,7 @@ inline bool plan_batch_mtp_draft(const BatchMtpSlotInput* in, int S, int max_t, 
         BatchMtpStepPlan& step = out.steps[j];
         int active = 0;
         uint64_t mask = 0;
+        uint64_t c_mask = 0;
         bool mask_valid = true;
         bool any_c = false;
         bool all_c = true;
@@ -138,7 +207,9 @@ inline bool plan_batch_mtp_draft(const BatchMtpSlotInput* in, int S, int max_t, 
             if (j < out.clamped_max_steps[i]) {
                 step.slot_indices[active++] = i;
                 if (in[i].slot_id >= 0 && in[i].slot_id < kBatchMtpMaxMaskSlotId) {
-                    mask |= (1ull << in[i].slot_id);
+                    const uint64_t bit = (1ull << in[i].slot_id);
+                    mask |= bit;
+                    if (in[i].coupled) c_mask |= bit;
                 } else {
                     mask_valid = false;
                 }
@@ -155,6 +226,7 @@ inline bool plan_batch_mtp_draft(const BatchMtpSlotInput* in, int S, int max_t, 
                   [in](int a, int b) { return in[a].slot_id < in[b].slot_id; });
         step.active_count = active;
         step.slot_mask = mask;
+        step.coupled_mask = mask_valid ? c_mask : 0ull;
         step.slot_mask_valid = mask_valid;
         step.any_coupled = any_c;
         step.all_coupled = active > 0 && all_c;
