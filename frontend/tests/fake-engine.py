@@ -86,6 +86,7 @@ if env("FAKE_BDONE_MTP"):
     if len(_mp) == 3:
         bdone_mtp_suffix = " %d %d %d" % (_mp[0], _mp[1], _mp[2])
 pp_reused = int(env("FAKE_PP_REUSED")) if env("FAKE_PP_REUSED") else None
+pp_mid_delay_ms = float(env("FAKE_PP_MID_DELAY_MS", "0") or 0)
 omit_resume = env("FAKE_OMIT_RESUME") == "1"
 
 
@@ -205,6 +206,14 @@ while True:
             batch_tick()
         if not omit_resume:
             say("RESUME %d" % (pp_reused if pp_reused is not None else 0))
+        if pp_mid_delay_ms > 0 and prompt_n >= 2:
+            mid = max(pp_reused if pp_reused is not None else 0, prompt_n // 2)
+            if mid < prompt_n:
+                if pp_reused is not None:
+                    say("PP %d %d 1 1000 %d" % (mid, prompt_n, pp_reused))
+                else:
+                    say("PP %d %d 1 1000" % (mid, prompt_n))
+                time.sleep(pp_mid_delay_ms / 1000.0)
         if pp_reused is not None:
             say("PP %d %d 1 1000 %d" % (prompt_n, prompt_n, pp_reused))
         else:

@@ -22,6 +22,22 @@ enum class MultiSlotState {
     STOPPING,
 };
 
+inline double compute_kv_cache_usage_ratio(uint64_t kv_used, int64_t n_ctx, int capacity) {
+    if (n_ctx <= 0 || capacity <= 0 || kv_used == 0) {
+        return 0.0;
+    }
+#ifdef NEGCTL_KV_DENOM
+    const double denom = static_cast<double>(n_ctx);
+    (void) capacity;
+#else
+    const double denom = static_cast<double>(n_ctx) * static_cast<double>(capacity);
+#endif
+    if (!(denom > 0.0)) {
+        return 0.0;
+    }
+    return std::clamp(static_cast<double>(kv_used) / denom, 0.0, 1.0);
+}
+
 struct MultiSlotEntry {
     int            id              = 0;
     MultiSlotState state           = MultiSlotState::FREE;
@@ -179,7 +195,22 @@ public:
 
     const std::vector<MultiSlotEntry> & entries() const { return slots_; }
 
-    bool try_admit(int slot, int32_t task_id, int32_t max_new) {
+    uint64_t kv_used_tokens() const {
+        uint64_t total = 0;
+        for (const auto & s : slots_) {
+            if (s.active()) {
+                const uint64_t gen = s.produced > 0 ? static_cast<uint64_t>(s.produced) : 0;
+                total += s.n_prompt_tokens + gen;
+            }
+        }
+        return total;
+    }
+
+    double kv_cache_usage_ratio(int64_t n_ctx) const {
+        return compute_kv_cache_usage_ratio(kv_used_tokens(), n_ctx, capacity());
+    }
+
+    bool try_admit(int slot, int32_t task_id, int32_t max_new, uint64_t n_prompt_tokens = 0) {
         if (slot < 0 || slot >= static_cast<int>(slots_.size()) || max_new < 1) {
             return false;
         }
@@ -187,12 +218,43 @@ public:
         if (s.state != MultiSlotState::FREE) {
             return false;
         }
-        s.state     = MultiSlotState::ADMITTING;
-        s.task_id   = task_id;
-        s.max_new   = max_new;
-        s.produced  = 0;
-        s.stop_sent = false;
+        s.state           = MultiSlotState::ADMITTING;
+        s.task_id         = task_id;
+        s.max_new         = max_new;
+        s.produced        = 0;
+        s.n_prompt_tokens = n_prompt_tokens;
+        s.prefill_done    = 0;
+        s.stop_sent       = false;
         return true;
+    }
+
+    void record_prefill_progress(int slot, uint64_t done) {
+        if (slot < 0 || slot >= static_cast<int>(slots_.size())) {
+            return;
+        }
+#ifdef NEGCTL_PP_UNWIRED
+        (void) done;
+        return;
+#else
+        auto & s = slots_[static_cast<size_t>(slot)];
+        if (!s.active()) {
+            return;
+        }
+        const uint64_t clamped = std::min(done, s.n_prompt_tokens);
+        if (clamped > s.prefill_done) {
+            s.prefill_done = clamped;
+        }
+#endif
+    }
+
+    void mark_prefill_done(int slot) {
+        if (slot < 0 || slot >= static_cast<int>(slots_.size())) {
+            return;
+        }
+        auto & s = slots_[static_cast<size_t>(slot)];
+        if (s.active()) {
+            s.prefill_done = s.n_prompt_tokens;
+        }
     }
 
     bool mark_stop_sent(int slot) {
@@ -214,6 +276,7 @@ public:
         }
         auto & s = slots_[static_cast<size_t>(slot)];
         if (s.active()) {
+            s.prefill_done = s.n_prompt_tokens;
             ++s.produced;
         }
     }
@@ -223,11 +286,15 @@ public:
             return;
         }
         auto & s = slots_[static_cast<size_t>(slot)];
-        s.state     = MultiSlotState::FREE;
-        s.task_id   = -1;
-        s.max_new   = 0;
-        s.produced  = 0;
-        s.stop_sent = false;
+        s.state           = MultiSlotState::FREE;
+        s.task_id         = -1;
+        s.max_new         = 0;
+        s.produced        = 0;
+#ifndef NEGCTL_KV_RESET
+        s.n_prompt_tokens = 0;
+        s.prefill_done    = 0;
+#endif
+        s.stop_sent       = false;
     }
 
     // Converts "GEN <max_new> ..." -> "BGEN <slot> <max_new> ... <id,id,...>\n"
@@ -345,6 +412,9 @@ public:
                 if (s.state == MultiSlotState::ADMITTING) {
                     s.state = MultiSlotState::ACTIVE;
                 }
+                if (s.active()) {
+                    s.prefill_done = s.n_prompt_tokens;
+                }
                 break;
             case MultiSlotEventKind::ADM_REFUSED:
                 if (s.state == MultiSlotState::ADMITTING || s.state == MultiSlotState::STOPPING) {
@@ -353,6 +423,7 @@ public:
                 break;
             case MultiSlotEventKind::TOKEN:
                 if (s.active()) {
+                    s.prefill_done = s.n_prompt_tokens;
                     ++s.produced;
                 }
                 break;

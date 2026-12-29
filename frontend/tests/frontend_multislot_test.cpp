@@ -4,6 +4,7 @@
 
 #include "../multislot_router.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -265,41 +266,102 @@ static void test_bdone_mtp_stats_and_2slot_overlap() {
     CHECK(r.active_count() == 0, "both slots freed after BDONE");
 }
 
-static void test_slots_kv_metrics_fields() {
-    // 89573e: verify MultiSlotEntry exposes n_prompt_tokens / prefill_done and KV ratio stays in [0, 1].
-    strata_frontend::MultiSlotEntry e;
-    CHECK(e.n_prompt_tokens == 0, "default n_prompt_tokens == 0");
-    CHECK(e.prefill_done == 0, "default prefill_done == 0");
+static void test_slots_kv_metrics_lifecycle() {
+    // 89573e R3: exercise the REAL MultiSlotRouter lifecycle end-to-end:
+    // admit -> RESUME -> PP progress (clamped + monotonic) -> BADM -> decode -> release/reset
+    // and verify aggregate /metrics kv_cache_usage_ratio uses (n_ctx * capacity) denominator.
+    constexpr int64_t kNCtx = 1024;
+    MultiSlotRouter r(2);
+    CHECK(r.capacity() == 2, "capacity == 2");
+    CHECK(r.get(0)->n_prompt_tokens == 0 && r.get(0)->prefill_done == 0, "default slot 0 zeroed");
+    CHECK(r.get(1)->n_prompt_tokens == 0 && r.get(1)->prefill_done == 0, "default slot 1 zeroed");
+    CHECK(r.kv_used_tokens() == 0, "idle kv_used == 0");
+    CHECK(r.kv_cache_usage_ratio(kNCtx) == 0.0, "idle kv_ratio == 0.0");
 
-    // Prefill in progress: prefill_done < n_prompt_tokens, produced == 0
-    e.state           = MultiSlotState::ADMITTING;
-    e.n_prompt_tokens = 128;
-    e.prefill_done    = 64;
-    e.produced        = 0;
-    const uint64_t pd_prefill = e.active() ? (e.produced > 0 ? e.n_prompt_tokens : std::min(e.n_prompt_tokens, e.prefill_done)) : 0;
-    const uint64_t n_prompt_tokens_processed_prefill = pd_prefill;
-    const uint64_t ctx_prefill = e.n_prompt_tokens + (uint64_t) e.produced;
-    CHECK(pd_prefill == 64, "prefill_done tracks progress during prefill");
-    CHECK(n_prompt_tokens_processed_prefill == 64, "n_prompt_tokens_processed matches prefill_done during prefill");
-    CHECK(ctx_prefill == 128, "ctx_used == n_prompt_tokens during prefill");
+    // 1. Admit slot 0 with 128 prompt tokens.
+    CHECK(r.try_admit(0, 1001, 32, 128), "admit slot 0 with n_prompt_tokens=128");
+    CHECK(r.get(0)->n_prompt_tokens == 128, "slot 0 n_prompt_tokens set on admit");
+    CHECK(r.get(0)->prefill_done == 0, "slot 0 prefill_done starts at 0 on admit");
+    CHECK(r.kv_used_tokens() == 128, "kv_used includes admitted prompt KV");
+    CHECK(std::abs(r.kv_cache_usage_ratio(kNCtx) - (128.0 / 2048.0)) < 1e-9,
+          "single active slot uses n_ctx * capacity (2048) denominator");
 
-    // Decode: produced > 0 -> prefill_done == n_prompt_tokens, ctx_used == n_prompt_tokens + produced
-    e.state    = MultiSlotState::ACTIVE;
-    e.produced = 16;
-    const uint64_t pd_decode = e.active() ? (e.produced > 0 ? e.n_prompt_tokens : std::min(e.n_prompt_tokens, e.prefill_done)) : 0;
-    const uint64_t n_prompt_tokens_processed_decode = pd_decode;
-    const uint64_t ctx_decode = e.n_prompt_tokens + (uint64_t) e.produced;
-    CHECK(pd_decode == 128, "prefill_done == n_prompt_tokens during decode");
-    CHECK(n_prompt_tokens_processed_decode == 128, "n_prompt_tokens_processed matches prefill_done during decode");
-    CHECK(ctx_decode == 144, "ctx_used == n_prompt_tokens + produced during decode");
+    // 2. RESUME (cached=32) -> prefill_done advances to 32.
+    r.record_prefill_progress(0, 32);
+    CHECK(r.get(0)->prefill_done == 32, "RESUME updates prefill_done to 32");
 
-    const double n_ctx = 1024.0;
-    const double kv_ratio = std::clamp((double) ctx_decode / n_ctx, 0.0, 1.0);
-#ifdef NEGCTL_KV
-    CHECK(kv_ratio == 0.0, "NEGCTL_KV: intentionally expects 0.0 kv_cache_usage_ratio while active");
-#else
-    CHECK(kv_ratio > 0.0 && kv_ratio <= 1.0, "kv_cache_usage_ratio non-zero and clamped in (0, 1]");
-#endif
+    // 3. PP progress (64), non-monotonic regression (48), and clamp (> n_prompt_tokens).
+    r.record_prefill_progress(0, 64);
+    CHECK(r.get(0)->prefill_done == 64, "PP progress updates prefill_done to 64");
+    r.record_prefill_progress(0, 48);
+    CHECK(r.get(0)->prefill_done == 64, "PP progress is monotonic");
+    r.record_prefill_progress(0, 500);
+    CHECK(r.get(0)->prefill_done == 128, "PP progress clamped <= n_prompt_tokens");
+
+    // 4. BADM 0 1 completes handoff (and forces prefill_done == n_prompt_tokens on a partial slot).
+    CHECK(r.route_line("BADM 0 1").kind == MultiSlotEventKind::ADM_OK, "BADM 0 1 -> ADM_OK");
+    CHECK(r.get(0)->state == MultiSlotState::ACTIVE, "slot 0 ACTIVE after BADM 0 1");
+    CHECK(r.get(0)->prefill_done == 128, "slot 0 prefill_done == n_prompt_tokens after BADM 0 1");
+
+    // Admit slot 1 with 256 prompt tokens, partial PP=100, then BADM 1 1 -> prefill_done snaps to 256.
+    CHECK(r.try_admit(1, 1002, 64, 256), "admit slot 1 with n_prompt_tokens=256");
+    r.record_prefill_progress(1, 100);
+    CHECK(r.get(1)->prefill_done == 100, "slot 1 partial PP == 100");
+    CHECK(r.route_line("BADM 1 1").kind == MultiSlotEventKind::ADM_OK, "BADM 1 1 -> ADM_OK");
+    CHECK(r.get(1)->prefill_done == 256, "BADM 1 1 sets prefill_done = n_prompt_tokens");
+
+    // 5. Decode tokens on both slots (16 on slot 0, 32 on slot 1) and verify denominator = n_ctx * capacity.
+    for (int i = 0; i < 16; ++i) {
+        r.route_line("BT 0 42");
+    }
+    for (int i = 0; i < 32; ++i) {
+        r.route_line("BT 1 77");
+    }
+    CHECK(r.get(0)->produced == 16 && r.get(1)->produced == 32, "decode produced counts");
+    const uint64_t expected_kv = (128 + 16) + (256 + 32); // 432
+    CHECK(r.kv_used_tokens() == expected_kv, "aggregate kv_used == 432");
+    const double expected_ratio = static_cast<double>(expected_kv) / static_cast<double>(kNCtx * 2); // 0.2109375
+    CHECK(std::abs(r.kv_cache_usage_ratio(kNCtx) - expected_ratio) < 1e-9,
+          "multi-slot kv_cache_usage_ratio divides by n_ctx * capacity");
+
+    // Edge cases: n_ctx==0, capacity==0, kv_used==0 -> 0.0; overflow clamps to 1.0.
+    CHECK(strata_frontend::compute_kv_cache_usage_ratio(128, 0, 2) == 0.0, "n_ctx == 0 -> 0.0");
+    CHECK(strata_frontend::compute_kv_cache_usage_ratio(128, kNCtx, 0) == 0.0, "capacity == 0 -> 0.0");
+    CHECK(strata_frontend::compute_kv_cache_usage_ratio(0, kNCtx, 2) == 0.0, "kv_used == 0 -> 0.0");
+    CHECK(strata_frontend::compute_kv_cache_usage_ratio(99999, kNCtx, 2) == 1.0, "ratio clamped <= 1.0");
+
+    // 6. BDONE releases slot and resets BOTH n_prompt_tokens and prefill_done to 0.
+    CHECK(r.route_line("BDONE 0 16 stop 10.0").kind == MultiSlotEventKind::DONE, "BDONE slot 0");
+    CHECK(r.get(0)->state == MultiSlotState::FREE, "slot 0 FREE after BDONE");
+    CHECK(r.get(0)->n_prompt_tokens == 0 && r.get(0)->prefill_done == 0 && r.get(0)->produced == 0,
+          "slot 0 prompt/prefill/produced reset to 0 on BDONE");
+    CHECK(r.kv_used_tokens() == (256 + 32), "kv_used drops slot 0 after BDONE");
+
+    CHECK(r.route_line("BDONE 1 32 stop 12.0").kind == MultiSlotEventKind::DONE, "BDONE slot 1");
+    CHECK(r.get(1)->n_prompt_tokens == 0 && r.get(1)->prefill_done == 0 && r.get(1)->produced == 0,
+          "slot 1 prompt/prefill/produced reset to 0 on BDONE");
+    CHECK(r.kv_cache_usage_ratio(kNCtx) == 0.0, "kv_ratio returns to 0.0 when all slots idle");
+
+    // 7. BADM 0 (refusal), mark_prefill_done, release(), and reset() all maintain clean state.
+    CHECK(r.try_admit(0, 1003, 16, 64), "admit slot 0 for BADM refusal");
+    r.record_prefill_progress(0, 20);
+    CHECK(r.route_line("BADM 0 0").kind == MultiSlotEventKind::ADM_REFUSED, "BADM 0 0 refused");
+    CHECK(r.get(0)->n_prompt_tokens == 0 && r.get(0)->prefill_done == 0,
+          "BADM 0 0 resets n_prompt_tokens and prefill_done");
+
+    CHECK(r.try_admit(0, 1004, 16, 80), "admit slot 0 for mark_prefill_done");
+    r.record_prefill_progress(0, 10);
+    r.mark_prefill_done(0);
+    CHECK(r.get(0)->prefill_done == 80, "mark_prefill_done snaps prefill_done to n_prompt_tokens");
+    r.release(0);
+    CHECK(r.get(0)->n_prompt_tokens == 0 && r.get(0)->prefill_done == 0,
+          "release() resets n_prompt_tokens and prefill_done");
+
+    CHECK(r.try_admit(1, 1005, 16, 96), "admit slot 1 for reset()");
+    r.record_prefill_progress(1, 48);
+    r.reset(2);
+    CHECK(r.get(1)->n_prompt_tokens == 0 && r.get(1)->prefill_done == 0,
+          "reset() clears n_prompt_tokens and prefill_done");
 }
 
 int main() {
@@ -312,7 +374,7 @@ int main() {
     test_badm_ok_preserves_stop_sent();
     test_longest_prefix_slot_routing();
     test_bdone_mtp_stats_and_2slot_overlap();
-    test_slots_kv_metrics_fields();
+    test_slots_kv_metrics_lifecycle();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);

@@ -225,12 +225,107 @@ expected_fresh=$((prompt_n4 - 4))
 check "$([ "$m_prompt" = "$expected_fresh" ] && echo 0 || echo 1)" \
     "/metrics prompt_tokens_total excludes PP field-5 reused=4 (got=$m_prompt expect=$expected_fresh total=$prompt_n4)"
 
+# --- Server 5: Live /slots mid-prefill/decode/idle + /metrics kv_cache_usage_ratio denominator (n_ctx * capacity) ---
+PORT5=$((PORT + 4))
+URL5="http://127.0.0.1:$PORT5"
+LOG5="$TMP/s5.log"
+FAKE_CONTEXT=1024 FAKE_BATCH_SLOTS=2 FAKE_TOKENS=9707,11,1879,0,9707,11 FAKE_PP_REUSED=2 FAKE_PP_MID_DELAY_MS=800 FAKE_DELAY_MS=250 \
+    "$BIN" --engine "$HERE/fake-engine.py" -m "$MODEL" --host 127.0.0.1 --port "$PORT5" \
+    --alias fake -- --max-context 1024 > "$LOG5" 2>&1 &
+PID5=$!; PIDS+=("$PID5")
+wait_health "$URL5" "$PID5" "$LOG5" || exit 1
+
+R5KV="$TMP/r5kv.json"
+curl -s -w '\n%{http_code}' "$URL5/v1/chat/completions" -H 'content-type: application/json' \
+    -d '{"model":"fake","messages":[{"role":"user","content":"one two three four five six seven eight nine ten eleven twelve"}],"max_tokens":32,"temperature":0}' > "$R5KV" &
+PKV=$!
+
+# Mid-prefill snapshot (after RESUME + mid PP, while sleeping 800ms before final PP)
+sleep 0.25
+slots_pp=$(curl -s "$URL5/slots")
+metrics_pp=$(curl -s "$URL5/metrics")
+check "$(python3 - "$slots_pp" "$metrics_pp" <<'PY'
+import json, re, sys
+slots = json.loads(sys.argv[1])
+metrics = sys.argv[2]
+m = re.search(r'^llamacpp:kv_cache_usage_ratio\s+([0-9.]+)\s*$', metrics, re.M)
+assert m and len(slots) == 2
+s0 = slots[0]
+ratio = float(m.group(1))
+pt = s0["n_prompt_tokens"]
+pd = s0["prefill_done"]
+npp = s0["n_prompt_tokens_processed"]
+ctx = s0["ctx_used"]
+gen = s0["n_generated_tokens"]
+assert s0["is_processing"] is True, s0
+assert pt >= 4, s0
+assert gen == 0, s0
+assert pd == npp, s0
+assert 2 <= pd < pt, s0
+assert ctx == pt, s0
+expected = pt / (1024.0 * 2.0)
+wrong_single = pt / 1024.0
+assert abs(ratio - expected) < 1e-5 and abs(ratio - wrong_single) > 1e-4, (ratio, expected, wrong_single)
+PY
+echo $?)" "mid-prefill /slots + /metrics denom=n_ctx*capacity (slots=$slots_pp)"
+
+# Decode snapshot (prefill finished ~0.8s; 6 tokens * 250ms = 1.5s decode)
+sleep 0.85
+slots_dec=$(curl -s "$URL5/slots")
+metrics_dec=$(curl -s "$URL5/metrics")
+check "$(python3 - "$slots_dec" "$metrics_dec" <<'PY'
+import json, re, sys
+slots = json.loads(sys.argv[1])
+metrics = sys.argv[2]
+m = re.search(r'^llamacpp:kv_cache_usage_ratio\s+([0-9.]+)\s*$', metrics, re.M)
+assert m and len(slots) == 2
+s0 = slots[0]
+ratio = float(m.group(1))
+pt = s0["n_prompt_tokens"]
+pd = s0["prefill_done"]
+npp = s0["n_prompt_tokens_processed"]
+ctx = s0["ctx_used"]
+gen = s0["n_generated_tokens"]
+assert s0["is_processing"] is True, s0
+assert pt >= 4 and gen >= 1, s0
+assert pd == pt and npp == pt, s0
+assert ctx == pt + gen, s0
+expected = ctx / (1024.0 * 2.0)
+assert abs(ratio - expected) < 1e-5, (ratio, expected)
+PY
+echo $?)" "decode /slots + /metrics denom=n_ctx*capacity (slots=$slots_dec)"
+
+wait "$PKV"
+code5=$(tail -n1 "$R5KV")
+check "$([ "$code5" = 200 ] && echo 0 || echo 1)" "server5 KV lifecycle request returned 200 (code=$code5)"
+
+# Idle snapshot after completion: all slot prompt/prefill/ctx counters reset to 0, kv_ratio == 0.0
+slots_idle=$(curl -s "$URL5/slots")
+metrics_idle=$(curl -s "$URL5/metrics")
+check "$(python3 - "$slots_idle" "$metrics_idle" <<'PY'
+import json, re, sys
+slots = json.loads(sys.argv[1])
+metrics = sys.argv[2]
+m = re.search(r'^llamacpp:kv_cache_usage_ratio\s+([0-9.]+)\s*$', metrics, re.M)
+assert m and len(slots) == 2
+for s in slots:
+    assert s["is_processing"] is False, s
+    assert s["n_prompt_tokens"] == 0, s
+    assert s["n_prompt_tokens_processed"] == 0, s
+    assert s["prefill_done"] == 0, s
+    assert s["ctx_used"] == 0, s
+    assert s["n_generated_tokens"] == 0, s
+assert float(m.group(1)) == 0.0, m.group(1)
+PY
+echo $?)" "idle /slots reset to 0 and /metrics kv_cache_usage_ratio == 0.0"
+
 if [ "$fail" != 0 ]; then
     echo "bgen_multislot_e2e.sh: FAILED"
     echo "--- s1.log tail ---"; tail -n 30 "$LOG1"
     echo "--- s2.log tail ---"; tail -n 20 "$LOG2"
     echo "--- s3.log tail ---"; tail -n 30 "$LOG3"
     echo "--- s4.log tail ---"; tail -n 30 "$LOG4"
+    echo "--- s5.log tail ---"; tail -n 30 "$LOG5"
     exit 1
 fi
 echo "bgen_multislot_e2e.sh: PASS"

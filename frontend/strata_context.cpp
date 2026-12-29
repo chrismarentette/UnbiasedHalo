@@ -356,7 +356,7 @@ struct strata_context_impl {
             {"n_ctx", n_ctx},
             {"is_processing", telemetry.is_processing},
             {"n_prompt_tokens", pt},
-            {"n_prompt_tokens_processed", telemetry.is_processing ? telemetry.n_prompt_tokens_processed : 0},
+            {"n_prompt_tokens_processed", telemetry.is_processing ? std::min(pt, telemetry.n_prompt_tokens_processed) : 0},
             {"n_prompt_tokens_cache", pc},
             {"prefill_done", prefill_done},
             {"ctx_used", ctx_used},
@@ -774,7 +774,7 @@ struct strata_context_impl {
             bool admitted = false;
             {
                 std::lock_guard<std::mutex> mlk(multislot_mtx);
-                admitted = multislot_router.try_admit(bslot, t.id, s.n_predict);
+                admitted = multislot_router.try_admit(bslot, t.id, s.n_predict, (uint64_t) n_prompt);
             }
             if (!admitted) {
                 send_error(t, "no free batch slot available", ERROR_TYPE_UNAVAILABLE);
@@ -1241,27 +1241,40 @@ struct strata_context_impl {
                 if (!cur_admit) {
                     break;
                 }
-                cur_admit->stats.n_prompt_cached = (uint64_t) line.n;
                 {
-                    std::lock_guard<std::mutex> lk(telemetry_mtx);
-                    const uint64_t cached = (uint64_t) std::max<long long>(0, line.n);
-                    telemetry.n_prompt_tokens_cache = cached;
-                    if (cached > telemetry.n_prompt_tokens_processed) {
-                        telemetry.n_prompt_tokens_processed = cached;
+                    uint64_t cached = (uint64_t) std::max<long long>(0, line.n);
+                    const uint64_t prompt_total = cur_admit->task
+                        ? (uint64_t) std::max<int32_t>(0, cur_admit->task->n_tokens()) : 0;
+                    if (prompt_total > 0 && cached > prompt_total) {
+                        cached = prompt_total;
                     }
-                    if (cached > telemetry.prompt_cached_accounted) {
-                        metrics.add_prompt_cached(cached - telemetry.prompt_cached_accounted);
-                        telemetry.prompt_cached_accounted = cached;
+                    cur_admit->stats.n_prompt_cached = cached;
+                    if (batch_mode() && cur_admit->bslot >= 0) {
+                        std::lock_guard<std::mutex> mlk(multislot_mtx);
+                        multislot_router.record_prefill_progress(cur_admit->bslot, cached);
                     }
-                    telemetry.prompt_metrics_last_us = ggml_time_us();
-                }
-                if (line.n > 0 && cur_admit->task) {
-                    const uint64_t total = (uint64_t) cur_admit->task->n_tokens();
-                    const uint64_t cached = (uint64_t) std::max<long long>(0, line.n);
-                    SRV_INF("slot %d: task %d: prompt cache hit %llu/%llu tokens (fresh=%llu)\n",
-                            cur_admit->bslot >= 0 ? cur_admit->bslot : 0, cur_admit->task->id,
-                            (unsigned long long) cached, (unsigned long long) total,
-                            (unsigned long long) (total > cached ? total - cached : 0));
+                    {
+                        std::lock_guard<std::mutex> lk(telemetry_mtx);
+                        uint64_t t_cached = cached;
+                        if (telemetry.n_prompt_tokens > 0 && t_cached > telemetry.n_prompt_tokens) {
+                            t_cached = telemetry.n_prompt_tokens;
+                        }
+                        telemetry.n_prompt_tokens_cache = t_cached;
+                        if (t_cached > telemetry.n_prompt_tokens_processed) {
+                            telemetry.n_prompt_tokens_processed = t_cached;
+                        }
+                        if (t_cached > telemetry.prompt_cached_accounted) {
+                            metrics.add_prompt_cached(t_cached - telemetry.prompt_cached_accounted);
+                            telemetry.prompt_cached_accounted = t_cached;
+                        }
+                        telemetry.prompt_metrics_last_us = ggml_time_us();
+                    }
+                    if (line.n > 0 && cur_admit->task) {
+                        SRV_INF("slot %d: task %d: prompt cache hit %llu/%llu tokens (fresh=%llu)\n",
+                                cur_admit->bslot >= 0 ? cur_admit->bslot : 0, cur_admit->task->id,
+                                (unsigned long long) cached, (unsigned long long) prompt_total,
+                                (unsigned long long) (prompt_total > cached ? prompt_total - cached : 0));
+                    }
                 }
                 break;
 
@@ -1273,6 +1286,17 @@ struct strata_context_impl {
                     bool log_pp = false;
                     uint64_t log_done = 0, log_total = 0, log_fresh = 0;
                     double log_tps = 0.0;
+                    uint64_t router_prog = (uint64_t) std::max<long long>(0, line.pp_done);
+                    if (line.pp_has_reused) {
+                        const uint64_t reused = (uint64_t) std::max<long long>(0, line.pp_reused);
+                        if (reused > router_prog) {
+                            router_prog = reused;
+                        }
+                    }
+                    if (batch_mode() && cur_admit->bslot >= 0) {
+                        std::lock_guard<std::mutex> mlk(multislot_mtx);
+                        multislot_router.record_prefill_progress(cur_admit->bslot, router_prog);
+                    }
                     {
                         std::lock_guard<std::mutex> lk(telemetry_mtx);
                         const int64_t now_us = ggml_time_us();
@@ -1661,6 +1685,10 @@ struct strata_context_impl {
         }
         s.admit_done   = true;
         s.admit_finish = d.finish;
+        if (s.bslot >= 0) {
+            std::lock_guard<std::mutex> mlk(multislot_mtx);
+            multislot_router.mark_prefill_done(s.bslot);
+        }
         {
             std::lock_guard<std::mutex> lk(telemetry_mtx);
             const int64_t now_us = ggml_time_us();
@@ -2630,7 +2658,7 @@ void strata_context::init_routes(server_http_context & http) {
                     {"n_prompt_tokens", pt},
                     {"n_prompt_tokens_processed", pd},
                     {"prefill_done", pd},
-                    {"ctx_used", pt + gen},
+                    {"ctx_used", e.active() ? (pt + gen) : 0},
                     {"n_generated_tokens", e.produced},
                     {"stop_sent", e.stop_sent},
                 });
@@ -2674,29 +2702,24 @@ void strata_context::init_routes(server_http_context & http) {
             res->data += "\n# HELP head_vocab_full_head_requests_total requests this engine answered from the full LM head while the compact subset stayed resident (--head-vocab-fallback)\n# TYPE head_vocab_full_head_requests_total counter\nhead_vocab_full_head_requests_total " + std::to_string(hv_full) + "\n";
         }
         // Live aggregate KV cache usage ratio across active slots, clamped [0.0, 1.0], 0.0 when idle.
-        uint64_t kv_used = 0;
+        double kv_ratio = 0.0;
         bool batch_enabled = false;
         {
             std::lock_guard<std::mutex> mlk(I->multislot_mtx);
             batch_enabled = I->multislot_router.enabled();
             if (batch_enabled) {
-                for (const auto & e : I->multislot_router.entries()) {
-                    if (e.active()) {
-                        const uint64_t gen = e.produced > 0 ? (uint64_t) e.produced : 0;
-                        kv_used += e.n_prompt_tokens + gen;
-                    }
-                }
+                kv_ratio = I->multislot_router.kv_cache_usage_ratio(I->n_ctx);
             }
         }
         if (!batch_enabled) {
-            std::lock_guard<std::mutex> lk(I->telemetry_mtx);
-            if (I->telemetry.is_processing) {
-                kv_used = I->telemetry.n_prompt_tokens + I->telemetry.n_generated_tokens;
+            uint64_t kv_used = 0;
+            {
+                std::lock_guard<std::mutex> lk(I->telemetry_mtx);
+                if (I->telemetry.is_processing) {
+                    kv_used = I->telemetry.n_prompt_tokens + I->telemetry.n_generated_tokens;
+                }
             }
-        }
-        double kv_ratio = 0.0;
-        if (I->n_ctx > 0 && kv_used > 0) {
-            kv_ratio = std::clamp((double) kv_used / (double) I->n_ctx, 0.0, 1.0);
+            kv_ratio = strata_frontend::compute_kv_cache_usage_ratio(kv_used, I->n_ctx, 1);
         }
         char kv_buf[64];
         std::snprintf(kv_buf, sizeof(kv_buf), "%.6f", kv_ratio);
