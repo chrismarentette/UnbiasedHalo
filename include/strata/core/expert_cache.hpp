@@ -271,7 +271,15 @@ public:
     /// `fill_slot_queued` for a blob that is not in one piece: each `parts[i].n` bytes at `parts[i].p` go to byte `parts[i].at`
     /// of the slot (the pieces tile the blob).  Same queue, same `sync_queued`.
     bool fill_slot_queued_parts(int32_t slot, const BlobPart* parts, int n, std::string& err);
-    bool sync_queued(std::string& err);
+    /// Wait for the queued fills.  With `drain_on_failure`, a failed stream wait is drained fail-closed (escalated
+    /// to a device wait, and the process retires if even that fails): returning false then guarantees that no
+    /// accepted copy is still in flight, so the caller may hand the slots over.  7d8f78, basalt@11ff19f7.
+    bool sync_queued(std::string& err, bool drain_on_failure = false);
+    /// **A MID-REFILL FAILURE DRAINS HERE.**  A fill failed after earlier fills of the same loop were accepted:
+    /// confirm or retire the accepted copies BEFORE the slots can be lent again, or the stale copy writes the next
+    /// borrower's expert under its reader.  True = the queue drained clean; false = the stream itself faulted but
+    /// the device wait landed (the refill still failed); a wedged device retires the process.  7d8f78.
+    bool drain_after_failed_refill(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about

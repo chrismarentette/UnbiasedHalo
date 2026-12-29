@@ -788,6 +788,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(sampler_topk_test PROPERTIES TIMEOUT 60)
   endif()
 
+  # 7d8f78 (basalt@11ff19f7 MIT port): the failed-refill drain decision - header-only, faked stream/device waits
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/refill_drain_test.cpp")
+    add_executable(refill_drain_test tests/core/refill_drain_test.cpp)
+    target_include_directories(refill_drain_test PRIVATE include)
+    add_test(NAME refill_drain_test COMMAND refill_drain_test)
+    set_tests_properties(refill_drain_test PROPERTIES TIMEOUT 60)
+  endif()
+
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
     enable_testing()
     add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)

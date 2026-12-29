@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/refill_drain.hpp"   // 7d8f78 (basalt@11ff19f7): the failed-refill drain, host-tested pure
 // #533's segmented cache rides the driver's virtual memory, the way src/core/vmm.cpp learned in halo-opt-5a: CUDA
 // reaches cuMem* through the runtime's entry-point query, HIP's RDNA backend takes them from hip_compat/cuda.h with
 // the startup probe as the gate.  Not on the gfx906 compat build (PR #638), which compiles this file as HIP without
@@ -816,13 +817,50 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
     return true;
 }
 
-bool ExpertCache::sync_queued(std::string& err) {
+namespace {
+// The accepted copies had not landed and NEITHER wait says so: the card is faulted and these slots must not be
+// lent to anyone.  The serve watchdog (#29) and the DMA upload use std::abort() for the same unrecoverable
+// state - the process goes down before a wrong token does.  (basalt@11ff19f7's end_failed_refill, MIT.)
+[[noreturn]] void end_failed_refill(const char* why, cudaError_t stream_error, cudaError_t device_error) {
+    std::fprintf(stderr, "strata: expert cache refill failed (%s) and the queued copies could not be drained "
+                         "(stream: %s, device: %s) - stopping the process\n",
+                 why, cudaGetErrorString(stream_error), cudaGetErrorString(device_error));
+    std::fflush(stderr);
+    std::abort();
+}
+
+// The pure drain decision maps success to 0; this TU's headers must agree.
+static_assert((int) cudaSuccess == (int) refill_detail::kDrainSuccess, "the drain decision must know cudaSuccess");
+}  // namespace
+
+bool ExpertCache::sync_queued(std::string& err, bool drain_on_failure) {
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
+        if (drain_on_failure) {
+            // The wait itself failed.  Returning false with the accepted copies still in flight would let the
+            // caller reuse their slots under them: escalate to the device, and retire if even that fails.
+            const cudaError_t d = cudaDeviceSynchronize();
+            if (d != cudaSuccess) end_failed_refill("completion wait", e, d);
+        }
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
         return false;
     }
     return true;
+}
+
+bool ExpertCache::drain_after_failed_refill(std::string& err) {
+    int stream_error = 0, device_error = 0;
+    const refill_detail::RefillDrain r = refill_detail::drain_failed_refill(
+        [&] { stream_error = static_cast<int>(cudaStreamSynchronize((cudaStream_t) 0)); return stream_error; },
+        [&] { device_error = static_cast<int>(cudaDeviceSynchronize()); return device_error; });
+    if (r == refill_detail::RefillDrain::wedged)
+        end_failed_refill("mid-refill drain", static_cast<cudaError_t>(stream_error),
+                          static_cast<cudaError_t>(device_error));
+    if (r == refill_detail::RefillDrain::drained_after_fault)
+        err = std::string("ExpertCache::drain_after_failed_refill: ") +
+              cudaGetErrorString(static_cast<cudaError_t>(stream_error)) +
+              " (the device wait landed: nothing is in flight anymore)";
+    return r == refill_detail::RefillDrain::completed;
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
