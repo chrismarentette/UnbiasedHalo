@@ -2,6 +2,7 @@
 #include "strata/core/mtp.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/batch_mtp_plan.hpp"
+#include "strata/core/mtp_kv_copy.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
@@ -170,6 +171,7 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
+    if (ev_kv_copy_) cudaEventDestroy(ev_kv_copy_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -1623,6 +1625,150 @@ void MtpDrafter::kv_restore(int64_t upto) {
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
     cudaStreamSynchronize(cs_);
+}
+
+namespace {
+static_assert(strata::kernels::QK4_0 == kMtpKvQ4BlockSize, "Q4_0 block size mismatch");
+static_assert(sizeof(strata::kernels::block_q4_0) == kMtpKvQ4BlockBytes, "Q4_0 block byte size mismatch");
+static_assert(strata::kernels::kKvF16 == kMtpKvFormatF16 && strata::kernels::kKvInt8 == kMtpKvFormatInt8 &&
+                  strata::kernels::kKvQ4 == kMtpKvFormatQ4 && strata::kernels::kKvHybrid == kMtpKvFormatHybrid,
+              "KvFormat enum mismatch");
+
+MtpKvCopyDesc make_mtp_kv_copy_desc(const QsaState& st, const ModelGeometry& g,
+                                    const strata::kernels::QsaShapes& s) {
+    MtpKvCopyDesc d;
+    d.max_cells = st.max_cells;
+    d.n_pages = st.n_pages;
+    d.n_slots = st.n_slots;
+    d.kv_mode = st.kv_mode;
+    d.kv_q4 = st.kv_q4;
+    d.kv_int8 = st.kv_int8;
+    d.kv_hybrid = st.kv_hybrid;
+    d.kv_rot = st.kv_rot;
+    d.n_head_kv = g.n_head_kv;
+    d.head_dim = g.head_dim;
+    d.page_size = s.page_size;
+    d.has_host_pools = st.host.present();
+    d.has_ring_pools = st.page_table != nullptr &&
+        (st.kv_q4 ? (st.k_q4 != nullptr && st.v_q4 != nullptr)
+                  : st.kv_int8 ? (st.k_q != nullptr && st.v_q != nullptr &&
+                                  st.k_scale != nullptr && st.v_scale != nullptr)
+                               : (st.k_pool != nullptr && st.v_pool != nullptr));
+    const auto& m = st.map;
+    d.stream_map_matches = m.n_blocks == st.n_pages && m.n_slots == st.n_slots &&
+        m.page_table != nullptr && m.slot_block != nullptr && m.slot_stamp != nullptr &&
+        m.slot_ref != nullptr && m.ctl != nullptr && m.miss_block != nullptr && m.miss_slot != nullptr;
+    const bool host = st.kv_mode != 0;
+    if (st.kv_hybrid) {
+        d.pools[0] = host ? static_cast<void*>(st.host.k_q) : static_cast<void*>(st.k_q);
+        d.pools[1] = host ? static_cast<void*>(st.host.v_q4) : static_cast<void*>(st.v_q4);
+        d.pools[2] = host ? static_cast<void*>(st.host.k_scale) : static_cast<void*>(st.k_scale);
+        d.pools[3] = nullptr;
+    } else if (st.kv_q4) {
+        d.pools[0] = host ? static_cast<void*>(st.host.k_q4) : static_cast<void*>(st.k_q4);
+        d.pools[1] = host ? static_cast<void*>(st.host.v_q4) : static_cast<void*>(st.v_q4);
+        d.pools[2] = nullptr;
+        d.pools[3] = nullptr;
+    } else if (st.kv_int8) {
+        d.pools[0] = host ? static_cast<void*>(st.host.k_q) : static_cast<void*>(st.k_q);
+        d.pools[1] = host ? static_cast<void*>(st.host.v_q) : static_cast<void*>(st.v_q);
+        d.pools[2] = host ? static_cast<void*>(st.host.k_scale) : static_cast<void*>(st.k_scale);
+        d.pools[3] = host ? static_cast<void*>(st.host.v_scale) : static_cast<void*>(st.v_scale);
+    } else {
+        d.pools[0] = host ? static_cast<void*>(st.host.k_pool) : static_cast<void*>(st.k_pool);
+        d.pools[1] = host ? static_cast<void*>(st.host.v_pool) : static_cast<void*>(st.v_pool);
+        d.pools[2] = nullptr;
+        d.pools[3] = nullptr;
+    }
+    return d;
+}
+}  // namespace
+
+bool MtpDrafter::copy_kv_from(MtpDrafter& src, int64_t upto, std::string& err) {
+    if (&src == this) { err = "mtp kv copy: source and destination are identical"; return false; }
+    if (src.device_ != device_) { err = "mtp kv copy: source and destination are on different devices"; return false; }
+    if (src.chain_live_ || chain_live_) { err = "mtp kv copy: a pipelined chain is still in flight"; return false; }
+    if (src.cs_ == nullptr || cs_ == nullptr) { err = "mtp kv copy: missing drafter stream"; return false; }
+    if (src.g_ == nullptr || g_ == nullptr) { err = "mtp kv copy: missing model geometry"; return false; }
+
+    const OnDevice on_device(device_);
+    const strata::kernels::QsaShapes s_src = shapes_of(*src.g_);
+    const strata::kernels::QsaShapes s_dst = shapes_of(*g_);
+    const MtpKvCopyDesc from = make_mtp_kv_copy_desc(src.st_, *src.g_, s_src);
+    const MtpKvCopyDesc to = make_mtp_kv_copy_desc(st_, *g_, s_dst);
+    MtpKvCopyPlan plan{};
+    if (!plan_mtp_kv_copy(from, to, upto, plan, &err)) return false;
+    if (!plan.needs_work()) return true;
+
+    cudaError_t ce = cudaSuccess;
+    if (src.ev_kv_copy_ == nullptr) {
+        ce = cudaEventCreateWithFlags(&src.ev_kv_copy_, cudaEventDisableTiming);
+        if (ce != cudaSuccess) {
+            err = std::string("mtp kv copy: src event create: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    if (ev_kv_copy_ == nullptr) {
+        ce = cudaEventCreateWithFlags(&ev_kv_copy_, cudaEventDisableTiming);
+        if (ce != cudaSuccess) {
+            err = std::string("mtp kv copy: dst event create: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    // RAW guard: destination stream waits for any pending source writes before reading.
+    ce = cudaEventRecord(src.ev_kv_copy_, src.cs_);
+    if (ce != cudaSuccess) {
+        err = std::string("mtp kv copy: src event record: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    ce = cudaStreamWaitEvent(cs_, src.ev_kv_copy_, 0);
+    if (ce != cudaSuccess) {
+        err = std::string("mtp kv copy: dst wait src: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    const cudaMemcpyKind kind = plan.use_device_to_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDefault;
+    for (size_t i = 0; i < 4; ++i) {
+        if (plan.bytes[i] == 0) continue;
+        ce = cudaMemcpyAsync(plan.dst[i], plan.src[i], plan.bytes[i], kind, cs_);
+        if (ce != cudaSuccess) {
+            (void) cudaStreamSynchronize(cs_);
+            err = std::string("mtp kv copy: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    if (plan.need_stream_reset) {
+        strata::kernels::kv_stream_reset(st_.map, cs_);
+        ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            (void) cudaStreamSynchronize(cs_);
+            err = std::string("mtp kv copy: stream reset: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    if (plan.need_ring_restore) {
+        strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_),
+                                         plan.ring_b0, plan.ring_b1, st_.n_slots, s_dst, cs_);
+        ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            (void) cudaStreamSynchronize(cs_);
+            err = std::string("mtp kv copy: ring restore: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    // WAR guard: source stream waits until destination copy finishes before overwriting source KV.
+    ce = cudaEventRecord(ev_kv_copy_, cs_);
+    if (ce != cudaSuccess) {
+        (void) cudaStreamSynchronize(cs_);
+        err = std::string("mtp kv copy: dst event record: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    ce = cudaStreamWaitEvent(src.cs_, ev_kv_copy_, 0);
+    if (ce != cudaSuccess) {
+        (void) cudaStreamSynchronize(cs_);
+        err = std::string("mtp kv copy: src wait dst: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
