@@ -104,15 +104,63 @@ int main() {
             const int k = p.chain(4, 1.0, 2, 40);
             if (k == 2) {
                 ++probes;
-                spaced &= last_probe < 0 ? i >= 300 : i - last_probe > 300;
+                spaced &= last_probe < 0 ? i >= 16 : i - last_probe > 16;
                 last_probe = i;
                 confident &= p.chain(4, 0.5, 2, 40) < 2;
             }
             p.observe_chain(4, k, 3 + k, 40, k == 2 ? 1000.0 : 42.0);
         }
-        check(probes > 0 && probes <= 3 && spaced,
-              "chain: stale full size is re-probed despite a profitable shorter chain");
+        check(probes > 0 && probes <= 60 && spaced,
+              "chain: stale full size is re-probed despite a profitable shorter chain, once per stale interval");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
+    }
+    {
+        // BC-6 (Strata@4179c749): a profitable SHORTER lookup must not permanently starve the unmeasured wider
+        // sizes. Size 5 - the full window here - has never been measured (and size 6 was measured EXPENSIVE, so
+        // its scaled guess prices 5 high too): only the probe gate can reach 5, and a guess may not veto a size
+        // before kProbes real rounds of it exist. PLANTED NEGATIVE CONTROL: with the old early return (stale()
+        // alone) the first check FAILS - the unmeasured t_full = 5 stays starved forever.
+        DraftPolicy p(6);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));        // MTP at 4: 3 tokens each
+        for (int t = 2; t <= 4; ++t) p.observe(false, t, t - 1, 0, cost(t));    // sizes up to 4 measured
+        for (int i = 0; i < 3; ++i) p.observe(false, 6, 5, 0, 10.0 * cost(6));  // a cold stretch priced size 6 high
+        for (int i = 0; i < 40; ++i) p.observe(true, 4, 3, 40, cost(4));        // a shorter lookup at 4, always accepted
+        const DraftPolicy::Pick k = p.choose(4, 4, 40);                        // the full window here is 5, unmeasured
+        check(k.lookup && k.t == 5, "BC-6 choose: an unmeasured wide size is probed even when a shorter lookup wins");
+        for (int i = 0; i < 3; ++i) p.observe(true, 5, 4, 40, 6.0 * cost(5));   // it turns out expensive too
+        const DraftPolicy::Pick k2 = p.choose(4, 4, 40);
+        check(k2.lookup && k2.t == 4, "BC-6 choose: after the probes the measured cost picks the shorter window");
+    }
+    {
+        // BC-6: chain() carries the EXACT same starvation. Size t_mtp + kmax = 6 is unmeasured while the
+        // shorter chain (k=1) is already profitable. PLANTED NEGATIVE CONTROL: with the old stale()-only gate
+        // this FAILS - the unmeasured full chain size is starved forever.
+        DraftPolicy p(6);
+        for (int t = 2; t <= 5; ++t)
+            for (int i = 0; i < 5; ++i) p.observe(false, t, 1, 0, 40.0 + 2.0 * (t - 1));
+        for (int i = 0; i < 3; ++i) p.observe_chain(4, 1, 4, 40, 42.0);        // t=5 measured cheap, t=6 never
+        check(p.chain(4, 1.0, 2, 40) == 2, "BC-6 chain: an unmeasured full size is probed even when a shorter chain wins");
+        for (int i = 0; i < 3; ++i) p.observe_chain(4, 2, 4, 40, 1000.0);      // it turns out expensive
+        check(p.chain(4, 1.0, 2, 40) == 1, "BC-6 chain: after the probes the measured cost picks the shorter chain");
+    }
+    {
+        // BC-6 (Strata@1080bd06): a width whose first rounds coincided with a cold stretch (capture, refill)
+        // must return after a short stale interval, not after 300 rounds of being priced out. PLANTED NEGATIVE
+        // CONTROL: with kStaleRounds = 300 this FAILS - 100 rounds never re-admit size 6.
+        DraftPolicy p(6);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));       // a strong MTP
+        for (int t = 2; t <= 6; ++t) for (int i = 0; i < 4; ++i) p.observe(false, t, t - 1, 0, cost(t));
+        for (int i = 0; i < 6; ++i) p.observe(true, 6, 5, 40, 4.0 * cost(6));  // the wide size, priced in a cold stretch
+        for (int i = 0; i < 30; ++i) p.observe(true, 4, 3, 40, cost(4));       // and the short window's rate is fine
+        int rounds = 0;
+        bool saw6 = false;
+        for (int i = 0; i < 100 && !saw6; ++i) {
+            const DraftPolicy::Pick k = p.choose(4, 5, 40);
+            if (k.lookup && k.t == 6) saw6 = true;
+            else p.observe(k.lookup, k.t, k.t - 1, 40, cost(k.t));
+            ++rounds;
+        }
+        check(saw6 && rounds <= 40, "BC-6: a cold-priced wide size returns within tens of rounds, not hundreds");
     }
     {
         // STRATA_SUFFIX_HYST window-size check: comparing lookup against o.suffix_draft (e.g. 3) instead of

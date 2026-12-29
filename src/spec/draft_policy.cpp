@@ -19,8 +19,10 @@ constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
 constexpr double kPriorN = 4.0;
 constexpr int kProbes = 3;       // a lookup window size is tried this often before its guessed cost can veto it
 // A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in
-// one stretch (a prompt's cache refill, say) and, priced high, it would never be measured again (#1252)
-constexpr double kStaleRounds = 300.0;
+// one stretch (a prompt's cache refill, a cold graph capture, say) and, priced high, it would never be measured
+// again (#1252; Strata@1080bd06 shortened the lockout from 300 rounds to 16 - a cold stretch clears in tens of
+// rounds, and an expensive size still only costs one probe round per interval)
+constexpr double kStaleRounds = 16.0;
 
 }  // namespace
 
@@ -75,8 +77,10 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
-        if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+        // a wider size whose cost has gone stale - or was never measured at all - is re-measured here too,
+        // so one slow stretch cannot price it out for good and a profitable shorter lookup cannot starve the
+        // wider sizes into permanent silence (#1252; Strata@4179c749)
+        if (best_t < t_full && q >= 0.85 && (cost_n_[t_full] < kProbes || stale(t_full))) p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
@@ -130,8 +134,9 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
     }
     const int t_full = t_mtp + kmax;
     if (best_k > 0 && best > base * (1.0 + margin_)) {
-        // As choose(): a profitable shorter chain must not keep a stale full size from being measured again.
-        if (best_k < kmax && p_mtp * c >= 0.6 && stale(t_full)) return kmax;
+        // As choose(): a profitable shorter chain must not keep a full size that is stale - or was never
+        // measured at all - from being measured (Strata@4179c749's same fix on the chain side).
+        if (best_k < kmax && p_mtp * c >= 0.6 && (cost_n_[t_full] < kProbes || stale(t_full))) return kmax;
         return best_k;
     }
     // as choose(): a size whose cost is only guessed is tried a few times when the continuation looks likely
