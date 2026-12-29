@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::core::refill_detail {
 
@@ -104,6 +105,40 @@ inline bool commit_refill_if_synced(bool synced, CommitFn commit) {
     commit();
     return true;
 #endif
+}
+
+/// Gate VRAM refill when the cache is under-sized OR evicted slots still need refilling after a retry (7d8f78 R3 C2-3).
+inline constexpr bool should_refill_cache(std::ptrdiff_t mapped, std::ptrdiff_t full_bytes, bool has_evicted) {
+#if defined(STRATA_NEGCTL_REFILL_ONLY_UNDER_FULL)   // planted break: skip refill once mapped == full_bytes
+    (void) has_evicted;
+    return mapped < full_bytes;
+#else
+    return mapped < full_bytes || has_evicted;
+#endif
+}
+
+/// Pick the expert to refill into an evicted slot using staged `next_res` so same-layer slots never pick the
+/// same expert twice (7d8f78 R3 C2-3).
+template <class ResVec, class UsageFn>
+inline int64_t pick_refill_expert(int64_t evicted_expert, int64_t layer, int64_t n_expert,
+                                  const ResVec& host_res, const ResVec& next_res, UsageFn usage) {
+#if defined(STRATA_NEGCTL_PICK_FROM_HOST_RES)   // planted break: check raw host_res instead of staged next_res
+    (void) next_res;
+    const auto& res = host_res;
+#else
+    (void) host_res;
+    const auto& res = next_res;
+#endif
+    if (res[(std::size_t) evicted_expert] < 0) return evicted_expert;
+    int64_t pick = -1;
+    float best = -1.0f;
+    for (int64_t ex = 0; ex < n_expert; ++ex) {
+        const std::size_t j = (std::size_t) (layer * n_expert + ex);
+        if (res[j] >= 0) continue;
+        const float u = usage(j);
+        if (u > best) { best = u; pick = (int64_t) j; }
+    }
+    return pick;
 }
 
 }  // namespace strata::core::refill_detail

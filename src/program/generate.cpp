@@ -11466,28 +11466,22 @@ int main(int argc, char** argv) {
                         host_res[i] = strata::core::kNotResident;
                     }
                 res_upload();
-            } else if (mapped < xcache.full_bytes()) {
+            } else if (strata::core::refill_detail::should_refill_cache(
+                           mapped, xcache.full_bytes(), !vram_evicted.empty())) {
                 std::string gerr;
-                if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
+                if (mapped < xcache.full_bytes() &&
+                    !xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
                 const int64_t live = xcache.slots();
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
-                std::vector<std::pair<size_t, int32_t>> pending_res;
+                auto next_res = host_res;   // 7d8f78 R3 C2-3: stage picks so same-layer slots never collide
                 bool queued = false;   // 7d8f78: has a copy been accepted and still be in flight?
                 for (const auto& [i, slot] : vram_evicted) {
                     if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
                     const int64_t layer = i / g.n_expert;
-                    int64_t pick = i;
-                    if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                        pick = -1;
-                        float best = -1.0f;
-                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                            const size_t j = (size_t) (layer * g.n_expert + ex);
-                            if (host_res[j] >= 0) continue;
-                            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                            if (u > best) { best = u; pick = (int64_t) j; }
-                        }
-                    }
+                    const int64_t pick = strata::core::refill_detail::pick_refill_expert(
+                        i, layer, g.n_expert, host_res, next_res,
+                        [&](size_t j) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[j]; });
                     if (pick < 0) continue;
                     const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
                     if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
@@ -11501,12 +11495,12 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     srcp->note_async_read(b, nullptr);   // #1237: the queued copy reads a stage buffer; it is not recycled under it
-                    pending_res.emplace_back((size_t) pick, slot);
+                    next_res[(size_t) pick] = slot;
                     queued = true;
                 }
                 const bool synced = xcache.sync_queued(ferr, /*drain_on_failure=*/true);
                 if (!strata::core::refill_detail::commit_refill_if_synced(synced, [&] {
-                        for (const auto& [idx, slot] : pending_res) host_res[idx] = slot;
+                        host_res.swap(next_res);
                         vram_evicted.swap(keep_out);
                     })) {
                     e = "VRAM: " + ferr;

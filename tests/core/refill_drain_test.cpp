@@ -10,9 +10,12 @@
 //   -DSTRATA_NEGCTL_PARTIAL_PIECE_SKIP_DRAIN: ignore pieces accepted on failing slot => C2-1 check MUST fail (RED)
 //   -DSTRATA_NEGCTL_MULTISTAGE_SKIP_DRAIN   : leave other stages undrained on failure => C2-2 checks MUST fail (RED)
 //   -DSTRATA_NEGCTL_COMMIT_BEFORE_SYNC      : commit state even on sync failure => C2-3 check MUST fail (RED)
+//   -DSTRATA_NEGCTL_PICK_FROM_HOST_RES      : pick from raw host_res => R3 C2-3 dup-pick check MUST fail (RED)
+//   -DSTRATA_NEGCTL_REFILL_ONLY_UNDER_FULL  : skip refill when mapped == full => R3 C2-3 retry check MUST fail (RED)
 #include "strata/core/refill_drain.hpp"
 
 #include <cstdio>
+#include <vector>
 
 namespace {
 
@@ -28,9 +31,11 @@ void check(bool ok, const char* what) {
 using strata::core::refill_detail::commit_refill_if_synced;
 using strata::core::refill_detail::drain_failed_refill;
 using strata::core::refill_detail::partial_fill_needs_drain;
+using strata::core::refill_detail::pick_refill_expert;
 using strata::core::refill_detail::refill_needs_drain;
 using strata::core::refill_detail::refill_stages;
 using strata::core::refill_detail::RefillDrain;
+using strata::core::refill_detail::should_refill_cache;
 
 struct FakeApi {
     int stream_rc;
@@ -116,6 +121,24 @@ int main() {
         });
         check(ok && host_res_slot == 7 && evicted_count == 0,
               "sync success commits host_res and swaps vram_evicted");
+    }
+    // 9. (R3 C2-3) staged next_res prevents same-layer evicted slots from picking the same expert twice
+    {
+        const std::vector<int32_t> host_res = {10, 11, -1, -1};
+        std::vector<int32_t> next_res = host_res;
+        const std::vector<float> usage = {0.1f, 0.2f, 0.9f, 0.5f};
+        auto ufn = [&](std::size_t j) { return usage[j]; };
+        const int64_t p1 = pick_refill_expert(0, 0, 4, host_res, next_res, ufn);
+        check(p1 == 2, "first evicted slot picks highest-usage missing expert (2)");
+        if (p1 >= 0) next_res[(std::size_t) p1] = 20;
+        const int64_t p2 = pick_refill_expert(1, 0, 4, host_res, next_res, ufn);
+        check(p2 == 3, "second evicted slot skips staged expert 2 and picks expert 3");
+    }
+    // 10. (R3 C2-3) retry after full xcache.grow() whose fill/sync failed still refills orphaned vram_evicted
+    {
+        check(should_refill_cache(100, 200, false), "under-full cache triggers refill");
+        check(should_refill_cache(200, 200, true), "full cache with orphaned vram_evicted still triggers refill");
+        check(!should_refill_cache(200, 200, false), "full cache with no vram_evicted skips refill");
     }
 
     std::printf("refill_drain_test: %s\n", g_fail == 0 ? "PASS" : "FAIL");
