@@ -5564,7 +5564,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
         const int tqq = q_ok[j] ? cq / R : 0, hq = q_ok[j] ? cq % R : 0;
         const uint2* qr = (const uint2*) (q16 + ((size_t) tqq * H + g * R + hq) * kFaD);
 #ifdef STRATA_USE_HIP
-        if constexpr (NT >= 2) {
+        if constexpr (NT == 2) {
             qr_a[j] = qr;
         } else {
 #pragma unroll
@@ -5640,7 +5640,7 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
         for (int j = 0; j < NT; ++j) {
             float sa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #ifdef STRATA_USE_HIP
-            if constexpr (NT >= 2) {
+            if constexpr (NT == 2) {
                 // id:6b9ddf Pillar C C2: for NT >= 2 the tile's query fragments reload from the (const __restrict__,
                 // L1/L2-hot) q16 row every step - the same recompute-per-use trade 654ec7 used to clear
                 // block_topk_reg_kernel's spills - so qf[NT][8][2] (48 VGPRs at NT 3) need not stay live across the
