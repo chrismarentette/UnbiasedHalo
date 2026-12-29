@@ -12,14 +12,19 @@
 //   -DSTRATA_NEGCTL_NC_ALIAS_SLOT1_SSM     alias slot-1 GDP ssm pointer onto slot-0
 //   -DSTRATA_NEGCTL_NC_ALIAS_DSA_KCACHE    alias slot-1 trunk DSA k_cache pointer onto slot-0
 //   -DSTRATA_NEGCTL_NC_GLOBAL_MTP_POS      share a single global mtp.pos across all slots
+//   -DSTRATA_NEGCTL_NC_GRAPH_KEY_NO_SLOT   omit slot_id from CUDA/HIP graph segment key (Phase 2)
+//   -DSTRATA_NEGCTL_NC_SLOT_ALLOC_RACE     bypass mutex in NcSlotAllocator::try_acquire (Phase 2)
 #pragma once
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -514,6 +519,208 @@ inline std::string nc_format_slots_json(const std::vector<NcHttpSlotSnapshot>& s
     }
     oss << ']';
     return oss.str();
+}
+
+// ---- Phase 2 concurrent decode helpers (unbiased-halo:6ebafa) ----
+
+// Per-slot CUDA/HIP graph segment key. Always encodes slot_id in high bits so slots NEVER share
+// baked buffer addresses across graphs even if stored in a shared table.
+inline uint64_t nc_make_segment_graph_key(int slot_id, int block_idx, int chunk,
+                                          bool record_gdp_hist, bool dec_q8) {
+#ifdef STRATA_NEGCTL_NC_GRAPH_KEY_NO_SLOT
+    (void)slot_id;
+    return static_cast<uint64_t>(static_cast<uint32_t>(block_idx) & 0xFFFFu) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(chunk) & 0xFFu) << 16) |
+           (static_cast<uint64_t>(record_gdp_hist ? 1u : 0u) << 24) |
+           (static_cast<uint64_t>(dec_q8 ? 1u : 0u) << 25);
+#else
+    return static_cast<uint64_t>(static_cast<uint32_t>(block_idx) & 0xFFFFu) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(chunk) & 0xFFu) << 16) |
+           (static_cast<uint64_t>(record_gdp_hist ? 1u : 0u) << 24) |
+           (static_cast<uint64_t>(dec_q8 ? 1u : 0u) << 25) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(slot_id)) << 28);
+#endif
+}
+
+// Thread-safe concurrent slot allocator replacing global gen_mu in nc_http_server.hpp.
+// Picks strictly among idle slots (longest non-zero matching prefix when !has_images, else LRU).
+// Returns -1 when all slots are busy (HTTP layer responds 503 Service Unavailable).
+class NcSlotAllocator {
+public:
+    explicit NcSlotAllocator(int total_slots)
+        : total_slots_(std::max(1, total_slots)),
+          busy_(static_cast<size_t>(std::max(1, total_slots)), 0),
+          last_used_tick_(static_cast<size_t>(std::max(1, total_slots)), 0) {}
+
+    NcSlotAllocator(const NcSlotAllocator&) = delete;
+    NcSlotAllocator& operator=(const NcSlotAllocator&) = delete;
+
+    int total_slots() const { return total_slots_; }
+
+    // `tokens_of(sid)` is invoked ONLY while `sid` is idle under the allocator lock (except under
+    // the planted race negctl), so callers can read idle slot active_tokens without racing running slots.
+    template <typename TokensFn>
+    int try_acquire(const int* prompt_ids, int prompt_len, bool has_images, TokensFn&& tokens_of) {
+#ifndef STRATA_NEGCTL_NC_SLOT_ALLOC_RACE
+        std::lock_guard<std::mutex> lk(mu_);
+#endif
+        int best_slot = -1;
+        int best_match = 0;
+        if (!has_images && prompt_ids && prompt_len > 1) {
+            const int max_match = prompt_len - 1;
+            for (int s = 0; s < total_slots_; ++s) {
+                if (busy_[static_cast<size_t>(s)] != 0) continue;
+                const auto& st = tokens_of(s);
+                const int lim = std::min(static_cast<int>(st.size()), max_match);
+                int m = 0;
+                while (m < lim && st[static_cast<size_t>(m)] >= 0 &&
+                       st[static_cast<size_t>(m)] == prompt_ids[m]) {
+                    ++m;
+                }
+                if (m > best_match) {
+                    best_match = m;
+                    best_slot = s;
+                }
+            }
+        }
+        if (best_slot < 0) {
+            uint64_t best_tick = UINT64_MAX;
+            for (int s = 0; s < total_slots_; ++s) {
+                if (busy_[static_cast<size_t>(s)] != 0) continue;
+                const uint64_t t = last_used_tick_[static_cast<size_t>(s)];
+                if (t < best_tick) {
+                    best_tick = t;
+                    best_slot = s;
+                }
+            }
+        }
+        if (best_slot < 0) return -1;
+        busy_[static_cast<size_t>(best_slot)] = 1;
+        last_used_tick_[static_cast<size_t>(best_slot)] = ++tick_;
+        return best_slot;
+    }
+
+    int try_acquire(const std::vector<std::vector<int>>& slot_tokens,
+                    const int* prompt_ids, int prompt_len, bool has_images) {
+        static const std::vector<int> kEmpty;
+        return try_acquire(prompt_ids, prompt_len, has_images, [&](int sid) -> const std::vector<int>& {
+            if (sid >= 0 && static_cast<size_t>(sid) < slot_tokens.size()) {
+                return slot_tokens[static_cast<size_t>(sid)];
+            }
+            return kEmpty;
+        });
+    }
+
+    void release(int slot_id) {
+#ifndef STRATA_NEGCTL_NC_SLOT_ALLOC_RACE
+        std::lock_guard<std::mutex> lk(mu_);
+#endif
+        if (slot_id >= 0 && slot_id < total_slots_) {
+            busy_[static_cast<size_t>(slot_id)] = 0;
+        }
+    }
+
+    bool is_busy(int slot_id) const {
+#ifndef STRATA_NEGCTL_NC_SLOT_ALLOC_RACE
+        std::lock_guard<std::mutex> lk(mu_);
+#endif
+        if (slot_id < 0 || slot_id >= total_slots_) return false;
+        return busy_[static_cast<size_t>(slot_id)] != 0;
+    }
+
+    int busy_count() const {
+#ifndef STRATA_NEGCTL_NC_SLOT_ALLOC_RACE
+        std::lock_guard<std::mutex> lk(mu_);
+#endif
+        int c = 0;
+        for (int b : busy_) c += (b != 0) ? 1 : 0;
+        return c;
+    }
+
+private:
+    const int total_slots_;
+    mutable std::mutex mu_;
+    std::vector<int> busy_;
+    std::vector<uint64_t> last_used_tick_;
+    uint64_t tick_ = 0;
+};
+
+// Pure-host thread-safe expert LRU clock & promotion tracker (mirrors MoeLayerWeights atomics/mutex).
+struct NcAtomicExpertLru {
+    std::atomic<uint64_t> clock{0};
+    mutable std::mutex mu;
+    std::vector<uint64_t> slot_last_use;
+    std::vector<int> pending_cands;
+    std::vector<int> pending_slots;
+
+    explicit NcAtomicExpertLru(int vram_slots = 0)
+        : clock(1), slot_last_use(static_cast<size_t>(std::max(0, vram_slots)), 0) {}
+
+    uint64_t touch_slot(int slot) {
+        const uint64_t ts = clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::lock_guard<std::mutex> lk(mu);
+        if (slot >= 0 && static_cast<size_t>(slot) < slot_last_use.size()) {
+            slot_last_use[static_cast<size_t>(slot)] = ts;
+        }
+        return ts;
+    }
+
+    uint64_t read_slot_ts(int slot) const {
+        std::lock_guard<std::mutex> lk(mu);
+        if (slot >= 0 && static_cast<size_t>(slot) < slot_last_use.size()) {
+            return slot_last_use[static_cast<size_t>(slot)];
+        }
+        return 0;
+    }
+
+    bool try_enqueue_promo(int expert_id, int victim_slot) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (victim_slot < 0 || static_cast<size_t>(victim_slot) >= slot_last_use.size()) return false;
+        for (int s : pending_slots) {
+            if (s == victim_slot) return false;
+        }
+        pending_cands.push_back(expert_id);
+        pending_slots.push_back(victim_slot);
+        return true;
+    }
+
+    size_t drain_promos() {
+        const uint64_t ts = clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::lock_guard<std::mutex> lk(mu);
+        const size_t n = pending_slots.size();
+        for (int sl : pending_slots) {
+            if (sl >= 0 && static_cast<size_t>(sl) < slot_last_use.size()) {
+                slot_last_use[static_cast<size_t>(sl)] = ts;
+            }
+        }
+        pending_cands.clear();
+        pending_slots.clear();
+        return n;
+    }
+};
+
+// Build `check_n` distinct deterministic prompts for --check-batch N (supports arbitrary N >= 2).
+inline std::vector<std::vector<int>> nc_make_check_batch_prompts(int check_n, int vocab_size, int max_ctx, int bos_id) {
+    const int n = std::max(0, check_n);
+    const int vocab = std::max(32, vocab_size);
+    const int span = std::max(1, vocab - 200);
+    const int len_cap = std::max(4, max_ctx - 32);
+    std::vector<std::vector<int>> prompts;
+    prompts.reserve(static_cast<size_t>(n));
+    for (int k = 0; k < n; ++k) {
+        const int base = (k == 0) ? 17 : ((k == 1) ? 503 : (17 + k * 487));
+        const int raw_len = 16 + ((k == 0) ? 0 : ((k == 1) ? 4 : ((k % 5) * 4 + (k / 5) * 2)));
+        const int len = std::min(raw_len, len_cap);
+        std::vector<int> s;
+        s.reserve(static_cast<size_t>(len));
+        s.push_back(bos_id);
+        const int stride = 37 + (k % 7) * 2;
+        for (int i = 1; i < len; ++i) {
+            s.push_back(100 + ((base + i * stride) % span));
+        }
+        prompts.push_back(std::move(s));
+    }
+    return prompts;
 }
 
 }  // namespace strata::nemochonk

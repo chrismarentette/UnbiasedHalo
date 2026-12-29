@@ -1495,7 +1495,7 @@ static int nc_hip_mxfp4_wmma_mode_default() {
 //   fp16   -> k_mxfp4_w*_hip_fp16_wmma_grouped   (be6427 default, == FP16_WMMA=1)
 //   int8   -> k_mxfp4_w*_hip_wmma_grouped        (be6427 rewritten INT8, == FP16_WMMA=0)
 //   legacy -> k_mxfp4_w*_hip_wmma_grouped_legacy (8faa4b4d pre-be6427 INT8 v2)
-static int g_nc_mxfp4_fwd_tokens = 0;  // tokens of the current engine forward (hybrid dispatch)
+static thread_local int g_nc_mxfp4_fwd_tokens = 0;  // tokens of the current engine forward (hybrid dispatch)
 void nc_mxfp4_set_forward_tokens(int T) { g_nc_mxfp4_fwd_tokens = T; }
 static int nc_hip_mxfp4_grouped_mode() {
     static int forced = -2;  // -2 not yet read; -1 = auto hybrid; 0..3 = explicit env kill switch

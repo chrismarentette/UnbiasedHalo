@@ -744,7 +744,6 @@ inline int run_openai_http_server(NcEngine& eng,
         std::atomic<int>      n_decoded{0};
         std::atomic<int>      kv_used{0};
         std::atomic<int>      n_cache{0};
-        std::atomic<uint64_t> last_used_tick{0};
     };
     struct NcLiveTelemetry {
         std::atomic<uint64_t> req_counter{0};
@@ -753,13 +752,14 @@ inline int run_openai_http_server(NcEngine& eng,
         std::atomic<uint64_t> predicted_tokens_total{0};
         std::atomic<uint64_t> predicted_us_total{0};
         std::atomic<uint64_t> n_decode_total{0};
-        std::atomic<uint64_t> slot_tick{1};
         std::vector<std::unique_ptr<SlotTelemetry>> slots;
         std::atomic<uint64_t> spec_draft_total{0};
         std::atomic<uint64_t> spec_accept_total{0};
-        std::mutex            gen_mu;
+        NcSlotAllocator       slot_alloc;
+
+        explicit NcLiveTelemetry(int n_slots) : slot_alloc(n_slots) {}
     };
-    NcLiveTelemetry telem;
+    NcLiveTelemetry telem(total_slots);
     telem.slots.reserve((size_t)total_slots);
     for (int si = 0; si < total_slots; ++si) {
         telem.slots.push_back(std::make_unique<SlotTelemetry>());
@@ -911,18 +911,7 @@ inline int run_openai_http_server(NcEngine& eng,
             return;
         }
 
-        // Phase 1 keeps gen_mu serialized (Phase 2 drops gen_mu for concurrent per-slot decode).
-        std::lock_guard<std::mutex> gen_lk(telem.gen_mu);
-        int active_sid = 0;
-        struct BusyReset {
-            NcLiveTelemetry& t;
-            int* sid;
-            ~BusyReset() {
-                if (*sid >= 0 && (size_t)*sid < t.slots.size()) {
-                    t.slots[(size_t)*sid]->busy.store(0, std::memory_order_relaxed);
-                }
-            }
-        } busy_reset{telem, &active_sid};
+        // Parse & validate BEFORE grabbing a slot so malformed 400 requests never consume a slot.
         JVal jreq;
         JParser parser{req.body, 0};
         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
@@ -1023,24 +1012,37 @@ inline int run_openai_http_server(NcEngine& eng,
         int room = opts.max_ctx - (int)prompt_ids.size();
         if (max_tokens > room) max_tokens = room;
 
+        const bool has_images = !image_urls.empty() && eng.has_mmproj();
+        // Phase 2 concurrent slot allocator (global gen lock dropped): grab an idle slot matching the longest
+        // prefix (or LRU among idle slots); return HTTP 503 immediately when all slots are busy.
+        const int active_sid = telem.slot_alloc.try_acquire(
+            prompt_ids.data(), (int)prompt_ids.size(), has_images,
+            [&](int sid) -> const std::vector<int>& { return eng.slot_active_tokens(sid); });
+        if (active_sid < 0) {
+            send_json_response(cli, 503, "Service Unavailable",
+                "{\"error\":{\"message\":\"All slots are busy; retry later\",\"type\":\"server_error\"}}",
+                cors_hdrs + "Retry-After: 1\r\n");
+            nc_close_sock(cli);
+            return;
+        }
+        struct SlotGuard {
+            NcLiveTelemetry& t;
+            int sid;
+            ~SlotGuard() {
+                if (sid >= 0 && (size_t)sid < t.slots.size()) {
+                    t.slots[(size_t)sid]->busy.store(0, std::memory_order_relaxed);
+                }
+                if (sid >= 0) t.slot_alloc.release(sid);
+            }
+        } slot_guard{telem, active_sid};
         const uint64_t req_counter = telem.req_counter.fetch_add(1, std::memory_order_relaxed) + 1;
         const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
         std::string err;
-        const bool has_images = !image_urls.empty() && eng.has_mmproj();
-        if (total_slots > 1) {
-            std::vector<std::vector<int>> stoks((size_t)total_slots);
-            std::vector<uint64_t> sticks((size_t)total_slots, 0);
-            for (int si = 0; si < total_slots; ++si) {
-                stoks[(size_t)si] = eng.slot_active_tokens(si);
-                sticks[(size_t)si] = telem.slots[(size_t)si]->last_used_tick.load(std::memory_order_relaxed);
-            }
-            active_sid = nc_select_sticky_slot(stoks, sticks, prompt_ids.data(), (int)prompt_ids.size(), has_images);
-        }
         SlotTelemetry& stelem = *telem.slots[(size_t)active_sid];
-        stelem.last_used_tick.store(telem.slot_tick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        stelem.busy.store(1, std::memory_order_relaxed);
         // Pictures are not in prompt_ids, so a reused text prefix would skip them (the image path needs cache_n == 0): start a picture request fresh (#11017).
         int cache_n = 0;
         if (nc_http_should_reuse_prefix(has_images)) {
@@ -1054,7 +1056,6 @@ inline int run_openai_http_server(NcEngine& eng,
             return;
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
-        stelem.busy.store(1, std::memory_order_relaxed);
         stelem.n_prompt.store((int)prompt_ids.size(), std::memory_order_relaxed);
         stelem.n_cache.store(cache_n, std::memory_order_relaxed);
         stelem.n_prompt_done.store(cache_n, std::memory_order_relaxed);
@@ -1068,9 +1069,10 @@ inline int run_openai_http_server(NcEngine& eng,
         } pp_cb_ctx{&telem, &stelem, 0, cache_n};
         struct PpCbGuard {
             NcEngine& e;
-            ~PpCbGuard() { e.set_prefill_progress_cb(nullptr, nullptr); }
-        } pp_cb_guard{eng};
-        eng.set_prefill_progress_cb([](int c_toks, double c_ms, void* u) {
+            int sid;
+            ~PpCbGuard() { e.set_prefill_progress_cb_slot(sid, nullptr, nullptr); }
+        } pp_cb_guard{eng, active_sid};
+        eng.set_prefill_progress_cb_slot(active_sid, [](int c_toks, double c_ms, void* u) {
             auto* c = static_cast<PpCbCtx*>(u);
             c->reported_toks += c_toks;
             c->st->n_prompt_done.store(c->base_cache + c->reported_toks, std::memory_order_relaxed);
@@ -1156,7 +1158,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
-        eng.set_prefill_progress_cb(nullptr, nullptr);
+        eng.set_prefill_progress_cb_slot(active_sid, nullptr, nullptr);
         stelem.n_prompt_done.store((int)prompt_ids.size(), std::memory_order_relaxed);
         stelem.kv_used.store(eng.slot_cur_pos(active_sid), std::memory_order_relaxed);
         if (delta_n > pp_cb_ctx.reported_toks) {
@@ -1203,6 +1205,8 @@ inline int run_openai_http_server(NcEngine& eng,
         std::string stop_pending;
         std::string reasoning_acc, content_acc;
         int gen_cnt = 0;
+        uint64_t prev_spec_draft = 0;
+        uint64_t prev_spec_accept = 0;
         const char* finish_reason = "length";
         bool hit_stop_seq = false;
 
@@ -1402,8 +1406,16 @@ inline int run_openai_http_server(NcEngine& eng,
                 stelem.n_decoded.store(gen_cnt, std::memory_order_relaxed);
                 stelem.kv_used.store(eng.slot_cur_pos(active_sid), std::memory_order_relaxed);
                 const auto& sst = eng.slot_stats(active_sid);
-                telem.spec_draft_total.store(sst.mtp_drafted + sst.lookup_drafted, std::memory_order_relaxed);
-                telem.spec_accept_total.store(sst.mtp_accepted + sst.lookup_accepted, std::memory_order_relaxed);
+                const uint64_t cur_sd = sst.mtp_drafted + sst.lookup_drafted;
+                const uint64_t cur_sa = sst.mtp_accepted + sst.lookup_accepted;
+                if (cur_sd > prev_spec_draft) {
+                    telem.spec_draft_total.fetch_add(cur_sd - prev_spec_draft, std::memory_order_relaxed);
+                    prev_spec_draft = cur_sd;
+                }
+                if (cur_sa > prev_spec_accept) {
+                    telem.spec_accept_total.fetch_add(cur_sa - prev_spec_accept, std::memory_order_relaxed);
+                    prev_spec_accept = cur_sa;
+                }
             }
         }
         if (client_alive && !hit_stop_seq) {

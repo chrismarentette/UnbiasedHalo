@@ -31,7 +31,7 @@ struct NcEngineOpts {
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
-    int batch_slots = 1;                // --batch N: number of isolated per-slot sequence states (Phase 1 keeps gen_mu)
+    int batch_slots = 1;                // --batch N: number of isolated per-slot sequence states with concurrent decode (N > 1)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
@@ -459,7 +459,9 @@ public:
     void set_prefill_progress_cb(PrefillProgressFn cb, void* user) {
         prefill_cb_ = cb;
         prefill_cb_user_ = user;
+        set_prefill_progress_cb_slot(active_slot_, cb, user);
     }
+    void set_prefill_progress_cb_slot(int slot_id, PrefillProgressFn cb, void* user);
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
 
@@ -472,7 +474,8 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            bool prefill_mu_held = false);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

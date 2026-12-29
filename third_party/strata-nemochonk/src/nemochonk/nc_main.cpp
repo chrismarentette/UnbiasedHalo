@@ -772,22 +772,10 @@ int run_check_batch(NcEngine& eng, const NcEngineOpts& opts, int check_n, int ge
         std::fprintf(stderr, "[check-batch] FAIL slot isolation: %s\n", err.c_str());
         return 1;
     }
-    const int vocab = std::max(32, eng.config().vocab_size);
-    auto make_seq = [&](int base, int len) {
-        std::vector<int> s;
-        s.reserve((size_t)len);
-        s.push_back(TekkenTokenizer::ID_BOS);
-        for (int i = 1; i < len; ++i) {
-            s.push_back(100 + ((base + i * 37) % std::max(1, vocab - 200)));
-        }
-        return s;
-    };
     const int max_steps = std::max(2, std::min(gen_n > 0 ? gen_n : 8, std::max(2, opts.max_ctx - 32)));
-    const std::vector<std::vector<int>> prompts = {
-        make_seq(17, 16),
-        make_seq(503, 20),
-    };
-    const int n_seqs = std::min(check_n, (int)prompts.size());
+    const std::vector<std::vector<int>> prompts =
+        nc_make_check_batch_prompts(check_n, eng.config().vocab_size, opts.max_ctx, TekkenTokenizer::ID_BOS);
+    const int n_seqs = (int)prompts.size();
     std::vector<NcBatchRunResult> solo((size_t)n_seqs), multi((size_t)n_seqs);
 
     auto run_step = [&](int sid, int tok, std::vector<int>& out_toks) -> bool {
