@@ -668,8 +668,11 @@ struct strata_context_impl {
         std::lock_guard<std::mutex> io(engine_io_mtx);
         int bslot = -1;
         if (batch_mode()) {
+            const std::vector<int32_t> prompt_ids = task.tokens.has_mtmd
+                ? std::vector<int32_t>{}
+                : task.tokens.get_text_tokens();
             std::lock_guard<std::mutex> mlk(multislot_mtx);
-            bslot = multislot_router.find_free_slot();
+            bslot = multislot_router.select_free_slot_for_prompt(prompt_ids);
         }
         if (batch_mode() && bslot < 0) {
             queue_tasks.defer(std::move(task));
@@ -773,6 +776,9 @@ struct strata_context_impl {
             if (!sent) {
                 std::lock_guard<std::mutex> mlk(multislot_mtx);
                 multislot_router.release(bslot);
+            } else {
+                std::lock_guard<std::mutex> mlk(multislot_mtx);
+                multislot_router.record_prompt_prefix(bslot, ids);
             }
         } else {
             sent = engine.send_request(header, ids);

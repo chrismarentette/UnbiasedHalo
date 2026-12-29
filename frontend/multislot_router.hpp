@@ -68,6 +68,7 @@ public:
             e.id = i;
             slots_.push_back(e);
         }
+        slot_prefixes_.assign(static_cast<size_t>(cap), {});
     }
 
     int capacity() const { return static_cast<int>(slots_.size()); }
@@ -99,6 +100,59 @@ public:
             }
         }
         return -1;
+    }
+
+    // Selects a FREE slot maximizing exact longest common prefix (LCP) length against each
+    // free slot's last recorded prompt token IDs (fewest uncached prompt tokens).
+    // When capacity() <= 1, prompt is empty, or multiple free slots tie (including 0-token match),
+    // preserves exact FIFO lowest-index tie-breaker (0..cap-1).
+    int select_free_slot_for_prompt(const int32_t * prompt_ids, size_t n_prompt) const {
+        if (slots_.size() <= 1 || prompt_ids == nullptr || n_prompt == 0) {
+            return find_free_slot();
+        }
+        int    best_slot = -1;
+        size_t best_lcp  = 0;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].state != MultiSlotState::FREE) {
+                continue;
+            }
+            const size_t lcp = (i < slot_prefixes_.size())
+                ? longest_common_prefix(slot_prefixes_[i], prompt_ids, n_prompt)
+                : 0;
+            if (best_slot < 0 || lcp > best_lcp) {
+                best_slot = slots_[i].id;
+                best_lcp  = lcp;
+            }
+        }
+        return best_slot;
+    }
+
+    int select_free_slot_for_prompt(const std::vector<int32_t> & prompt_ids) const {
+        return select_free_slot_for_prompt(prompt_ids.data(), prompt_ids.size());
+    }
+
+    void record_prompt_prefix(int slot, const int32_t * prompt_ids, size_t n_prompt) {
+        if (slot < 0 || slot >= static_cast<int>(slot_prefixes_.size())) {
+            return;
+        }
+        auto & dst = slot_prefixes_[static_cast<size_t>(slot)];
+        if (prompt_ids == nullptr || n_prompt == 0) {
+            dst.clear();
+            return;
+        }
+        const size_t copy_n = std::min(n_prompt, kMaxPrefixTokens);
+        dst.assign(prompt_ids, prompt_ids + copy_n);
+    }
+
+    void record_prompt_prefix(int slot, const std::vector<int32_t> & prompt_ids) {
+        record_prompt_prefix(slot, prompt_ids.data(), prompt_ids.size());
+    }
+
+    void clear_prompt_prefix(int slot) {
+        if (slot < 0 || slot >= static_cast<int>(slot_prefixes_.size())) {
+            return;
+        }
+        slot_prefixes_[static_cast<size_t>(slot)].clear();
     }
 
     int find_slot_by_task(int32_t task_id) const {
@@ -298,7 +352,19 @@ public:
     }
 
 private:
-    std::vector<MultiSlotEntry> slots_;
+    static constexpr size_t kMaxPrefixTokens = 4096;
+
+    static size_t longest_common_prefix(const std::vector<int32_t> & a, const int32_t * b, size_t b_len) {
+        const size_t n = std::min(a.size(), b_len);
+        size_t i = 0;
+        while (i < n && a[i] == b[i]) {
+            ++i;
+        }
+        return i;
+    }
+
+    std::vector<MultiSlotEntry>        slots_;
+    std::vector<std::vector<int32_t>>  slot_prefixes_;
 };
 
 } // namespace strata_frontend

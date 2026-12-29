@@ -179,6 +179,47 @@ static void test_badm_ok_preserves_stop_sent() {
     CHECK(r.active_count() == 0, "slot 0 released after BDONE cancel");
 }
 
+static void test_longest_prefix_slot_routing() {
+    MultiSlotRouter r(3);
+
+    // (b) Empty / cold-start prompts preserve exact FIFO lowest-index tie-breaker (0..cap-1).
+    const std::vector<int32_t> p_empty;
+    const std::vector<int32_t> p_a = { 10, 20, 30, 40 };
+    const std::vector<int32_t> p_b = { 10, 20, 99, 100, 101 };
+    const std::vector<int32_t> p_nomatch = { 777, 888 };
+
+    CHECK(r.select_free_slot_for_prompt(p_empty) == 0, "empty prompt picks lowest free slot 0");
+    CHECK(r.select_free_slot_for_prompt(p_a) == 0, "cold start picks lowest free slot 0");
+
+    // Seed slot 0 with [10, 20, 30, 40] and slot 1 with [10, 20, 99, 100, 101].
+    r.record_prompt_prefix(0, p_a);
+    r.record_prompt_prefix(1, p_b);
+
+    // (a) Free slot 1 has longer matching prefix (4 tokens) vs slot 0 (2 tokens).
+    const std::vector<int32_t> q_b = { 10, 20, 99, 100, 555 };
+#ifdef NEGCTL_PREFIX_FIFO
+    const int picked_b = r.find_free_slot();
+#else
+    const int picked_b = r.select_free_slot_for_prompt(q_b);
+#endif
+    CHECK(picked_b == 1, "free slot 1 with longer matching prefix must beat free slot 0");
+
+    // (b) Ties and non-matching prompts preserve exact FIFO lowest-index (0).
+    const std::vector<int32_t> q_tie = { 10, 20, 500 }; // LCP=2 on both slot 0 and slot 1
+    CHECK(r.select_free_slot_for_prompt(q_tie) == 0, "equal LCP tie must pick lowest free slot 0");
+    CHECK(r.select_free_slot_for_prompt(p_nomatch) == 0, "0-token match must pick lowest free slot 0");
+    CHECK(r.select_free_slot_for_prompt(p_empty) == 0, "empty prompt must pick lowest free slot 0");
+
+    // (c) Busy slot with longer prefix is NEVER picked over a free slot.
+    CHECK(r.try_admit(1, 801, 16), "admit slot 1");
+    CHECK(r.select_free_slot_for_prompt(q_b) == 0, "busy slot 1 must never be picked over free slot 0");
+    r.release(1);
+
+    // (d) reset() clears cached prefix history.
+    r.reset(3);
+    CHECK(r.select_free_slot_for_prompt(q_b) == 0, "reset() must clear cached prefix history");
+}
+
 int main() {
     test_admission_and_slots_accounting();
     test_badm_refusal_and_confirm();
@@ -187,6 +228,7 @@ int main() {
     test_badm_refused_during_stopping();
     test_record_token_includes_token0();
     test_badm_ok_preserves_stop_sent();
+    test_longest_prefix_slot_routing();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);
