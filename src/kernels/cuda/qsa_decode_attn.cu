@@ -4,6 +4,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/qsa_pairfold.hpp"
 #include "strata/kernels/wave32_xor.hpp"   // (halo-opt-6 Rank 4: DPP lane exchanges, bitwise = ds_bpermute)
 #if defined(STRATA_HIP_GFX906) || defined(__HIPCC__) || defined(STRATA_USE_HIP)
 #include "strata/kernels/gfx_arch.hpp"
@@ -216,7 +217,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
 #pragma unroll
             for (int j = 0; j < HPT; ++j) sp[h0 + j][c] = -FLT_MAX;
         } else {
-            float a[HPT][32];
+            float a[HPT][16];
 #pragma unroll
             for (int l = 0; l < 32; ++l) {
                 float k8[8];
@@ -227,16 +228,14 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
                     const float4 qb = *reinterpret_cast<const float4*>(&sq[h0 + j][l * 8 + 4]);
                     float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
-                    a[j][l] = s;
+                    // Streaming pair-fold: fold l and l+16 as soon as both halves exist,
+                    // keeping the exact same binary add-tree order as the o=16..1 butterfly.
+                    qsa_pairfold_step(a[j], l, s);
                 }
             }
 #pragma unroll
             for (int j = 0; j < HPT; ++j) {
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1)
-#pragma unroll
-                    for (int l = 0; l < o; ++l) a[j][l] = a[j][l] + a[j][l + o];
-                sp[h0 + j][c] = a[j][0] * scale;
+                sp[h0 + j][c] = qsa_pairfold_reduce16(a[j], scale);
             }
         }
     } else
