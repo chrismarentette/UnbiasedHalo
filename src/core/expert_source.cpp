@@ -1539,6 +1539,9 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
         for (int64_t i = 0; i < std::min<int64_t>(n, 64); ++i) {
             const int64_t l = pairs[i].first, e = pairs[i].second;
             if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+            const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (complement_ready_ && resident_blob(index) != nullptr) continue;
+            if (!override_.empty() && override_[index] != nullptr) continue;
             size_t v = 0;
             bool fill = false;
             if (!claim_stage(l * n_expert_ + e, v, fill) && fill) todo.push_back({v, l, e, stage_buf_[v].get()});
@@ -1552,6 +1555,9 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+        const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
+        if (complement_ready_ && resident_blob(index) != nullptr) continue;
+        if (!override_.empty() && override_[index] != nullptr) continue;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
             if (const uint8_t* b = mapped_blob(l, e)) strata::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
             continue;
