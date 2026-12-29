@@ -788,6 +788,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(sampler_topk_test PROPERTIES TIMEOUT 60)
   endif()
 
+  # 7d8f78 (basalt@11ff19f7 MIT port): the failed-refill drain decision - header-only, faked stream/device waits
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/refill_drain_test.cpp")
+    add_executable(refill_drain_test tests/core/refill_drain_test.cpp)
+    target_include_directories(refill_drain_test PRIVATE include)
+    add_test(NAME refill_drain_test COMMAND refill_drain_test)
+    set_tests_properties(refill_drain_test PROPERTIES TIMEOUT 60)
+  endif()
+
+  # 7d8f78 (basalt@1b756af7 MIT port): the released verify window's stream-query verdicts - header-only, no GPU
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/verify_release_test.cpp")
+    add_executable(verify_release_test tests/core/verify_release_test.cpp)
+    target_include_directories(verify_release_test PRIVATE include)
+    add_test(NAME verify_release_test COMMAND verify_release_test)
+    set_tests_properties(verify_release_test PROPERTIES TIMEOUT 60)
+  endif()
+
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
     enable_testing()
     add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
@@ -2254,6 +2270,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(aux_cpus_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
+  # 7d8f78 (basalt@003e693c MIT port): the static-TLS thread stack guard - Linux/glibc arithmetic and a real spawn
+  add_executable(thread_stack_test tests/platform/thread_stack_test.cpp)
+  target_include_directories(thread_stack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(thread_stack_test PRIVATE Threads::Threads)
+  add_test(NAME thread_stack_test COMMAND thread_stack_test)
+  set_tests_properties(thread_stack_test PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- strata-poly: GLM 5.3 Flash (llama.cpp's glm5-next), read from its GGUF ----

@@ -17,12 +17,14 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include "strata/platform/memory.hpp"
+#include "strata/platform/thread_stack.hpp"   // 7d8f78 (basalt@003e693c): usable stack above static TLS, before the first thread
 #include "strata/core/arch_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/refill_drain.hpp"   // 7d8f78 (basalt@11ff19f7): drain a failed refill before slot reuse
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
@@ -2263,6 +2265,11 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 std::atomic<long long> g_head_vocab_full_head_requests{0};
 
 int main(int argc, char** argv) {
+    // **BEFORE THE FIRST THREAD STARTS** (7d8f78, basalt@003e693c): glibc puts the program's static TLS inside every
+    // thread's stack, and the CPU experts keep ~2 MiB of scratch in thread_local arrays (pool.cpp).  With
+    // RLIMIT_STACK unlimited the default stack leaves those threads almost nothing: raise the default so every
+    // spawn site keeps 2 MiB of usable stack above the TLS.
+    strata::platform::ensure_thread_stack_covers_tls();
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -11492,38 +11499,47 @@ int main(int argc, char** argv) {
                         host_res[i] = strata::core::kNotResident;
                     }
                 res_upload();
-            } else if (mapped < xcache.full_bytes()) {
+            } else if (strata::core::refill_detail::should_refill_cache(
+                           mapped, xcache.full_bytes(), !vram_evicted.empty())) {
                 std::string gerr;
-                if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
+                if (mapped < xcache.full_bytes() &&
+                    !xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
                 const int64_t live = xcache.slots();
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
+                auto next_res = host_res;   // 7d8f78 R3 C2-3: stage picks so same-layer slots never collide
+                bool queued = false;   // 7d8f78: has a copy been accepted and still be in flight?
                 for (const auto& [i, slot] : vram_evicted) {
                     if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
                     const int64_t layer = i / g.n_expert;
-                    int64_t pick = i;
-                    if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                        pick = -1;
-                        float best = -1.0f;
-                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                            const size_t j = (size_t) (layer * g.n_expert + ex);
-                            if (host_res[j] >= 0) continue;
-                            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                            if (u > best) { best = u; pick = (int64_t) j; }
-                        }
-                    }
+                    const int64_t pick = strata::core::refill_detail::pick_refill_expert(
+                        i, layer, g.n_expert, host_res, next_res,
+                        [&](size_t j) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[j]; });
                     if (pick < 0) continue;
                     const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
                     if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
                             (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                        // 7d8f78 (basalt@11ff19f7): drain the accepted copies before returning false lends their
+                        // slots to the next borrower with a stale copy still writing them
+                        std::string derr;
+                        if (strata::core::refill_detail::refill_needs_drain(queued))
+                            (void) xcache.drain_after_failed_refill(derr);
                         e = "VRAM: refilling the cache failed: " + ferr;
                         return false;
                     }
                     srcp->note_async_read(b, nullptr);   // #1237: the queued copy reads a stage buffer; it is not recycled under it
-                    host_res[(size_t) pick] = slot;
+                    next_res[(size_t) pick] = slot;
+                    queued = true;
                 }
-                vram_evicted.swap(keep_out);
-                if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+                const bool synced = xcache.sync_queued(ferr, /*drain_on_failure=*/true);
+                if (!strata::core::refill_detail::commit_refill_if_synced(synced, [&] {
+                        if (next_res.size() != host_res.size()) std::abort();
+                        std::copy(next_res.begin(), next_res.end(), host_res.begin());
+                        vram_evicted.swap(keep_out);
+                    })) {
+                    e = "VRAM: " + ferr;
+                    return false;
+                }
                 res_upload();
             }
             relend();
@@ -13748,27 +13764,45 @@ int main(int argc, char** argv) {
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
+                bool queued = false;   // 7d8f78: a copy accepted here is in flight even when a later fill fails
+                const auto drain_queued = [&](bool issued) {
+                    // basalt@11ff19f7: the failed refill's accepted copies land (or retire the process) BEFORE the
+                    // caller can reuse their slots; the lent records stay with the loan (basalt@0c8a8fdd: p.lent
+                    // is cleared only after a completed wait, which this path already does)
+                    std::string derr;
+                    if (strata::core::refill_detail::refill_needs_drain(issued))
+                        (void) p.cache->drain_after_failed_refill(derr);
+                };
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
-                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
+                        bool part_queued = false;
+                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e, &part_queued)) {
+                            queued = strata::core::refill_detail::partial_fill_needs_drain(queued, part_queued ? 1 : 0);
+                            drain_queued(queued);
+                            return false;
+                        }
                         host_res[(size_t) i] = slot;
+                        queued = true;
                         continue;
                     }
                     const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                     const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                     if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
-                                                            : p.cache->fill_slot_queued(slot, b, e, nb)))
+                                                            : p.cache->fill_slot_queued(slot, b, e, nb))) {
+                        drain_queued(queued);
                         return false;
+                    }
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                     host_res[(size_t) i] = slot;
+                    queued = true;
                 }
                 return true;
             };
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
-                if (!p.cache->sync_queued(e)) return false;
+                if (!p.cache->sync_queued(e, /*drain_on_failure=*/true)) return false;
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
@@ -13792,10 +13826,20 @@ int main(int argc, char** argv) {
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
                 if (n_parts > 1 && !refill_serial) {
+                    std::vector<PfPart*> active;
+                    active.reserve(pf_parts.size());
                     for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_issue(p, e)) return false;
-                    for (PfPart& p : pf_parts)
-                        if (!p.lent.empty() && !refill_wait(p, e)) return false;
+                        if (!p.lent.empty()) active.push_back(&p);
+                    const bool ok = strata::core::refill_detail::refill_stages(
+                        active.data(), active.size(),
+                        [&](PfPart* p) { return refill_issue(*p, e); },
+                        [&](PfPart* p) { return refill_wait(*p, e); },
+                        [&](PfPart* p) {
+                            const strata::core::OnDevice on(p->dev);
+                            std::string derr;
+                            (void) p->cache->drain_after_failed_refill(derr);
+                        });
+                    if (!ok) return false;
                 } else {
                     for (PfPart& p : pf_parts)
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
@@ -16256,18 +16300,24 @@ int main(int argc, char** argv) {
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
+            bool queued = false;   // 7d8f78: a copy accepted here is in flight even when a later fill fails
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                 if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
                                                         : xcache.fill_slot_queued(slot, b, err, nb))) {
+                    // 7d8f78 (basalt@11ff19f7): the accepted copies drain before this process leaves its slots
+                    std::string derr;
+                    if (strata::core::refill_detail::refill_needs_drain(queued))
+                        (void) xcache.drain_after_failed_refill(derr);
                     std::fprintf(stderr, "strata generate: refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
                 if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                 host_res[(size_t) i] = slot;
+                queued = true;
             }
-            if (!xcache.sync_queued(err)) {
+            if (!xcache.sync_queued(err, /*drain_on_failure=*/true)) {
                 std::fprintf(stderr, "strata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
