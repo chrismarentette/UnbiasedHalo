@@ -172,7 +172,7 @@ struct MoeLayerWeights {
 
     // GPU VRAM resident pool for MXFP4 or K-quant experts (each slot = m.eb.total() bytes)
     bool is_planar_mxfp4 = false;
-    bool has_planar_esc = false;
+    std::unique_ptr<std::atomic<bool>> has_planar_esc = std::make_unique<std::atomic<bool>>(false);
     uint64_t planar_w1_esc_total = 0;
     uint64_t planar_w2_esc_total = 0;
     std::vector<uint8_t*> d_w1_esc_slots;
@@ -194,6 +194,9 @@ struct MoeLayerWeights {
     std::vector<uint32_t> expert_hits;
     std::vector<uint64_t> profile_hits;
     std::unique_ptr<std::atomic<uint64_t>> lru_clock = std::make_unique<std::atomic<uint64_t>>(0);
+    // Count of threads that captured expert_to_slot / d_w*_esc_slots under lru_mu and have not yet
+    // enqueued their MoE kernel on their GPU stream. Prevents eviction/defer_dev_free races on preemption.
+    std::unique_ptr<std::atomic<uint32_t>> enqueue_in_flight = std::make_unique<std::atomic<uint32_t>>(0);
     uint64_t heat_rows = 0;
     mutable std::unique_ptr<std::mutex> lru_mu = std::make_unique<std::mutex>();
 
@@ -457,9 +460,14 @@ struct GpuCtx {
 
     struct DeferredDevFree {
         void* ptr = nullptr;
-        cudaEvent_t ev = nullptr;
+        std::vector<cudaEvent_t> evs;
+        std::vector<cudaStream_t> pending_streams;
     };
     std::vector<DeferredDevFree> deferred_frees;
+    // Registered per-slot decode streams sharing this GPU's MoE expert pool & escape buffers.
+    // Populated during load() before concurrent dispatch and cleared in unload() before slots.clear().
+    std::vector<cudaStream_t> active_dec_streams;
+    std::vector<cudaEvent_t> promo_fence_evs;
     float*         h_latent_cpu_ring[CPU_OUT_RING] = {};
     cudaEvent_t    cpu_ring_ev[CPU_OUT_RING] = {};
     bool           cpu_ring_busy[CPU_OUT_RING] = {};
@@ -523,27 +531,106 @@ struct GpuCtx {
         }
         cudaFree(p);
     }
-    void defer_dev_free(void* p) {
+    static bool stream_is_capturing(cudaStream_t s) {
+        if (!s) return false;
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        return (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone);
+    }
+    bool any_active_stream_capturing() const {
+        if (stream_is_capturing(stream)) return true;
+        for (cudaStream_t s : active_dec_streams) {
+            if (stream_is_capturing(s)) return true;
+        }
+        return false;
+    }
+    // Fence copy_stream against ALL active compute streams (primary g.stream + every registered
+    // per-slot dec_ctxs stream) via GPU event wait so copy_stream never overwrites a victim MoE
+    // slot while any slot's kernel is still reading it (P0-1).
+    bool fence_copy_stream_against_active() {
+        if (!copy_stream) return false;
+        const auto targets = nc_collect_fence_streams(stream, active_dec_streams, false, copy_stream, true);
+        for (cudaStream_t s : targets) {
+            if (stream_is_capturing(s)) return false;
+        }
+        while (promo_fence_evs.size() < targets.size()) {
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return false;
+            promo_fence_evs.push_back(ev);
+        }
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (cudaEventRecord(promo_fence_evs[i], targets[i]) != cudaSuccess) return false;
+            if (cudaStreamWaitEvent(copy_stream, promo_fence_evs[i], 0) != cudaSuccess) return false;
+        }
+        return true;
+    }
+    void defer_dev_free(void* p, bool include_copy_stream = false, bool fence_compute_streams = true) {
         if (!p) return;
-        cudaEvent_t ev = nullptr;
-        if (stream && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
-            cudaEventRecord(ev, stream) == cudaSuccess) {
-            deferred_frees.push_back({p, ev});
-        } else {
-            if (ev) cudaEventDestroy(ev);
-            if (stream) cudaStreamSynchronize(stream);
+        const auto targets = nc_collect_fence_streams(stream, active_dec_streams,
+                                                      include_copy_stream, copy_stream,
+                                                      fence_compute_streams);
+        std::vector<cudaEvent_t> evs;
+        std::vector<cudaStream_t> pending;
+        evs.reserve(targets.size());
+        for (cudaStream_t s : targets) {
+            if (stream_is_capturing(s)) {
+                pending.push_back(s);
+                continue;
+            }
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventRecord(ev, s) == cudaSuccess) {
+                evs.push_back(ev);
+            } else {
+                if (ev) cudaEventDestroy(ev);
+                cudaStreamSynchronize(s);
+            }
+        }
+        if (evs.empty() && pending.empty()) {
             dev_free(p);
+        } else {
+            deferred_frees.push_back({p, std::move(evs), std::move(pending)});
         }
     }
     void reap_deferred_frees() {
         size_t w = 0;
         for (size_t i = 0; i < deferred_frees.size(); ++i) {
             auto& df = deferred_frees[i];
-            if (df.ev == nullptr || cudaEventQuery(df.ev) == cudaSuccess) {
-                if (df.ev) cudaEventDestroy(df.ev);
+            if (!df.pending_streams.empty()) {
+                size_t pw = 0;
+                for (cudaStream_t s : df.pending_streams) {
+                    if (stream_is_capturing(s)) {
+                        df.pending_streams[pw++] = s;
+                        continue;
+                    }
+                    cudaEvent_t ev = nullptr;
+                    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                        cudaEventRecord(ev, s) == cudaSuccess) {
+                        df.evs.push_back(ev);
+                    } else {
+                        if (ev) cudaEventDestroy(ev);
+                        cudaStreamSynchronize(s);
+                    }
+                }
+                df.pending_streams.resize(pw);
+            }
+            bool all_done = df.pending_streams.empty();
+            if (all_done) {
+                size_t ew = 0;
+                for (cudaEvent_t ev : df.evs) {
+                    if (!ev) continue;
+                    if (cudaEventQuery(ev) == cudaSuccess) {
+                        cudaEventDestroy(ev);
+                    } else {
+                        df.evs[ew++] = ev;
+                        all_done = false;
+                    }
+                }
+                df.evs.resize(ew);
+            }
+            if (all_done) {
                 dev_free(df.ptr);
             } else {
-                deferred_frees[w++] = df;
+                deferred_frees[w++] = std::move(df);
             }
         }
         deferred_frees.resize(w);
@@ -573,9 +660,16 @@ struct GpuCtx {
         }
         cold_stage_slots = 0;
         for (auto& df : deferred_frees) {
-            if (df.ev) cudaEventDestroy(df.ev);
+            for (cudaEvent_t ev : df.evs) {
+                if (ev) cudaEventDestroy(ev);
+            }
         }
         deferred_frees.clear();
+        for (cudaEvent_t ev : promo_fence_evs) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        promo_fence_evs.clear();
+        active_dec_streams.clear();
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
         d_group_esc = nullptr;
@@ -851,8 +945,11 @@ struct NcEngine::Impl {
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
     bool seg_graphs_on = false;     // --cuda-graph / STRATA_NC_CUDA_GRAPH
-    // Phase 2 concurrency locks (strict ordering: prefill_mu -> elastic_mu -> g.promo_mu -> *m.lru_mu;
-    // leaf locks: graph_rw_mu, cpu_pool_mu, peer_mu, conv_mu, public_sync_mu).
+    // Phase 2 concurrency locks (strict ordering:
+    //   prefill_mu -> elastic_mu -> g.promo_mu -> *m.lru_mu
+    //   conv_mu    -> elastic_mu -> g.promo_mu -> *m.lru_mu
+    //   graph_rw_mu (may wrap peer_mu/cpu_pool_mu? No — held only around GDP segment replay/capture)
+    //   cpu_pool_mu, peer_mu, public_sync_mu (independent leaves; never acquire outer locks)).
     std::mutex prefill_mu;
     std::shared_mutex graph_rw_mu;  // shared on concurrent graph replay; exclusive on capture miss
     std::mutex conv_mu;
@@ -1110,7 +1207,7 @@ struct NcEngine::Impl {
     }
 
     bool ensure_kv_mapped(int need_tokens, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats, std::string& err) {
-        if (!opts.elastic) return true;
+        if (!opts.elastic || slots.size() > 1) return true;
         std::lock_guard<std::mutex> el_lk(elastic_mu);
         const int step = std::max(1024, opts.kv_init_tokens);
         const int target = std::min(opts.max_ctx, ((need_tokens + step - 1) / step) * step);
@@ -1128,7 +1225,7 @@ struct NcEngine::Impl {
     }
 
     void shrink_kv_to_init(const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats) {
-        if (!opts.elastic) return;
+        if (!opts.elastic || slots.size() > 1) return;
         std::lock_guard<std::mutex> el_lk(elastic_mu);
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
         // Only shrink mapped VMM KV when every live slot fits inside init_tok so resetting one slot
@@ -2458,7 +2555,7 @@ struct NcEngine::Impl {
                         }
                         esc_w1_vec[(size_t)slot] = p1;
                         m.planar_w1_esc_total += h_ecnt[0];
-                        m.has_planar_esc = true;
+                        m.has_planar_esc->store(true, std::memory_order_release);
                     }
                     if (h_ecnt[1] > 0u) {
                         const size_t eb2 = (size_t)h_ecnt[1] * NC_W2_SCALE_GRP;
@@ -2470,7 +2567,7 @@ struct NcEngine::Impl {
                         }
                         esc_w2_vec[(size_t)slot] = p2;
                         m.planar_w2_esc_total += h_ecnt[1];
-                        m.has_planar_esc = true;
+                        m.has_planar_esc->store(true, std::memory_order_release);
                     }
                 }
             }
@@ -2785,6 +2882,18 @@ struct NcEngine::Impl {
         int  max_peer_group_count = 0;
         bool g_esc_ok = true;
         bool p_esc_ok = true;
+        bool has_planar_esc = false;
+        std::atomic<uint32_t>* reader_ctr = nullptr;
+        void release_reader() {
+            if (reader_ctr) {
+                reader_ctr->fetch_sub(1, std::memory_order_acq_rel);
+                reader_ctr = nullptr;
+            }
+        }
+        MoeDispatchPlan() = default;
+        MoeDispatchPlan(const MoeDispatchPlan&) = delete;
+        MoeDispatchPlan& operator=(const MoeDispatchPlan&) = delete;
+        ~MoeDispatchPlan() { release_reader(); }
         int  pkt_slot = -1;
         int  peer_pkt_slot = -1;
         int  grp_pkt_slot = -1;
@@ -2817,6 +2926,8 @@ struct NcEngine::Impl {
         std::lock_guard<std::mutex> p_lk(*g.promo_mu);
         std::lock_guard<std::mutex> lru_lk(*m.lru_mu);
         if (!m.promo_in_flight || m.promo_ev == nullptr || cudaEventQuery(m.promo_ev) != cudaSuccess) return;
+        if (!nc_can_start_moe_promo(m.enqueue_in_flight->load(std::memory_order_acquire),
+                                    g.any_active_stream_capturing())) return;
         if (m.promo_is_planar) {
             const int c = m.promo_cands[0];
             const int sl = m.promo_slots[0];
@@ -2861,11 +2972,11 @@ struct NcEngine::Impl {
             if (ok) {
                 if (p1 && (size_t)sl < m.d_w1_esc_slots.size()) {
                     m.d_w1_esc_slots[(size_t)sl] = p1;
-                    m.has_planar_esc = true;
+                    m.has_planar_esc->store(true, std::memory_order_release);
                 }
                 if (p2 && (size_t)sl < m.d_w2_esc_slots.size()) {
                     m.d_w2_esc_slots[(size_t)sl] = p2;
-                    m.has_planar_esc = true;
+                    m.has_planar_esc->store(true, std::memory_order_release);
                 }
                 m.expert_to_slot[(size_t)c] = sl;
                 m.slot_to_expert[(size_t)sl] = c;
@@ -2960,6 +3071,7 @@ struct NcEngine::Impl {
 
         cudaEventSynchronize(g.ev_router);
 
+        plan.release_reader();
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
         plan.promote_candidates.clear();
@@ -2972,6 +3084,7 @@ struct NcEngine::Impl {
         plan.max_peer_group_count = 0;
         plan.g_esc_ok = true;
         plan.p_esc_ok = true;
+        plan.has_planar_esc = false;
         plan.pkt_slot = -1;
         plan.peer_pkt_slot = -1;
         plan.grp_pkt_slot = -1;
@@ -3225,8 +3338,9 @@ struct NcEngine::Impl {
                 ctx.group_esc_cap = cap;
                 return true;
             };
-            const bool need_g_esc = (m.is_planar_mxfp4 && m.has_planar_esc);
-            const bool need_p_esc = (m.is_planar_mxfp4 && m.has_planar_esc && peer.active());
+            plan.has_planar_esc = m.has_planar_esc->load(std::memory_order_acquire);
+            const bool need_g_esc = (m.is_planar_mxfp4 && plan.has_planar_esc);
+            const bool need_p_esc = (m.is_planar_mxfp4 && plan.has_planar_esc && peer.active());
             if (need_g_esc) {
                 if (g.h2d_esc_pending && !is_capturing && g.ev_h2d_esc) {
                     cudaEventSynchronize(g.ev_h2d_esc);
@@ -3355,6 +3469,12 @@ struct NcEngine::Impl {
             }
         }
 
+        // Hold a reader token from before releasing lru_mu until finish_moe_routed() enqueues the GPU
+        // MoE kernel on g.stream so concurrent promotion/defer_dev_free cannot evict/free before launch.
+        if (plan.n_gpu_tasks > 0) {
+            m.enqueue_in_flight->fetch_add(1, std::memory_order_acq_rel);
+            plan.reader_ctr = m.enqueue_in_flight.get();
+        }
         lru_lk.unlock();
 
         // Launch Peer GPU experts asynchronously (100% parallel with GPU0 mixer+shared+hot MoE & CPU AVX2!)
@@ -3449,10 +3569,10 @@ struct NcEngine::Impl {
                         peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
                 } else if (m.is_planar_mxfp4) {
-                    if (m.has_planar_esc && !plan.p_esc_ok) {
+                    if (plan.has_planar_esc && !plan.p_esc_ok) {
                         std::fprintf(stderr, "[nc] ERROR: skipping peer planar MoE launch due to escape buffer OOM\n");
                     } else {
-                        if (m.has_planar_esc && peer.d_group_esc && peer.h_group_esc) {
+                        if (plan.has_planar_esc && peer.d_group_esc && peer.h_group_esc) {
                             cudaMemcpyAsync(peer.d_group_esc, peer.h_group_esc,
                                             (size_t)plan.n_peer_groups * sizeof(GpuExpertEsc),
                                             cudaMemcpyHostToDevice, peer.stream);
@@ -3462,7 +3582,7 @@ struct NcEngine::Impl {
                             }
                         }
                         nc_mxfp4_experts_planar_grouped(
-                            peer.d_latent_in, p_grps, m.has_planar_esc ? peer.d_group_esc : nullptr,
+                            peer.d_latent_in, p_grps, plan.has_planar_esc ? peer.d_group_esc : nullptr,
                             plan.n_peer_groups, plan.max_peer_group_count,
                             p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                             L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
@@ -3550,11 +3670,11 @@ struct NcEngine::Impl {
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
                     plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
             } else if (m.is_planar_mxfp4) {
-                if (m.has_planar_esc && !plan.g_esc_ok) {
+                if (plan.has_planar_esc && !plan.g_esc_ok) {
                     std::fprintf(stderr, "[nc] ERROR: skipping planar MoE launch due to escape buffer OOM\n");
                 } else {
                     nc_mxfp4_experts_planar_grouped(
-                        g.d_latent_in, dg_grps, m.has_planar_esc ? g.d_group_esc : nullptr,
+                        g.d_latent_in, dg_grps, plan.has_planar_esc ? g.d_group_esc : nullptr,
                         plan.n_gpu_groups, plan.max_gpu_group_count,
                         dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                         L, I, cfg.clamp_scale, g.stream);
@@ -3567,6 +3687,8 @@ struct NcEngine::Impl {
                     (T >= 16 && nc_mxfp4_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
+        // All GPU kernels referencing expert_to_slot / d_w*_esc_slots are now queued on g.stream.
+        plan.release_reader();
 
         // Stream cold host-RAM experts over PCIe into ping-pong GPU staging and run on WMMA TC (overlaps with Peer GPU!)
         if (!plan.cold_pcie.empty()) {
@@ -3684,7 +3806,9 @@ struct NcEngine::Impl {
             std::lock_guard<std::mutex> p_lk(*g_shared.promo_mu);
             std::lock_guard<std::mutex> lru_lk(*m.lru_mu);
             g_shared.reap_deferred_frees();
-            if (!plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr) {
+            if (!plan.promote_candidates.empty() && m.vram_slots > 0 && !m.promo_in_flight && m.promo_ev != nullptr &&
+                nc_can_start_moe_promo(m.enqueue_in_flight->load(std::memory_order_acquire),
+                                       g_shared.any_active_stream_capturing())) {
                 const int max_b = m.is_planar_mxfp4
                     ? 1
                     : ((T >= 32) ? std::min<int>((int)plan.promote_candidates.size(), MoeLayerWeights::MAX_PROMO_BATCH) : 1);
@@ -3692,6 +3816,7 @@ struct NcEngine::Impl {
                 const uint64_t safe_ts_cap = (T >= 32) ? plan.pre_chunk_lru
                                                        : std::min(plan.pre_chunk_lru, cur_clk > 40 ? (cur_clk - 40) : 0);
                 int launched = 0;
+                bool fenced_active_streams = false;
                 for (int ci = 0; ci < max_b; ++ci) {
                     int cand = plan.promote_candidates[(size_t)ci];
                     if (m.expert_to_slot[(size_t)cand] >= 0) continue;
@@ -3748,9 +3873,9 @@ struct NcEngine::Impl {
                                 if (cudaMallocHost(&n_hc, 2u * sizeof(uint32_t)) != cudaSuccess) n_hc = nullptr;
                             }
                             if (n_ocp && n_e1 && n_e2 && n_dc && n_hc) {
-                                if (n_ocp != g_shared.d_promo_ocp) { g_shared.defer_dev_free(g_shared.d_promo_ocp); g_shared.d_promo_ocp = n_ocp; g_shared.promo_ocp_cap = new_ocp_cap; }
-                                if (n_e1 != g_shared.d_promo_e1)   { g_shared.defer_dev_free(g_shared.d_promo_e1);  g_shared.d_promo_e1  = n_e1; }
-                                if (n_e2 != g_shared.d_promo_e2)   { g_shared.defer_dev_free(g_shared.d_promo_e2);  g_shared.d_promo_e2  = n_e2; }
+                                if (n_ocp != g_shared.d_promo_ocp) { g_shared.defer_dev_free(g_shared.d_promo_ocp, true, false); g_shared.d_promo_ocp = n_ocp; g_shared.promo_ocp_cap = new_ocp_cap; }
+                                if (n_e1 != g_shared.d_promo_e1)   { g_shared.defer_dev_free(g_shared.d_promo_e1, true, false);  g_shared.d_promo_e1  = n_e1; }
+                                if (n_e2 != g_shared.d_promo_e2)   { g_shared.defer_dev_free(g_shared.d_promo_e2, true, false);  g_shared.d_promo_e2  = n_e2; }
                                 g_shared.promo_max_esc_cap = new_esc_cap;
                                 g_shared.d_promo_ecnt = n_dc;
                                 g_shared.h_promo_ecnt = n_hc;
@@ -3764,6 +3889,10 @@ struct NcEngine::Impl {
                             }
                         }
                         if (!stage_ok) break; // Leave old_e and victim_slot untouched!
+                        if (!fenced_active_streams) {
+                            if (!g_shared.fence_copy_stream_against_active()) break;
+                            fenced_active_streams = true;
+                        }
                         std::memcpy(g_shared.h_promo_ring[ri], m.host_w1_p(cand), ocp_bytes);
                         if (cudaMemcpyAsync(g_shared.d_promo_ocp, g_shared.h_promo_ring[ri], ocp_bytes, cudaMemcpyHostToDevice, g_shared.copy_stream) != cudaSuccess ||
                             cudaMemsetAsync(g_shared.d_promo_ecnt, 0, 2u * sizeof(uint32_t), g_shared.copy_stream) != cudaSuccess) {
@@ -3781,6 +3910,10 @@ struct NcEngine::Impl {
                         m.promo_max_esc = max_esc;
                         g_shared.planar_promo_active = true;
                     } else {
+                        if (!fenced_active_streams) {
+                            if (!g_shared.fence_copy_stream_against_active()) break;
+                            fenced_active_streams = true;
+                        }
                         int old_e = m.slot_to_expert[(size_t)victim_slot];
                         if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                         m.slot_to_expert[(size_t)victim_slot] = -1;
@@ -3908,6 +4041,7 @@ void NcEngine::unload() {
         cudaEventDestroy(impl_->mtp.moe.promo_ev);
         impl_->mtp.moe.promo_ev = nullptr;
     }
+    for (auto& g : impl_->gpus) g.active_dec_streams.clear();
     for (auto& sp : impl_->slots) {
         if (!sp) continue;
         for (size_t gi = 0; gi < sp->dec_ctxs.size() && gi < impl_->gpus.size(); ++gi) {
@@ -4328,6 +4462,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
     if (opts.batch_slots < 1) {
         err = "batch_slots (--batch) must be >= 1";
+        return false;
+    }
+    if (!nc_validate_elastic_batch_combo(opts.elastic, opts.batch_slots, err)) {
         return false;
     }
     opts_ = opts;
@@ -5315,6 +5452,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 size_t sfb1 = 0;
                 cudaMemGetInfo(&sfb1, &stb);
                 if (sfb0 > sfb1) placement_.kv_state_gib[(size_t)gi] += (double)(sfb0 - sfb1) / (1024.0 * 1024.0 * 1024.0);
+                if (sc_ptr->stream) impl_->gpus[(size_t)gi].active_dec_streams.push_back(sc_ptr->stream);
                 sl.dec_ctxs[(size_t)gi] = std::move(sc_ptr);
             }
         }
@@ -5521,9 +5659,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             new_b += nslot * bw.moe.eb.total();
             esc_w1 += bw.moe.planar_w1_esc_total;
             esc_w2 += bw.moe.planar_w2_esc_total;
-            if (bw.moe.has_planar_esc) any_esc = true;
+            if (bw.moe.has_planar_esc->load(std::memory_order_acquire)) any_esc = true;
         }
-        if (impl_->mtp.loaded && impl_->mtp.moe.is_planar_mxfp4 && impl_->mtp.moe.has_planar_esc) any_esc = true;
+        if (impl_->mtp.loaded && impl_->mtp.moe.is_planar_mxfp4 && impl_->mtp.moe.has_planar_esc->load(std::memory_order_acquire)) any_esc = true;
         if (any_esc) {
             const size_t esc_cap = std::max<size_t>(64u, (size_t)Tmax * (size_t)K + 16u);
             for (auto& g : impl_->gpus) {
@@ -6377,13 +6515,15 @@ int NcEngine::reuse_prefix_slot(int slot_id, const int* token_ids, int prompt_le
     }
 
     // Search non-destructive RAM conversation cache and NVMe spill tier (if enabled).
+    // Declare conv_lk BEFORE telem_guard so LIFO destruction runs ~ConvTelemGuard()
+    // while conv_mu is still held (P0-2).
+    const bool use_conv_cache = impl_->conv_cache.enabled() || (impl_->conv_spill && impl_->conv_spill->enabled());
+    std::unique_lock<std::mutex> conv_lk(impl_->conv_mu, std::defer_lock);
+    if (use_conv_cache && num_slots_ > 1) conv_lk.lock();
     struct ConvTelemGuard {
         Impl* impl;
         ~ConvTelemGuard() { impl->refresh_conv_telemetry(); }
     } telem_guard{impl_.get()};
-    const bool use_conv_cache = impl_->conv_cache.enabled() || (impl_->conv_spill && impl_->conv_spill->enabled());
-    std::unique_lock<std::mutex> conv_lk(impl_->conv_mu, std::defer_lock);
-    if (use_conv_cache && num_slots_ > 1) conv_lk.lock();
     std::vector<int> prompt_vec;
     NcConversationCache::Match ram_m{};
     NcConversationSpillStore::Match spill_m{};

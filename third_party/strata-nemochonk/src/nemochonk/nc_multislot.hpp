@@ -9,11 +9,14 @@
 // both g++-15 and clang++-21 with -Wall -Wextra -Werror -fsanitize=address,undefined.
 //
 // Planted negative controls (compile-time only; prove tests go RED):
-//   -DSTRATA_NEGCTL_NC_ALIAS_SLOT1_SSM     alias slot-1 GDP ssm pointer onto slot-0
-//   -DSTRATA_NEGCTL_NC_ALIAS_DSA_KCACHE    alias slot-1 trunk DSA k_cache pointer onto slot-0
-//   -DSTRATA_NEGCTL_NC_GLOBAL_MTP_POS      share a single global mtp.pos across all slots
-//   -DSTRATA_NEGCTL_NC_GRAPH_KEY_NO_SLOT   omit slot_id from CUDA/HIP graph segment key (Phase 2)
-//   -DSTRATA_NEGCTL_NC_SLOT_ALLOC_RACE     bypass mutex in NcSlotAllocator::try_acquire (Phase 2)
+//   -DSTRATA_NEGCTL_NC_ALIAS_SLOT1_SSM      alias slot-1 GDP ssm pointer onto slot-0
+//   -DSTRATA_NEGCTL_NC_ALIAS_DSA_KCACHE     alias slot-1 trunk DSA k_cache pointer onto slot-0
+//   -DSTRATA_NEGCTL_NC_GLOBAL_MTP_POS       share a single global mtp.pos across all slots
+//   -DSTRATA_NEGCTL_NC_GRAPH_KEY_NO_SLOT    omit slot_id from CUDA/HIP graph segment key (Phase 2)
+//   -DSTRATA_NEGCTL_NC_SLOT_ALLOC_RACE      bypass mutex in NcSlotAllocator::try_acquire (Phase 2)
+//   -DSTRATA_NEGCTL_NC_PROMO_NO_STREAM_FENCE omit per-slot dec_ctxs streams from promo/defer_free fence (P0-1)
+//   -DSTRATA_NEGCTL_NC_CONV_GUARD_ORDER     unlock conv_mu before ConvTelemGuard refresh runs (P0-2)
+//   -DSTRATA_NEGCTL_NC_ALLOW_ELASTIC_BATCH  allow --elastic combined with --batch > 1 (P0-3)
 #pragma once
 
 #include <algorithm>
@@ -698,6 +701,88 @@ struct NcAtomicExpertLru {
         return n;
     }
 };
+
+// Collect deduplicated non-null streams that must be fenced before overwriting an evicted MoE slot
+// or freeing a retired planar escape buffer. Under STRATA_NEGCTL_NC_PROMO_NO_STREAM_FENCE, omits
+// per-slot dec_ctxs streams (reproducing the R1 P0-1 race).
+template <typename StreamT>
+inline std::vector<StreamT> nc_collect_fence_streams(StreamT primary,
+                                                     const std::vector<StreamT>& dec_streams,
+                                                     bool include_copy = false,
+                                                     StreamT copy_stream = nullptr,
+                                                     bool include_compute = true) {
+    std::vector<StreamT> out;
+    auto add_unique = [&](StreamT s) {
+        if (!s) return;
+        for (StreamT existing : out) {
+            if (existing == s) return;
+        }
+        out.push_back(s);
+    };
+    if (include_compute) {
+        add_unique(primary);
+#ifndef STRATA_NEGCTL_NC_PROMO_NO_STREAM_FENCE
+        for (StreamT s : dec_streams) add_unique(s);
+#else
+        (void)dec_streams;
+#endif
+    }
+    if (include_copy) add_unique(copy_stream);
+    return out;
+}
+
+// Returns true iff it is safe to evict/commit a MoE slot on this GPU (no thread is mid-way between
+// reading expert_to_slot/d_w*_esc_slots under lru_mu and launching its kernel, and no active stream
+// is currently inside CUDA/HIP graph capture).
+inline bool nc_can_start_moe_promo(uint32_t enqueue_in_flight, bool any_capturing) {
+#ifdef STRATA_NEGCTL_NC_PROMO_NO_STREAM_FENCE
+    (void)enqueue_in_flight;
+    (void)any_capturing;
+    return true;
+#else
+    return enqueue_in_flight == 0u && !any_capturing;
+#endif
+}
+
+// Gate --elastic combined with --batch > 1 until elastic VMM resize synchronizes all live slots
+// without mutating sibling prefix_kv/checkpoints or unmapping active expert pages (P0-3).
+inline bool nc_validate_elastic_batch_combo(bool elastic, int batch_slots, std::string& err) {
+#ifdef STRATA_NEGCTL_NC_ALLOW_ELASTIC_BATCH
+    (void)elastic;
+    (void)batch_slots;
+    (void)err;
+    return true;
+#else
+    if (elastic && batch_slots > 1) {
+        err = "--elastic cannot be combined with --batch > 1 "
+              "(VMM KV/expert resize races concurrent multi-slot decode); "
+              "pass --batch 1 or disable --elastic";
+        return false;
+    }
+    return true;
+#endif
+}
+
+// Run work + telemetry refresh with LIFO guard ordering matching reuse_prefix (P0-2):
+// lock MUST be declared before the telemetry guard so ~Guard() runs while conv_mu is still held.
+template <typename WorkFn, typename RefreshFn>
+inline void nc_run_conv_telem_scoped(std::mutex& conv_mu, bool should_lock, WorkFn&& work, RefreshFn&& refresh) {
+    struct Guard {
+        RefreshFn& fn;
+        ~Guard() { fn(); }
+    };
+#ifdef STRATA_NEGCTL_NC_CONV_GUARD_ORDER
+    Guard guard{refresh};
+    std::unique_lock<std::mutex> lk(conv_mu, std::defer_lock);
+    if (should_lock) lk.lock();
+    work();
+#else
+    std::unique_lock<std::mutex> lk(conv_mu, std::defer_lock);
+    if (should_lock) lk.lock();
+    Guard guard{refresh};
+    work();
+#endif
+}
 
 // Build `check_n` distinct deterministic prompts for --check-batch N (supports arbitrary N >= 2).
 inline std::vector<std::vector<int>> nc_make_check_batch_prompts(int check_n, int vocab_size, int max_ctx, int bos_id) {

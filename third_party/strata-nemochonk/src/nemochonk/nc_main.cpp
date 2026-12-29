@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_multislot.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -1066,6 +1067,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         opts.batch_slots = std::max(opts.batch_slots, check_batch_n);
+    }
+    {
+        std::string combo_err;
+        if (!nc_validate_elastic_batch_combo(opts.elastic, opts.batch_slots, combo_err)) {
+            std::fprintf(stderr, "ERROR: %s\n", combo_err.c_str());
+            return 2;
+        }
     }
 
     // Load tokenizer when needed
