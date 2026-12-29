@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <strata/kernels/q8_packed_grouped.hpp>
 
 namespace strata::kernels {
 
@@ -184,7 +185,6 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
 
-#include <strata/kernels/q8_packed_grouped.hpp>
 
 /// R3 grouped src1-sharing launch for 2 or 3 registered packed Q8_0 matrices (e.g. gate/up or Q/K/V,
 /// including unequal n_out for GQA) sharing the identical x_q8_1 input. Loads x_q8_1 once per block/column
