@@ -6,6 +6,7 @@
 #include "nc_conversation_cache.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
+#include "nc_multislot.hpp"
 #include "nc_safetensors.hpp"
 #include "nc_sampling.hpp"
 
@@ -30,6 +31,7 @@ struct NcEngineOpts {
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+    int batch_slots = 1;                // --batch N: number of isolated per-slot sequence states (Phase 1 keeps gen_mu)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
@@ -359,11 +361,25 @@ public:
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
+    bool reset_slot_state(int slot_id, std::string& err);
+
+    // Phase 1 multi-slot API (all existing non-_slot methods delegate to active_slot_).
+    int batch_slots() const { return num_slots_; }
+    int active_slot() const { return active_slot_; }
+    bool select_slot(int slot_id, std::string& err);
+    bool verify_slot_isolation(std::string& err) const;
+    bool compute_slot_state_sha256(int slot_id, std::string& out_hex, std::string& err) const;
+    const NcStats& slot_stats(int slot_id) const;
+    void reset_slot_stats(int slot_id);
+    int slot_cur_pos(int slot_id) const;
+    int slot_mtp_pos(int slot_id) const;
+    const std::vector<int>& slot_active_tokens(int slot_id) const;
 
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring.
     // `pinned` protects the checkpoint from transient eviction inside the checkpoint ring (message-boundary retention).
     // `cache_pinned` is a runtime-only RAM-cache pin (QFN pin=N) preventing eviction of the whole parked conversation.
     bool save_prefix_checkpoint(bool pinned = false, bool cache_pinned = false);
+    bool save_prefix_checkpoint_slot(int slot_id, bool pinned = false, bool cache_pinned = false);
 
     // Telemetry for the RAM conversation cache & NVMe spill tier (exposed on /slots and /metrics for lsmtop).
     NcConversationCacheTelemetry cache_telemetry() const;
@@ -373,6 +389,7 @@ public:
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    int reuse_prefix_slot(int slot_id, const int* token_ids, int prompt_len, std::string& err);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -382,11 +399,21 @@ public:
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
                         std::string& err);
+    bool forward_tokens_slot(int slot_id,
+                             const int* token_ids, int T,
+                             bool need_full_logits,
+                             std::vector<float>* out_last_logits,
+                             int* out_greedy_id,
+                             std::string& err);
 
     // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
     bool forward_and_sample(const int* token_ids, int T,
                             float temp, float top_p, float min_p, int top_k,
                             uint64_t rng_seed, int* out_id, std::string& err);
+    bool forward_and_sample_slot(int slot_id,
+                                 const int* token_ids, int T,
+                                 float temp, float top_p, float min_p, int top_k,
+                                 uint64_t rng_seed, int* out_id, std::string& err);
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
@@ -395,6 +422,12 @@ public:
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
                                  std::string& err);
+    bool forward_embeddings_bf16_slot(int slot_id,
+                                      const uint16_t* emb_bf16, int T,
+                                      bool need_full_logits,
+                                      std::vector<float>* out_last_logits,
+                                      int* out_greedy_id,
+                                      std::string& err);
 
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
@@ -407,17 +440,20 @@ public:
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+    bool step_mtp_greedy_slot(int slot_id, int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
 
     // Same draft + verify step for temperature > 0: each draft is accepted with its probability under the target
     // distribution `sp` and the first rejected one is resampled (nc_sampling.hpp), so out_tokens is distributed exactly
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err);
+    bool step_mtp_sample_slot(int slot_id, int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
+                              std::vector<int>& out_tokens, std::string& err);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
-    void reset_stats() { stats_.reset(); }
+    void reset_stats();
     int cur_pos() const { return cur_pos_; }
     using PrefillProgressFn = void(*)(int chunk_toks, double chunk_ms, void* user);
     void set_prefill_progress_cb(PrefillProgressFn cb, void* user) {
@@ -428,9 +464,11 @@ public:
     int max_chunk() const { return opts_.max_chunk; }
 
 private:
-    bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
+    bool validate_slot_id(int slot_id, std::string& err) const;
+    void sync_public_from_slot(int slot_id);
+    bool step_mtp_impl(int slot_id, int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
-    bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
+    bool forward_input_impl(int slot_id, const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
@@ -443,6 +481,8 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    int num_slots_ = 1;
+    int active_slot_ = 0;
     PrefillProgressFn prefill_cb_ = nullptr;
     void* prefill_cb_user_ = nullptr;
     std::vector<int> active_tokens_;

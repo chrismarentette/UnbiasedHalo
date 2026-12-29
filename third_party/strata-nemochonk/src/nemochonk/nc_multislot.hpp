@@ -1,0 +1,519 @@
+// third_party/strata-nemochonk/src/nemochonk/nc_multislot.hpp
+// Pure-host multi-slot Phase 1 helpers for strata-nemochonk (unbiased-halo:6cc0d7):
+//   1. Self-contained FIPS 180-4 SHA-256 (NcSha256) for --check-batch state parity digests.
+//   2. Per-slot mutable state descriptor, pointer-disjointness checker, and canonical state hash.
+//   3. Solo-vs-interleaved --check-batch parity comparator (strict 0-ULP tokens + SHA-256).
+//   4. Phase 1 sticky slot picker and /props + /slots JSON formatters.
+//
+// Zero CUDA/HIP dependencies and zero environment reads so this header compiles cleanly under
+// both g++-15 and clang++-21 with -Wall -Wextra -Werror -fsanitize=address,undefined.
+//
+// Planted negative controls (compile-time only; prove tests go RED):
+//   -DSTRATA_NEGCTL_NC_ALIAS_SLOT1_SSM     alias slot-1 GDP ssm pointer onto slot-0
+//   -DSTRATA_NEGCTL_NC_ALIAS_DSA_KCACHE    alias slot-1 trunk DSA k_cache pointer onto slot-0
+//   -DSTRATA_NEGCTL_NC_GLOBAL_MTP_POS      share a single global mtp.pos across all slots
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace strata::nemochonk {
+
+// ---- Minimal FIPS 180-4 SHA-256 (zero external deps) ----
+class NcSha256 {
+public:
+    NcSha256() { reset(); }
+
+    void reset() {
+        h_[0] = 0x6a09e667u;
+        h_[1] = 0xbb67ae85u;
+        h_[2] = 0x3c6ef372u;
+        h_[3] = 0xa54ff53au;
+        h_[4] = 0x510e527fu;
+        h_[5] = 0x9b05688cu;
+        h_[6] = 0x1f83d9abu;
+        h_[7] = 0x5be0cd19u;
+        total_bytes_ = 0;
+        buf_len_ = 0;
+    }
+
+    void update(const void* data, size_t len) {
+        if (!data || len == 0) return;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        total_bytes_ += static_cast<uint64_t>(len);
+        if (buf_len_ > 0) {
+            const size_t take = std::min(64u - buf_len_, len);
+            std::memcpy(buf_ + buf_len_, p, take);
+            buf_len_ += take;
+            p += take;
+            len -= take;
+            if (buf_len_ == 64u) {
+                compress(buf_);
+                buf_len_ = 0;
+            }
+        }
+        while (len >= 64u) {
+            compress(p);
+            p += 64u;
+            len -= 64u;
+        }
+        if (len > 0) {
+            std::memcpy(buf_, p, len);
+            buf_len_ = len;
+        }
+    }
+
+    void update_i32_le(int32_t v) {
+        uint32_t u = static_cast<uint32_t>(v);
+        const uint8_t b[4] = {
+            static_cast<uint8_t>(u & 0xFFu),
+            static_cast<uint8_t>((u >> 8) & 0xFFu),
+            static_cast<uint8_t>((u >> 16) & 0xFFu),
+            static_cast<uint8_t>((u >> 24) & 0xFFu),
+        };
+        update(b, 4);
+    }
+
+    void update_u64_le(uint64_t v) {
+        uint8_t b[8];
+        for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        update(b, 8);
+    }
+
+    void update_tag(const char* tag) {
+        if (!tag) return;
+        const size_t n = std::strlen(tag);
+        update_u64_le(static_cast<uint64_t>(n));
+        update(tag, n);
+    }
+
+    std::array<uint8_t, 32> finalize() {
+        uint8_t pad[64];
+        std::memset(pad, 0, sizeof(pad));
+        pad[0] = 0x80u;
+        const uint64_t bit_len = total_bytes_ * 8u;
+        if (buf_len_ < 56u) {
+            update_no_count(pad, 56u - buf_len_);
+        } else {
+            update_no_count(pad, 64u - buf_len_);
+            std::memset(pad, 0, sizeof(pad));
+            update_no_count(pad, 56u);
+        }
+        uint8_t len_be[8];
+        for (int i = 0; i < 8; ++i) len_be[i] = static_cast<uint8_t>((bit_len >> ((7 - i) * 8)) & 0xFFu);
+        update_no_count(len_be, 8);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[static_cast<size_t>(i * 4 + 0)] = static_cast<uint8_t>((h_[i] >> 24) & 0xFFu);
+            out[static_cast<size_t>(i * 4 + 1)] = static_cast<uint8_t>((h_[i] >> 16) & 0xFFu);
+            out[static_cast<size_t>(i * 4 + 2)] = static_cast<uint8_t>((h_[i] >> 8) & 0xFFu);
+            out[static_cast<size_t>(i * 4 + 3)] = static_cast<uint8_t>(h_[i] & 0xFFu);
+        }
+        return out;
+    }
+
+    std::string finalize_hex() {
+        const auto d = finalize();
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string s(64, '0');
+        for (size_t i = 0; i < 32; ++i) {
+            s[i * 2 + 0] = kHex[(d[i] >> 4) & 0xFu];
+            s[i * 2 + 1] = kHex[d[i] & 0xFu];
+        }
+        return s;
+    }
+
+private:
+    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+    void update_no_count(const uint8_t* p, size_t len) {
+        while (len > 0) {
+            const size_t take = std::min(64u - buf_len_, len);
+            std::memcpy(buf_ + buf_len_, p, take);
+            buf_len_ += take;
+            p += take;
+            len -= take;
+            if (buf_len_ == 64u) {
+                compress(buf_);
+                buf_len_ = 0;
+            }
+        }
+    }
+
+    void compress(const uint8_t block[64]) {
+        static constexpr uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u,
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
+        uint32_t e = h_[4], f = h_[5], g = h_[6], hh = h_[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
+        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += hh;
+    }
+
+    uint32_t h_[8]{};
+    uint64_t total_bytes_ = 0;
+    uint8_t buf_[64]{};
+    size_t buf_len_ = 0;
+};
+
+inline std::string nc_sha256_hex(const void* data, size_t len) {
+    NcSha256 h;
+    h.update(data, len);
+    return h.finalize_hex();
+}
+
+// ---- Per-slot pointer isolation verification ----
+struct NcSlotPtrSet {
+    int slot_id = 0;
+    std::vector<const void*> gdp_q_conv;
+    std::vector<const void*> gdp_k_conv;
+    std::vector<const void*> gdp_v_conv;
+    std::vector<const void*> gdp_ssm;
+    std::vector<const void*> gdp_q_conv_hist;
+    std::vector<const void*> gdp_k_conv_hist;
+    std::vector<const void*> gdp_v_conv_hist;
+    std::vector<const void*> gdp_ssm_hist;
+    std::vector<const void*> dsa_k_cache;
+    std::vector<const void*> dsa_v_cache;
+    std::vector<const void*> dsa_idx_k_cache;
+    const void* mtp_k_cache = nullptr;
+    const void* mtp_v_cache = nullptr;
+    const void* mtp_idx_k_cache = nullptr;
+    const void* saved_last_h = nullptr;
+};
+
+// Returns true iff every non-null pointer owned by every slot is pairwise unique across slots.
+// Also catches intra-slot aliasing of k/v/idx or ssm pointers.
+inline bool nc_check_slot_isolation_ptrs(const std::vector<NcSlotPtrSet>& slots, std::string& err) {
+    struct OwnedPtr {
+        const void* ptr;
+        int slot;
+        const char* kind;
+        int idx;
+    };
+    std::vector<OwnedPtr> seen;
+    auto record = [&](const void* p, int slot, const char* kind, int idx) -> bool {
+        if (!p) return true;
+        for (const auto& prev : seen) {
+            if (prev.ptr == p) {
+                std::ostringstream oss;
+                oss << "slot pointer alias detected: slot " << slot << " " << kind << "[" << idx
+                    << "] == slot " << prev.slot << " " << prev.kind << "[" << prev.idx << "]";
+                err = oss.str();
+                return false;
+            }
+        }
+        seen.push_back({p, slot, kind, idx});
+        return true;
+    };
+
+    for (const auto& s : slots) {
+        for (size_t i = 0; i < s.gdp_q_conv.size(); ++i)
+            if (!record(s.gdp_q_conv[i], s.slot_id, "gdp.q_conv", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.gdp_k_conv.size(); ++i)
+            if (!record(s.gdp_k_conv[i], s.slot_id, "gdp.k_conv", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.gdp_v_conv.size(); ++i)
+            if (!record(s.gdp_v_conv[i], s.slot_id, "gdp.v_conv", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.gdp_ssm.size(); ++i)
+            if (!record(s.gdp_ssm[i], s.slot_id, "gdp.ssm", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.gdp_q_conv_hist.size(); ++i)
+            if (!record(s.gdp_q_conv_hist[i], s.slot_id, "gdp.q_conv_hist", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.gdp_k_conv_hist.size(); ++i)
+            if (!record(s.gdp_k_conv_hist[i], s.slot_id, "gdp.k_conv_hist", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.gdp_v_conv_hist.size(); ++i)
+            if (!record(s.gdp_v_conv_hist[i], s.slot_id, "gdp.v_conv_hist", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.gdp_ssm_hist.size(); ++i)
+            if (!record(s.gdp_ssm_hist[i], s.slot_id, "gdp.ssm_hist", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.dsa_k_cache.size(); ++i)
+            if (!record(s.dsa_k_cache[i], s.slot_id, "dsa.k_cache", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.dsa_v_cache.size(); ++i)
+            if (!record(s.dsa_v_cache[i], s.slot_id, "dsa.v_cache", static_cast<int>(i))) return false;
+        for (size_t i = 0; i < s.dsa_idx_k_cache.size(); ++i)
+            if (!record(s.dsa_idx_k_cache[i], s.slot_id, "dsa.idx_k_cache", static_cast<int>(i))) return false;
+        if (!record(s.mtp_k_cache, s.slot_id, "mtp.k_cache", 0)) return false;
+        if (!record(s.mtp_v_cache, s.slot_id, "mtp.v_cache", 0)) return false;
+        if (!record(s.mtp_idx_k_cache, s.slot_id, "mtp.idx_k_cache", 0)) return false;
+        if (!record(s.saved_last_h, s.slot_id, "saved_last_h", 0)) return false;
+    }
+    return true;
+}
+
+// Per-slot mtp.pos accessor helper (single place where the planted GLOBAL_MTP_POS negctl applies).
+template <typename SlotT>
+inline int& nc_slot_mtp_pos_ref(SlotT& slot, int& negctl_global_mtp_pos) {
+#ifdef STRATA_NEGCTL_NC_GLOBAL_MTP_POS
+    (void)slot;
+    return negctl_global_mtp_pos;
+#else
+    (void)negctl_global_mtp_pos;
+    return slot.mtp_pos;
+#endif
+}
+
+template <typename SlotT>
+inline int nc_slot_mtp_pos_get(const SlotT& slot, int negctl_global_mtp_pos) {
+#ifdef STRATA_NEGCTL_NC_GLOBAL_MTP_POS
+    (void)slot;
+    return negctl_global_mtp_pos;
+#else
+    (void)negctl_global_mtp_pos;
+    return slot.mtp_pos;
+#endif
+}
+
+// ---- Strict 0-ULP --check-batch parity comparator ----
+struct NcBatchRunResult {
+    std::vector<int> tokens;
+    std::string state_sha256;
+    int final_pos = 0;
+    int final_mtp_pos = 0;
+};
+
+struct NcBatchParityVerdict {
+    bool ok = false;
+    bool tokens_exact = false;
+    bool sha256_exact = false;
+    bool pos_exact = false;
+    bool mtp_pos_exact = false;
+    int first_diff_idx = -1;
+    std::string detail;
+};
+
+inline NcBatchParityVerdict nc_verify_batch_parity(const char* label,
+                                                   const NcBatchRunResult& solo,
+                                                   const NcBatchRunResult& multi) {
+    NcBatchParityVerdict v;
+    v.pos_exact = (solo.final_pos == multi.final_pos);
+    v.mtp_pos_exact = (solo.final_mtp_pos == multi.final_mtp_pos);
+    v.tokens_exact = (solo.tokens == multi.tokens);
+    if (!v.tokens_exact) {
+        const size_t n = std::min(solo.tokens.size(), multi.tokens.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (solo.tokens[i] != multi.tokens[i]) {
+                v.first_diff_idx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (v.first_diff_idx < 0) v.first_diff_idx = static_cast<int>(n);
+    }
+    v.sha256_exact = (!solo.state_sha256.empty() && solo.state_sha256 == multi.state_sha256);
+    v.ok = v.tokens_exact && v.sha256_exact && v.pos_exact && v.mtp_pos_exact;
+    std::ostringstream oss;
+    oss << (label ? label : "seq") << ": "
+        << (v.ok ? "PASS" : "FAIL")
+        << " tokens=" << (v.tokens_exact ? "EXACT" : "DIFF")
+        << "(" << multi.tokens.size() << "/" << solo.tokens.size() << ")"
+        << " pos=" << multi.final_pos << "/" << solo.final_pos
+        << " mtp_pos=" << multi.final_mtp_pos << "/" << solo.final_mtp_pos
+        << " sha256=" << (v.sha256_exact ? "EXACT" : "DIFF")
+        << " solo=" << solo.state_sha256.substr(0, 16)
+        << " multi=" << multi.state_sha256.substr(0, 16);
+    if (v.first_diff_idx >= 0) {
+        oss << " first_diff_idx=" << v.first_diff_idx;
+    }
+    v.detail = oss.str();
+    return v;
+}
+
+// Compute canonical SHA-256 over a slot's full live state (host-mirrored byte buffers).
+struct NcSlotDsaBytes {
+    const void* k = nullptr;
+    size_t k_bytes = 0;
+    const void* v = nullptr;
+    size_t v_bytes = 0;
+    const void* idx_k = nullptr;
+    size_t idx_bytes = 0;
+};
+
+struct NcSlotGdpBytes {
+    const void* q_conv = nullptr;
+    size_t q_bytes = 0;
+    const void* k_conv = nullptr;
+    size_t k_bytes = 0;
+    const void* v_conv = nullptr;
+    size_t v_bytes = 0;
+    const void* ssm = nullptr;
+    size_t ssm_bytes = 0;
+};
+
+struct NcSlotCheckpointTag {
+    int pos = 0;
+    int mtp_pos = 0;
+    const int* tokens = nullptr;
+    size_t n_tokens = 0;
+};
+
+inline std::string nc_hash_slot_state_sha256(int cur_pos,
+                                             bool mtp_loaded,
+                                             int mtp_pos,
+                                             const std::vector<NcSlotDsaBytes>& dsa,
+                                             const std::vector<NcSlotGdpBytes>& gdp,
+                                             const NcSlotDsaBytes* mtp_kv,
+                                             const std::vector<NcSlotCheckpointTag>& checkpoints) {
+    NcSha256 h;
+    h.update_tag("NC_SLOT_STATE_V1");
+    h.update_i32_le(cur_pos);
+    h.update_i32_le(mtp_loaded ? 1 : 0);
+    h.update_i32_le(mtp_loaded ? mtp_pos : 0);
+    h.update_u64_le(static_cast<uint64_t>(dsa.size()));
+    for (const auto& d : dsa) {
+        h.update_tag("DSA");
+        h.update_u64_le(static_cast<uint64_t>(d.k_bytes));
+        h.update(d.k, d.k_bytes);
+        h.update_u64_le(static_cast<uint64_t>(d.v_bytes));
+        h.update(d.v, d.v_bytes);
+        h.update_u64_le(static_cast<uint64_t>(d.idx_bytes));
+        h.update(d.idx_k, d.idx_bytes);
+    }
+    h.update_u64_le(static_cast<uint64_t>(gdp.size()));
+    for (const auto& g : gdp) {
+        h.update_tag("GDP");
+        h.update_u64_le(static_cast<uint64_t>(g.q_bytes));
+        h.update(g.q_conv, g.q_bytes);
+        h.update_u64_le(static_cast<uint64_t>(g.k_bytes));
+        h.update(g.k_conv, g.k_bytes);
+        h.update_u64_le(static_cast<uint64_t>(g.v_bytes));
+        h.update(g.v_conv, g.v_bytes);
+        h.update_u64_le(static_cast<uint64_t>(g.ssm_bytes));
+        h.update(g.ssm, g.ssm_bytes);
+    }
+    if (mtp_loaded && mtp_kv) {
+        h.update_tag("MTP_KV");
+        h.update_u64_le(static_cast<uint64_t>(mtp_kv->k_bytes));
+        h.update(mtp_kv->k, mtp_kv->k_bytes);
+        h.update_u64_le(static_cast<uint64_t>(mtp_kv->v_bytes));
+        h.update(mtp_kv->v, mtp_kv->v_bytes);
+        h.update_u64_le(static_cast<uint64_t>(mtp_kv->idx_bytes));
+        h.update(mtp_kv->idx_k, mtp_kv->idx_bytes);
+    }
+    h.update_u64_le(static_cast<uint64_t>(checkpoints.size()));
+    for (const auto& cp : checkpoints) {
+        h.update_tag("CKPT");
+        h.update_i32_le(cp.pos);
+        h.update_i32_le(cp.mtp_pos);
+        h.update_u64_le(static_cast<uint64_t>(cp.n_tokens));
+        for (size_t i = 0; i < cp.n_tokens; ++i) h.update_i32_le(cp.tokens[i]);
+    }
+    return h.finalize_hex();
+}
+
+// ---- Phase 1 sticky slot selection & HTTP JSON helpers ----
+struct NcHttpSlotSnapshot {
+    int id = 0;
+    int n_ctx = 0;
+    bool is_processing = false;
+    int n_prompt_tokens = 0;
+    int n_prompt_tokens_cache = 0;
+    int n_prompt_tokens_processed = 0;
+    int n_generated_tokens = 0;
+    int kv_used = 0;
+};
+
+// Selects a slot for an incoming request (serialized under gen_mu in Phase 1):
+// 1. Prefer the slot with the longest non-zero matching token prefix (if !has_images).
+// 2. Otherwise prefer the least-recently-used slot (tie-breaking on lowest id).
+inline int nc_select_sticky_slot(const std::vector<std::vector<int>>& slot_tokens,
+                                 const std::vector<uint64_t>& slot_last_used,
+                                 const int* prompt_ids,
+                                 int prompt_len,
+                                 bool has_images) {
+    const int n = static_cast<int>(slot_tokens.size());
+    if (n <= 1) return 0;
+    if (!has_images && prompt_ids && prompt_len > 1) {
+        const int max_match = prompt_len - 1;
+        int best_slot = -1;
+        int best_match = 0;
+        for (int s = 0; s < n; ++s) {
+            const auto& st = slot_tokens[static_cast<size_t>(s)];
+            const int lim = std::min(static_cast<int>(st.size()), max_match);
+            int m = 0;
+            while (m < lim && st[static_cast<size_t>(m)] >= 0 &&
+                   st[static_cast<size_t>(m)] == prompt_ids[m]) {
+                ++m;
+            }
+            if (m > best_match) {
+                best_match = m;
+                best_slot = s;
+            }
+        }
+        if (best_slot >= 0) return best_slot;
+    }
+    int lru = 0;
+    uint64_t best_tick = (slot_last_used.empty() ? 0u : slot_last_used[0]);
+    for (int s = 1; s < n; ++s) {
+        const uint64_t t = (static_cast<size_t>(s) < slot_last_used.size()) ? slot_last_used[static_cast<size_t>(s)] : 0u;
+        if (t < best_tick) {
+            best_tick = t;
+            lru = s;
+        }
+    }
+    return lru;
+}
+
+inline std::string nc_format_props_json(int max_ctx, int total_slots, const std::string& escaped_model_id) {
+    const int eff_slots = std::max(1, total_slots);
+    std::ostringstream oss;
+    oss << "{\"default_generation_settings\":{\"n_ctx\":" << max_ctx
+        << "},\"total_slots\":" << eff_slots
+        << ",\"arch\":\"nemochonk\",\"model_path\":\"" << escaped_model_id << "\"}";
+    return oss.str();
+}
+
+inline std::string nc_format_slots_json(const std::vector<NcHttpSlotSnapshot>& slots,
+                                        const std::string& conv_cache_json) {
+    std::ostringstream oss;
+    oss << '[';
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (i > 0) oss << ',';
+        const auto& s = slots[i];
+        oss << "{\"id\":" << s.id
+            << ",\"n_ctx\":" << s.n_ctx
+            << ",\"is_processing\":" << (s.is_processing ? "true" : "false")
+            << ",\"n_prompt_tokens\":" << std::max(s.kv_used, s.n_prompt_tokens)
+            << ",\"n_prompt_tokens_cache\":" << s.n_prompt_tokens_cache
+            << ",\"n_prompt_tokens_processed\":" << s.n_prompt_tokens_processed
+            << ",\"n_generated_tokens\":" << s.n_generated_tokens
+            << ",\"conversation_cache\":" << conv_cache_json
+            << ",\"next_token\":[{\"n_decoded\":" << s.n_generated_tokens << "}]}";
+    }
+    oss << ']';
+    return oss.str();
+}
+
+}  // namespace strata::nemochonk
