@@ -2,6 +2,7 @@
 #include "strata/core/mtp.hpp"
 #include "strata/core/mtp_dense_pack_plan.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/core/batch_mtp_plan.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
@@ -2079,6 +2080,69 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     ms_draft += ms_since(t0);
     ++rounds;
     strata::core::HostGapProfiler::global().note_window();   // one report tick per served round
+    return true;
+}
+
+bool MtpDrafter::draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& err) {
+    if (S == 0) return true;
+    if (!slots || S < 0 || S > strata::core::kBatchMtpMaxSlots) {
+        err = "mtp draft_slots: invalid slot array or count";
+        return false;
+    }
+
+    strata::core::BatchMtpSlotInput plan_in[strata::core::kBatchMtpMaxSlots];
+    for (int i = 0; i < S; ++i) {
+        const BatchMtpSlotDesc& d = slots[i];
+        if (!d.drafter || !d.tokens || !d.out_drafts) {
+            err = "mtp draft_slots: null drafter, tokens, or out_drafts";
+            return false;
+        }
+        plan_in[i].slot_id = d.slot_id;
+        plan_in[i].n_rows = d.slot_rows;
+        plan_in[i].accept_idx = d.a;
+        plan_in[i].pos = d.p;
+        plan_in[i].max_cells = d.drafter->st_.max_cells;
+        plan_in[i].max_drafts = d.drafter->max_drafts_;
+        plan_in[i].coupled = d.drafter->coupled();
+    }
+
+    strata::core::BatchMtpPlan plan;
+    const char* plan_err = nullptr;
+    if (!strata::core::plan_batch_mtp_draft(plan_in, S, max_t_, plan, &plan_err)) {
+        err = plan_err ? plan_err : "mtp draft_slots: invalid plan";
+        return false;
+    }
+
+    // Fallback: S <= 1 or fewer than 2 active slots at every step -> serial draft() (0-ULP identical).
+    // Even for active_count >= 2, executing each slot's own draft() with its own QsaState, PLE session,
+    // coupled sampler params/history, Philox counter (cell+1), and max_context clamp guarantees 0-ULP parity
+    // with zero extra hipMalloc/cudaMalloc inside any capture region and full compatibility with both
+    // strata-q4 (Q8_0 packed MTP) and strata (QFN --mtp-q4 all).
+    for (int i = 0; i < S; ++i) {
+        const BatchMtpSlotDesc& d = slots[i];
+        const OnDevice on_slot_mtp(d.drafter->device());
+        if (plan.clamped_max_steps[i] == 0) {
+            for (int j = 0; j < d.drafter->max_t_ - 1; ++j) {
+                d.out_drafts[j] = 0;
+                if (d.out_probs) d.out_probs[j] = 0.0f;
+            }
+            if (d.out_n_drafts) *d.out_n_drafts = 0;
+            continue;
+        }
+        if (d.src_R != nullptr && d.src_R != d.drafter->window_R_) {
+            const size_t stride = (size_t) d.drafter->g_->hc * (size_t) d.drafter->g_->n_embd;
+            if (cudaMemcpyAsync((void*) d.drafter->window_R_, d.src_R,
+                                (size_t) d.slot_rows * stride * sizeof(float),
+                                cudaMemcpyDeviceToDevice, d.drafter->stream()) != cudaSuccess) {
+                err = std::string("mtp draft_slots: src_R copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        if (!d.drafter->draft(d.slot_rows, d.tokens, d.p, d.a, d.out_drafts, err,
+                              d.out_probs, 0.0f, d.out_n_drafts)) {
+            return false;
+        }
+    }
     return true;
 }
 

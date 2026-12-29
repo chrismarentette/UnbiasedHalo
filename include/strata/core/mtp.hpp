@@ -115,6 +115,25 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int32_t sfx_tok0 = -1);
 
+    /// UnbiasedHalo 971142 ([batch-mtp-shared-draft]): per-slot descriptor for batched multi-slot MTP drafting.
+    struct BatchMtpSlotDesc {
+        int slot_id = -1;            ///< Logical batch slot index.
+        MtpDrafter* drafter = nullptr;  ///< Slot's drafter (owns per-slot QsaState, PLE session, coupled state).
+        const float* src_R = nullptr;   ///< Device pointer: slot_rows * hc * n_embd.
+        const int32_t* tokens = nullptr; ///< Host window argmax tokens (slot_rows elements).
+        int64_t p = 0;               ///< Window base position.
+        int a = 0;                   ///< keep[b] - 1 (last accepted row in slot window).
+        int slot_rows = 0;           ///< 1 + n_d_arr[t].
+        int32_t* out_drafts = nullptr; ///< Host output draft buffer.
+        float* out_probs = nullptr;  ///< Optional host output prob buffer.
+        int* out_n_drafts = nullptr; ///< Optional host output count.
+    };
+
+    /// Plan and execute a multi-slot MTP draft round using `batch_mtp_plan.hpp`.
+    /// Preserves per-slot KV cache, PLE history, coupled T>0 Philox sampling (bfeafd), and max_context clamps (14dd53).
+    /// Falls back cleanly to serial `slot_mtp[b]->draft(...)` when S <= 1 or !plan.use_batched.
+    bool draft_slots(const BatchMtpSlotDesc* slots, int S, std::string& err);
+
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
