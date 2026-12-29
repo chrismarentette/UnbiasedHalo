@@ -104,13 +104,13 @@ int main() {
             const int k = p.chain(4, 1.0, 2, 40);
             if (k == 2) {
                 ++probes;
-                spaced &= last_probe < 0 ? i >= 16 : i - last_probe > 16;
+                spaced &= last_probe < 0 ? i >= 300 : i - last_probe > 300;
                 last_probe = i;
                 confident &= p.chain(4, 0.5, 2, 40) < 2;
             }
             p.observe_chain(4, k, 3 + k, 40, k == 2 ? 1000.0 : 42.0);
         }
-        check(probes > 0 && probes <= 60 && spaced,
+        check(probes > 0 && probes <= 3 && spaced,
               "chain: stale full size is re-probed despite a profitable shorter chain, once per stale interval");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
     }
@@ -145,22 +145,50 @@ int main() {
     }
     {
         // BC-6 (Strata@1080bd06): a width whose first rounds coincided with a cold stretch (capture, refill)
-        // must return after a short stale interval, not after 300 rounds of being priced out. PLANTED NEGATIVE
-        // CONTROL: with kStaleRounds = 300 this FAILS - 100 rounds never re-admit size 6.
-        DraftPolicy p(6);
-        for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));       // a strong MTP
-        for (int t = 2; t <= 6; ++t) for (int i = 0; i < 4; ++i) p.observe(false, t, t - 1, 0, cost(t));
-        for (int i = 0; i < 6; ++i) p.observe(true, 6, 5, 40, 4.0 * cost(6));  // the wide size, priced in a cold stretch
-        for (int i = 0; i < 30; ++i) p.observe(true, 4, 3, 40, cost(4));       // and the short window's rate is fine
-        int rounds = 0;
-        bool saw6 = false;
-        for (int i = 0; i < 100 && !saw6; ++i) {
-            const DraftPolicy::Pick k = p.choose(4, 5, 40);
-            if (k.lookup && k.t == 6) saw6 = true;
-            else p.observe(k.lookup, k.t, k.t - 1, 40, cost(k.t));
-            ++rounds;
-        }
-        check(saw6 && rounds <= 40, "BC-6: a cold-priced wide size returns within tens of rounds, not hundreds");
+        // must return after a short retry interval, double backoff if still dear, and reprice cleanly once warm;
+        // settled expensive sizes and MTP-measured sizes keep the 300-round stale interval (no early retries).
+        auto run = [](bool retry, bool dear, int& wide, int& first) {
+            DraftPolicy p(6);
+            p.set_lookup_retry(retry);
+            for (int i = 0; i < 60; ++i) p.observe(false, 4, 2, 0, 12.0);
+            for (const double ms : {60.0, 50.0, 45.0}) p.observe(true, 6, 5, 40, ms);
+            wide = 0, first = -1;
+            for (int i = 0; i < 280; ++i) {
+                const DraftPolicy::Pick k = p.choose(4, 5, 40);
+                if (k.t == 6) { ++wide; if (first < 0) first = i; }
+                p.observe(k.lookup, k.t, k.t - 1, 40, k.t == 6 ? (dear ? 90.0 : 17.0) : 12.0);
+            }
+        };
+        int wide = 0, first = 0;
+        run(true, false, wide, first);
+        check(first >= 0 && first <= 20 && wide > 250,
+              "BC-6 cold first rounds: unsettled lookup width retries at ~16 rounds and reprices warm");
+        run(false, false, wide, first);
+        check(wide == 0, "BC-6 cold first rounds: without retry it stays out for 280 rounds");
+        run(true, true, wide, first);
+        check(wide >= 1 && wide <= 5,
+              "BC-6 cold first rounds: still-dear lookup width retries at doubling intervals only");
+        // Settled dear lookup width (cost_n >= 16) and MTP-measured size keep kStaleRounds = 300.
+        auto quiet = [](bool retry, bool mtp_size, int rounds) {
+            DraftPolicy p(6);
+            p.set_lookup_retry(retry);
+            for (int i = 0; i < 60; ++i) p.observe(false, 4, 2, 0, 12.0);
+            if (mtp_size) p.observe(false, 6, 5, 0, 90.0);
+            for (int i = 0; i < (mtp_size ? 3 : 40); ++i) p.observe(true, 6, 5, 40, 90.0);
+            int wide_n = 0;
+            for (int i = 0; i < rounds; ++i) {
+                const DraftPolicy::Pick k = p.choose(4, 5, 40);
+                wide_n += k.t == 6;
+                p.observe(k.lookup, k.t, k.t - 1, 40, k.t == 6 ? 90.0 : 12.0);
+            }
+            return wide_n;
+        };
+        check(quiet(true, false, 1000) <= 3,
+              "BC-6 settled dear lookup width: not retried early (<= 3 per 1000 rounds)");
+        check(quiet(true, false, 280) == quiet(false, false, 280),
+              "BC-6 settled dear lookup width: retry toggle changes nothing");
+        check(quiet(true, true, 280) == quiet(false, true, 280),
+              "BC-6 MTP-measured width: no early retry");
     }
     {
         // STRATA_SUFFIX_HYST window-size check: comparing lookup against o.suffix_draft (e.g. 3) instead of

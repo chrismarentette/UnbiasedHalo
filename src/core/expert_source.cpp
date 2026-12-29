@@ -1988,7 +1988,8 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
     // probe below.  The bytes are in `ref` now, so drop them again through 9b0198's own release path
     // (madvise(MADV_DONTNEED) + POSIX_FADV_DONTNEED) - a successful start must not leak the probe blob there.
     // On file-THP kernels a lone unaligned blob cannot leave the cache that way (the folio stays half-mapped),
-    // so the same ranges are dropped again at folio granularity right after (probe data only, page 0 untouched).
+    // so the whole enclosing 2 MiB folio span is dropped right after (clamped clear of folio 0 unless starting
+    // at offset 0; clean file-backed pages, data-safe).
     const std::pair<int32_t, int32_t> probe_pair{0, 0};
     (void) release_pairs(&probe_pair, 1);
     if (!role_ptr_.empty()) {

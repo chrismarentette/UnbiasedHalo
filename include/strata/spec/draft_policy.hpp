@@ -44,21 +44,30 @@ public:
     void observe_chain(int t_mtp, int k, int accepted, int match, double round_ms);
     double chain_rate(int match) const;
     double lookup_rate(int match) const;   // current q for a match length
+    /// On (the default): a lookup size whose price keeps it out is tried again after a few rounds, then at doubling intervals while the
+    /// rounds confirm the price, and a retry that is cheaper replaces it.  Off: again after 300 rounds, averaged in at a tenth.
+    void set_lookup_retry(bool on) { lookup_retry_ = on; }
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
 
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
+    bool unsettled(int t) const;           // the early retry applies to this size's price
+    double retry_rounds(int t) const;      // rounds without a measurement after which a lookup tries the size again
+    bool lookup_stale(int t) const;
+    bool reprice(int t, double ms);        // a retried lookup size's round: its next interval; true = the price is now `ms`
 
     int max_t_;
     double margin_;
+    bool lookup_retry_ = true;
     std::array<double, kMaxT + 1> cost_{}, cost_n_{};      // round ms by window size
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double rounds_ = 0;                                    // rounds observed so far
     std::array<double, kMaxT + 1> last_{};                 // the round at which each size was last measured
+    std::array<double, kMaxT + 1> retry_{};                // by size: that interval (0: the first)
 };
 
 }  // namespace strata::spec

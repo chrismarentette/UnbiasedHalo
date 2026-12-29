@@ -19,10 +19,16 @@ constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
 constexpr double kPriorN = 4.0;
 constexpr int kProbes = 3;       // a lookup window size is tried this often before its guessed cost can veto it
 // A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in
-// one stretch (a prompt's cache refill, a cold graph capture, say) and, priced high, it would never be measured
-// again (#1252; Strata@1080bd06 shortened the lockout from 300 rounds to 16 - a cold stretch clears in tens of
-// rounds, and an expensive size still only costs one probe round per interval)
-constexpr double kStaleRounds = 16.0;
+// one stretch (a prompt's cache refill, say) and, priced high, it would never be measured again (#1252).
+constexpr double kStaleRounds = 300.0;
+// A lookup size is tried again sooner than that.  Its first rounds are its dearest (the size's graph is captured,
+// the experts of a conversation's first tokens are not in the cache yet), three of them settle its price, and
+// kStaleRounds rounds are half of a 2,000-token file rewrite.  So the first retry comes after kRetryMin rounds and
+// the interval doubles, up to kStaleRounds, each time the round confirms the price: a size that really is dear
+// costs a handful of rounds (Strata@1080bd06).
+constexpr double kRetryMin = 16.0;
+constexpr double kSettled = 16.0;      // a price from this many rounds is settled: kStaleRounds again, averaged in
+constexpr double kRetryOk = 0.85;      // a retry below this share of the price says the price was wrong: look again soon
 
 }  // namespace
 
@@ -54,6 +60,27 @@ double DraftPolicy::cost_ms(int t) const {
 
 bool DraftPolicy::stale(int t) const { return cost_n_[t] > 0 && rounds_ - last_[t] > kStaleRounds; }
 
+// Only a price that a few first rounds made.  Not a settled one, and not a size the MTP's own windows measure
+// (their price also decides for those windows).
+bool DraftPolicy::unsettled(int t) const {
+    return lookup_retry_ && cost_n_[t] < kSettled && !(mtp_n_[t] > 0.0);
+}
+
+double DraftPolicy::retry_rounds(int t) const {
+    if (!unsettled(t)) return kStaleRounds;
+    return retry_[t] > 0.0 ? retry_[t] : kRetryMin;
+}
+
+bool DraftPolicy::lookup_stale(int t) const { return cost_n_[t] > 0 && rounds_ - last_[t] > retry_rounds(t); }
+
+bool DraftPolicy::reprice(int t, double ms) {
+    const double was = cost_[t];
+    retry_[t] = ms < kRetryOk * was ? kRetryMin : std::min(2.0 * retry_rounds(t), kStaleRounds);
+    if (ms >= was) return false;       // not cheaper: averaged in as any round
+    cost_[t] = ms;                     // a stall or a cold cache can only lengthen a round, so the shorter time is the better price
+    return true;
+}
+
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
@@ -80,12 +107,12 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
         // a wider size whose cost has gone stale - or was never measured at all - is re-measured here too,
         // so one slow stretch cannot price it out for good and a profitable shorter lookup cannot starve the
         // wider sizes into permanent silence (#1252; Strata@4179c749)
-        if (best_t < t_full && q >= 0.85 && (cost_n_[t_full] < kProbes || stale(t_full))) p.t = t_full;
+        if (best_t < t_full && q >= 0.85 && (cost_n_[t_full] < kProbes || lookup_stale(t_full))) p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
-    if (t_full > p.t && (cost_n_[t_full] < kProbes || stale(t_full)) && q >= 0.85) {
+    if (t_full > p.t && (cost_n_[t_full] < kProbes || lookup_stale(t_full)) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
     }
@@ -95,7 +122,8 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     if (round_ms > 0) {
-        cost_[t] = cost_n_[t] > 0 ? (1.0 - kCostAlpha) * cost_[t] + kCostAlpha * round_ms : round_ms;
+        if (!(lookup && unsettled(t) && lookup_stale(t) && reprice(t, round_ms)))
+            cost_[t] = cost_n_[t] > 0 ? (1.0 - kCostAlpha) * cost_[t] + kCostAlpha * round_ms : round_ms;
         cost_n_[t] += 1.0;
         last_[t] = rounds_;
     }
