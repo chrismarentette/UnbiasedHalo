@@ -222,6 +222,13 @@ private:
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
+    /// STRATA_Q8_PACKED (unbiased-halo:183b72): repack the planned dense Q8_0 projections out of the still-live
+    /// host blob, upload the bitwise-equal packed copies and register them under their `dense_ + off` pointers.
+    /// LOAD TIME ONLY (never inside a graph capture); fail-soft: anything that cannot be had stays on the exact
+    /// unpacked Q8_0 GEMV.  ~MtpDrafter unregisters and frees every entry BEFORE `dense_` goes away.
+    void pack_dense_q8(const std::vector<uint8_t>& blob);
+    struct PackedEntry { const void* key; void* dev; };   ///< key: the registered `dense_ + off` device pointer
+    std::vector<PackedEntry> packed_dense_;               ///< owned packed copies, in registration order
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
