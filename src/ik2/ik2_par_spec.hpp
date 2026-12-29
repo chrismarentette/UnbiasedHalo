@@ -16,6 +16,8 @@
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALIAS_SLOT_KV     alias slot > 0 global context cache onto slot 0
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_DROP_F_RNN        omit f_rnn when binding a slot's DSpark state
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_IGNORE_F_RNN_POS  allow DSpark propose() even when f_rnn_pos is stale
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_NO_INTERLEAVE_CAP ignore active decode writers when sizing prefill chunk
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALIAS_BATCH_ROWS  overlap row offsets in batched speculative verify plan
 #pragma once
 
 #include <algorithm>
@@ -221,6 +223,93 @@ inline void partition_par_slots(const std::vector<int>& chosen_B,
         if (chosen_B[i] >= 2) spec_idx.push_back((int) i);
         else plain_idx.push_back((int) i);
     }
+}
+
+/// Default prefill chunk cap when active decode writers (`phase == 2`) are waiting in `--parallel`.
+/// Bounds worst-case peer-prefill stall while preserving full `chunk` speed for solo prefill.
+constexpr size_t kInterleavePrefillChunk = 256;
+
+/// Dynamically sizes the next prefill chunk for a `phase == 1` reader:
+///   * When active decode writers exist, caps the chunk at `kInterleavePrefillChunk` so writers
+///     are serviced after every bounded chunk (kills multi-second peer-prefill stalls).
+///   * When `need_early_anchor` is true (724603 first-chunk rule), caps the chunk at 512.
+///   * When neither applies (solo prefill), returns `min(base_chunk, rem)` (0% TTFT regression).
+inline size_t interleave_prefill_chunk(size_t base_chunk, size_t rem,
+                                       bool has_active_writers,
+                                       bool need_early_anchor) {
+    if (rem == 0 || base_chunk == 0) return 0;
+    size_t lim = base_chunk;
+#ifndef STRATA_NEGCTL_IK2_PAR_SPEC_NO_INTERLEAVE_CAP
+    if (has_active_writers && lim > kInterleavePrefillChunk) {
+        lim = kInterleavePrefillChunk;
+    }
+#else
+    (void) has_active_writers;
+#endif
+    if (need_early_anchor && rem > 512 && lim > 512) {
+        lim = 512;
+    }
+    return std::min(lim, rem);
+}
+
+/// One slot packed into a multi-slot batched speculative verify plan.
+struct SpecBatchSlot {
+    int req_idx = -1;
+    int slot = -1;
+    int pos0 = 0;
+    int B = 0;
+    int src = 0;
+    int row_offset = 0;
+};
+
+/// Contiguous row-packing plan for multi-slot batched speculative verify.
+/// Guarantees strictly non-overlapping `[row_offset, row_offset + B)` slices within `max_batch_rows`.
+struct SpecBatchPlan {
+    std::vector<SpecBatchSlot> slots;
+    int total_rows = 0;
+    int max_rows = 0;
+    bool can_batch() const { return slots.size() >= 2; }
+};
+
+inline SpecBatchPlan plan_spec_batch(const std::vector<int>& spec_req_idx,
+                                     const std::vector<int>& req_slots,
+                                     const std::vector<int>& req_pos0,
+                                     const std::vector<int>& chosen_B,
+                                     const std::vector<int>& chosen_src,
+                                     int max_batch_rows = kMaxBlock) {
+    SpecBatchPlan plan;
+    plan.max_rows = max_batch_rows;
+    int off = 0;
+    for (int ri : spec_req_idx) {
+        if (ri < 0 || (size_t) ri >= chosen_B.size() || (size_t) ri >= req_slots.size() ||
+            (size_t) ri >= req_pos0.size() || (size_t) ri >= chosen_src.size()) {
+            continue;
+        }
+        const int B = chosen_B[(size_t) ri];
+        if (B < 2 || off + B > max_batch_rows) continue;
+        SpecBatchSlot s;
+        s.req_idx = ri;
+        s.slot = req_slots[(size_t) ri];
+        s.pos0 = req_pos0[(size_t) ri];
+        s.B = B;
+        s.src = chosen_src[(size_t) ri];
+#ifdef STRATA_NEGCTL_IK2_PAR_SPEC_ALIAS_BATCH_ROWS
+        s.row_offset = 0;
+#else
+        s.row_offset = off;
+#endif
+        off += B;
+        plan.slots.push_back(s);
+    }
+    plan.total_rows = off;
+    return plan;
+}
+
+/// Rollback position count for a verified speculative slot of width `B` that kept `m` tokens.
+/// Returns `m` when rollback is required (`m < B`), or `-1` when all `B` tokens were accepted.
+inline int spec_batch_rollback_offset(int B, int m) {
+    if (B <= 0 || m < 0) return -1;
+    return m < B ? m : -1;
 }
 
 }  // namespace par_spec

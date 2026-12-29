@@ -8602,13 +8602,19 @@ int main(int argc, char** argv) {
                     }
                 }
                 // one prompt pass: the earliest reader's (act is in arrival order)
+                bool has_active_writers = false;
+                for (const auto& rr : act)
+                    if (rr.phase == 2) {
+                        has_active_writers = true;
+                        break;
+                    }
                 for (auto& r : act) {
                     if (r.phase != 1) continue;
                     bind_slot(M, r.slot);
                     const size_t rem = r.ids.size() - r.p0;
-                    size_t lim = (size_t) chunk;
-                    if (r.cached == 0 && !r.early_snap && rem > 512 && lim > 512) lim = 512;
-                    const int n = (int) std::min(lim, rem);
+                    const bool need_early_anchor = (r.cached == 0 && !r.early_snap && rem > 512);
+                    const int n = (int) ik2::par_spec::interleave_prefill_chunk(
+                        (size_t) chunk, rem, has_active_writers, need_early_anchor);
                     const bool last_c = r.p0 + n == r.ids.size();
                     std::vector<float> lo;
                     beat("a prompt pass (--parallel)");

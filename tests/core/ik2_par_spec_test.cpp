@@ -13,6 +13,8 @@
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALIAS_SLOT_KV
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_DROP_F_RNN
 //   -DSTRATA_NEGCTL_IK2_PAR_SPEC_IGNORE_F_RNN_POS
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_NO_INTERLEAVE_CAP
+//   -DSTRATA_NEGCTL_IK2_PAR_SPEC_ALIAS_BATCH_ROWS
 #include "../../frontend/multislot_router.hpp"
 #include "../../include/strata/spec/suffix_drafter.hpp"
 #include "../../src/ik2/ik2_multislot.hpp"
@@ -399,6 +401,53 @@ void test_emit_plans_and_bgen_router_roundtrip() {
           "router_spec_bdone_free");
 }
 
+void test_prefill_decode_interleave_and_spec_batch_plan() {
+    // Solo prefill keeps full unthrottled chunk (0% TTFT regression).
+    check(ik2::par_spec::interleave_prefill_chunk(2048, 3000, false, false) == 2048,
+          "interleave_solo_full_chunk");
+    // Solo prefill with 724603 early-anchor rule caps first chunk at 512.
+    check(ik2::par_spec::interleave_prefill_chunk(2048, 3000, false, true) == 512,
+          "interleave_solo_early_anchor_512");
+    // Concurrent prefill with active decode writers caps at kInterleavePrefillChunk (256).
+    check(ik2::par_spec::interleave_prefill_chunk(2048, 3000, true, false) ==
+              ik2::par_spec::kInterleavePrefillChunk,
+          "interleave_active_writers_capped_256");
+    check(ik2::par_spec::interleave_prefill_chunk(2048, 3000, true, true) ==
+              ik2::par_spec::kInterleavePrefillChunk,
+          "interleave_active_writers_and_early_anchor_256");
+    // Short remainder and zero inputs.
+    check(ik2::par_spec::interleave_prefill_chunk(2048, 100, true, false) == 100,
+          "interleave_short_rem");
+    check(ik2::par_spec::interleave_prefill_chunk(2048, 0, true, false) == 0,
+          "interleave_zero_rem");
+
+    // Dual-slot batched speculative verify plan: non-overlapping contiguous row offsets.
+    const std::vector<int> spec_idx = {0, 1};
+    const std::vector<int> req_slots = {0, 1};
+    const std::vector<int> req_pos0 = {100, 200};
+    const std::vector<int> chosen_B = {3, 4};
+    const std::vector<int> chosen_src = {1, 2};
+    const auto plan = ik2::par_spec::plan_spec_batch(spec_idx, req_slots, req_pos0, chosen_B, chosen_src, 8);
+    check(plan.can_batch() && plan.total_rows == 7 && plan.slots.size() == 2,
+          "spec_batch_dual_slot_fits");
+    check(plan.slots[0].row_offset == 0 && plan.slots[0].B == 3 &&
+              plan.slots[1].row_offset == 3 && plan.slots[1].B == 4,
+          "spec_batch_non_overlapping_offsets");
+    check(plan.slots[0].slot == 0 && plan.slots[0].pos0 == 100 &&
+              plan.slots[1].slot == 1 && plan.slots[1].pos0 == 200,
+          "spec_batch_preserves_slot_metadata");
+
+    // Overflow guard: 5 + 5 > 8 packs only slot 0.
+    const auto over = ik2::par_spec::plan_spec_batch(spec_idx, req_slots, req_pos0, {5, 5}, chosen_src, 8);
+    check(!over.can_batch() && over.total_rows == 5 && over.slots.size() == 1,
+          "spec_batch_overflow_guard");
+
+    // Rollback offset calculation.
+    check(ik2::par_spec::spec_batch_rollback_offset(4, 4) == -1, "spec_rollback_full_accept");
+    check(ik2::par_spec::spec_batch_rollback_offset(4, 2) == 2, "spec_rollback_partial_accept");
+    check(ik2::par_spec::spec_batch_rollback_offset(4, 1) == 1, "spec_rollback_zero_drafts_accept");
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +458,7 @@ int main() {
     test_verify_greedy_and_corrupted_draft_recovery();
     test_multislot_lookup_dspark_0ulp_parity_vs_solo();
     test_emit_plans_and_bgen_router_roundtrip();
+    test_prefill_decode_interleave_and_spec_batch_plan();
 
     std::printf("ik2_par_spec_test: %d/%d passed\n", g_passed, g_passed + g_failed);
     return g_failed == 0 ? 0 : 1;
