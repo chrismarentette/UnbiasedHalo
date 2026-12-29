@@ -378,7 +378,8 @@ void nc_mxfp4_experts_planar_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool force_split_k_1 = false);
 
 // id:8075d1: engine records the current forward's token count once per forward so the
 // grouped-MXFP4 dispatch can pick legacy INT8 for prefill and fp16 for small-M forwards.

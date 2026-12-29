@@ -82,14 +82,18 @@ public:
     int num_threads() const { return num_threads_; }
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
+    // When deterministic == true, W2 runs with static row-tile ownership in fixed group order
+    // (0..n_groups-1) directly into out_accum so output is bit-identical across schedules and thread counts.
     void run_groups(const CpuExpertGroup* groups, int n_groups,
                     const float* latent_in_all, float* out_accum, int n_tokens,
-                    int latent_dim, int inter_dim, float clamp_scale);
+                    int latent_dim, int inter_dim, float clamp_scale,
+                    bool deterministic = false);
 
     // Zero-syscall async dispatch on persistent coordinator thread
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
-                            int latent_dim, int inter_dim, float clamp_scale);
+                            int latent_dim, int inter_dim, float clamp_scale,
+                            bool deterministic = false);
     void wait_groups_async();
 
     // Single-task convenience wrapper (unit tests)
@@ -120,6 +124,7 @@ private:
     int cur_latent_dim_ = 768;
     int cur_inter_dim_ = 4096;
     float cur_clamp_ = 16.0f;
+    bool cur_det_ = false;
 
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
@@ -149,6 +154,7 @@ private:
     int async_latent_dim_ = 768;
     int async_inter_dim_ = 4096;
     float async_clamp_ = 16.0f;
+    bool async_det_ = false;
 };
 
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)

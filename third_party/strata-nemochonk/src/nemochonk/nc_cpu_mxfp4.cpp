@@ -675,14 +675,16 @@ void CpuMxfp4Pool::async_loop() {
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
         run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
-                   async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+                   async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_,
+                   async_det_);
         async_done_.store(true, std::memory_order_release);
     }
 }
 
 void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups,
                                       const float* latent_in_all, float* out_accum, int n_tokens,
-                                      int latent_dim, int inter_dim, float clamp_scale) {
+                                      int latent_dim, int inter_dim, float clamp_scale,
+                                      bool deterministic) {
     if (n_groups <= 0) {
         async_done_.store(true, std::memory_order_release);
         return;
@@ -695,6 +697,7 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     async_latent_dim_ = latent_dim;
     async_inter_dim_ = inter_dim;
     async_clamp_ = clamp_scale;
+    async_det_ = deterministic;
     async_done_.store(false, std::memory_order_release);
     async_epoch_.fetch_add(1, std::memory_order_seq_cst);
     if (async_sleeping_.load(std::memory_order_seq_cst) > 0) {
@@ -895,19 +898,20 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         constexpr int TILE = 32;
         const int tiles_per_grp = (H + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
-        float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
-        std::memset(my_out, 0, static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H) * sizeof(float));
+        float* my_out = cur_det_
+            ? cur_out_
+            : (tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H));
+        if (!cur_det_) {
+            std::memset(my_out, 0, static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H) * sizeof(float));
+        }
 
         std::vector<float> rot_tmp;
         std::vector<strata::quant::sk::BlockQ8_1_G64> qi_tmp;
         std::vector<float> sk_tile_out;
         int cached_sk_grp = -1;
 
-        while (true) {
-            int w = next_work_.fetch_add(1, std::memory_order_relaxed);
-            if (w >= total_work) break;
-            int g_i = w / tiles_per_grp;
-            int r0  = (w % tiles_per_grp) * TILE;
+        auto run_w2_tile = [&](int g_i, int tile) {
+            int r0  = tile * TILE;
             int r1  = std::min(r0 + TILE, H);
             const auto& grp = cur_groups_[g_i];
             const int cnt = grp.count;
@@ -1001,13 +1005,29 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                 }
             }
+        };
+
+        if (cur_det_) {
+            // Static disjoint row-tile ownership + canonical group order (0..n_groups-1).
+            for (int g_i = 0; g_i < n_groups; ++g_i) {
+                for (int tile = tid; tile < tiles_per_grp; tile += num_threads_) {
+                    run_w2_tile(g_i, tile);
+                }
+            }
+        } else {
+            while (true) {
+                int w = next_work_.fetch_add(1, std::memory_order_relaxed);
+                if (w >= total_work) break;
+                run_w2_tile(w / tiles_per_grp, w % tiles_per_grp);
+            }
         }
     }
 }
 
 void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
                               const float* latent_in_all, float* out_accum, int n_tokens,
-                              int latent_dim, int inter_dim, float clamp_scale) {
+                              int latent_dim, int inter_dim, float clamp_scale,
+                              bool deterministic) {
     if (n_groups <= 0) return;
     cur_groups_ = groups;
     cur_n_groups_ = n_groups;
@@ -1017,6 +1037,12 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     cur_latent_dim_ = latent_dim;
     cur_inter_dim_ = inter_dim;
     cur_clamp_ = clamp_scale;
+#ifdef STRATA_NEGCTL_NC_DET_MOE_CPU_UNORDERED
+    (void)deterministic;
+    cur_det_ = false;
+#else
+    cur_det_ = deterministic;
+#endif
 
     grp_inter_off_.resize(static_cast<size_t>(n_groups));
     int total_toks = 0;
@@ -1087,13 +1113,15 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     }
     run_phase(1);
 
-    const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
-    if (out_elems >= 4096 && num_threads_ > 1) {
-        run_phase(3);
-    } else {
-        for (int t = 0; t < num_threads_; ++t) {
-            const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
-            for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+    if (!cur_det_) {
+        const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
+        if (out_elems >= 4096 && num_threads_ > 1) {
+            run_phase(3);
+        } else {
+            for (int t = 0; t < num_threads_; ++t) {
+                const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+                for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+            }
         }
     }
 }

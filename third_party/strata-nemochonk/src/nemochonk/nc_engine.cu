@@ -3621,14 +3621,16 @@ struct NcEngine::Impl {
                                     peer.d_latent_in, p_grps + i, p_esc ? (p_esc + i) : nullptr,
                                     1, plan.max_peer_group_count,
                                     p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
-                                    L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                                    L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                                    det_moe);
                             },
                             [&](int n) {
                                 nc_mxfp4_experts_planar_grouped(
                                     peer.d_latent_in, p_grps, p_esc,
                                     n, plan.max_peer_group_count,
                                     p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
-                                    L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                                    L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                                    det_moe);
                             });
                     }
                 } else {
@@ -3676,7 +3678,7 @@ struct NcEngine::Impl {
                 plan.cpu_pool_lk = std::unique_lock<std::mutex>(cpu_pool_mu);
                 cpu_pool->start_groups_async(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                              h_latf, h_cpu, T, L,
-                                             cfg.expert_hidden_dim, cfg.clamp_scale);
+                                             cfg.expert_hidden_dim, cfg.clamp_scale, det_moe);
                 plan.cpu_async_started = true;
             }
         }
@@ -3765,14 +3767,16 @@ struct NcEngine::Impl {
                                 g.d_latent_in, dg_grps + i, g_esc ? (g_esc + i) : nullptr,
                                 1, plan.max_gpu_group_count,
                                 dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
-                                L, I, cfg.clamp_scale, g.stream);
+                                L, I, cfg.clamp_scale, g.stream,
+                                det_moe);
                         },
                         [&](int n) {
                             nc_mxfp4_experts_planar_grouped(
                                 g.d_latent_in, dg_grps, g_esc,
                                 n, plan.max_gpu_group_count,
                                 dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
-                                L, I, cfg.clamp_scale, g.stream);
+                                L, I, cfg.clamp_scale, g.stream,
+                                det_moe);
                         });
                 }
             } else {
@@ -3913,7 +3917,7 @@ struct NcEngine::Impl {
                 const float* h_lat_sync = sd2h ? reinterpret_cast<const float*>(g.h_router_d2h + lat_off) : g.h_latent_in;
                 std::lock_guard<std::mutex> cpu_lk(cpu_pool_mu);
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
-                                     h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
+                                     h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale, det_moe);
             }
             cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
                             cudaMemcpyHostToDevice, g.stream);

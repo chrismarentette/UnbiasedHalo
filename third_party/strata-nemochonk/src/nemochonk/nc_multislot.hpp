@@ -21,6 +21,8 @@
 //   -DSTRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_ULP bypass per-buffer ULP threshold in --check-batch (abff7e)
 //   -DSTRATA_NEGCTL_NC_CHECK_BATCH_IGNORE_EXACT bypass exact token/pos/mtp_pos/ckpt checks in --check-batch (abff7e)
 //   -DSTRATA_NEGCTL_NC_DET_MOE_UNORDERED   bypass sequential per-task/per-group MoE launch in deterministic mode (d0a57c)
+//   -DSTRATA_NEGCTL_NC_DET_MOE_PLANAR_SPLIT_K ignore force_split_k_1 in nc_planar_grouped_split_k (d0a57c R2)
+//   -DSTRATA_NEGCTL_NC_DET_MOE_CPU_UNORDERED ignore deterministic flag in CpuMxfp4Pool::run_groups (d0a57c R2)
 #pragma once
 
 #include <algorithm>
@@ -1329,6 +1331,21 @@ inline int nc_effective_promote_thresh(int requested, bool deterministic) {
 #else
     return deterministic ? 0 : requested;
 #endif
+}
+
+// Planar MXFP4 grouped W2 split-K selection. In production (force_split_k_1 == false),
+// chooses split_k in {1, 2, 4} to saturate CUs on low-group-count decode. In deterministic
+// verification mode (force_split_k_1 == true), forces split_k = 1 so no concurrent blockIdx.z
+// CTAs atomicAdd into the same latent_accum[tok * L + row] element even when n_groups == 1.
+inline int nc_planar_grouped_split_k(int n_groups, int nb2, bool force_split_k_1 = false) {
+#ifndef STRATA_NEGCTL_NC_DET_MOE_PLANAR_SPLIT_K
+    if (force_split_k_1) return 1;
+#else
+    (void)force_split_k_1;
+#endif
+    if (n_groups <= 16 && nb2 >= 16) return 4;
+    if (n_groups <= 32 && nb2 >= 8) return 2;
+    return 1;
 }
 
 }  // namespace strata::nemochonk

@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
 #include "nc_kernels.cuh"
+#include "nc_multislot.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
 
@@ -7699,16 +7700,16 @@ void nc_mxfp4_experts_planar_grouped(
     int n_groups, int max_group_count,
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
-    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
+    bool force_split_k_1) {
     if (n_groups <= 0 || max_group_count <= 0) return;
 
     const float inv_clamp = 1.0f / clamp_scale;
     const dim3 g1((inter_dim + 15) / 16, n_groups);
     const int nb2 = inter_dim >> 5;
     // Choose split-K across CUs so low-group-count decode (T=1, 8-16 experts) saturates all 40 gfx1151 CUs.
-    int split_k = 1;
-    if (n_groups <= 16 && nb2 >= 16) split_k = 4;
-    else if (n_groups <= 32 && nb2 >= 8) split_k = 2;
+    // Force split_k=1 in deterministic --check-batch mode so concurrent blockIdx.z CTAs never race on atomicAdd.
+    const int split_k = nc_planar_grouped_split_k(n_groups, nb2, force_split_k_1);
     const dim3 g2((latent_dim + 255) / 256, n_groups, split_k);
 
     const bool has_esc = (d_group_esc != nullptr);

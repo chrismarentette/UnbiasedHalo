@@ -478,11 +478,16 @@ if(STRATA_BUILD_TESTS)
   set_tests_properties(test_nc_check_batch_ulp PROPERTIES TIMEOUT 60)
 
   # NemoChonk --check-batch deterministic MoE W2 combine + RED negctl (unbiased-halo:d0a57c)
-  add_executable(test_nc_check_batch_det_moe tests/test_nc_check_batch_det_moe.cpp)
+  add_executable(test_nc_check_batch_det_moe
+    tests/test_nc_check_batch_det_moe.cpp
+    third_party/strata-nemochonk/src/nemochonk/nc_cpu_mxfp4.cpp
+    third_party/strata-nemochonk/src/quant/sk_codecs.cpp)
   target_include_directories(test_nc_check_batch_det_moe PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/include")
   target_compile_definitions(test_nc_check_batch_det_moe PRIVATE
     NC_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  target_link_libraries(test_nc_check_batch_det_moe PRIVATE Threads::Threads)
   add_test(NAME test_nc_check_batch_det_moe COMMAND test_nc_check_batch_det_moe)
   set_tests_properties(test_nc_check_batch_det_moe PROPERTIES TIMEOUT 60)
 
