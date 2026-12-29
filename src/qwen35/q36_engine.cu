@@ -27,7 +27,6 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/engine.hpp"
-#include "strata/qwen35/q36_gdn_group_policy.hpp"
 #include "q36_kernels.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -1889,22 +1888,8 @@ struct Engine {
             float* al_b = verify ? v_alpha[li] : alpha;
             float* be_b = verify ? v_beta[li] : beta;
             prep_in(T);
-            // 1b7c89: qkv and zg share the one xq image; when both are registered packed Q8_0 the grouped
-            // launch (native_mmvq_q8_packed_group, wave-2 e16246's bit-exact grouped kernel - the same per-row
-            // reduction order as the packed single kernel) runs them in one launch.  False (STRATA_Q8_PACKED=0,
-            // an unregistered weight, T > kGemmT, ncols > 1 without the exact layout): the exact two apply()
-            // calls below, unchanged.  The policy header mirrors native_q8_0_packed_eligible + kGemmT; the
-            // engine's verify flag never bypasses the grouped path (q36_gdn_group_policy.hpp's convention).
-            if (strata::qwen35::q36_gdn_qkv_zg_group_eligible(L.qkv.type, L.zg.type, L.qkv.n_in, L.zg.n_in,
-                                                             L.qkv.n_out, L.zg.n_out, T, kGemmT, verify_k) &&
-                K::native_mmvq_q8_packed_group(K::MmvqPackedGroup{{L.qkv.d, L.zg.d}, {qkv_b, z},
-                                                                 {L.qkv.n_out, L.zg.n_out}, 2},
-                                               xq, L.qkv.n_in, T, st)) {
-                // one grouped launch; bitwise the two apply() calls
-            } else {
-                apply(L.qkv, xq, qkv_b, T);
-                apply(L.zg, xq, z, T);
-            }
+            apply(L.qkv, xq, qkv_b, T);
+            apply(L.zg, xq, z, T);
             if (T <= kGemmT) {
                 k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
                                                                       HV);
