@@ -7478,8 +7478,10 @@ bool NcEngine::forward_input_impl(int slot_id, const int* token_ids, const uint1
         auto& gl_shared = impl_->gpus[(size_t)(n_gpus - 1)];
         auto& gl = impl_->exec_ctx(n_gpus - 1, sl, is_prefill);
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-        uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && (!token_ids || !impl_->mtp.loaded) &&
-                            nc_qtype_is_kquant(gl_shared.head_vocab_active ? gl_shared.head_short.w_lo.qtype : gl_shared.output_w.qtype))
+        const bool do_mtp_update = nc_should_update_mtp(token_ids != nullptr, impl_->mtp.loaded, sl.skip_mtp_update);
+        uint8_t* head_q8 = nc_should_prequant_head_q8(
+                               chunk, is_last_chunk, token_ids != nullptr, impl_->mtp.loaded, sl.skip_mtp_update,
+                               nc_qtype_is_kquant(gl_shared.head_vocab_active ? gl_shared.head_short.w_lo.qtype : gl_shared.output_w.qtype))
                            ? gl.d_act_q8 : nullptr;
         nc_wide_read_rmsnorm(gl.d_streams, gl_shared.d_readout_logit,
                              gl_shared.d_final_norm_w, gl.d_final_h,
@@ -7487,7 +7489,7 @@ bool NcEngine::forward_input_impl(int slot_id, const int* token_ids, const uint1
 
         // If MTP is loaded, populate MTP KV cache for (token[done], prev_last_h) whenever continuing
         // an existing sequence (had_prev || done > 0), then batch-populate the remaining chunk - 1 pairs.
-        if (token_ids && impl_->mtp.loaded && !sl.skip_mtp_update) {
+        if (do_mtp_update) {
             if ((done > 0 || had_prev) && impl_->slot_mtp_pos_ref(sl) < opts_.max_ctx) {
                 impl_->run_mtp_step(sl, gl_shared, gl, cfg_, token_ids[done], sl.d_saved_last_h,
                                     nullptr, opts_.shortcut_overlap, 0, sl.stats);

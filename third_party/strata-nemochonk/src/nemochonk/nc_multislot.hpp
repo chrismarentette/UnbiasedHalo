@@ -17,6 +17,7 @@
 //   -DSTRATA_NEGCTL_NC_PROMO_NO_STREAM_FENCE omit per-slot dec_ctxs streams from promo/defer_free fence (P0-1)
 //   -DSTRATA_NEGCTL_NC_CONV_GUARD_ORDER     unlock conv_mu before ConvTelemGuard refresh runs (P0-2)
 //   -DSTRATA_NEGCTL_NC_ALLOW_ELASTIC_BATCH  allow --elastic combined with --batch > 1 (P0-3)
+//   -DSTRATA_NEGCTL_NC_HEAD_Q8_IGNORE_SKIP_MTP omit skip_mtp_update from head_q8 gate (cc22bd)
 #pragma once
 
 #include <algorithm>
@@ -806,6 +807,28 @@ inline std::vector<std::vector<int>> nc_make_check_batch_prompts(int check_n, in
         prompts.push_back(std::move(s));
     }
     return prompts;
+}
+
+// Single source of truth for whether forward_input_impl runs the post-trunk MTP KV catchup.
+inline bool nc_should_update_mtp(bool has_token_ids, bool mtp_loaded, bool skip_mtp_update) {
+    return has_token_ids && mtp_loaded && !skip_mtp_update;
+}
+
+// Single source of truth for whether nc_wide_read_rmsnorm fuses Q8_1 quantization of d_final_h
+// into d_act_q8 for the lm_head projection. It is safe (and REQUIRED by step_mtp_impl verify's
+// v_head_q8/v_short_q8 consumers) iff MTP KV catchup will NOT run immediately afterward and
+// overwrite d_act_q8. Under STRATA_NEGCTL_NC_HEAD_Q8_IGNORE_SKIP_MTP, reproduces the Wave-5
+// cc22bd bug where sl.skip_mtp_update replaced m.loaded=false without updating head_q8.
+inline bool nc_should_prequant_head_q8(int chunk, bool is_last_chunk,
+                                       bool has_token_ids, bool mtp_loaded,
+                                       bool skip_mtp_update, bool head_is_kquant) {
+#ifdef STRATA_NEGCTL_NC_HEAD_Q8_IGNORE_SKIP_MTP
+    (void)skip_mtp_update;
+    const bool mtp_update = has_token_ids && mtp_loaded;
+#else
+    const bool mtp_update = nc_should_update_mtp(has_token_ids, mtp_loaded, skip_mtp_update);
+#endif
+    return chunk <= 6 && is_last_chunk && !mtp_update && head_is_kquant;
 }
 
 }  // namespace strata::nemochonk
