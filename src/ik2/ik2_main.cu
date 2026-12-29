@@ -8271,6 +8271,7 @@ int main(int argc, char** argv) {
                 double t0 = 0, t1 = 0;
                 bool cancel = false;
                 bool early_snap = false;
+                int last_early_snap_pos = -1;
             };
             struct SlotH {
                 std::vector<int> hist;
@@ -8369,8 +8370,8 @@ int main(int argc, char** argv) {
                 SlotH& S = sh[r.slot];
                 if ((size_t) r.cached < r.ids.size()) {
                     S.hist = r.ids, S.sig = r.sig;
-                    Snap& sn = snaps[snap_next];
-                    snap_next = (snap_next + 1) % (int) snaps.size();
+                    const int si = ik2::ms::select_snap_victim(snaps, r.slot, g_par, snap_next);
+                    Snap& sn = snaps[si];
                     sn.pos = (int) S.hist.size(), sn.slot = r.slot;
                     bind_slot(M, r.slot);
                     snap_copy(sn, true);
@@ -8620,16 +8621,18 @@ int main(int argc, char** argv) {
                     if (last_c) sh[r.slot].last = std::move(lo);
                     r.p0 += n;
                     if (ik2::ms::should_save_early_snap((int) r.p0, r.cached, (int) r.ids.size(), last_c,
-                                                        r.early_snap)) {
+                                                        r.early_snap, r.last_early_snap_pos)) {
                         SlotH& S = sh[r.slot];
                         S.hist.assign(r.ids.begin(), r.ids.begin() + r.p0);
                         S.sig.assign(r.sig.begin(), r.sig.begin() + r.p0);
-                        Snap& sn = snaps[snap_next];
-                        snap_next = (snap_next + 1) % (int) snaps.size();
+                        S.last.clear();
+                        const int si = ik2::ms::select_snap_victim(snaps, r.slot, g_par, snap_next);
+                        Snap& sn = snaps[si];
                         sn.pos = (int) r.p0, sn.slot = r.slot;
                         bind_slot(M, r.slot);
                         snap_copy(sn, true);
                         r.early_snap = true;
+                        r.last_early_snap_pos = (int) r.p0;
                     }
                     const double ms = (now() - r.t0) * 1e3;
                     const double tps = (r.p0 - r.cached) / std::max(1e-3, ms / 1e3);

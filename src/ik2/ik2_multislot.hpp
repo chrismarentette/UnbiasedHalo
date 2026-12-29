@@ -322,21 +322,69 @@ inline BatchParityResult compare_batch_tokens(const std::vector<std::vector<int>
     return res;
 }
 
-/// Decides whether the prefill loop should save an early-prefix snapshot into the
-/// existing `snaps` ring before `prompt_done()` runs on the final chunk.
-/// Saves once after the first non-final chunk that advances past `cached`, so
-/// Turn-2 divergence before the Turn-1 prompt-end snapshot rolls back to a valid
-/// `sn.pos <= L` instead of falling through to `slot_reset(s), L = 0`.
-inline bool should_save_early_snap(int p0, int cached, int prompt_n, bool last_c, bool has_early_snap) {
+/// Decides whether the prefill loop should save an early-prefix or periodic snapshot
+/// into the `snaps` ring before `prompt_done()` runs on the final chunk.
+/// Saves on the first non-final chunk that advances past `cached`, and periodically
+/// whenever progress since `last_snap_pos` reaches `snap_period`.
+/// Guards `p0 > 0 && cached >= 0` so invalid offsets never trigger a save.
+inline bool should_save_early_snap(int p0, int cached, int prompt_n, bool last_c, bool has_early_snap,
+                                   int last_snap_pos = -1, int snap_period = 1024) {
 #ifdef STRATA_NEGCTL_IK2_EARLY_SNAP_DISABLE
     (void) p0;
     (void) cached;
     (void) prompt_n;
     (void) last_c;
     (void) has_early_snap;
+    (void) last_snap_pos;
+    (void) snap_period;
     return false;
 #else
-    return !last_c && !has_early_snap && p0 > cached && p0 < prompt_n;
+    if (last_c || p0 <= 0 || cached < 0 || p0 <= cached || p0 >= prompt_n) return false;
+    if (!has_early_snap) return true;
+    return last_snap_pos >= 0 && snap_period > 0 && (p0 - last_snap_pos) >= snap_period;
+#endif
+}
+
+/// Selects a victim snapshot index using per-slot ring partitioning and anchor retention.
+/// Partitions `snaps` evenly across `g_par` slots when `g_par > 1 && cap >= g_par`.
+/// Within the slot's partition `[lo, hi)`:
+///   1. Reuses any free/foreign entry (`pos < 0 || snap.slot != slot`) first.
+///   2. Retains the earliest valid snapshot (smallest `pos`, the anchor) whenever `hi - lo >= 2`.
+///   3. Round-robins among the remaining non-anchor entries using `snap_next`.
+template <class SnapT>
+inline int select_snap_victim(const std::vector<SnapT>& snaps, int slot, int g_par, int& snap_next) {
+    const int cap = (int) snaps.size();
+    if (cap <= 0) return -1;
+#ifdef STRATA_NEGCTL_IK2_SNAP_GLOBAL_FIFO
+    (void) slot;
+    (void) g_par;
+    const int idx = ((snap_next % cap) + cap) % cap;
+    snap_next = (idx + 1) % cap;
+    return idx;
+#else
+    int lo = 0;
+    int hi = cap;
+    if (g_par > 1 && cap >= g_par && slot >= 0 && slot < g_par) {
+        const int per = cap / g_par;
+        lo = slot * per;
+        hi = (slot == g_par - 1) ? cap : (lo + per);
+    }
+    for (int i = lo; i < hi; ++i) {
+        if (snaps[i].pos < 0 || snaps[i].slot != slot) return i;
+    }
+    const int span = hi - lo;
+    if (span <= 1) return lo;
+    int anchor = lo;
+    for (int i = lo + 1; i < hi; ++i) {
+        if (snaps[i].pos < snaps[anchor].pos) anchor = i;
+    }
+    const int start = lo + (((snap_next % span) + span) % span);
+    snap_next = (snap_next + 1) % span;
+    for (int off = 0; off < span; ++off) {
+        const int idx = lo + ((start - lo + off) % span);
+        if (idx != anchor) return idx;
+    }
+    return anchor;
 #endif
 }
 
