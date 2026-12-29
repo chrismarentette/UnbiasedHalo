@@ -189,9 +189,24 @@ private:
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
+    bool record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err);
+    bool record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err);
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    bool capture_chain(int T, int max_steps, bool coupled, std::string& err);
+    bool capture_tail(int max_steps, bool coupled, std::string& err);
+    bool use_baked_src_R() const { return !force_on_ && src_R_ != nullptr && src_R_ != window_R_; }
     cudaGraphExec_t step_exec_[9] = {};
+    // Fused round(T) + step(1..max_steps-1) chain graph for min_p <= 0 && sfx_tok0 < 0
+    cudaGraphExec_t chain_exec_[9][8] = {};
+    cudaGraphExec_t chain_exec_c_[9][8] = {};
+    // Fused step(1..max_steps-1) tail graph for sfx_tok0 >= 0 && min_p <= 0
+    cudaGraphExec_t tail_exec_[8] = {};
+    cudaGraphExec_t tail_exec_c_[8] = {};
+    const float* round_src_R_[9] = {};
+    const float* round_src_R_c_[9] = {};
+    const float* chain_src_R_[9][8] = {};
+    const float* chain_src_R_c_[9][8] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);

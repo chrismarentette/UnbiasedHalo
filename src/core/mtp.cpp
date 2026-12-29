@@ -138,6 +138,10 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : step_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : round_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : step_exec_c_) if (e) cudaGraphExecDestroy(e);
+    for (auto& row : chain_exec_) for (auto& e : row) if (e) cudaGraphExecDestroy(e);
+    for (auto& row : chain_exec_c_) for (auto& e : row) if (e) cudaGraphExecDestroy(e);
+    for (auto& e : tail_exec_) if (e) cudaGraphExecDestroy(e);
+    for (auto& e : tail_exec_c_) if (e) cudaGraphExecDestroy(e);
     if (cparams_) cudaFree(cparams_);
     if (cring_) cudaFree(cring_);
     if (dinv_) cudaFree(dinv_);
@@ -517,18 +521,19 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     cudaGetLastError();
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // engine-latency, STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 elsewhere opt-in, =0 off): the draft stream at the
-    // highest priority.  ROCm hands out hardware queues per priority (GPU_MAX_HW_QUEUES per level), so the drafter gets a
-    // queue of its own: its round no longer waits behind the commit graph that the verifier's stream launched just before
-    // it (the commit is only needed by the next window, and now runs beside the draft).  R9700, UD-Q4_K_XL: draft wall
-    // 5.8 -> 3.5 ms a window (notes-latency.md).
+    // engine-latency, STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201 and gfx1151, =1 elsewhere opt-in, =0 off): the
+    // draft stream at the highest priority.  ROCm hands out hardware queues per priority (GPU_MAX_HW_QUEUES per level),
+    // so the drafter gets a queue of its own: its round no longer waits behind the commit graph that the verifier's
+    // stream launched just before it (the commit is only needed by the next window, and now runs beside the draft).
+    // R9700, UD-Q4_K_XL: draft wall 5.8 -> 3.5 ms a window (notes-latency.md).
     {
         static const bool hip_prio = [] {
             if (const char* v = std::getenv("STRATA_MTP_HIP_PRIO"); v != nullptr && *v != 0) return std::atoi(v) != 0;
             int dev = 0;
             cudaDeviceProp prop{};
             return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                   strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
+                   (strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName) ||
+                    strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName));
         }();
         int lo = 0, hi = 0;
         if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
@@ -1466,52 +1471,89 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
-bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
-    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
-    if (exec) return true;
+bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
-    g_mp.init();   // (its allocation before the capture)
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     g_mp.base = 0;
-    bool ok = true;
     // coupled: the request's chain and the penalty history's base, for this round's drafts
-    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs);
     // the catch-up: the layer's front for the window's T cells (their K/V), then its rest for row a only, on row
     // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1; the draft chain is
-    // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
+    // either fused (chain_exec_) or one graph per step (capture_step) so the host can stop it when unlikely
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
-#if defined(STRATA_USE_HIP)   // AMD keeps its separate copies
-    copy_i32_from_mapped(tok_, m_tok_, T, cs_);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) 2 * T * 4, cs_);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) 2 * T * NH, cs_);
-    copy_i32_from_mapped(row_, m_row_, 2, cs_);
-    copy_from_mapped(Rin_, window_R_, (int64_t) T * HCN, cs_);
-    copy_i32_from_mapped(step_ + ra * 4, m_step_ + ra * 4, 4, cs_);
-    copy_i32_from_mapped(pos_ + ra * NH, m_pos_ + ra * NH, NH, cs_);
-#else   // the draft round's seven inputs in one launch
-    const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
-                              {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
-                              {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
-    copy_from_mapped_multi(in, 7, cs_);
-#endif
-    ok = record_front(T, 0, cs_, err);
+    const bool baked_src = use_baked_src_R();
+    if (baked_src) {
+        const MappedCopy in[6] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
+                                  {row_, m_row_, 2}, {step_ + ra * 4, m_step_ + ra * 4, 4},
+                                  {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
+        copy_from_mapped_multi(in, 6, cs);
+        if (cudaMemcpyAsync(Rin_, src_R_, (size_t) T * (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs) !=
+            cudaSuccess) {
+            g_mp.base = -1;
+            err = "mtp: captured src_R_ -> Rin_ copy failed";
+            return false;
+        }
+    } else {
+        const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
+                                  {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
+                                  {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
+        copy_from_mapped_multi(in, 7, cs);
+    }
+    bool ok = record_front(T, 0, cs, err);
     if (ok) {
         if (T > 1) {
-            copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
-            native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+            copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs);
+            native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs);
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
-        ok = record_rest(ra, cs_, err);
+        ok = record_rest(ra, cs, err);
         coupled_rec_ = false;
     }
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
-    if (ok) g_mp.stamp(16, cs_);
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs, probs_, m_prob_);
+    if (ok) g_mp.stamp(16, cs);
     g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs);   // chain_launch: step 1's input
+    return ok;
+}
+
+bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err) {
+    using namespace strata::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    const int row = max_t_ + j - 1;
+    const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
+                              {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
+    copy_from_mapped_multi(in, 2, cs);
+    coupled_rec_ = coupled;
+    coupled_j_ = j;
+    g_mp.base = j < kMpGraphs ? j : -1;
+    bool ok = record_forward(1, row, cs, err);
+    coupled_rec_ = false;
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs, probs_, m_prob_);
+    if (ok) g_mp.stamp(16, cs);
+    g_mp.base = -1;
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs);   // chain_launch: step j+1's input
+    return ok;
+}
+
+bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
+    cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+    const float*& saved_src = coupled ? round_src_R_c_[T] : round_src_R_[T];
+    const float* want_src = use_baked_src_R() ? src_R_ : window_R_;
+    if (exec && saved_src != want_src) {
+        cudaStreamSynchronize(cs_);
+        cudaGraphExecDestroy(exec);
+        exec = nullptr;
+        saved_src = nullptr;
+    }
+    if (exec) return true;
+    g_mp.init();   // (its allocation before the capture)
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    const bool ok = record_round_body(T, coupled, cs_, err);
+    if (!finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err)) return false;
+    saved_src = want_src;
+    return true;
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -1519,29 +1561,50 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
-    using namespace strata::kernels;
-    const int64_t HCN = g_->hc * g_->n_embd;
-    const int row = max_t_ + j - 1;
     g_mp.init();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
-#if defined(STRATA_USE_HIP)
-    copy_i32_from_mapped(step_ + row * 4, m_step_ + row * 4, 4, cs_);
-    copy_i32_from_mapped(pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head, cs_);
-#else
-    const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
-                              {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
-    copy_from_mapped_multi(in, 2, cs_);
-#endif
-    coupled_rec_ = coupled;
-    coupled_j_ = j;
-    g_mp.base = j < kMpGraphs ? j : -1;
-    bool ok = record_forward(1, row, cs_, err);
-    coupled_rec_ = false;
-    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
-    if (ok) g_mp.stamp(16, cs_);
-    g_mp.base = -1;
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    const bool ok = record_step_body(j, coupled, cs_, err);
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+}
+
+bool MtpDrafter::capture_chain(int T, int max_steps, bool coupled, std::string& err) {
+    if (T < 1 || T >= 9 || max_steps < 2 || max_steps >= 8) {
+        err = "mtp: chain_exec arguments out of range";
+        return false;
+    }
+    cudaGraphExec_t& exec = coupled ? chain_exec_c_[T][max_steps] : chain_exec_[T][max_steps];
+    const float*& saved_src = coupled ? chain_src_R_c_[T][max_steps] : chain_src_R_[T][max_steps];
+    const float* want_src = use_baked_src_R() ? src_R_ : window_R_;
+    if (exec && saved_src != want_src) {
+        cudaStreamSynchronize(cs_);
+        cudaGraphExecDestroy(exec);
+        exec = nullptr;
+        saved_src = nullptr;
+    }
+    if (exec) return true;
+    g_mp.init();
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin chain capture"; return false; }
+    bool ok = record_round_body(T, coupled, cs_, err);
+    for (int j = 1; ok && j < max_steps; ++j)
+        ok = record_step_body(j, coupled, cs_, err);
+    if (!finish_capture(cs_, ok, exec, coupled ? "chain (coupled)" : "chain", err)) return false;
+    saved_src = want_src;
+    return true;
+}
+
+bool MtpDrafter::capture_tail(int max_steps, bool coupled, std::string& err) {
+    if (max_steps < 2 || max_steps >= 8) {
+        err = "mtp: tail_exec arguments out of range";
+        return false;
+    }
+    cudaGraphExec_t& exec = coupled ? tail_exec_c_[max_steps] : tail_exec_[max_steps];
+    if (exec) return true;
+    g_mp.init();
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin tail capture"; return false; }
+    bool ok = true;
+    for (int j = 1; ok && j < max_steps; ++j)
+        ok = record_step_body(j, coupled, cs_, err);
+    return finish_capture(cs_, ok, exec, coupled ? "tail (coupled)" : "tail", err);
 }
 
 void MtpDrafter::kv_restore(int64_t upto) {
@@ -1755,12 +1818,22 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
-    if (!capture_round(T, cp, err)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
-    for (int j = 1; j < max_steps; ++j)
-        if (!capture_step(j, cp, err)) return false;
+    const bool use_chain = (min_p <= 0.0f && sfx_tok0 < 0 && max_steps >= 2 && max_steps < 8);
+    const bool use_tail = (min_p <= 0.0f && sfx_tok0 >= 0 && max_steps >= 2 && max_steps < 8);
+    if (use_chain) {
+        if (!capture_chain(T, max_steps, cp, err)) return false;
+    } else {
+        if (!capture_round(T, cp, err)) return false;
+        if (use_tail) {
+            if (!capture_tail(max_steps, cp, err)) return false;
+        } else {
+            for (int j = 1; j < max_steps; ++j)
+                if (!capture_step(j, cp, err)) return false;
+        }
+    }
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -1782,7 +1855,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[1] = 0;
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!stage_source_R(T, err)) return false;
+    if (!use_baked_src_R() && !stage_source_R(T, err)) return false;
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
     const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
@@ -1802,19 +1875,28 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
     int n = 0;
     if (min_p <= 0.0f && sfx_tok0 < 0 && max_steps > 0) {
-        strata::core::GapTimer hg_round(strata::core::kGapRound);
-        if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        hg_round.stop();
-        for (int j = 1; j < max_steps; ++j) {
-            strata::core::GapTimer hg_step(strata::core::kGapStep);
-            if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
-                err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+        if (use_chain) {
+            strata::core::GapTimer hg_round(strata::core::kGapRound);
+            if (cudaGraphLaunch(cp ? chain_exec_c_[T][max_steps] : chain_exec_[T][max_steps], cs_) != cudaSuccess) {
+                err = std::string("mtp draft chain: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            hg_step.stop();
+            hg_round.stop();
+        } else {
+            strata::core::GapTimer hg_round(strata::core::kGapRound);
+            if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            hg_round.stop();
+            for (int j = 1; j < max_steps; ++j) {
+                strata::core::GapTimer hg_step(strata::core::kGapStep);
+                if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
+                    err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                hg_step.stop();
+            }
         }
         (void) cudaStreamQuery(cs_);
         prefetch_ple(tokens[a]);
@@ -1875,6 +1957,29 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (probs) probs[0] = pj;
         n = 1;
         const bool skip_tail = sfx_tok0 >= 0 && drafts[0] == sfx_tok0;
+        if (!skip_tail && use_tail) {
+            if (dt) cudaEventRecord(g_dt.eb[1], cs_);
+            tl = Clock::now();
+            strata::core::GapTimer hg_step(strata::core::kGapStep);
+            if (cudaGraphLaunch(cp ? tail_exec_c_[max_steps] : tail_exec_[max_steps], cs_) != cudaSuccess) {
+                err = std::string("mtp draft tail: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            hg_step.stop();
+            if (dt) g_dt.launch_ms += hms(tl);
+            if (dt) cudaEventRecord(g_dt.ea[1], cs_);
+            (void) cudaStreamQuery(cs_);
+            for (int j = 1; j < max_steps; ++j) {
+                prefetch_ple(drafts[j - 1]);
+                tl = Clock::now();
+                { const strata::core::GapTimer hg_wait(strata::core::kGapHostWait); wait_step(j); }
+                if (dt) g_dt.waitj_ms += hms(tl);
+                drafts[j] = ((volatile int32_t*) h_out_)[j];
+                pj = ((volatile float*) h_prob_)[j];
+                if (probs) probs[j] = pj;
+                ++n;
+            }
+        } else
         for (int j = 1; j < max_steps && !skip_tail && (min_p <= 0.0f || pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
@@ -1907,10 +2012,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             float ms = 0;
             double r = 0, s = 0, gp = 0;
             if (cudaEventElapsedTime(&ms, g_dt.eb[0], g_dt.ea[0]) == cudaSuccess) r = ms;
-            for (int j = 1; j < n; ++j) {
+            const int ev_hi = use_tail ? std::min(n, 2) : n;
+            for (int j = 1; j < ev_hi; ++j) {
                 if (cudaEventElapsedTime(&ms, g_dt.eb[j], g_dt.ea[j]) == cudaSuccess) s += ms;
                 if (cudaEventElapsedTime(&ms, g_dt.ea[j - 1], g_dt.eb[j]) == cudaSuccess) gp += ms;
             }
+            (void) cudaGetLastError();
             g_dt.round_ms += r; g_dt.step_ms += s; g_dt.gap_ms += gp;
             g_dt.steps += n - 1; ++g_dt.rounds;
             g_dt.wall_ms += ms_since(t0);
@@ -1993,7 +2100,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!stage_source_R(T, err)) return false;
+    if (!use_baked_src_R() && !stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = false;
     { const strata::core::GapTimer hg_round(strata::core::kGapRound);
