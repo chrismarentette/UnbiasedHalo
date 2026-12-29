@@ -1080,10 +1080,11 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_wmma_hip(
         const int col0 = warp * 128 + lane * 4;
         #pragma unroll 1
         for (int q = 0; q < GM; ++q) {
-            float v[4] = {0.f, 0.f, 0.f, 0.f};
             float sc = 0.f;
-            uint32_t wh = 0u, wl = 0u;
+            uint32_t wh = 0u;
             if (q < cnt) {
+                float v[4];
+                uint32_t wl = 0u;
                 const int tok = order[s0 + q] / K10;
                 const __nv_bfloat16* zr = zb + static_cast<size_t>(tok) * COLS + col0;
                 #pragma unroll
@@ -1114,28 +1115,24 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_wmma_hip(
                 const int k_off = sbi * 256 + sub16 * 16;
                 float wsc = 0.0f;
                 const ncx_ifrag b = load_iq_ifrag<CODE>(sb, sub16, hh, wsc);
-                ncx_i8 itile[NT_M];
-                #pragma unroll
-                for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
-#if defined(__GFX12__)
-                __builtin_amdgcn_s_setprio(1);
-#endif
-                #pragma unroll
-                for (int mi = 0; mi < NT_M; ++mi) {
-                    const ncx_ifrag a = ncx_load_a_i8_swz(xs, COLS, mi * 16 + n, k_off, hh);
-                    itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                }
-#if defined(__GFX12__)
-                __builtin_amdgcn_s_setprio(0);
-#endif
                 const int ch = k_off >> 7;
                 #pragma unroll
-                for (int mi = 0; mi < NT_M; ++mi)
+                for (int mi = 0; mi < NT_M; ++mi) {
+                    ncx_i8 itile = {0, 0, 0, 0, 0, 0, 0, 0};
+#if defined(__GFX12__)
+                    __builtin_amdgcn_s_setprio(1);
+#endif
+                    const ncx_ifrag a = ncx_load_a_i8_swz(xs, COLS, mi * 16 + n, k_off, hh);
+                    itile = ncx_wmma_i8(a, b, itile);
+#if defined(__GFX12__)
+                    __builtin_amdgcn_s_setprio(0);
+#endif
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         const int q = mi * 16 + ncx_tok(i, hh);
-                        facc[mi][i] = fmaf(static_cast<float>(itile[mi][i]), wsc * xsc[q * 6 + ch], facc[mi][i]);
+                        facc[mi][i] = fmaf(static_cast<float>(itile[i]), wsc * xsc[q * 6 + ch], facc[mi][i]);
                     }
+                }
             }
         } else {
             #pragma unroll 1
@@ -1244,28 +1241,24 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_wmma_hip(
                     const int lk_off = sl * 256 + sub16 * 16;
                     float wsc = 0.0f;
                     const ncx_ifrag b = load_iq_ifrag<CODE>(sb, sub16, hh, wsc);
-                    ncx_i8 itile[NT_M];
-                    #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) itile[mi] = {0, 0, 0, 0, 0, 0, 0, 0};
-#if defined(__GFX12__)
-                    __builtin_amdgcn_s_setprio(1);
-#endif
-                    #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi) {
-                        const ncx_ifrag a = ncx_load_a_i8_swz(xs, KT, mi * 16 + n, lk_off, hh);
-                        itile[mi] = ncx_wmma_i8(a, b, itile[mi]);
-                    }
-#if defined(__GFX12__)
-                    __builtin_amdgcn_s_setprio(0);
-#endif
                     const int c4 = lk_off >> 7;
                     #pragma unroll
-                    for (int mi = 0; mi < NT_M; ++mi)
+                    for (int mi = 0; mi < NT_M; ++mi) {
+                        ncx_i8 itile = {0, 0, 0, 0, 0, 0, 0, 0};
+#if defined(__GFX12__)
+                        __builtin_amdgcn_s_setprio(1);
+#endif
+                        const ncx_ifrag a = ncx_load_a_i8_swz(xs, KT, mi * 16 + n, lk_off, hh);
+                        itile = ncx_wmma_i8(a, b, itile);
+#if defined(__GFX12__)
+                        __builtin_amdgcn_s_setprio(0);
+#endif
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const int q = mi * 16 + ncx_tok(i, hh);
-                            facc[mi][i] = fmaf(static_cast<float>(itile[mi][i]), wsc * xsc[q * 4 + c4], facc[mi][i]);
+                            facc[mi][i] = fmaf(static_cast<float>(itile[i]), wsc * xsc[q * 4 + c4], facc[mi][i]);
                         }
+                    }
                 }
             } else {
                 #pragma unroll 1

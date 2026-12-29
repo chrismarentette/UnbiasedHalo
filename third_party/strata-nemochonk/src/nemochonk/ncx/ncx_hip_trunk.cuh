@@ -16,20 +16,25 @@ template <int KT, int RW, bool X16, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N,
                                                   int fwht, float clamp_scale, OutT* __restrict__ y) {
     constexpr int K = KT, NC = K / 512, NCH = K / 128;
+    constexpr int NC_H0 = (NC > 1) ? (NC / 2) : NC;
+    constexpr int NC_H1 = NC - NC_H0;
     __shared__ __align__(16) int8_t xh[K];
     __shared__ __align__(16) int8_t xl[X16 ? K : 16];
     __shared__ float xsc[NCH];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 8 + warp) * RW;
-    uint4 qq[RW][NC];
-    float e[RW][NC];
+    // Stream NC weight-prefetch chunks in two halves to avoid 256-VGPR register spills at K>=6144
+    // while keeping the first half in flight across the activation prologue and preserving exact
+    // per-row c=0..NC-1 accumulation order (0-ULP bit-exact).
+    uint4 qq[RW][NC_H0];
+    float e[RW][NC_H0];
     #pragma unroll
     for (int r = 0; r < RW; ++r) {
         const int row = min(row0 + r, N - 1);
         const int8_t* qr = q + (size_t)row * K;
         const float* sr = sc + (size_t)row * (K >> 6);
         #pragma unroll
-        for (int c = 0; c < NC; ++c) {
+        for (int c = 0; c < NC_H0; ++c) {
             const int base = c * 512 + lane * 16;
             qq[r][c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
             e[r][c] = sr[base >> 6];
@@ -56,7 +61,7 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
     #pragma unroll
     for (int r = 0; r < RW; ++r) acc[r] = 0.f;
     #pragma unroll
-    for (int c = 0; c < NC; ++c) {
+    for (int c = 0; c < NC_H0; ++c) {
         const int base = c * 512 + lane * 16;
         const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
         uint4 l4 = make_uint4(0, 0, 0, 0);
@@ -76,6 +81,46 @@ __global__ void __launch_bounds__(256) k_gemv_q8h(const int8_t* __restrict__ q, 
                 acc[r] = fmaf(e[r][c] * s, (float)(sh * 256 + sl), acc[r]);
             } else {
                 acc[r] = fmaf(e[r][c] * s, (float)sh, acc[r]);
+            }
+        }
+    }
+    if constexpr (NC_H1 > 0) {
+        uint4 qq1[RW][NC_H1];
+        float e1[RW][NC_H1];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int row = min(row0 + r, N - 1);
+            const int8_t* qr = q + (size_t)row * K;
+            const float* sr = sc + (size_t)row * (K >> 6);
+            #pragma unroll
+            for (int c = 0; c < NC_H1; ++c) {
+                const int base = (NC_H0 + c) * 512 + lane * 16;
+                qq1[r][c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
+                e1[r][c] = sr[base >> 6];
+            }
+        }
+        #pragma unroll
+        for (int c = 0; c < NC_H1; ++c) {
+            const int base = (NC_H0 + c) * 512 + lane * 16;
+            const uint4 h4 = *reinterpret_cast<const uint4*>(xh + base);
+            uint4 l4 = make_uint4(0, 0, 0, 0);
+            if constexpr (X16) l4 = *reinterpret_cast<const uint4*>(xl + base);
+            const float s = xsc[base >> 7];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                int sh = __dp4a((int)qq1[r][c].x, (int)h4.x, 0);
+                sh = __dp4a((int)qq1[r][c].y, (int)h4.y, sh);
+                sh = __dp4a((int)qq1[r][c].z, (int)h4.z, sh);
+                sh = __dp4a((int)qq1[r][c].w, (int)h4.w, sh);
+                if constexpr (X16) {
+                    int sl = __dp4a((int)qq1[r][c].x, (int)l4.x, 0);
+                    sl = __dp4a((int)qq1[r][c].y, (int)l4.y, sl);
+                    sl = __dp4a((int)qq1[r][c].z, (int)l4.z, sl);
+                    sl = __dp4a((int)qq1[r][c].w, (int)l4.w, sl);
+                    acc[r] = fmaf(e1[r][c] * s, (float)(sh * 256 + sl), acc[r]);
+                } else {
+                    acc[r] = fmaf(e1[r][c] * s, (float)sh, acc[r]);
+                }
             }
         }
     }
