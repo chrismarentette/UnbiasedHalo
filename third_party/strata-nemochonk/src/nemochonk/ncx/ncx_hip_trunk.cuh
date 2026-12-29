@@ -9,7 +9,6 @@
 //     sdot4 on gfx103x through hip_compat __dp4a): 4 MACs per instruction instead of a convert + FMA per weight.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
-#include "ncx_split_half_helpers.h"
 
 namespace hipq {
 
