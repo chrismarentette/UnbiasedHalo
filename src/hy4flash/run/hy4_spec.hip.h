@@ -16,7 +16,7 @@
 namespace hy4 {
 
 struct SpecCfg {
-    int K = 7;               // drafted tokens per block (1..7)
+    int K = 7;               // drafted tokens per block (1..d.kmax(): 7 for P2a, 5 for B6)
     bool adaptive = true;    // false: always verify K (fixed window, no back-off); for sweeps
     float cut = -1.f;        // >= 0: verify the leading slots with conf > cut instead of the cost model
     bool exact = true;       // verify windows on the M-independent GEMV / decode expert kernels
@@ -75,8 +75,7 @@ public:
             skd::moe_dec_max_m() = 16;
             skd::lin_gemv_max_m() = 16;
         }
-        if (cfg.K > DFLY_KMAX) cfg.K = DFLY_KMAX;
-        if (cfg.K < 1) cfg.K = 1;
+        cfg.K = dfly_b6_effective_k(cfg.K, d.kmax());
         d.rv = cfg.rv;
         r.det_mix = true;  // schedule-independent iHC mix: the output must not depend on atomics
         g_mla_batch_invariant = cfg.inv ? 1 : 0;  // verify windows split the keys like a one-token step

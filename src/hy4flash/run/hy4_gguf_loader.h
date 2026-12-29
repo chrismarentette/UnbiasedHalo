@@ -1923,6 +1923,7 @@ inline bool dfly_b6_route_topk_ref(const float* logits, const float* bias, int E
     for (int k = 0; k < K; ++k) {
         const float pv = p[out_idx[k]];
 #ifdef STRATA_NEGCTL_HY4_DFLY_B6_BAD_ROUTE
+        (void)route_norm;
         out_w[k] = pv * scale;  // intentional negative control: drops route_norm
 #else
         out_w[k] = route_norm ? (pv / (sum + 1e-20f) * scale) : (pv * scale);
@@ -1938,6 +1939,54 @@ inline float dfly_b6_clamped_swiglu_ref(float g, float u, float limit = 10.0f) {
     if (u > limit) u = limit;
     if (u < -limit) u = -limit;
     return sil * u;
+}
+
+// Clamp requested speculative draft window K to [1, kmax] (5 for DFly2-B6, 7 for P2a).
+inline int dfly_b6_effective_k(int requested_k, int kmax) {
+#ifdef STRATA_NEGCTL_HY4_DFLY_B6_NO_K_CLAMP
+    (void)kmax;
+    return requested_k < 1 ? 1 : requested_k;  // intentional negative control: ignores drafter kmax
+#else
+    if (kmax < 1) kmax = 1;
+    if (requested_k > kmax) return kmax;
+    if (requested_k < 1) return 1;
+    return requested_k;
+#endif
+}
+
+// Unique ephemeral attentive_correction block-KV slot for expanding tree node `parent_node` (slot 0 = anchor xa).
+inline int32_t dfly_b6_ac_kv_slot(int parent_node) {
+    return (int32_t)(parent_node + 1);
+}
+
+// Build the exact root-to-parent attentive_correction KV slot chain of length (depth + 1):
+//   out_slots[0] = 0 (anchor), out_slots[1..depth] = unique node slots along the path from root 0 to parent_node.
+inline bool dfly_b6_build_ac_chain(const int8_t* parents, int parent_node, int depth,
+                                   int32_t* out_slots, int max_slots) {
+    if (!out_slots || depth < 1 || max_slots <= depth) return false;
+#ifdef STRATA_NEGCTL_HY4_DFLY_B6_TREE_KV_COLLIDE
+    (void)parents;
+    (void)parent_node;
+    // intentional negative control: indexes b6_ac_kv by depth only (Tree-8 sibling KV corruption)
+    for (int k = 0; k <= depth; ++k) out_slots[k] = k;
+    return true;
+#else
+    if (!parents || parent_node < 0 || parent_node >= max_slots - 1) return false;
+    int32_t rev[16];
+    int n = 0;
+    int cur = parent_node;
+    while (cur >= 0) {
+        if (cur >= max_slots - 1 || n >= depth || n >= 16) return false;
+        rev[n++] = cur;
+        cur = (int)parents[cur];
+    }
+    if (n != depth || rev[n - 1] != 0) return false;
+    out_slots[0] = 0;
+    for (int i = 0; i < n; ++i) {
+        out_slots[i + 1] = dfly_b6_ac_kv_slot(rev[n - 1 - i]);
+    }
+    return true;
+#endif
 }
 
 }  // namespace hy4

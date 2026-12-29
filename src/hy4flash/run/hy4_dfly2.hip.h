@@ -223,7 +223,8 @@ __global__ void __launch_bounds__(256) k_dfly_b6_attend_zero_kv(const __half* __
 // Attentive correction block-prefix gated attention (block_mode="gated", block_kv_in="hidden_embed").
 // Combines target context attention (L=41) with gated intra-block prefix attention over ac_kv[0..j] using block_rel_bias + block_sink + block_gate.
 __global__ void __launch_bounds__(256) k_dfly_b6_block_attn_combine(const __half* __restrict__ qa_ac,
-                                                                    const __half* __restrict__ ac_kv, int j,
+                                                                    const __half* __restrict__ ac_kv,
+                                                                    const int32_t* __restrict__ slot_chain, int j,
                                                                     const float* __restrict__ blk_gate_logits,
                                                                     const float* __restrict__ blk_gate_bias,
                                                                     const float* __restrict__ blk_rel_bias,
@@ -239,11 +240,13 @@ __global__ void __launch_bounds__(256) k_dfly_b6_block_attn_combine(const __half
     const float qscale = 0.0625f;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     __syncthreads();
-    float scores[DFLY_BMAX];
+    float scores[DFLY_BMAX + 1];
     float gmax = blk_sink[h];
     const int n_blk = j + 1;
     for (int k = 0; k < n_blk; ++k) {
-        const __half* kv = ac_kv + (size_t)k * 576;
+        const int kv_idx = slot_chain ? slot_chain[k] : k;
+        if (kv_idx < 0 || kv_idx > DFLY_BMAX) { scores[k] = -3.0e38f; continue; }
+        const __half* kv = ac_kv + (size_t)kv_idx * 576;
         float dot = 0.0f;
         for (int i = threadIdx.x; i < 576; i += blockDim.x) dot += sq[i] * __half2float(kv[i]);
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
@@ -262,9 +265,11 @@ __global__ void __launch_bounds__(256) k_dfly_b6_block_attn_combine(const __half
     gmax = sh_m;
     float denom = expf(blk_sink[h] - gmax);
     for (int k = 0; k < n_blk; ++k) {
+        const int kv_idx = slot_chain ? slot_chain[k] : k;
+        if (kv_idx < 0 || kv_idx > DFLY_BMAX) continue;
         const float w_att = expf(scores[k] - gmax);
         denom += w_att;
-        const __half* kv = ac_kv + (size_t)k * 576;
+        const __half* kv = ac_kv + (size_t)kv_idx * 576;
         for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] += w_att * __half2float(kv[i]);
     }
     const int g_dist = min(j, DFLY_B6_BLK_BIAS_W - 1);
@@ -687,7 +692,9 @@ struct DFly2 {
     __half* shadow[5] = {};
     // P2b ephemeral per-step scratch buffers (ZERO persistent draft KV cache!)
     __half* b6_blk_kv = nullptr;   // [3][DFLY_BMAX][576] ephemeral draft-block latents (never written to target kcache)
-    __half* b6_ac_kv = nullptr;    // [DFLY_BMAX][576] ephemeral attentive_correction block latents
+    __half* b6_ac_kv = nullptr;    // [DFLY_BMAX + 1][576] ephemeral attentive_correction block latents (0=anchor, u+1=tree node u)
+    int32_t* d_b6_ac_chain = nullptr;  // [DFLY_BMAX + 1] device ancestor KV slot indices for current slot
+    int32_t* h_b6_ac_chain = nullptr;  // [DFLY_BMAX + 1] pinned host ancestor KV slot indices
     float* b6_moe_logits = nullptr;
     float* b6_moe_w = nullptr;
     float* b6_moe_z = nullptr;
@@ -748,6 +755,8 @@ struct DFly2 {
 
     template <class T> T* al(size_t n) { return r.dalloc<T>(n); }
     const float* wf(const std::string& n) const { return (const float*)r.tw(n); }
+
+    int kmax() const { return is_b6 ? b6_kmax : DFLY_KMAX; }
 
     int cand_n_for(const TInfo& lm) const {
         if (rv <= 0 || lm.cols() != HID) return 0;
@@ -869,7 +878,8 @@ struct DFly2 {
         d_prev_one = al<int32_t>(4);
         // Tiny per-step ephemeral scratch ONLY (0 persistent draft KV cache bytes).
         b6_blk_kv = al<__half>(B * 576);
-        b6_ac_kv = al<__half>(B * 576);
+        b6_ac_kv = al<__half>((B + 1) * 576);
+        d_b6_ac_chain = al<int32_t>(DFLY_BMAX + 1);
         b6_moe_logits = al<float>(B * DFLY_B6_E);
         b6_moe_w = al<float>(B * DFLY_B6_TOPK);
         b6_moe_idx = al<int32_t>(B * DFLY_B6_TOPK);
@@ -890,6 +900,7 @@ struct DFly2 {
         HCK(hipHostMalloc((void**)&h_conf, 64, hipHostMallocDefault));
         HCK(hipHostMalloc((void**)&h_cand, (size_t)B * 1024 * 4, hipHostMallocDefault));
         HCK(hipHostMalloc((void**)&h_cscore, (size_t)1024 * 4, hipHostMallocDefault));
+        HCK(hipHostMalloc((void**)&h_b6_ac_chain, (size_t)(DFLY_BMAX + 1) * 4, hipHostMallocDefault));
         is_b6 = true;
         ok = true;
         fprintf(stderr, "[dfly-b6] initialized 3L 128E top-3 MoE drafter (block_size=%d, mask_id=%d, draft_kv=0, attentive_correction=gated/hidden_embed)\n",
@@ -1102,8 +1113,14 @@ struct DFly2 {
             r.lin(pa + ".o_proj.weight", o_h, F1, B);
             hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
             // MoE sublayer (128E top-3 + 1 shared expert, sandwich_norm=true, swiglu_limit=10.0)
-            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(p + "post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-            r.lin(pm + ".gate.weight", hn, b6_moe_logits, B);
+            const TInfo& tgate = r.ti(pm + ".gate.weight");
+            if (tgate.fmt == HY4_FMT_F32) {
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(p + "post_attention_layernorm.weight"), F1, hn, HID, c.rms_eps);
+                linear_f32(st, (const float*)r.tw(pm + ".gate.weight"), (int)tgate.rows(), (int)tgate.cols(), F1, b6_moe_logits, B);
+            } else {
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(p + "post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
+                r.lin(pm + ".gate.weight", hn, b6_moe_logits, B);
+            }
             hipLaunchKernelGGL(k_dfly_b6_router_topk, dim3(B), dim3(128), 0, st, b6_moe_logits, wf(pm + ".expert_bias"),
                                b6_moe_idx, b6_moe_w, DFLY_B6_E, DFLY_B6_TOPK, dc.route_norm, dc.router_scaling_factor);
             r.lin(pm + ".routed_expert_down_proj.weight", hn, b6_moe_z, B);
@@ -1147,7 +1164,25 @@ struct DFly2 {
     }
 
     // P2b slot evaluation: hidden_correction SwiGLU + attentive_correction (gated, hidden_embed, source layer 41 + block prefix).
-    float eval_slot_host_b6(int a, int j, int32_t prev_tok, int N, std::vector<float>& full_lg) {
+    // b6_ac_kv is indexed by unique tree node slot (0=anchor xa, parent_node+1=expansion of node) so Tree-8 siblings never collide.
+    float eval_slot_host_b6(int a, int j, int32_t prev_tok, int N, std::vector<float>& full_lg,
+                            int parent_node = -1, const int8_t* parents = nullptr) {
+        if (parent_node < 0) parent_node = j - 1;
+        int32_t write_slot = dfly_b6_ac_kv_slot(parent_node);
+        if (parents) {
+            if (!dfly_b6_build_ac_chain(parents, parent_node, j, h_b6_ac_chain, DFLY_BMAX + 1)) {
+                fprintf(stderr, "[dfly-b6] invalid AC tree chain parent=%d depth=%d\n", parent_node, j);
+                abort();
+            }
+            write_slot = h_b6_ac_chain[j];
+        } else {
+            if (j < 1 || j > DFLY_BMAX || write_slot != j) {
+                fprintf(stderr, "[dfly-b6] invalid linear AC slot parent=%d depth=%d\n", parent_node, j);
+                abort();
+            }
+            for (int k = 0; k <= j; ++k) h_b6_ac_chain[k] = k;
+        }
+        HCK(hipMemcpyAsync(d_b6_ac_chain, h_b6_ac_chain, (size_t)(j + 1) * 4, hipMemcpyHostToDevice, st));
         const std::string pf = "model.dfly_b6.";
         const std::string ac = pf + "hidden_correction.attention";
         const TInfo& emb = r.ti("model.embed_tokens.weight");
@@ -1171,7 +1206,7 @@ struct DFly2 {
         r.lin(ac + ".q_b_proj.weight", b6_ac_qr, F2, 1);
         r.lin(ac + ".kv_in.weight", hcin, F3, 1);
         hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(1), dim3(256), 0, st, F3, wf(ac + ".kv_a_layernorm.weight"),
-                           b6_ac_kv + (size_t)j * 576, 1, a + j, (float)dc.rope_theta, dc.rms_eps);
+                           b6_ac_kv + (size_t)write_slot * 576, 1, a + j, (float)dc.rope_theta, dc.rms_eps);
         const TInfo& tac_kvb = r.ti(ac + ".kv_b_proj.weight");
         hipLaunchKernelGGL(k_dfly_b6_prep_q_fused, dim3(32, 512 / 8), dim3(256), 0, st, tac_kvb.fmt, (const uint8_t*)r.tw(ac + ".kv_b_proj.weight"),
                            tac_kvb.tensor_scale, F2, b6_ac_qa, 1, 32, a + j, (float)dc.rope_theta);
@@ -1181,7 +1216,7 @@ struct DFly2 {
         hipLaunchKernelGGL(k_dfly_b6_attend_zero_kv, dim3(1, 32), dim3(256), 0, st, b6_ac_qa, r.kcache[41], r.slots_sparse,
                            ck_ptr, cn_ptr, nullptr, a, 1, 0, wf(ac + ".learnable_sink_param"), b6_ac_ctx);
         r.lin(ac + ".block_gate.weight", hcin, b6_ac_gate, 1);
-        hipLaunchKernelGGL(k_dfly_b6_block_attn_combine, dim3(32), dim3(256), 0, st, b6_ac_qa, b6_ac_kv, j,
+        hipLaunchKernelGGL(k_dfly_b6_block_attn_combine, dim3(32), dim3(256), 0, st, b6_ac_qa, b6_ac_kv, d_b6_ac_chain, j,
                            b6_ac_gate, wf(ac + ".block_gate_bias"), wf(ac + ".block_rel_bias"), wf(ac + ".block_sink"), b6_ac_ctx);
         hipLaunchKernelGGL(k_dfly_b6_vup_fused, dim3(32, 256 / 8), dim3(256), 0, st, tac_kvb.fmt, (const uint8_t*)r.tw(ac + ".kv_b_proj.weight"),
                            tac_kvb.tensor_scale, b6_ac_ctx, (const float*)nullptr, b6_ac_o, 1, 32);
@@ -1211,7 +1246,7 @@ struct DFly2 {
         std::vector<float> full_lg;
         int32_t prev = xa;
         for (int j = 1; j <= K; ++j) {
-            const float cf = eval_slot_host_b6(a, j, prev, N, full_lg);
+            const float cf = eval_slot_host_b6(a, j, prev, N, full_lg, j - 1, nullptr);
             int32_t best_id = 0;
             float best_s = -3.0e38f;
             if (N > 0) {
@@ -1433,16 +1468,6 @@ struct DFly2 {
             hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
         }
         hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
-        // Populate anchor slot 0 of ephemeral attentive_correction block KV scratch (hidden_embed for xa)
-        {
-            const std::string ac = pf + "hidden_correction.attention";
-            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, Ec, 1, emb.tensor_scale);
-            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)Hf, wf(pf + "hidden_correction.hidden_norm.weight"),
-                               (const float*)Ec, wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
-            r.lin(ac + ".kv_in.weight", hcin, F3, 1);
-            hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(1), dim3(256), 0, st, F3, wf(ac + ".kv_a_layernorm.weight"),
-                               b6_ac_kv, 1, a, (float)dc.rope_theta, dc.rms_eps);
-        }
         pl.reset();
         // hidden_correction + lm_head, unrolled
         Runner::PS pc(&r, "dfly_chain");
@@ -1658,16 +1683,6 @@ struct DFly2 {
             hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
         }
         hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
-        // Populate anchor slot 0 of ephemeral attentive_correction block KV scratch (hidden_embed for xa)
-        {
-            const std::string ac = pf + "hidden_correction.attention";
-            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, Ec, 1, emb.tensor_scale);
-            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)Hf, wf(pf + "hidden_correction.hidden_norm.weight"),
-                               (const float*)Ec, wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
-            r.lin(ac + ".kv_in.weight", hcin, F3, 1);
-            hipLaunchKernelGGL(k_dfly_b6_write_kv_scratch, dim3(1), dim3(256), 0, st, F3, wf(ac + ".kv_a_layernorm.weight"),
-                               b6_ac_kv, 1, a, (float)dc.rope_theta, dc.rms_eps);
-        }
         pl.reset();
         const TInfo& lm = r.ti("lm_head.weight");
         const int N = cand_n_for(lm);
@@ -1682,8 +1697,9 @@ struct DFly2 {
 
     // Evaluate ONE hidden_correction + lm_head slot j (1..K) given previous token prev_tok.
     // Returns confidence; fills cand scores in h_cscore[0..N-1] (if N > 0) or full logits in full_lg (if N == 0).
-    float eval_slot_host(int j, int32_t prev_tok, int N, std::vector<float>& full_lg, int a = 0) {
-        if (is_b6) return eval_slot_host_b6(a, j, prev_tok, N, full_lg);
+    float eval_slot_host(int j, int32_t prev_tok, int N, std::vector<float>& full_lg, int a = 0,
+                         int parent_node = -1, const int8_t* parents = nullptr) {
+        if (is_b6) return eval_slot_host_b6(a, j, prev_tok, N, full_lg, parent_node, parents);
         const std::string pf = "model.dfly_layers.";
         const TInfo& emb = r.ti("model.embed_tokens.weight");
         const TInfo& lm = r.ti("lm_head.weight");
@@ -1758,7 +1774,7 @@ struct DFly2 {
         auto expand = [&](int u) {
             const int d_next = (int)tree.depth[u] + 1;
             if (d_next > K) return;
-            const float cf = eval_slot_host(d_next, tree.tok[u], N, full_lg, a);
+            const float cf = eval_slot_host(d_next, tree.tok[u], N, full_lg, a, u, tree.parent);
             const double p_acc = std::clamp(pcal_fn(cf), 0.02, 0.995);
             const float r_u = node_reach[u];
             if (!prob_mode) {

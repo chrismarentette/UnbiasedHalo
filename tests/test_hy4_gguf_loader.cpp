@@ -1477,6 +1477,44 @@ static void test_dfly2_b6_88_tensor_map_and_layout(const fs::path& dir) {
         CHECK(std::fabs(hy4::dfly_b6_clamped_swiglu_ref(50.0f, -50.0f, 10.0f) + 100.0f) < 1e-5f);
         CHECK(std::fabs(hy4::dfly_b6_clamped_swiglu_ref(0.0f, 3.0f, 10.0f)) < 1e-6f);
     }
+
+    // 5. P2b SpecCfg::K clamping (P0-4) and Tree-8 attentive_correction unique KV slot/chain (P1-1)
+    {
+        // B6 kmax=5 must clamp default K=7 down to 5; P2a kmax=7 keeps 7; lower bounds clamp to 1.
+        CHECK(hy4::dfly_b6_effective_k(7, 5) == 5);   // catches STRATA_NEGCTL_HY4_DFLY_B6_NO_K_CLAMP
+        CHECK(hy4::dfly_b6_effective_k(5, 5) == 5);
+        CHECK(hy4::dfly_b6_effective_k(3, 5) == 3);
+        CHECK(hy4::dfly_b6_effective_k(0, 5) == 1);
+        CHECK(hy4::dfly_b6_effective_k(7, 7) == 7);
+        CHECK(hy4::dfly_b6_effective_k(9, 7) == 7);
+
+        // Tree with siblings at depth 1 (nodes 1 & 2 under root 0) and children at depth 2 (node 3 under 1, node 4 under 2).
+        const int8_t parents[6] = {-1, 0, 0, 1, 2, 3};
+        int32_t chain[9] = {};
+        // Expanding root 0 (depth 1): slot 1, chain [0, 1]
+        CHECK(hy4::dfly_b6_build_ac_chain(parents, 0, 1, chain, 9));
+        CHECK(chain[0] == 0 && chain[1] == 1);
+        // Expanding node 1 (depth 2): slot 2, chain [0, 1, 2]
+        CHECK(hy4::dfly_b6_build_ac_chain(parents, 1, 2, chain, 9));
+        CHECK(chain[0] == 0 && chain[1] == 1 && chain[2] == 2);
+        const int32_t node1_write = chain[2];
+        // Expanding sibling node 2 (depth 2): MUST get unique slot 3 (NOT 2) and chain [0, 1, 3]
+        CHECK(hy4::dfly_b6_build_ac_chain(parents, 2, 2, chain, 9));
+        CHECK(chain[0] == 0 && chain[1] == 1 && chain[2] == 3);
+        const int32_t node2_write = chain[2];
+        CHECK(node2_write != node1_write);  // catches STRATA_NEGCTL_HY4_DFLY_B6_TREE_KV_COLLIDE
+        // Expanding node 3 (child of node 1, depth 3): MUST read [0, 1, 2, 4] (node 1's slot 2, NOT sibling slot 3)
+        CHECK(hy4::dfly_b6_build_ac_chain(parents, 3, 3, chain, 9));
+        CHECK(chain[0] == 0 && chain[1] == 1 && chain[2] == 2 && chain[3] == 4);
+        // Expanding node 4 (child of node 2, depth 3): MUST read [0, 1, 3, 5] (node 2's slot 3, NOT sibling slot 2)
+        CHECK(hy4::dfly_b6_build_ac_chain(parents, 4, 3, chain, 9));
+        CHECK(chain[0] == 0 && chain[1] == 1 && chain[2] == 3 && chain[3] == 5);
+        // Bounds/invalid parent checks
+        CHECK(!hy4::dfly_b6_build_ac_chain(parents, 0, 0, chain, 9));
+        CHECK(!hy4::dfly_b6_build_ac_chain(parents, 8, 1, chain, 9));
+        CHECK(!hy4::dfly_b6_build_ac_chain(parents, 1, 1, chain, 9));  // depth mismatch
+        CHECK(!hy4::dfly_b6_build_ac_chain(nullptr, 0, 1, chain, 9));
+    }
 }
 
 int main() {

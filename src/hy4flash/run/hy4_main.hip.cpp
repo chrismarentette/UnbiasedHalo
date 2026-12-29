@@ -933,7 +933,7 @@ int main(int argc, char** argv) {
             int yy[9] = {};
             float cc[9] = {};
             df.rv = 256;
-            if (!df.draft(T0, next, 7, yy, cc)) fprintf(stderr, "dfly warm-up draft refused\n");
+            if (!df.draft(T0, next, df.kmax(), yy, cc)) fprintf(stderr, "dfly warm-up draft refused\n");
         }
         std::string gen_ids;
         double t1 = now_s();

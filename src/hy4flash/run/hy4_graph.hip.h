@@ -51,7 +51,6 @@ __global__ void __launch_bounds__(256) k_dequant_wkt(const uint8_t* __restrict__
         wk_bt[((size_t)h * 512 + c0 + rc) * 192 + i0 + col] = sh[col][rc];
     }
 }
-template <int FMT>
 // Average the 4 hyper-connection streams x[row][4][HID] -> __half out[row][HID] (for DFly2-B6 target_layer_ids [32,36,40]).
 __global__ void k_dfly_b6_hc_mean_f2h(const float* __restrict__ x, __half* __restrict__ out) {
     const int row = blockIdx.x;
@@ -62,7 +61,7 @@ __global__ void k_dfly_b6_hc_mean_f2h(const float* __restrict__ x, __half* __res
         dst[i] = __float2half(v);
     }
 }
-
+template <int FMT>
 __global__ void __launch_bounds__(256) k_dequant_wv(const uint8_t* __restrict__ W, __half* __restrict__ wv, int NH) {
     // grid (NH * 256): one block per v row (512 cols = 2 per thread)
     const int r = blockIdx.x, h = r >> 8, j = r & 255;
