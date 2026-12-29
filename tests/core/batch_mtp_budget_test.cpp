@@ -104,6 +104,21 @@ int main() {
     // null pointers -> keep=1
     check(batch_mtp_accept_prefix(nullptr, nullptr, 3, 0) == 1, "accept_prefix(null)=1");
 
+    // mid-prefix EOS truncation (mirroring generate.cpp cap before commit_slot_prefixes)
+    {
+        const int32_t eos_id = 2;
+        const int32_t out[] = {10, eos_id, 30, 40};
+        const int32_t drafts[] = {10, eos_id, 30};
+        int prefix_keep = batch_mtp_accept_prefix(out, drafts, 3, 0);
+        for (int k = 1; k < prefix_keep; ++k) {
+            if (out[k] == eos_id) {
+                prefix_keep = k + 1;
+                break;
+            }
+        }
+        check(prefix_keep == 2, "accept_prefix(mid-prefix EOS at 1)=2");
+    }
+
     if (failures > 0) {
         std::fprintf(stderr, "%d test(s) FAILED\n", failures);
         return 1;

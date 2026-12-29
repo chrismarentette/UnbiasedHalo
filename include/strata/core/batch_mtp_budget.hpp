@@ -74,7 +74,7 @@ inline int batch_mtp_accept_prefix(const int32_t* out_tokens, const int32_t* dra
     // out_tokens[k] against draft_tokens[k+1] instead of draft_tokens[k].
     // Tests MUST go RED when this is compiled in.
     int a = 0;
-    while (a < n_drafts && out_tokens[a] == draft_tokens[a + 1]) ++a;
+    while (a + 1 < n_drafts && out_tokens[a] == draft_tokens[a + 1]) ++a;
     return 1 + a;
 #else
     int a = 0;

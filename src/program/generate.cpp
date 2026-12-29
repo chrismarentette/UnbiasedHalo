@@ -5482,24 +5482,31 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
         if (batch_mtp) {
-            // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
-            // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
-            // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
-            // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
-            for (int b = 0; b < o.batch; ++b) {
-                auto d = std::make_unique<strata::core::MtpDrafter>();
-                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], o.spec, err, o.mtp_window, &mtp)) {
-                    std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
-                                 vram_free_note().c_str());
-                    return 1;
+            // dynamic depth budget: D = min(req_drafts, per_slot_rows - 1) so slots*(1+D) <= kVerifyMaxT
+            const int mtp_req_t = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+            const int slot_D = strata::core::batch_mtp_max_drafts(mtp_req_t, o.batch, strata::kernels::kVerifyMaxT);
+            if (slot_D <= 0) {
+                batch_mtp = false;
+                batch_mtp_D = 0;
+                std::fprintf(stderr, "strata generate: --batch-mtp: disabled (budget yields D=0 for slots=%d, mtp_req_t=%d, maxT=%d)\n",
+                             o.batch, mtp_req_t, strata::kernels::kVerifyMaxT);
+            } else {
+                batch_mtp_D = slot_D;
+                // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
+                // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
+                // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
+                // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
+                for (int b = 0; b < o.batch; ++b) {
+                    auto d = std::make_unique<strata::core::MtpDrafter>();
+                    if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], o.spec, err, o.mtp_window, &mtp)) {
+                        std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
+                                     vram_free_note().c_str());
+                        return 1;
+                    }
+                    d->set_max_drafts(batch_mtp_D);
+                    d->set_ple_session(bslot_ss[0][(size_t) b].get());
+                    slot_mtp.push_back(std::move(d));
                 }
-                // dynamic depth budget: D = min(req_drafts, per_slot_rows - 1) so slots*(1+D) <= kVerifyMaxT
-                const int mtp_req_t = o.mtp_max_t > 0 ? o.mtp_max_t : o.spec;
-                const int slot_D = strata::core::batch_mtp_max_drafts(mtp_req_t, o.batch, strata::kernels::kVerifyMaxT);
-                batch_mtp_D = slot_D > 0 ? slot_D : 1;   // fall back to 1 when budget cannot fit more
-                d->set_max_drafts(batch_mtp_D);
-                d->set_ple_session(bslot_ss[0][(size_t) b].get());
-                slot_mtp.push_back(std::move(d));
             }
             if (!slot_mtp.empty()) {
                 size_t fb = 0, tb = 0;
@@ -11605,7 +11612,7 @@ int main(int argc, char** argv) {
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
-        int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0, bt_offered = 0;   // bt_accepted/bt_offered: --batch-mtp proposals taken/offered
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -11806,7 +11813,9 @@ int main(int argc, char** argv) {
                         err = "batch MTP: a live slot has no draft";
                         return false;
                     }
-                    const int remaining_gen = (int)(sl.max_new - sl.produced);
+                    const int remaining_gen = (int) std::min<int64_t>(
+                        sl.max_new - sl.produced,
+                        std::max<int64_t>(0, (int64_t) o.max_context - 1 - sl.p));
                     const int remaining_window = strata::kernels::kVerifyMaxT - S;
                     draft_rows = strata::core::batch_mtp_step_drafts(sl.n_drafts, remaining_gen, batch_mtp_D, remaining_window);
                 }
@@ -11905,10 +11914,18 @@ int main(int argc, char** argv) {
                 keep[b] = 1;   // default: base token only
                 if (batch_mtp && n_d > 0 && !eos && !sl.stop) {
                     int prefix_keep = strata::core::batch_mtp_accept_prefix(outb + i, sl.draft.data(), n_d, 0);
+                    // cap at the first EOS token in outb[i .. i + prefix_keep - 1] so post-EOS draft rows
+                    // are never committed into KV / sl.cached=true.
+                    for (int k = 1; k < prefix_keep; ++k) {
+                        if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + k]) != o.eos_ids.end()) {
+                            prefix_keep = k + 1;
+                            break;
+                        }
+                    }
                     // cap by max_new and max_context (must not reduce below 1)
-                    if (sl.produced + prefix_keep <= sl.max_new &&
-                        sl.p + prefix_keep + 1 <= o.max_context)
-                        keep[b] = prefix_keep;
+                    const int max_new_keep = std::max(1, (int) (sl.max_new - sl.produced));
+                    const int max_ctx_keep = std::max(1, (int) (o.max_context - 1 - sl.p));
+                    keep[b] = std::min({prefix_keep, max_new_keep, max_ctx_keep});
                 }
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
@@ -11923,6 +11940,7 @@ int main(int argc, char** argv) {
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
+                bt_offered += n_d_arr[a];
             }
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
@@ -12039,12 +12057,12 @@ int main(int argc, char** argv) {
                     const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
                 }
-                if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
+                if (batch_mtp)   // total drafts offered across slot-windows
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
-                                 (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
-                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                                 (long long) bt_accepted, (long long) bt_offered,
+                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_offered, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
-                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
+                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_offered = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
             return true;
         };
