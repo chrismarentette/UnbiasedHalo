@@ -9,6 +9,7 @@
 #include "engine.hpp"
 #include "guesses.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/platform/thread_stack.hpp"   // 7d8f78 (basalt@003e693c): usable stack above static TLS, before the first thread
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -1119,6 +1120,7 @@ void no_power_throttling() {
 }
 
 int main(int argc, char** argv) {
+    strata::platform::ensure_thread_stack_covers_tls();   // 7d8f78: before the first engine thread starts
     no_power_throttling();
     Options o;
     CacheFlags cache;

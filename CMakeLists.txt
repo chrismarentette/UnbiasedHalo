@@ -2254,6 +2254,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(aux_cpus_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
+  # 7d8f78 (basalt@003e693c MIT port): the static-TLS thread stack guard - Linux/glibc arithmetic and a real spawn
+  add_executable(thread_stack_test tests/platform/thread_stack_test.cpp)
+  target_include_directories(thread_stack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(thread_stack_test PRIVATE Threads::Threads)
+  add_test(NAME thread_stack_test COMMAND thread_stack_test)
+  set_tests_properties(thread_stack_test PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- strata-poly: GLM 5.3 Flash (llama.cpp's glm5-next), read from its GGUF ----

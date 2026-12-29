@@ -37,6 +37,7 @@
 #include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/platform/thread_stack.hpp"   // 7d8f78 (basalt@003e693c): usable stack above static TLS, before the first thread
 #include "ik2_logpos.hpp"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -6075,6 +6076,7 @@ void check_preview(int n_gpu, bool serve) {
 }
 
 int main(int argc, char** argv) {
+    strata::platform::ensure_thread_stack_covers_tls();   // 7d8f78: glibc static TLS lives inside every thread stack
     std::string model, toks, dump, draft_path, drafting, head_vocab_path;
     bool head_vocab_fallback = false; int kv_cli = -1;   // (--head-vocab-fallback: keep full head)
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;

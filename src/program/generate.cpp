@@ -17,6 +17,7 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include "strata/platform/memory.hpp"
+#include "strata/platform/thread_stack.hpp"   // 7d8f78 (basalt@003e693c): usable stack above static TLS, before the first thread
 #include "strata/core/arch_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -2263,6 +2264,11 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 std::atomic<long long> g_head_vocab_full_head_requests{0};
 
 int main(int argc, char** argv) {
+    // **BEFORE THE FIRST THREAD STARTS** (7d8f78, basalt@003e693c): glibc puts the program's static TLS inside every
+    // thread's stack, and the CPU experts keep ~2 MiB of scratch in thread_local arrays (pool.cpp).  With
+    // RLIMIT_STACK unlimited the default stack leaves those threads almost nothing: raise the default so every
+    // spawn site keeps 2 MiB of usable stack above the TLS.
+    strata::platform::ensure_thread_stack_covers_tls();
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -13714,6 +13720,7 @@ int main(int argc, char** argv) {
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 tr("refill start", (long long) p.lent.size());
+                const strata::core::OnDevice on(p.dev);
                 const strata::core::OnDevice on(p.dev);
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
                     strata::core::BlobPart parts[3];
