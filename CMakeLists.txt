@@ -345,6 +345,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(host_gap_test PRIVATE include)
   add_test(NAME host_gap_test COMMAND host_gap_test)
   set_tests_properties(host_gap_test PROPERTIES TIMEOUT 60)
+  # ROCm 7.14.1 4096-node HIP graph guardrail, 3072-node layer-step chunk planner, and PR#12076 4-tier OOM eviction
+  add_executable(hip_graph_guard_test tests/core/hip_graph_guard_test.cpp)
+  target_include_directories(hip_graph_guard_test PRIVATE include)
+  add_test(NAME hip_graph_guard_test COMMAND hip_graph_guard_test)
+  set_tests_properties(hip_graph_guard_test PROPERTIES TIMEOUT 60)
   # the same container read from the other side: tools/kld_bench.py (which scores the A/B arms) writes STPK with its
   # own struct layout, and this requires the two encoders to produce the SAME BYTES.  A width or order drift between
   # them parses fine and scores the wrong row, so value equality would not be enough.  Needs python3 + numpy.
@@ -2595,6 +2600,11 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
     add_executable(host_gap_test EXCLUDE_FROM_ALL tests/core/host_gap_test.cpp)
     target_include_directories(host_gap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(host_gap_test PRIVATE cxx_std_17)
+  endif()
+  if(NOT TARGET hip_graph_guard_test)
+    add_executable(hip_graph_guard_test EXCLUDE_FROM_ALL tests/core/hip_graph_guard_test.cpp)
+    target_include_directories(hip_graph_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(hip_graph_guard_test PRIVATE cxx_std_17)
   endif()
   add_executable(ik2_logpos_test EXCLUDE_FROM_ALL tests/core/ik2_logpos_test.cpp)
   target_compile_features(ik2_logpos_test PRIVATE cxx_std_17)

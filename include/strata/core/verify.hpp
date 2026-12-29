@@ -24,6 +24,7 @@
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/hip_graph_guard.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/loop_adapter.hpp"
@@ -83,6 +84,47 @@ enum class HeadVocab : uint8_t {
     Auto,     ///< the engine decides: the compact rows when the prompt and the bias fit them, the full otherwise
     Subset,   ///< insist on the compact rows: a request that needs more is an error
     Full,     ///< insist on the whole vocabulary: an error when the full rows were released for the subset
+};
+
+/// Contiguous sequence of instantiated CUDA/HIP graphs (1 chunk for standard QFN / Qwen4 loop=1..3;
+/// 2..kHipGraphMaxChunks chunks when staying below kHipGraphMaxNodes = 4096).
+struct GraphSeq {
+    static constexpr int kMaxChunks = kHipGraphMaxChunks;
+    cudaGraphExec_t chunks[kMaxChunks] = {};
+    int n_chunks = 0;
+    size_t max_chunk_nodes = 0;
+
+    bool valid() const { return n_chunks > 0 && chunks[0] != nullptr; }
+
+    void destroy() {
+        for (int i = 0; i < kMaxChunks; ++i) {
+            if (chunks[i] != nullptr) {
+                cudaGraphExecDestroy(chunks[i]);
+                chunks[i] = nullptr;
+            }
+        }
+        n_chunks = 0;
+        max_chunk_nodes = 0;
+    }
+
+    cudaError_t launch(cudaStream_t cs) const {
+        if (!valid()) return cudaErrorInvalidValue;
+        for (int i = 0; i < n_chunks; ++i) {
+            if (chunks[i] == nullptr) return cudaErrorInvalidValue;
+            const cudaError_t e = cudaGraphLaunch(chunks[i], cs);
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }
+
+    cudaError_t upload(cudaStream_t cs) const {
+        for (int i = 0; i < n_chunks; ++i) {
+            if (chunks[i] == nullptr) continue;
+            const cudaError_t e = cudaGraphUpload(chunks[i], cs);
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }
 };
 
 class Verifier {
@@ -420,7 +462,8 @@ private:
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[8] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
-    std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
+    std::map<std::vector<int>, GraphSeq> exec_bm_;   ///< full row layout avoids slot-ID collisions
+    std::map<std::vector<int>, cudaGraphExec_t> commit_bm_;
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
@@ -466,9 +509,12 @@ private:
     bool capture_batch(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
-    /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits.
+    /// PR#12076 4-tier OOM eviction (Tier 1 optional/split/fallback -> Tier 2 inactive banks -> Tier 3 batch LRU; Tier 4 protected).
+    bool evict_tiered_graph(const std::vector<int>& keep_batch, int active_pass, int active_t, int active_head,
+                            bool& evicted, std::string& err);
+    /// cudaGraphInstantiate; out of VRAM, evict by PR#12076 4-tier order until it fits.
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
-                              std::string& err);
+                              std::string& err, int active_pass = -1, int active_t = -1, int active_head = -1);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);   ///< one window's stamps (host copy) into prof_sum_
     // pipelined windows (pl_launch ...)
@@ -546,6 +592,8 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool record_window_range(int T, size_t sidx_begin, size_t sidx_end, bool with_prologue, bool with_epilogue,
+                             cudaStream_t cs, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
@@ -583,8 +631,8 @@ private:
     cudaEvent_t df_join_[2] = {};
     static constexpr int kMaxLoopGraphPasses = 8;   ///< HIP Graph banks for loop_passes = 1..8 (matches loop_adapter_load)
     int pass_slot() const;   // 0..kMaxLoopGraphPasses-1 (loop_passes - 1 when loop_adapter capable, else 0)
-    cudaGraphExec_t exec_[kMaxLoopGraphPasses][9][2] = {};      ///< [pass_slot][window T][head slot]
-    cudaGraphExec_t exec_nr_[kMaxLoopGraphPasses][9][2] = {};   // #871: doorbell variant
+    GraphSeq exec_[kMaxLoopGraphPasses][9][2] = {};      ///< [pass_slot][window T][head slot]
+    GraphSeq exec_nr_[kMaxLoopGraphPasses][9][2] = {};   // #871: doorbell variant
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;

@@ -5,6 +5,7 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/host_gap.hpp"
+#include "strata/core/hip_graph_guard.hpp"
 #include "strata/core/progress.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -1412,9 +1413,27 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         if (graph) cudaGraphDestroy(graph);
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+    if (ce != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ce);
+        return false;
+    }
+    size_t nn = 0;
+    const cudaError_t gne = cudaGraphGetNodes(graph, nullptr, &nn);
+    if (gne != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        err = std::string("mtp: ") + what + " get nodes: " + cudaGetErrorString(gne);
+        return false;
+    }
+    const auto val = validate_captured_node_count(nn);
+    if (!val.ok) {
+        cudaGraphDestroy(graph);
+        err = std::string("mtp: ") + what + ": " + val.error;
+        return false;
+    }
+    if (cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        err = std::string("mtp: ") + what + " instantiate failed";
         return false;
     }
     mtp_list_nodes(graph, what);
