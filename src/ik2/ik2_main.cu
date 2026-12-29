@@ -3843,6 +3843,23 @@ BlockBufs g_blk;
 FastGraph g_bgraph[kBlockMax + 1][2][4];   // by window size, head (--head-vocab) and OutMode
 std::map<int, FastGraph> g_bgraph_par;     // (--parallel > 1) keyed by par_block_graph_key(slot, T, head, out_mode)
 
+// ---- --parallel N (the resident path): N conversations, each its own state - a slot: its visits' KV (a full layer's
+// positions [0, ctx / N) of the one buffer, at s ctx / N; a sliding layer its own ring) and short convs' histories.
+// bind_slot points the visits at a slot, so that the prompt path, the snapshots and the resets run on it unchanged.
+// A step takes every writing conversation's token at once (par_launches): the dense products read once for all of
+// them (mv_q8p_cols: each row mv_q8p's sums), each row's convs, KV, attention and experts through the one-token
+// path's own kernels with its slot's state - every row's values the one-token path's (the same answers as alone).
+constexpr int kParMax = 8;
+struct SlotVisit {
+    uint8_t *kc8 = nullptr, *vc8 = nullptr;
+    uint8_t *kc4 = nullptr, *vc4 = nullptr;
+    uint16_t *ksc4 = nullptr, *vsc4 = nullptr;
+    uint16_t *kc = nullptr, *vc = nullptr;
+    float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
+};
+std::vector<std::vector<SlotVisit>> g_slots;   // [slot][visit]; slot 0: the visits' own buffers
+int g_par = 1;                                 // --parallel
+
 void block_init(Model& M) {
     if (g_blk.ready) return;
     const Config& c = M.c;
@@ -4323,22 +4340,6 @@ void block_rollback_slot(Model& M, int n, int slot) {
 }
 
 
-// ---- --parallel N (the resident path): N conversations, each its own state - a slot: its visits' KV (a full layer's
-// positions [0, ctx / N) of the one buffer, at s ctx / N; a sliding layer its own ring) and short convs' histories.
-// bind_slot points the visits at a slot, so that the prompt path, the snapshots and the resets run on it unchanged.
-// A step takes every writing conversation's token at once (par_launches): the dense products read once for all of
-// them (mv_q8p_cols: each row mv_q8p's sums), each row's convs, KV, attention and experts through the one-token
-// path's own kernels with its slot's state - every row's values the one-token path's (the same answers as alone).
-constexpr int kParMax = 8;
-struct SlotVisit {
-    uint8_t *kc8 = nullptr, *vc8 = nullptr;
-    uint8_t *kc4 = nullptr, *vc4 = nullptr;
-    uint16_t *ksc4 = nullptr, *vsc4 = nullptr;
-    uint16_t *kc = nullptr, *vc = nullptr;
-    float *h_k = nullptr, *h_v = nullptr, *h_attn = nullptr, *h_mlp = nullptr;
-};
-std::vector<std::vector<SlotVisit>> g_slots;   // [slot][visit]; slot 0: the visits' own buffers
-int g_par = 1;                                 // --parallel
 size_t g_dense_bytes = 0, g_exp_bytes = 0;     // (the VRAM line's weights and STAT's experts, as the plan counted them)
 
 // --serve's watchdog (#29, #539 as maya-ds4's): a request has hung when its heartbeat - a prompt pass, a token, a step -
