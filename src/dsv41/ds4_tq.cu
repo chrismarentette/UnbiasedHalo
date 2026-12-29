@@ -9,20 +9,34 @@
 // so the product keeps ~2^-22), D[entry][weight row] in F32: a lane holds the entries 8 kg .. 8 kg + 7 of its row, so the
 // block scale d is the lane's own.  Lane l = r + 16 kg owns row r and the 16 steps 16 kg .. 16 kg + 15 of every block, whose
 // 15-bit states are one 128-bit window of the stream (the tile code of tools/dsv41_lab/wmma_emu.hpp, checked there against a
-// double reference and on the card by tests/dsv41/tqw_hip_test.cpp).  Elsewhere the same lane mapping in plain FMAs.
+// double reference and on the card by tests/dsv41/tqw_hip_test.cpp).
+//
+// gfx11 (RDNA3 / RDNA3.5, wave32): the same hi + lo split on the wave32 v_wmma_f32_16x16x16_f16 with full 16-half fragments
+// (both half-warps hold the row's / column's whole 16 K values of the k-step), D's rows 2 * q + hi over the lane (the layout
+// helpers of ds4_tq_wmma_layout.hpp): the lane's k-half of the stream window decodes the k-step's B fragment, the other
+// half-warp fetches it with one xor-16 exchange, and the D entries are read back into the caller's layout (entry 8 kg + i at
+// register i) with one partner exchange at the end.  Elsewhere the same lane mapping in plain FMAs.
 #include "ds4_iq.cuh"
 
 #include <cuda_fp16.h>
 
 #include "ggml-common-tq.h"   // tq_lut_f16 (the 2048-point codebook as fp16 bit patterns, __device__)
+#include "strata/dsv41/ds4_tq_wmma_layout.hpp"   // the WMMA lane layout helpers (tq_wmma_d_row, tq_wmma_k_index_gfx11)
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
-#if defined(STRATA_USE_HIP) && !defined(DS4_TQ_PORTABLE) && (defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define DS4_TQ_WMMA 1
+// gfx12 (RDNA4): the 8-half-operand WMMA; gfx11 (RDNA3 / RDNA3.5): the wave32 WMMA with full 16-half fragments
+// (ds4_tq_wmma_layout.hpp).  Anything else - and DS4_TQ_PORTABLE - takes the plain-FMA lane in tile_dot.
+#if defined(STRATA_USE_HIP) && !defined(DS4_TQ_PORTABLE)
+#if defined(__GFX12__) || defined(__gfx1200__) || defined(__gfx1201__)
+#define DS4_TQ_WMMA_GFX12 1
+#elif defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+      defined(__gfx1150__) || defined(__gfx1151__)
+#define DS4_TQ_WMMA_GFX11 1
+#endif
 #endif
 
 #if !defined(STRATA_USE_HIP) && defined(__CUDACC__)   // (HIP's non-sync shuffle name, for the portable lane on CUDA)
@@ -35,9 +49,21 @@ constexpr int kWaves = 4, kThreads = kWaves * 32;   // a block: 4 waves, a wave 
 constexpr int kTileRows = 16;
 constexpr int kMaxEnt = 16;   // entries (columns) a pass
 
-#if defined(DS4_TQ_WMMA)
+#if defined(DS4_TQ_WMMA_GFX12)
 typedef _Float16 half8_t __attribute__((ext_vector_type(8)));
+#endif
+#if defined(DS4_TQ_WMMA_GFX11)
+typedef _Float16 h16v __attribute__((ext_vector_type(16)));
+#endif
+#if defined(DS4_TQ_WMMA_GFX12) || defined(DS4_TQ_WMMA_GFX11)
 typedef float float8_t __attribute__((ext_vector_type(8)));
+// the layout helpers' mappings the fragments and the final read go through (the same source of truth as the host test):
+static_assert(tq_wmma_k_index_gfx11(0, 0) == 0 && tq_wmma_k_index_gfx11(0, 7) == 7 && tq_wmma_k_index_gfx11(0, 8) == 8 &&
+                  tq_wmma_k_index_gfx11(0, 15) == 15,
+              "the gfx11 fragment's two 8-half K packs");
+static_assert(tq_wmma_d_row(true, 0, 0) == 0 && tq_wmma_d_row(true, 1, 7) == 15 && tq_wmma_d_row(false, 0, 7) == 7 &&
+                  tq_wmma_d_row(false, 1, 7) == 15,
+              "the D-row mappings (gfx11 2 * q + hi, gfx12 8 * hi + q)");
 #endif
 
 constexpr bool computed_code(int type) { return type == kTQK5X || type == kTQK4X; }
@@ -182,7 +208,7 @@ __device__ __forceinline__ void tile_dot(const uint8_t* const* wrows, int nblk, 
             if (WORDS) stream_window_u32<K>(rec, kg, lo[mi], hi[mi]);
             else stream_window<K>(rec, kg, lo[mi], hi[mi]);
         }
-#if defined(DS4_TQ_WMMA)
+#if defined(DS4_TQ_WMMA_GFX12)
         float8_t acc[NM];
 #pragma unroll
         for (int mi = 0; mi < NM; ++mi) acc[mi] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
@@ -218,6 +244,71 @@ __device__ __forceinline__ void tile_dot(const uint8_t* const* wrows, int nblk, 
                 }
                 acc[mi] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ah, wf, acc[mi]);   // D[m = entry][n = weight row]
                 acc[mi] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(al, wf, acc[mi]);
+            }
+        }
+#pragma unroll
+        for (int mi = 0; mi < NM; ++mi)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) tot[mi][i] += d[mi] * acc[mi][i];
+#elif defined(DS4_TQ_WMMA_GFX11)
+        // gfx11 (RDNA3 / RDNA3.5, wave32): the WMMA takes full 16-half fragments - both half-warps hold the row's /
+        // column's whole 16 K values of the k-step - and lays D's rows 2 * q + hi over the lane (tq_wmma_d_row).  The
+        // activations are the A operand (entry m = the lane's row r, split x = hi + lo in two fp16 so the product keeps
+        // ~2^-22), the decoded trellis weights the B operand (weight row n = the lane's row r): D[m = entry][n = weight
+        // row] in F32, the same products as the gfx12 path.  The lane's stream window covers only its k-half (kg), so the
+        // k-step's B fragment is decoded by the owning half-warp (kg == ks / 4) and fetched by the other with one xor-16
+        // exchange per u32; the D entries are read back into the caller's layout (entry 8 * kg + i at register i) with one
+        // partner exchange at the end (the epilogue below).
+        float8_t acc[NM];
+#pragma unroll
+        for (int mi = 0; mi < NM; ++mi) acc[mi] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+        for (int ks = 0; ks < 8; ++ks) {   // the block's 8 k-steps of 16 (k = 16 * ks + j); not unrolled: keeps the fragments'
+                                           // live ranges short (the gfx11 spill guard, as in ds4_kernels.cu's set_kernel_r)
+            // the A operand: this lane's row's entry's 16 activation values (the two 8-value loads are the fragment's two
+            // 8-half K packs, tq_wmma_k_index_gfx11), split hi + lo
+            h16v ah, al;
+            {
+                float v[8];
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    if (have) act.load8(r, b * 128 + 16 * ks + 8 * p, v);
+                    else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) v[j] = 0.0f;
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const _Float16 h = (_Float16) v[j];
+                        ah[8 * p + j] = h;
+                        al[8 * p + j] = (_Float16) (v[j] - (float) h);
+                    }
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < NM; ++mi) {
+                // the B operand: the row's 16 decoded weights of the k-step (the k-step's four CPU steps t = 4 * ks + s2;
+                // fragment element 4 * s2 + jj - tq_wmma_k_index_gfx11's 8-half K pack - holds the step's weight jj).
+                // The owning half-warp decodes them from its window; the other fetches the fragment.
+                uint32_t wu[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (kg == (ks >> 2)) {
+#pragma unroll
+                    for (int s2 = 0; s2 < 4; ++s2) {
+                        const int u = 4 * (ks & 3) + s2;
+                        uint32_t w0, w1;
+                        step_words<COMPUTED>(lut, state_at(lo[mi], hi[mi], (15 - u) * K), w0, w1);
+                        wu[2 * s2 + 0] = w0;
+                        wu[2 * s2 + 1] = w1;
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t p = __shfl_xor_sync(0xffffffffu, wu[i], 16);
+                    if (kg != (ks >> 2)) wu[i] = p;
+                }
+                const h16v wf = __builtin_bit_cast(h16v, wu);
+                acc[mi] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ah, wf, acc[mi]);   // D[m = entry][n = weight row]
+                acc[mi] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(al, wf, acc[mi]);
             }
         }
 #pragma unroll
@@ -267,10 +358,30 @@ __device__ __forceinline__ void tile_dot(const uint8_t* const* wrows, int nblk, 
             }
 #endif
     }
+#if defined(DS4_TQ_WMMA_GFX11)
+    // gfx11: read the D entries back into the caller's layout - element q of a lane with half hi holds D row
+    // tq_wmma_d_row(true, hi, q) = 2 * q + hi of column lane % 16, so entry 8 * kg + i of row r sits in fragment element
+    // (8 * kg + i) >> 1 of the lane with half (8 * kg + i) & 1 (the partner half-warp when (i & 1) != kg): one xor-16
+    // exchange of the 8 values, then the pick.  (Every (entry, weight row) writes to the exact same destination element as
+    // the gfx12 and portable paths - ds4_tq_wmma_layout_test.cpp checks the mapping end to end.)
+#pragma unroll
+    for (int mi = 0; mi < NM; ++mi) {
+        float pt[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) pt[q] = __shfl_xor_sync(0xffffffffu, tot[mi][q], 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = 8 * kg + i;                    // the entry this register holds
+            const int q_src = e >> 1, hi_src = e & 1;   // where D row e sits: element q_src of the lane with half hi_src
+            acc_out[mi][i] = (hi_src == kg) ? tot[mi][q_src] : pt[q_src];
+        }
+    }
+#else
 #pragma unroll
     for (int mi = 0; mi < NM; ++mi)
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc_out[mi][i] = tot[mi][i];
+#endif
 }
 
 __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {   // ds4_iq.cu's
