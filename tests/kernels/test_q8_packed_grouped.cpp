@@ -20,6 +20,54 @@ using strata::kernels::q8_packed_group_x_offset;
 constexpr int kWarp = 32;
 constexpr int kWarps = 4;
 
+// Host mirror of strata::kernels::s26ts (src/kernels/cuda/s26_tsum.cuh)
+namespace sim_s26ts {
+constexpr int log2c(int p) { return p <= 1 ? 0 : p == 2 ? 1 : p == 4 ? 2 : p == 8 ? 3 : p == 16 ? 4 : 5; }
+
+template<int P>
+int tsum_token(int lane) {
+    constexpr int L = log2c(P);
+    int k = 0;
+    for (int b = 0; b < L; ++b) k = (k << 1) | ((lane >> (4 - b)) & 1);
+    return k;
+}
+
+template<int P>
+int tsum_lane(int k) {
+    constexpr int L = log2c(P);
+    int lane = 0;
+    for (int b = 0; b < L; ++b) lane |= ((k >> (L - 1 - b)) & 1) << (4 - b);
+    return lane;
+}
+
+template<int CNT, int O = 16>
+void tsum_warp(std::array<std::array<float, CNT>, kWarp>& v, std::array<float, kWarp>& out) {
+    if constexpr (CNT > 1) {
+        constexpr int H = CNT / 2;
+        std::array<std::array<float, H>, kWarp> next = {};
+        for (int lane = 0; lane < kWarp; ++lane) {
+            const bool hi = (lane & O) != 0;
+            const int partner = lane ^ O;
+            for (int j = 0; j < H; ++j) {
+                const float keep = hi ? v[lane][j + H] : v[lane][j];
+                const float partner_send = ((partner & O) != 0) ? v[partner][j] : v[partner][j + H];
+                next[lane][j] = keep + partner_send;
+            }
+        }
+        tsum_warp<H, O / 2>(next, out);
+    } else {
+        std::array<float, kWarp> x = {};
+        for (int lane = 0; lane < kWarp; ++lane) x[lane] = v[lane][0];
+        for (int o = O; o >= 1; o >>= 1) {
+            std::array<float, kWarp> nx = {};
+            for (int lane = 0; lane < kWarp; ++lane) nx[lane] = x[lane] + x[lane ^ o];
+            x = nx;
+        }
+        out = x;
+    }
+}
+}  // namespace sim_s26ts
+
 inline uint32_t f2u(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(u));
@@ -164,9 +212,9 @@ void ref_single(const int8_t* qs, const float* dpl, const SimQ81Block* x, float*
                     lane[lx] = s;
                 }
                 for (int off = kWarp / 2; off > 0; off >>= 1) {
-                    for (int lx = 0; lx < kWarp; ++lx) {
-                        if (lx + off < kWarp) lane[lx] += lane[lx + off];
-                    }
+                    float next_lane[kWarp] = {};
+                    for (int lx = 0; lx < kWarp; ++lx) next_lane[lx] = lane[lx] + lane[lx ^ off];
+                    for (int lx = 0; lx < kWarp; ++lx) lane[lx] = next_lane[lx];
                 }
                 y[q8_packed_group_output_offset(j, n_out, row)] = lane[0];
             }
@@ -228,31 +276,40 @@ void cand_grouped(const std::array<const int8_t*, NMAT>& qs,
             }
             for (int m = 0; m < NMAT; ++m) {
                 if (!q8_packed_group_row_in_bounds(row, n_out[m])) continue;
-                for (int j = 0; j < ncols; ++j) {
-                    float lane[kWarp] = {};
+                if constexpr (TS) {
+                    constexpr int P = 8;  // pow2_ceil(max ncols=8)
+                    std::array<std::array<float, P>, kWarp> v = {};
                     for (int lx = 0; lx < kWarp; ++lx) {
-                        float s = partial[0][m][j][lx];
-                        for (int l = 1; l < kWarps; ++l) s += partial[l][m][j][lx];
-                        lane[lx] = s;
-                    }
-                    if constexpr (TS) {
-                        // TS=true: pairwise butterfly reduction tree across kWarp lanes (same result, distinct path).
-                        float buf[kWarp];
-                        for (int lx = 0; lx < kWarp; ++lx) buf[lx] = lane[lx];
-                        for (int off = kWarp / 2; off > 0; off >>= 1) {
-                            for (int lx = 0; lx < kWarp; ++lx) {
-                                if (lx < off) buf[lx] += buf[lx + off];
-                            }
+                        for (int j = 0; j < ncols; ++j) {
+                            float s = partial[0][m][j][lx];
+                            for (int l = 1; l < kWarps; ++l) s += partial[l][m][j][lx];
+                            v[lx][j] = s;
                         }
-                        lane[0] = buf[0];
-                    } else {
-                        for (int off = kWarp / 2; off > 0; off >>= 1) {
-                            for (int lx = 0; lx < kWarp; ++lx) {
-                                if (lx + off < kWarp) lane[lx] += lane[lx + off];
-                            }
+                        for (int j = ncols; j < P; ++j) v[lx][j] = 0.0f;
+                    }
+                    std::array<float, kWarp> out = {};
+                    sim_s26ts::tsum_warp<P>(v, out);
+                    for (int lx = 0; lx < kWarp; ++lx) {
+                        const int j = sim_s26ts::tsum_token<P>(lx);
+                        if (lx == sim_s26ts::tsum_lane<P>(j) && j < ncols) {
+                            y[m][q8_packed_group_output_offset(j, n_out[m], row)] = out[lx];
                         }
                     }
-                    y[m][q8_packed_group_output_offset(j, n_out[m], row)] = lane[0];
+                } else {
+                    for (int j = 0; j < ncols; ++j) {
+                        float lane[kWarp] = {};
+                        for (int lx = 0; lx < kWarp; ++lx) {
+                            float s = partial[0][m][j][lx];
+                            for (int l = 1; l < kWarps; ++l) s += partial[l][m][j][lx];
+                            lane[lx] = s;
+                        }
+                        for (int off = kWarp / 2; off > 0; off >>= 1) {
+                            float next_lane[kWarp] = {};
+                            for (int lx = 0; lx < kWarp; ++lx) next_lane[lx] = lane[lx] + lane[lx ^ off];
+                            for (int lx = 0; lx < kWarp; ++lx) lane[lx] = next_lane[lx];
+                        }
+                        y[m][q8_packed_group_output_offset(j, n_out[m], row)] = lane[0];
+                    }
                 }
             }
         }
@@ -315,11 +372,13 @@ bool run_case(const char* name, int n_in, const std::array<int, NMAT>& n_out, in
 int main() {
     Rng rng;
     int passed = 0;
-    const int total = 4;
+    const int total = 6;
     if (test_eligibility_guards()) ++passed;
     if (test_tile_plan()) ++passed;
     if (run_case<2, false>("group2_gate_up_ts0", 128, {16, 16}, 6, rng)) ++passed;
     if (run_case<2, true>("group2_gate_up_ts1", 128, {16, 16}, 6, rng)) ++passed;
+    if (run_case<2, false>("group2_qkv_gate_10240_6144_ts0", 128, {10240, 6144}, 6, rng)) ++passed;
+    if (run_case<2, true>("group2_qkv_gate_10240_6144_ts1", 128, {10240, 6144}, 6, rng)) ++passed;
     std::printf("RESULT: %d/%d\n", passed, total);
     return passed == total ? 0 : 1;
 }
