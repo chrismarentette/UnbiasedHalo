@@ -780,6 +780,27 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
         // Quantized hc_*_fn tensors (Q8_0_ROCMFPX=103 in Q4_0_STRIXFAST) are dequantized to FP32 on load.
         std::vector<uint8_t> raw_buf;
         std::vector<float> f32_buf;
+        uint8_t* h_trunk_pin = nullptr;
+        size_t h_trunk_pin_cap = 0;
+        if (!h_trunk_stage) {
+            uint64_t max_tb = 0;
+            for (const std::string& gname : plan.trunk_names) {
+                const GgufTensorEntry& te = g.gguf.tensors.at(gname);
+                if (!is_gguf_hc_fn_mapped_name(te.mapped_name) || !is_gguf_hy4_fmt(te.fmt)) {
+                    max_tb = std::max(max_tb, te.bytes);
+                }
+            }
+            h_trunk_pin_cap = (size_t)std::min<uint64_t>(64ull << 20, max_tb);
+            if (h_trunk_pin_cap > 0) {
+                HCK(hipHostMalloc((void**)&h_trunk_pin, h_trunk_pin_cap, hipHostMallocDefault));
+            }
+        }
+        auto free_trunk_pin = [&]() {
+            if (h_trunk_pin) {
+                HCK(hipHostFree(h_trunk_pin));
+                h_trunk_pin = nullptr;
+            }
+        };
         for (const std::string& gname : plan.trunk_names) {
             const GgufTensorEntry& te = g.gguf.tensors.at(gname);
             const TInfo& ti = g.man.T.at(te.mapped_name);
@@ -789,6 +810,7 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                 raw_buf.resize((size_t)te.bytes);
                 if (!read_gguf_range(sp, te.file_offset, raw_buf.data(), raw_buf.size(), err)) {
                     fprintf(stderr, "gguf trunk read %s: %s\n", gname.c_str(), err.c_str());
+                    free_trunk_pin();
                     return false;
                 }
                 const uint64_t cols = te.dims[0];
@@ -798,12 +820,14 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                 uint64_t rb = 0;
                 if (!gguf_hy4_row_bytes(te.ggml_type, cols, rb)) {
                     fprintf(stderr, "gguf hc_fn row geometry error: %s\n", gname.c_str());
+                    free_trunk_pin();
                     return false;
                 }
                 for (uint64_t r = 0; r < rows; ++r) {
                     if (!dequant_row_gguf(te.ggml_type, raw_buf.data() + (size_t)(r * rb),
                                           f32_buf.data() + (size_t)(r * cols), (int64_t)cols, te.tensor_scale)) {
                         fprintf(stderr, "gguf hc_fn dequant failed: %s\n", gname.c_str());
+                        free_trunk_pin();
                         return false;
                     }
                 }
@@ -812,12 +836,24 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
             } else if (h_trunk_stage) {
                 if (!read_gguf_range(sp, te.file_offset, h_trunk_stage + ti.off, (size_t)te.bytes, err)) {
                     fprintf(stderr, "gguf trunk read %s: %s\n", gname.c_str(), err.c_str());
+                    free_trunk_pin();
                     return false;
                 }
             } else {
-                stream_to_device(sp, te.file_offset, te.bytes, g.d_trunk + ti.off, &g.t_load_trunk, gname.c_str());
+                uint64_t off = 0;
+                while (off < te.bytes) {
+                    const size_t n = (size_t)std::min<uint64_t>(h_trunk_pin_cap, te.bytes - off);
+                    if (!read_gguf_range(sp, te.file_offset + off, h_trunk_pin, n, err)) {
+                        fprintf(stderr, "gguf trunk read %s: %s\n", gname.c_str(), err.c_str());
+                        free_trunk_pin();
+                        return false;
+                    }
+                    HCK(hipMemcpy(g.d_trunk + ti.off + off, h_trunk_pin, n, hipMemcpyHostToDevice));
+                    off += n;
+                }
             }
         }
+        free_trunk_pin();
         g.t_load_trunk = now_s() - t_tr0;
 
         // Populate expert metadata & load 3D GGUF MoE expert tensors (101 + 512 per-expert F32 scales)

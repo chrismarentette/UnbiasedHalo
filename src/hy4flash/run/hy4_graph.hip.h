@@ -1166,7 +1166,7 @@ public:
 #if HY4_MMA && !HY4_CUDA
         static const bool allow_w16 = !getenv("HY4_NO_W16") && skd::is_gfx12_device();
         // On RDNA4 (gfx12), dequant S_K -> FP16 once when the FP16 weight fits in the 64 MB Infinity Cache (<= 48 MiB)
-        if (allow_w16 && w16 && M >= 256 && t.fmt != FMT_Q8ROW && skd::int8_wmma_mode() == 0 && (size_t)t.rows() * t.cols() * 2 <= (48ull << 20)) {
+        if (allow_w16 && w16 && M >= 256 && t.fmt != FMT_Q8ROW && !is_gguf_hy4_fmt(t.fmt) && skd::int8_wmma_mode() == 0 && (size_t)t.rows() * t.cols() * 2 <= (48ull << 20)) {
             linear_h_dequant_f16(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M, w16);
             return;
         }

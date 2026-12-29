@@ -1685,13 +1685,13 @@ __device__ __forceinline__ float gguf_dot_row_f32(int fmt, const uint8_t* row, c
 
 __global__ void __launch_bounds__(256) k_moe_gguf_gu(GgufMoeLayerDev layer, const __half* __restrict__ z,
                                                       const int32_t* __restrict__ topk_idx, float* __restrict__ h_out, int M) {
-    const int p = blockIdx.y;  // [0, M * MOE_TOPK)
+    const int p = blockIdx.x;  // [0, M * MOE_TOPK)
     if (p >= M * MOE_TOPK) return;
     const int tok = p / MOE_TOPK;
     const int e = topk_idx[p];
     if ((unsigned)e >= (unsigned)MOE_E) return;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + wave;
+    const int row = blockIdx.y * 8 + wave;
     if (row >= MOE_D) return;
     const size_t g_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_gate)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_gate);
     const size_t u_rb = (size_t)(MOE_D / gguf_block_elems_for_fmt(layer.fmt_up)) * (size_t)gguf_block_bytes_for_fmt(layer.fmt_up);
@@ -1741,7 +1741,7 @@ inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const 
     const int P = M * MOE_TOPK;
     const skd::MoeWs w = skd::moe_ws_split(ws, P);
     // Reuse w.y (float[P][MOE_D]) as intermediate float h buffer
-    hipLaunchKernelGGL(skd::k_moe_gguf_gu, dim3(MOE_D / 8, P), dim3(256), 0, s, layer, z, topk_idx, w.y, M);
+    hipLaunchKernelGGL(skd::k_moe_gguf_gu, dim3(P, MOE_D / 8), dim3(256), 0, s, layer, z, topk_idx, w.y, M);
     hipLaunchKernelGGL(skd::k_moe_gguf_dn_reduce, dim3(MOE_D / 8, M), dim3(256), 0, s, layer, w.y, topk_idx, topk_w, z_out, M);
 }
 
