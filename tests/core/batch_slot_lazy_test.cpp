@@ -276,6 +276,125 @@ void test_post_borrow_recheck_fallback() {
            "recheck converges to AllocateDirect once free VRAM covers slot + reserve");
 }
 
+void test_mtp_coexist_bind_rebind_detach() {
+    struct MockSession {
+        int id = 0;
+        bool freed = false;
+    };
+    struct MockDrafter {
+        MockSession* ss_ = nullptr;
+        MockSession* ple_ss_ = nullptr;
+        void set_session(MockSession* s) { ss_ = s; }
+        void set_ple_session(MockSession* s) { ple_ss_ = s; }
+    };
+
+    BatchSlotLazyState st;
+    st.configure(true, 2, 512 * kMiB);
+
+    MockSession fallback_ss{100, false};
+    MockSession stage0_slot0{1, false};
+    MockSession last_slot0{2, false};
+
+    // Startup with lazy_slots: drafter uses live fallback session, ple_ss_ deferred to nullptr.
+    MockDrafter drafter;
+    drafter.set_session(&fallback_ss);
+    drafter.set_ple_session(nullptr);
+    expect(drafter.ss_ == &fallback_ss && !drafter.ss_->freed, "startup ss_ points to live fallback");
+    expect(drafter.ple_ss_ == nullptr, "startup ple_ss_ deferred to nullptr");
+
+    // Admit / ensure_batch_slot_allocated(0): bind both ss_ (last stage) and ple_ss_ (stage 0).
+    st.mark_allocated(0);
+    drafter.set_session(&last_slot0);
+    drafter.set_ple_session(&stage0_slot0);
+    expect(drafter.ss_ == &last_slot0 && drafter.ple_ss_ == &stage0_slot0,
+           "admit binds drafter ss_ and ple_ss_ to allocated slot sessions");
+
+    // Reclaim / reclaim_batch_slot(0): detach BEFORE freeing slot sessions.
+    bool detached_before_free = false;
+#ifndef STRATA_NEGCTL_SKIP_MTP_DETACH
+    drafter.set_session(&fallback_ss);
+    drafter.set_ple_session(nullptr);
+#endif
+    detached_before_free = (drafter.ss_ != &last_slot0 && drafter.ple_ss_ == nullptr);
+    stage0_slot0.freed = true;
+    last_slot0.freed = true;
+    st.mark_reclaimed(0);
+
+    expect(detached_before_free, "reclaim MUST detach drafter ss_ and ple_ss_ before session_free");
+    expect(drafter.ss_ == &fallback_ss && !drafter.ss_->freed,
+           "after reclaim drafter ss_ points to live fallback");
+    expect(drafter.ple_ss_ == nullptr, "after reclaim drafter ple_ss_ is nullptr");
+    expect(!st.is_allocated(0), "slot 0 is marked reclaimed");
+
+    // Re-admit / rebind: fresh sessions bind cleanly.
+    MockSession stage0_slot0_v2{3, false};
+    MockSession last_slot0_v2{4, false};
+    st.mark_allocated(0);
+    drafter.set_session(&last_slot0_v2);
+    drafter.set_ple_session(&stage0_slot0_v2);
+    expect(drafter.ss_ == &last_slot0_v2 && !drafter.ss_->freed, "re-admit rebinds ss_ cleanly");
+    expect(drafter.ple_ss_ == &stage0_slot0_v2 && !drafter.ple_ss_->freed, "re-admit rebinds ple_ss_ cleanly");
+}
+
+void test_slot_D_fallback_before_lazy_setup() {
+    // Model the generate.cpp startup ordering:
+    // resolve slot_D <= 0 fallback (batch_mtp=false, o.batch shrink, resolve_groups_auto())
+    // STRICTLY BEFORE computing lazy_slots and configuring BatchSlotLazyState.
+    int batch = 12;
+    int batch_groups = 1;
+    bool batch_mtp = true;
+    const int kv_resident = 0;
+    constexpr int kVerifyMaxT = 8;
+    const int slot_D = 0;  // budget yields D=0
+
+    auto resolve_groups_auto = [&](bool bmtp) {
+        if (!bmtp && batch > 1) batch_groups = 2;
+    };
+
+    bool lazy_slots = false;
+    BatchSlotLazyState bslot_lazy;
+
+#ifdef STRATA_NEGCTL_LATE_SLOT_D_FALLBACK
+    // Broken (R1) ordering: configure lazy_slots/bslot_lazy BEFORE slot_D <= 0 fallback.
+    resolve_groups_auto(batch_mtp);
+    lazy_slots = (batch_groups == 1 && kv_resident <= 0);
+    if (lazy_slots) bslot_lazy.configure(true, batch, 512 * kMiB);
+    if (slot_D <= 0) {
+        batch_mtp = false;
+        if (batch > kVerifyMaxT) batch = kVerifyMaxT;
+        resolve_groups_auto(batch_mtp);
+    }
+#else
+    // Fixed (R2) ordering: resolve slot_D <= 0 fallback FIRST.
+    if (slot_D <= 0) {
+        batch_mtp = false;
+        if (batch > kVerifyMaxT) batch = kVerifyMaxT;
+    }
+    resolve_groups_auto(batch_mtp);
+    lazy_slots = (batch_groups == 1 && kv_resident <= 0);
+    if (lazy_slots) bslot_lazy.configure(true, batch, 512 * kMiB);
+#endif
+
+    expect(!batch_mtp, "slot_D <= 0 disables batch_mtp");
+    expect(batch == kVerifyMaxT, "slot_D <= 0 shrinks o.batch to kVerifyMaxT");
+    expect(batch_groups == 2, "resolve_groups_auto flips batch_groups > 1 after batch_mtp disabled");
+    expect(!lazy_slots, "lazy_slots MUST stay false when resolve_groups_auto flips batch_groups > 1");
+    expect(!bslot_lazy.enabled(), "bslot_lazy MUST stay disabled when lazy_slots is false");
+
+    // Single-group fallback: max_slots must track shrunk o.batch (not pre-fallback batch).
+    int batch2 = 12;
+    int batch_groups2 = 1;
+    BatchSlotLazyState bslot_lazy2;
+#ifdef STRATA_NEGCTL_LATE_SLOT_D_FALLBACK
+    if (batch_groups2 == 1 && kv_resident <= 0) bslot_lazy2.configure(true, batch2, 512 * kMiB);
+    if (slot_D <= 0 && batch2 > kVerifyMaxT) batch2 = kVerifyMaxT;
+#else
+    if (slot_D <= 0 && batch2 > kVerifyMaxT) batch2 = kVerifyMaxT;
+    if (batch_groups2 == 1 && kv_resident <= 0) bslot_lazy2.configure(true, batch2, 512 * kMiB);
+#endif
+    expect(bslot_lazy2.max_slots() == batch2, "bslot_lazy.max_slots() tracks shrunk o.batch");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +404,8 @@ int main() {
     test_reclaim_priority_and_active_protection();
     test_lru_cached_victim_and_cache_restore();
     test_post_borrow_recheck_fallback();
+    test_mtp_coexist_bind_rebind_detach();
+    test_slot_D_fallback_before_lazy_setup();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_slot_lazy_test: %d FAILED\n", g_fail);
         return 1;

@@ -5392,6 +5392,27 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --batch-groups auto: %d group%s of %d slot%s\n", r.groups,
                          r.groups == 1 ? "" : "s", o.batch / r.groups, o.batch / r.groups == 1 ? "" : "s");
     };
+    int batch_mtp_D = 0;   ///< per-slot draft depth budget for --batch-mtp (0 when not active)
+    if (batch_mtp && !o.mtp.empty() && o.spec >= 2) {
+        // Resolve slot_D <= 0 fallback BEFORE resolve_groups_auto() and lazy_slots/bslot_lazy setup
+        // so o.batch shrink and auto-pipelining (batch_groups > 1) are reflected in bslot_lazy/bslot_ss.
+        const int mtp_req_t = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        const int slot_D = strata::core::batch_mtp_max_drafts(mtp_req_t, o.batch, strata::kernels::kVerifyMaxT);
+        if (slot_D <= 0) {
+            batch_mtp = false;
+            batch_mtp_D = 0;
+            std::fprintf(stderr, "strata generate: --batch-mtp: disabled (budget yields D=0 for slots=%d, mtp_req_t=%d, maxT=%d)\n",
+                         o.batch, mtp_req_t, strata::kernels::kVerifyMaxT);
+            const int n = slots_in_windows(o.batch);
+            if (n < o.batch) {
+                std::fprintf(stderr, "strata generate: WARNING: --batch-mtp disabled and --batch %d exceeds %d rows "
+                                     "per window; capping to %d slots\n", o.batch, (int) strata::kernels::kVerifyMaxT, n);
+                o.batch = n;
+            }
+        } else {
+            batch_mtp_D = slot_D;
+        }
+    }
     if (o.batch > 0) resolve_groups_auto();
     if (o.batch > 0 && o.batch_groups > 1 && (stages.empty() || o.batch % o.batch_groups != 0)) {
         std::fprintf(stderr, "strata generate: WARNING: --batch-groups %d needs a layer split and to divide --batch %d; "
@@ -5402,7 +5423,7 @@ int main(int argc, char** argv) {
         bslot_ss.resize(1 + stages.size());
         bslot_buf.resize(1 + stages.size());
         bslot_bytes.assign(1 + stages.size(), 0);
-        const bool lazy_slots = !batch_mtp && o.batch_groups == 1 && o.kv_resident <= 0;
+        const bool lazy_slots = o.batch_groups == 1 && o.kv_resident <= 0;
         if (lazy_slots) {
             bool ok_bytes = true;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -5516,7 +5537,6 @@ int main(int argc, char** argv) {
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
-    int batch_mtp_D = 0;   ///< per-slot draft depth budget for --batch-mtp (0 when not active)
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
@@ -5540,48 +5560,24 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
         if (batch_mtp) {
-            // dynamic depth budget: D = min(req_drafts, per_slot_rows - 1) so slots*(1+D) <= kVerifyMaxT
-            const int mtp_req_t = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
-            const int slot_D = strata::core::batch_mtp_max_drafts(mtp_req_t, o.batch, strata::kernels::kVerifyMaxT);
-            if (slot_D <= 0) {
-                batch_mtp = false;
-                batch_mtp_D = 0;
-                std::fprintf(stderr, "strata generate: --batch-mtp: disabled (budget yields D=0 for slots=%d, mtp_req_t=%d, maxT=%d)\n",
-                             o.batch, mtp_req_t, strata::kernels::kVerifyMaxT);
-                const int n = slots_in_windows(o.batch);
-                if (n < o.batch) {
-                    std::fprintf(stderr, "strata generate: WARNING: --batch-mtp disabled and --batch %d exceeds %d rows "
-                                         "per window; capping to %d slots\n", o.batch, (int) strata::kernels::kVerifyMaxT, n);
-                    for (auto& v : bslot_ss) v.resize((size_t) n);
-                    for (auto& v : bslot_buf) v.resize((size_t) n);
-                    o.batch = n;
+            // batch_mtp_D and slot_D <= 0 fallback were resolved before lazy_slots/bslot_lazy setup above.
+            // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
+            // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
+            // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
+            // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
+            for (int b = 0; b < o.batch; ++b) {
+                auto d = std::make_unique<strata::core::MtpDrafter>();
+                strata::core::SessionState& init_ss = bslot_lazy.enabled()
+                                                          ? (last_st ? last_st->ss : ss)
+                                                          : *bslot_ss.back()[(size_t) b];
+                if (!d->load(o.mtp, draft_geometry, init_ss, o.spec, err, o.mtp_window, &mtp)) {
+                    std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
+                                 vram_free_note().c_str());
+                    return 1;
                 }
-                resolve_groups_auto();
-                if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) {
-                    o.batch_groups = 1;
-                    if (o.batch > strata::kernels::kVerifyMaxT) {
-                        for (auto& v : bslot_ss) v.resize((size_t) strata::kernels::kVerifyMaxT);
-                        for (auto& v : bslot_buf) v.resize((size_t) strata::kernels::kVerifyMaxT);
-                        o.batch = strata::kernels::kVerifyMaxT;
-                    }
-                }
-            } else {
-                batch_mtp_D = slot_D;
-                // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
-                // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
-                // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
-                // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
-                for (int b = 0; b < o.batch; ++b) {
-                    auto d = std::make_unique<strata::core::MtpDrafter>();
-                    if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], o.spec, err, o.mtp_window, &mtp)) {
-                        std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
-                                     vram_free_note().c_str());
-                        return 1;
-                    }
-                    d->set_max_drafts(batch_mtp_D);
-                    d->set_ple_session(bslot_ss[0][(size_t) b].get());
-                    slot_mtp.push_back(std::move(d));
-                }
+                d->set_max_drafts(batch_mtp_D);
+                d->set_ple_session(bslot_lazy.enabled() ? nullptr : bslot_ss[0][(size_t) b].get());
+                slot_mtp.push_back(std::move(d));
             }
             if (!slot_mtp.empty()) {
                 size_t fb = 0, tb = 0;
@@ -11762,6 +11758,10 @@ int main(int argc, char** argv) {
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
             sl.checks.clear();
             sl.ids.clear();
+            if (batch_mtp && b < (int) slot_mtp.size() && slot_mtp[(size_t) b]) {
+                slot_mtp[(size_t) b]->set_session(last_st ? &last_st->ss : &ss);
+                slot_mtp[(size_t) b]->set_ple_session(nullptr);
+            }
             bool all_ok = true;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -12064,6 +12064,10 @@ int main(int argc, char** argv) {
                 bslot_ss[k][(size_t) b] = std::move(u);
                 bslot_buf[k][(size_t) b] = buf;
                 done_stages = k + 1;
+            }
+            if (batch_mtp && b < (int) slot_mtp.size() && slot_mtp[(size_t) b]) {
+                slot_mtp[(size_t) b]->set_session(bslot_ss.back()[(size_t) b].get());
+                slot_mtp[(size_t) b]->set_ple_session(bslot_ss[0][(size_t) b].get());
             }
             bslot_lazy.mark_allocated(b);
             std::fprintf(stderr, "strata batch: lazy slot %d allocated (%d/%d live, %.2f GiB each, "
