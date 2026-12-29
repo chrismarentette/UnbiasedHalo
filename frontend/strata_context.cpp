@@ -9,6 +9,8 @@
 #include "hy4_vocab.hpp"
 #include "inkling.hpp"
 #include "literals.hpp"
+#include "request_guards.hpp"
+#include "utf16_sanitize.hpp"
 #include "picture_cache.hpp"
 
 #include "server-common.h"
@@ -2344,6 +2346,11 @@ void strata_context::init_routes(server_http_context & http) {
                 body["chat_template_kwargs"]["enable_thinking"] = qe != "off";
             }
         }
+        strata_frontend::normalize_max_tokens_aliases(body);
+        strata_frontend::normalize_continue_final_message(body, I->qwen4_chat);
+        if (body.contains("tools")) {
+            strata_frontend::sanitize_tool_enums(body.at("tools"));
+        }
         bool marked = false;
         if (body.contains("messages")) {
             json * tools = body.contains("tools") ? &body.at("tools") : nullptr;
@@ -2378,26 +2385,36 @@ void strata_context::init_routes(server_http_context & http) {
             data["prompt"] = std::move(prompt);
             SRV_INF("%zu control-token texts inside the messages are sent as text\n", plain.size());
         }
+        if (data.contains("prompt") && data.at("prompt").is_string()) {
+            std::string prompt = data.at("prompt").get<std::string>();
+            const size_t before = prompt.size();
+            strata_frontend::dedupe_assistant_prefill_trailing_ws(body, prompt);
+            if (prompt.size() != before) {
+                data["prompt"] = std::move(prompt);
+            }
+        }
         return data;
     };
 
     auto post_chat_completions = [I, parse_chat](const server_http_req & req) {
         std::vector<raw_buffer> files;
         std::vector<std::pair<size_t, size_t>> plain;
-        json body = json::parse(req.body);
+        json body = json::parse(strata_frontend::sanitize_json_surrogates(req.body));
         json body_parsed = parse_chat(body, files, plain);
         return I->handle_completions(req, body_parsed, files, TASK_RESPONSE_TYPE_OAI_CHAT, plain);
     };
 
     auto post_completions_oai = [I](const server_http_req & req) {
         std::vector<raw_buffer> files;
-        const json body = json::parse(req.body);
+        json body = json::parse(strata_frontend::sanitize_json_surrogates(req.body));
+        strata_frontend::normalize_max_tokens_aliases(body);
         return I->handle_completions(req, body, files, TASK_RESPONSE_TYPE_OAI_CMPL);
     };
 
     auto post_completions = [I](const server_http_req & req) {
         std::vector<raw_buffer> files;
-        const json body = json::parse(req.body);
+        json body = json::parse(strata_frontend::sanitize_json_surrogates(req.body));
+        strata_frontend::normalize_max_tokens_aliases(body);
         return I->handle_completions(req, body, files, TASK_RESPONSE_TYPE_NONE);
     };
 
@@ -2405,7 +2422,7 @@ void strata_context::init_routes(server_http_context & http) {
         auto res = I->create_response();
         std::vector<raw_buffer> files;
         std::vector<std::pair<size_t, size_t>> plain;
-        json body = json::parse(req.body);
+        json body = json::parse(strata_frontend::sanitize_json_surrogates(req.body));
         json data = parse_chat(body, files, plain);
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
@@ -2413,7 +2430,7 @@ void strata_context::init_routes(server_http_context & http) {
 
     auto post_tokenize = [I](const server_http_req & req) {
         auto res = I->create_response();
-        const json body = json::parse(req.body);
+        const json body = json::parse(strata_frontend::sanitize_json_surrogates(req.body));
         json tokens_response = json::array();
         if (body.count("content") != 0) {
             const bool add_special   = json_value(body, "add_special", false);
@@ -2448,7 +2465,7 @@ void strata_context::init_routes(server_http_context & http) {
         std::string content;
         if (body.count("tokens") != 0) {
             const llama_tokens tokens = body.at("tokens").get<llama_tokens>();
-            content = tokens_to_str(I->vocab, tokens);
+            content = strata_frontend::sanitize_utf8(tokens_to_str(I->vocab, tokens));
         }
         res->ok(json{{"content", std::move(content)}});
         return res;
