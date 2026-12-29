@@ -1,5 +1,6 @@
 // src/ik2/ik2_kernels.cu - maya-ik2's kernels (the interface and the conventions: ik2_kernels.cuh).
 #include "ik2_kernels.cuh"
+#include "ik2_launch_policy.hpp"
 #include "ik2_iq_tables.h"
 #include "ik2_iq2_tables.h"
 
@@ -5526,8 +5527,13 @@ __device__ __forceinline__ int wa_active_block(int pos0, int T, int window, int 
 // attn_decode_mma_kernel for the T tokens of a window: the B columns are (token, head) pairs of the K / V head -
 // column c is token c / R, head g R + c % R - so that the tokens' queries read a key's K and V rows once; NT tiles of
 // 8 columns (T R <= 8 NT).  A column's keys: its token's (causal, its own window); the bias by its own distance.
+// id:6b9ddf Pillar C C2 (a04f18 fatbin triage, gfx1151): NT 2/3 spilled 288-480 dwords per lane at the
+// 256-VGPR ceiling on the hot verify/block path.  The policy header relaxes the NT >= 2 floor 2 -> 1 on
+// HIP/RDNA3.5 (NT 1 keeps 4, untouched), and the kernel reloads each tile's query fragments per step
+// instead of holding qf[NT][8][2] across the step loop (48 VGPRs at NT 3) - see the QK tile loop.  The
+// CUDA launch bounds are unchanged (the triage is AMD-only).
 template <class KVT, int NT>
-__global__ void __launch_bounds__(kWaNW * 32, NT == 1 ? 4 : 2)
+__global__ void __launch_bounds__(kWaNW * 32, ik2_attn_block_min_blocks(NT))
 attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ kc, const KVT* __restrict__ vc,
                       int kv_cap, int H, int Hkv, const int* __restrict__ pos_d, int T, float qk_scale,
                       const float* __restrict__ r, int r_ld, const float* __restrict__ proj, int d_rel, bool rel4,
@@ -5543,7 +5549,12 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
     const int per = (n_steps + n_act - 1) / n_act;
     const int st0 = min(n_steps, w * per), st1 = min(n_steps, st0 + per);
     const int qlast = pos0 + T - 1;
-    uint32_t qf[NT][kFaD / 16][2];
+#ifndef STRATA_USE_HIP
+    uint32_t qf[NT][kFaD / 16][2];   // (CUDA: the query fragments held across the step loop)
+#endif
+#ifdef STRATA_USE_HIP
+    const uint2* qr_a[NT];   // (id:6b9ddf C2: the tile's query row pointer - the fragments reload per step in the QK loop)
+#endif
     int qpa[NT], qpb[NT];             // the positions of the lane's columns a = 2 tq, b = 2 tq + 1 (-1: none)
     const float* ra[NT];
     const float* rb[NT];
@@ -5554,11 +5565,15 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
         q_ok[j] = cq < NC;
         const int tqq = q_ok[j] ? cq / R : 0, hq = q_ok[j] ? cq % R : 0;
         const uint2* qr = (const uint2*) (q16 + ((size_t) tqq * H + g * R + hq) * kFaD);
+#ifdef STRATA_USE_HIP
+        qr_a[j] = qr;
+#else
 #pragma unroll
         for (int kk = 0; kk < kFaD / 16; ++kk) {
             const uint2 v = qr[kk * 4 + tq];
             qf[j][kk][0] = q_ok[j] ? v.x : 0u, qf[j][kk][1] = q_ok[j] ? v.y : 0u;
         }
+#endif
         const bool a_ok = ca < NC, b_ok = cb < NC;
         qpa[j] = a_ok ? pos0 + ca / R : -1;
         qpb[j] = b_ok ? pos0 + cb / R : -1;
@@ -5618,8 +5633,24 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
             float sa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, sb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#ifdef STRATA_USE_HIP
+            // id:6b9ddf Pillar C C2: the tile's query fragments reload from the (const __restrict__, L1/L2-hot)
+            // q16 row every step - the same recompute-per-use trade 654ec7 used to clear block_topk_reg_kernel's
+            // spills - so qf[NT][8][2] (48 VGPRs at NT 3) need not stay live across the whole step loop.  The
+            // reload returns the identical bits (q16 is never written here) and the mma order per tile is
+            // unchanged: bit-exact.
+            {
+                const uint2* qr = qr_a[j];
+#pragma unroll
+                for (int kk = 0; kk < kFaD / 16; ++kk) {
+                    const uint2 v = __ldg(qr + kk * 4 + tq);
+                    mma16816((kk & 1) ? sb : sa, ka[kk], q_ok[j] ? v.x : 0u, q_ok[j] ? v.y : 0u);
+                }
+            }
+#else
 #pragma unroll
             for (int kk = 0; kk < kFaD / 16; ++kk) mma16816((kk & 1) ? sb : sa, ka[kk], qf[j][kk][0], qf[j][kk][1]);
+#endif
             float c0 = (sa[0] + sb[0]) * sc, c1 = (sa[1] + sb[1]) * sc, c2 = (sa[2] + sb[2]) * sc,
                   c3 = (sa[3] + sb[3]) * sc;
             const int pa = qpa[j], pb = qpb[j];
@@ -6672,8 +6703,14 @@ __device__ __forceinline__ void iq_superblock_mma(const uint8_t* pa, const uint8
     }
 }
 
+// id:6b9ddf Pillar C C1 (a04f18 fatbin triage, gfx1151): the old hint (SPLIT 3/6/9 -> 12/6/4) capped the
+// allocator at 120/240/256 VGPRs - SPLIT 3 spilled 189-204 dwords per lane every decode launch (the IQ
+// superblock dequant + gate/up live set needs ~180-200).  The policy header relaxes SPLIT 3/6 to 4/3 on
+// HIP/RDNA3.5 (the 256-VGPR ceiling covers the live set; SPLIT 9 keeps 4 - it already allocates the
+// ceiling); the CUDA hint is unchanged (the triage is AMD-only).  The kernel's LDS (part[SPLIT][8] float2
+// = SPLIT * 64 bytes) is never the binding resource.
 template <int TY, int SPLIT>
-__global__ void __launch_bounds__(SPLIT * 32, SPLIT == 9 ? 4 : (SPLIT == 6 ? 6 : 12))
+__global__ void __launch_bounds__(SPLIT * 32, ik2_gu_iq_min_blocks(SPLIT))
 experts_gu_iq_mma_kernel(const uint8_t* const* __restrict__ blob, size_t off_up, int C, int F,
                          const uint16_t* __restrict__ x16, uint16_t* hidden, const float* sg, const float* su,
                          float gcap, float ucap) {
