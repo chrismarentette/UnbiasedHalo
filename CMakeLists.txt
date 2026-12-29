@@ -363,6 +363,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(test_ik2_early_prefix_snaps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME test_ik2_early_prefix_snaps COMMAND test_ik2_early_prefix_snaps)
   set_tests_properties(test_ik2_early_prefix_snaps PROPERTIES TIMEOUT 60)
+  # unbiased-halo:7aa688: pure-host compatibility test for src/hy4flash/ headers under HIP defines
+  add_executable(test_hy4_hip_compat tests/test_hy4_hip_compat.cpp)
+  target_include_directories(test_hy4_hip_compat PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_definitions(test_hy4_hip_compat PRIVATE STRATA_USE_HIP=1 __HIP_PLATFORM_AMD__=1)
+  add_test(NAME test_hy4_hip_compat COMMAND test_hy4_hip_compat)
+  set_tests_properties(test_hy4_hip_compat PROPERTIES TIMEOUT 60)
   # strata-poly's STPK v1 sparse logit records: the double-precision logsumexp/tail mass, the Top-K order and the
   # byte format, against a float64 reference (PolyStrata v0.2.20-poly.9; src/poly/sparse_logits.hpp, no GPU, no model)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
