@@ -5402,7 +5402,7 @@ int main(int argc, char** argv) {
         bslot_ss.resize(1 + stages.size());
         bslot_buf.resize(1 + stages.size());
         bslot_bytes.assign(1 + stages.size(), 0);
-        const bool lazy_slots = !batch_mtp && o.batch_groups == 1 && o.kv_resident <= 0;
+        const bool lazy_slots = o.batch_groups == 1 && o.kv_resident <= 0;
         if (lazy_slots) {
             bool ok_bytes = true;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -5573,13 +5573,16 @@ int main(int argc, char** argv) {
                 // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
                 for (int b = 0; b < o.batch; ++b) {
                     auto d = std::make_unique<strata::core::MtpDrafter>();
-                    if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], o.spec, err, o.mtp_window, &mtp)) {
+                    strata::core::SessionState& init_ss = bslot_lazy.enabled()
+                                                              ? (last_st ? last_st->ss : ss)
+                                                              : *bslot_ss.back()[(size_t) b];
+                    if (!d->load(o.mtp, draft_geometry, init_ss, o.spec, err, o.mtp_window, &mtp)) {
                         std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                      vram_free_note().c_str());
                         return 1;
                     }
                     d->set_max_drafts(batch_mtp_D);
-                    d->set_ple_session(bslot_ss[0][(size_t) b].get());
+                    d->set_ple_session(bslot_lazy.enabled() ? nullptr : bslot_ss[0][(size_t) b].get());
                     slot_mtp.push_back(std::move(d));
                 }
             }
@@ -11762,6 +11765,10 @@ int main(int argc, char** argv) {
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
             sl.checks.clear();
             sl.ids.clear();
+            if (batch_mtp && b < (int) slot_mtp.size() && slot_mtp[(size_t) b]) {
+                slot_mtp[(size_t) b]->set_session(last_st ? &last_st->ss : &ss);
+                slot_mtp[(size_t) b]->set_ple_session(nullptr);
+            }
             bool all_ok = true;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -12064,6 +12071,10 @@ int main(int argc, char** argv) {
                 bslot_ss[k][(size_t) b] = std::move(u);
                 bslot_buf[k][(size_t) b] = buf;
                 done_stages = k + 1;
+            }
+            if (batch_mtp && b < (int) slot_mtp.size() && slot_mtp[(size_t) b]) {
+                slot_mtp[(size_t) b]->set_session(bslot_ss.back()[(size_t) b].get());
+                slot_mtp[(size_t) b]->set_ple_session(bslot_ss[0][(size_t) b].get());
             }
             bslot_lazy.mark_allocated(b);
             std::fprintf(stderr, "strata batch: lazy slot %d allocated (%d/%d live, %.2f GiB each, "

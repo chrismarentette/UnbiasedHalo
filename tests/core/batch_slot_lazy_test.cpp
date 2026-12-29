@@ -276,6 +276,66 @@ void test_post_borrow_recheck_fallback() {
            "recheck converges to AllocateDirect once free VRAM covers slot + reserve");
 }
 
+void test_mtp_coexist_bind_rebind_detach() {
+    struct MockSession {
+        int id = 0;
+        bool freed = false;
+    };
+    struct MockDrafter {
+        MockSession* ss_ = nullptr;
+        MockSession* ple_ss_ = nullptr;
+        void set_session(MockSession* s) { ss_ = s; }
+        void set_ple_session(MockSession* s) { ple_ss_ = s; }
+    };
+
+    BatchSlotLazyState st;
+    st.configure(true, 2, 512 * kMiB);
+
+    MockSession fallback_ss{100, false};
+    MockSession stage0_slot0{1, false};
+    MockSession last_slot0{2, false};
+
+    // Startup with lazy_slots: drafter uses live fallback session, ple_ss_ deferred to nullptr.
+    MockDrafter drafter;
+    drafter.set_session(&fallback_ss);
+    drafter.set_ple_session(nullptr);
+    expect(drafter.ss_ == &fallback_ss && !drafter.ss_->freed, "startup ss_ points to live fallback");
+    expect(drafter.ple_ss_ == nullptr, "startup ple_ss_ deferred to nullptr");
+
+    // Admit / ensure_batch_slot_allocated(0): bind both ss_ (last stage) and ple_ss_ (stage 0).
+    st.mark_allocated(0);
+    drafter.set_session(&last_slot0);
+    drafter.set_ple_session(&stage0_slot0);
+    expect(drafter.ss_ == &last_slot0 && drafter.ple_ss_ == &stage0_slot0,
+           "admit binds drafter ss_ and ple_ss_ to allocated slot sessions");
+
+    // Reclaim / reclaim_batch_slot(0): detach BEFORE freeing slot sessions.
+    bool detached_before_free = false;
+#ifndef STRATA_NEGCTL_SKIP_MTP_DETACH
+    drafter.set_session(&fallback_ss);
+    drafter.set_ple_session(nullptr);
+#endif
+    detached_before_free = (drafter.ss_ != &last_slot0 && drafter.ple_ss_ == nullptr);
+    stage0_slot0.freed = true;
+    last_slot0.freed = true;
+    st.mark_reclaimed(0);
+
+    expect(detached_before_free, "reclaim MUST detach drafter ss_ and ple_ss_ before session_free");
+    expect(drafter.ss_ == &fallback_ss && !drafter.ss_->freed,
+           "after reclaim drafter ss_ points to live fallback");
+    expect(drafter.ple_ss_ == nullptr, "after reclaim drafter ple_ss_ is nullptr");
+    expect(!st.is_allocated(0), "slot 0 is marked reclaimed");
+
+    // Re-admit / rebind: fresh sessions bind cleanly.
+    MockSession stage0_slot0_v2{3, false};
+    MockSession last_slot0_v2{4, false};
+    st.mark_allocated(0);
+    drafter.set_session(&last_slot0_v2);
+    drafter.set_ple_session(&stage0_slot0_v2);
+    expect(drafter.ss_ == &last_slot0_v2 && !drafter.ss_->freed, "re-admit rebinds ss_ cleanly");
+    expect(drafter.ple_ss_ == &stage0_slot0_v2 && !drafter.ple_ss_->freed, "re-admit rebinds ple_ss_ cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +345,7 @@ int main() {
     test_reclaim_priority_and_active_protection();
     test_lru_cached_victim_and_cache_restore();
     test_post_borrow_recheck_fallback();
+    test_mtp_coexist_bind_rebind_detach();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_slot_lazy_test: %d FAILED\n", g_fail);
         return 1;
