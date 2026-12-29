@@ -14,6 +14,10 @@
 //      and empirical mincore() page-cache eviction verification on ext4/NVMe (experts.bin and GGUF).
 //   7. close() resets startup_unbuffered() cleanly on reopen-after-close.
 //   8. filter_profile_per_layer() pre-filter matches ExpertCache::layer_slot_range exactly.
+//   9. BC-7: begin_startup_unbuffered() evicts the (0,0) probe blob again (no page-cache leak) and
+//      FileExpertSource::file_position() answers the exact blob offsets / GGUF gate-role keys.
+//  10. BC-7: file_read_order() sorts a scattered profile ascending by (file_idx, file_offset) as a stable
+//      permutation (membership/multiplicity/input untouched), and keeps input order for (0,0)-only sources.
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
@@ -55,6 +59,31 @@ namespace {
 
 void require(bool ok, const std::string& msg) {
     if (!ok) throw std::runtime_error(msg);
+}
+
+// BC-7: fault a byte range in through an independent read() - models the loader reading the GGUF header.
+void touch_file_pages(const fs::path& p, size_t off, size_t len) {
+    std::ifstream in(p, std::ios::binary);
+    require(static_cast<bool>(in), "touch open failed: " + p.string());
+    in.seekg((std::streamoff) off);
+    std::vector<char> buf(len);
+    in.read(buf.data(), (std::streamsize) len);
+    volatile char sink = 0;
+    for (size_t i = 0; i < buf.size(); i += 512) sink += buf[i];
+    (void) sink;
+}
+
+// BC-7: freshly written pack bytes must be CLEAN before begin() probes the cache: POSIX_FADV_DONTNEED's
+// invalidate_mapping_pages() silently skips folios under writeback, so eviction assertions would race it.
+void fsync_dir_files(const fs::path& dir) {
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (!e.is_regular_file()) continue;
+        const int fd = ::open(e.path().c_str(), O_RDONLY);
+        if (fd >= 0) {
+            (void) ::fsync(fd);
+            ::close(fd);
+        }
+    }
 }
 
 void set_env(const char* name, const char* value) {
@@ -171,6 +200,7 @@ void test_experts_bin_odirect_and_lifecycle() {
     bool ok_load = expert_layout_load(dir.path.string(), layers, experts, err);
     require(ok_load, "expert_layout_load: " + err);
     write_experts_pack(dir.path, truth);
+    fsync_dir_files(dir.path);   // BC-7: the probe eviction assert measures a clean cache, not writeback
 
     FileExpertSource src;
     bool ok_open = src.open(dir.path.string(), layers, experts, err);
@@ -198,6 +228,11 @@ void test_experts_bin_odirect_and_lifecycle() {
         }
 
     // Begin O_DIRECT startup fill.
+    // BC-7 negative-control setup: blob (0, 0) is mapped-buffered and hot from the reference loop above.
+    // Capture the MAPPED blob pointer before begin (after begin, blob() may hand out a staged direct buffer).
+    const uint8_t* probe_map = src.blob_stable(0, 0);
+    require(probe_map != nullptr, "blob_stable(0, 0) null before begin_startup_unbuffered");
+    const auto probe_pre = count_resident_pages(probe_map, (size_t) blob_b, true);
     why.clear();
     const bool ub = src.begin_startup_unbuffered(why);
     if (!ub) {
@@ -207,6 +242,37 @@ void test_experts_bin_odirect_and_lifecycle() {
         return;
     }
     require(src.unbuffered() && src.startup_unbuffered(), "begin_startup_unbuffered flags not set");
+    // BC-7: the parity probe faulted blob (0, 0) through the mapping into the page cache; begin must have
+    // dropped it again (9b0198's release_pairs path) BEFORE O_DIRECT began. PLANTED NEGATIVE CONTROL: without
+    // the release_pairs(&probe_pair) call in begin_startup_unbuffered() this FAILS (interior stays resident).
+    {
+        const auto [res_now, pages] = count_resident_pages(probe_map, (size_t) blob_b, false);
+        const auto [int_now, int_pages] = count_resident_pages(probe_map, (size_t) blob_b, true);
+        std::cout << "startup_unbuffered_test: (0,0) probe blob after begin: " << probe_pre.first << "/"
+                  << probe_pre.second << " -> " << res_now << "/" << pages << " (interior " << int_now << "/"
+                  << int_pages << ")\n";
+        require(probe_pre.second > 4 && probe_pre.first == probe_pre.second,
+                "expected the probe blob fully resident before begin: " + std::to_string(probe_pre.first) + "/" +
+                    std::to_string(probe_pre.second));
+        require(int_pages > 2, "expected a multi-page probe blob for the leak check");
+        require(int_now == 0, "the (0,0) probe blob leaked in the page cache: interior " +
+                                  std::to_string(int_now) + "/" + std::to_string(int_pages) + " pages resident");
+        require(res_now <= 2, "expected <= 2 boundary pages for the released probe blob, got " +
+                                  std::to_string(res_now) + "/" + std::to_string(pages));
+    }
+    // BC-7 sort key: experts.bin is one file, so the key is the blob's exact byte offset, monotone in (layer, expert).
+    for (int64_t l = 0; l < layers; ++l)
+        for (int64_t e = 0; e < experts; ++e) {
+            const auto pos = src.file_position(l, e);
+            require(pos.first == 0, "experts.bin file_position must use file index 0");
+            require(pos.second == (uint64_t) ((l * experts + e) * (int64_t) blob_b),
+                    "experts.bin file_position offset mismatch at (" + std::to_string(l) + "," +
+                        std::to_string(e) + ")");
+        }
+    require(src.file_position(-1, 0) == std::make_pair((int64_t) 0, (uint64_t) 0) &&
+                src.file_position(layers, 0) == std::make_pair((int64_t) 0, (uint64_t) 0) &&
+                src.file_position(0, experts) == std::make_pair((int64_t) 0, (uint64_t) 0),
+            "out-of-range file_position must answer the default (0, 0)");
     const int fd_with_ub = count_open_fds();
     require(fd_with_ub == fd_base + 1, "expected exactly 1 O_DIRECT fd for experts.bin");
 
@@ -392,6 +458,10 @@ void test_gguf_multishard_unaligned_odirect() {
 
     const bool v4_ok = expert_layout_load(dir.path.string(), layers, experts, err);
     require(v4_ok, "expert_layout_load v4: " + err);
+    // BC-7: the loader has read the GGUF header by now - model that, then require begin() leaves page 0 alone
+    // (the folio-granular probe eviction clamps clear of it).
+    touch_file_pages(s0, 0, 4096);
+    fsync_dir_files(dir.path);   // BC-7: clean the fixture writes before begin's probe eviction
     FileExpertSource src;
     src.set_gguf(s0.string());
     const bool gguf_ok = src.open(dir.path.string(), layers, experts, err);
@@ -420,6 +490,43 @@ void test_gguf_multishard_unaligned_odirect() {
     }
     require(src.unbuffered() && src.startup_unbuffered(), "GGUF begin_startup_unbuffered flags not set");
     require(count_open_fds() == fd_base + 2, "expected 2 O_DIRECT fds (one per GGUF shard)");
+
+    // BC-7 sort key: GGUF in place answers (gate-role shard, mapped offset). NOTE: the strict mincore probe-
+    // leak check lives in the experts.bin test; here the fixture's blob (0,0) shares its 2 MiB folios with
+    // shard page 0 (the GGUF header), which the folio-granular eviction deliberately never drops - the same
+    // large-folio rule the 9b0198 release path encodes. Header preservation is asserted below after the full
+    // release_pairs sweep exactly as before.
+    {
+        // BC-7 sort key: GGUF in place answers (gate-role shard, mapped offset); monotone per shard, and the
+        // down role of layer 0 keys to the OTHER shard - exactly what makes a hotness-order fill seek.
+        const auto pos0 = src.file_position(0, 0);
+        require(pos0.first == 0 && pos0.second == (uint64_t) g0_off,
+                "GGUF layer-0 gate must key to shard 0 at the gate block start");
+        const uint64_t stride = (uint64_t) src.file_position(0, 1).second - (uint64_t) pos0.second;
+        require(stride > 0, "GGUF file_position must step forward per expert");
+        for (int64_t e = 1; e < experts; ++e) {
+            const auto pos = src.file_position(0, e);
+            require(pos.first == 0 && (uint64_t) pos.second == (uint64_t) pos0.second + (uint64_t) e * stride,
+                    "GGUF file_position must step by a constant role stride at (0," + std::to_string(e) + ")");
+        }
+        const auto p1 = src.file_position(1, 0);   // layer 1 gate: shard 0, past layer 0's gate block
+        require(p1.first == 0 && p1.second > (uint64_t) g0_off,
+                "GGUF layer-1 gate must key past layer 0 in the same shard");
+        require(src.file_position(layers, 0) == std::make_pair((int64_t) 0, (uint64_t) 0),
+                "out-of-range GGUF file_position must answer the default (0, 0)");
+        // The probe's own folio (shard page 0's) must NOT have been dropped: the eviction clamps clear of it.
+        const size_t s0_sz = (size_t) fs::file_size(s0);
+        const int sfd = ::open(s0.c_str(), O_RDONLY);
+        require(sfd >= 0, "open shard 0 for header check failed");
+        void* smap = ::mmap(nullptr, s0_sz, PROT_READ, MAP_SHARED, sfd, 0);
+        require(smap != MAP_FAILED, "mmap shard 0 for header check failed");
+        const auto hdr = count_resident_pages((const uint8_t*) smap, 4096, false);
+        ::munmap(smap, s0_sz);
+        ::close(sfd);
+        std::cout << "startup_unbuffered_test: GGUF shard0 header after begin: " << hdr.first << "/"
+                  << hdr.second << "\n";
+        require(hdr.first == 1, "begin_startup_unbuffered dropped the GGUF header page 0 it must never touch");
+    }
 
     std::vector<std::pair<int32_t, int32_t>> pairs;
     for (int64_t l = 0; l < layers; ++l)
@@ -589,6 +696,63 @@ void test_per_layer_profile_prefilter() {
     std::cout << "startup_unbuffered_test: per-layer profile prefilter PASS\n";
 }
 
+void test_file_read_order_sort() {
+    using namespace strata::core;
+    // A source whose (file, offset) layout is deliberately scattered against the hotness order, with many
+    // EQUAL keys so a lost stability is visible (multi-shard GGUF offsets collide across roles all the time).
+    struct FakeSource : ExpertSource {
+        const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
+        std::pair<int64_t, uint64_t> file_position(int64_t l, int64_t e) const override {
+            return {(l + e) % 3, (uint64_t) (((7 * e + 3 * l) % 11) * 4096)};
+        }
+    } fake;
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    for (int32_t l = 0; l < 6; ++l)
+        for (int32_t e = 0; e < 4; ++e) pairs.emplace_back(l, e);
+    const std::vector<std::pair<int32_t, int32_t>> orig = pairs;
+    const std::vector<int64_t> order = file_read_order(fake, pairs);
+
+    // (a) a permutation: exact set membership and multiplicity, nothing added or dropped
+    require(order.size() == pairs.size(), "file_read_order changed the pair count");
+    std::vector<int> seen(pairs.size(), 0);
+    for (int64_t i : order) {
+        require(i >= 0 && i < (int64_t) pairs.size(), "file_read_order index out of range");
+        ++seen[(size_t) i];
+    }
+    for (int s : seen) require(s == 1, "file_read_order is not a permutation (slot admission membership must not move)");
+
+    // (b) ascending by (file_idx, file_offset) - the O_DIRECT stream direction
+    for (size_t j = 1; j < order.size(); ++j) {
+        const auto a = fake.file_position(pairs[(size_t) order[j - 1]].first, pairs[(size_t) order[j - 1]].second);
+        const auto b = fake.file_position(pairs[(size_t) order[j]].first, pairs[(size_t) order[j]].second);
+        require(!(b < a), "file_read_order is not ascending by (file_idx, file_offset)");
+    }
+
+    // (c) stable on equal keys: equal-keyed pairs keep their relative input (hotness) order
+    for (size_t a = 0; a < order.size(); ++a)
+        for (size_t b = a + 1; b < order.size(); ++b) {
+            const auto ka = fake.file_position(pairs[(size_t) order[a]].first, pairs[(size_t) order[a]].second);
+            const auto kb = fake.file_position(pairs[(size_t) order[b]].first, pairs[(size_t) order[b]].second);
+            if (ka == kb)
+                require(order[a] < order[b], "equal keys must keep the profile order (stable sort)");
+        }
+
+    // (d) the input itself is untouched - the caller keeps admitting pairs in hotness order
+    require(pairs == orig, "file_read_order must not reorder its input");
+
+    // (e) a source with no file position (the default (0, 0) for every pair) keeps the profile order exactly
+    struct PlainSource : ExpertSource {
+        const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
+    } plain;
+    const std::vector<int64_t> plain_order = file_read_order(plain, pairs);
+    for (size_t i = 0; i < plain_order.size(); ++i)
+        require(plain_order[i] == (int64_t) i, "default (0, 0) sources must keep the input order");
+
+    // and an empty profile is a clean empty permutation
+    require(file_read_order(fake, {}).empty(), "empty profile must give an empty order");
+    std::cout << "startup_unbuffered_test: file_read_order sort PASS\n";
+}
+
 }  // namespace
 
 int main() {
@@ -599,6 +763,7 @@ int main() {
 #endif
         test_tmpfs_graceful_fallback();
         test_per_layer_profile_prefilter();
+        test_file_read_order_sort();
         std::cout << "startup_unbuffered_test: PASS\n";
         return 0;
     } catch (const std::exception& e) {
