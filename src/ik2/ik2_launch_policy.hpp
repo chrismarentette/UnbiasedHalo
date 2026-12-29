@@ -34,7 +34,7 @@ IK2_LAUNCH_POLICY_HD constexpr int ik2_gu_iq_min_blocks(int split) { return spli
 /// 2 -> 1 on HIP/RDNA3.5 (NT 1 keeps 4, untouched).  The kernel's per-step query-fragment reload (the QK
 /// tile loop) retires the held qf[NT][8][2] live range that pushed NT 2/3 past the ceiling.
 #ifdef STRATA_USE_HIP
-IK2_LAUNCH_POLICY_HD constexpr int ik2_attn_block_min_blocks(int nt) { return nt == 1 ? 4 : 1; }
+IK2_LAUNCH_POLICY_HD constexpr int ik2_attn_block_min_blocks(int nt) { return nt == 1 ? 4 : (nt == 2 ? 1 : 2); }
 #else
 IK2_LAUNCH_POLICY_HD constexpr int ik2_attn_block_min_blocks(int nt) { return nt == 1 ? 4 : 2; }
 #endif

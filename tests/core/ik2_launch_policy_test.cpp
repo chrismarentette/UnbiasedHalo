@@ -30,7 +30,7 @@ int main() {
     check_case("gu_iq_split9_kept", ik2::k::ik2_gu_iq_min_blocks(9), 4);
     check_case("attn_nt1_kept", ik2::k::ik2_attn_block_min_blocks(1), 4);
     check_case("attn_nt2_relaxed", ik2::k::ik2_attn_block_min_blocks(2), 1);
-    check_case("attn_nt3_relaxed", ik2::k::ik2_attn_block_min_blocks(3), 1);
+    check_case("attn_nt3_kept", ik2::k::ik2_attn_block_min_blocks(3), 2);
 #else
     // CUDA branch: the pre-6b9ddf hints, unchanged (the triage is AMD-only).
     check_case("gu_iq_split3_cuda", ik2::k::ik2_gu_iq_min_blocks(3), 12);
