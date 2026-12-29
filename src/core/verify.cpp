@@ -1630,18 +1630,22 @@ bool Verifier::record_window_range(int T, size_t sidx_begin, size_t sidx_end, bo
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
                         float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        void* xq_slot = g_qfuse()
+                            ? (void*) (xq_ + strata::core::gdn_qfuse_q8_1_offset_bytes(first, tb, (size_t) ZV))
+                            : nullptr;
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
-                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
+                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0, xq_slot);
                     }
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                // STRATA_QFUSE: done above by gdn_step_norm_multi (solo and per-slot batch_rec_); only the
+                // STRATA_BATCH_GDN_GROUPS path passes no q8_1 destination and quantizes here.
+                const bool gdn_qfused = g_qfuse() && !(batch_rec_ && gdn_groups_on && te - tb <= 8);
+                if (!gdn_qfused) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
@@ -4263,12 +4267,6 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                              void* user, int32_t* out, std::string& err) {
     using namespace strata::kernels;
     const OnDevice on_device(device_); if (!flush_deferred_commit(false, err)) return false;
-    const ModelGeometry& g = *g_;
-    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    // f7e966: the window's head is the AND of its rows' slot modes (any full-head slot forces the full bank, so a
-    // subset slot never runs over a vocabulary whose rows lost its request's excluded tokens and vice versa).  The
-    // mode is window-scoped: bkey()/stage_batch/capture take it, and the global flag is restored below so a solo
-    // request whose prompt read interleaves with these windows keeps the head its own request asked for.
     struct ScopedHeadSubset {
         bool& ref;
         bool saved;
@@ -4276,7 +4274,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     };
     const ScopedHeadSubset head_guard{head_vocab_subset_, head_vocab_subset_};
     head_vocab_subset_ = window_head_subset(rows, S);
-    win_head_slot_ = head_slot();   // the bank this window and its commit graph key on
+    const int next_head_slot = head_slot();
+    const ModelGeometry& g = *g_;
+    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+    win_head_slot_ = next_head_slot;   // the bank this window and its commit graph key on
     if (!stage_batch(rows, S, 0, tokens, pos, err)) { win_head_slot_ = -1; return false; }
     strata::core::GapTimer hg_gap(strata::core::kGapVerify);
     const cudaError_t le = exec_bm_[bkey(rows, S, 0)].launch(cs_);

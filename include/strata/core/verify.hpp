@@ -23,6 +23,7 @@
 
 #include <cstdio>
 
+#include "strata/core/batch_fused_commit.hpp"
 #include "strata/core/batch_slot_mode.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/hip_graph_guard.hpp"
