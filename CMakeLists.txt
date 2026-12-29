@@ -367,6 +367,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(test_ncx_spills_wmma_0ulp PRIVATE third_party/strata-nemochonk/src/nemochonk/ncx)
   add_test(NAME test_ncx_spills_wmma_0ulp COMMAND test_ncx_spills_wmma_0ulp)
   set_tests_properties(test_ncx_spills_wmma_0ulp PROPERTIES TIMEOUT 60)
+  # RDNA3.5 gfx1151 DPP guard & 11+11+10-bit parallel radix Top-K 0-ULP test (unbiased-halo:c5ffdb)
+  add_executable(test_ncx_hip_dpp_topk tests/test_ncx_hip_dpp_topk.cpp)
+  target_include_directories(test_ncx_hip_dpp_topk PRIVATE third_party/strata-nemochonk/src/nemochonk/ncx)
+  target_compile_definitions(test_ncx_hip_dpp_topk PRIVATE STRATA_USE_HIP=1 __HIP_DEVICE_COMPILE__=1 __gfx1151__=1 TEST_DPP_EXPECT_ACTIVE=1)
+  add_test(NAME test_ncx_hip_dpp_topk COMMAND test_ncx_hip_dpp_topk)
+  set_tests_properties(test_ncx_hip_dpp_topk PROPERTIES TIMEOUT 60)
 
   # ik2 hot-kernel __launch_bounds__ policy (id:6b9ddf): host-only, both default/CUDA and HIP branches
   add_executable(ik2_launch_policy_test tests/core/ik2_launch_policy_test.cpp)
