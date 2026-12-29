@@ -244,7 +244,7 @@ bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int6
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
 #endif
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant = false);
-void hip_act_buf_ptrs(int8_t** xq_out, float** xsc_out);
+void hip_act_buf_ptrs(int8_t** xq_out, float** xsc_out, cudaStream_t st = nullptr);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
 #if !defined(STRATA_USE_HIP)
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],

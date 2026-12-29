@@ -4472,7 +4472,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool* wo_preq_out) {
         int8_t* gxq = nullptr; float* gxsc = nullptr;
         bool gpq = false;
 #if defined(STRATA_USE_HIP)
-        if (T <= 8 && g.wo.is_iq()) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
+        if (T <= 8 && g.wo.is_iq()) { ncx::hip_act_buf_ptrs(&gxq, &gxsc, st); gpq = (gxq && gxsc); }
 #endif
         ncx::GdpCommitDesc desc{g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm};
         ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st, gxq, gxsc);
@@ -4492,7 +4492,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool* wo_preq_out) {
         (((uintptr_t)d_gdp_fused | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
         int8_t* gxq = nullptr; float* gxsc = nullptr;
         bool gpq = false;
-        if (g.wo.is_iq()) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
+        if (g.wo.is_iq()) { ncx::hip_act_buf_ptrs(&gxq, &gxsc, st); gpq = (gxq && gxsc); }
         ncx::launch_gdp_fused(d_gdp_fused, T, g.q_conv, g.conv_w, g.k_conv, g.conv_w + (size_t)DQ * 4, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4,
                               g.A_log, g.dt_bias, g.ssm, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS,
                               rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr, rec ? g.v_hist : nullptr, rec ? g.ssm_hist : nullptr, st, gxq, gxsc);

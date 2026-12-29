@@ -1226,6 +1226,7 @@ void dm_init_slots(cudaStream_t second_st) {
 #endif
 #if defined(STRATA_USE_HIP)
     (void)hipdedup::ensure_scratch();
+    (void)hipiq::init_act_buf(second_st);
 #endif
     (void)0;
 }
@@ -2149,11 +2150,13 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
     }
 }
 
-void hip_act_buf_ptrs(int8_t** xq_out, float** xsc_out) {
+void hip_act_buf_ptrs(int8_t** xq_out, float** xsc_out, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
-    if (xq_out) *xq_out = hipiq::g_act_buf.xq;
-    if (xsc_out) *xsc_out = hipiq::g_act_buf.xsc;
+    hipiq::HipActBuf* ab = hipiq::act_buf_for(st);
+    if (xq_out) *xq_out = ab ? ab->xq : nullptr;
+    if (xsc_out) *xsc_out = ab ? ab->xsc : nullptr;
 #else
+    (void)st;
     if (xq_out) *xq_out = nullptr;
     if (xsc_out) *xsc_out = nullptr;
 #endif

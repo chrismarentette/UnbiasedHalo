@@ -360,17 +360,64 @@ struct HipActBuf {
     float* zbsc = nullptr;     // [8, 24]    expert latent per-32 scales
     bool ensure() {
         if (xq && xsc && zbq && zbsc) return true;
-        if (!xq && cudaMalloc(&xq, 8u * 12288u) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-        if (!xsc && cudaMalloc(&xsc, 8u * 384u * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-        if (!zbq && cudaMalloc(&zbq, 8u * 768u) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-        if (!zbsc && cudaMalloc(&zbsc, 8u * 24u * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        if (!xq && cudaMalloc(&xq, 8u * 12288u) != cudaSuccess) { (void)cudaGetLastError(); free_all(); return false; }
+        if (!xsc && cudaMalloc(&xsc, 8u * 384u * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); free_all(); return false; }
+        if (!zbq && cudaMalloc(&zbq, 8u * 768u) != cudaSuccess) { (void)cudaGetLastError(); free_all(); return false; }
+        if (!zbsc && cudaMalloc(&zbsc, 8u * 24u * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); free_all(); return false; }
         return true;
     }
+    void free_all() {
+        if (xq) { (void)cudaFree(xq); xq = nullptr; }
+        if (xsc) { (void)cudaFree(xsc); xsc = nullptr; }
+        if (zbq) { (void)cudaFree(zbq); zbq = nullptr; }
+        if (zbsc) { (void)cudaFree(zbsc); zbsc = nullptr; }
+    }
 };
-static HipActBuf g_act_buf;
 
-inline void init_act_buf() {
-    (void)g_act_buf.ensure();
+// Per-stream slot table matching sm86q::dm_slot_for(st) so st/st2/st3 never race under NCX_OVERLAP=1 or NCX_MTP_DUAL=1.
+static constexpr int kMaxActSlots = 4;
+struct HipActSlot {
+    cudaStream_t stream = nullptr;
+    bool in_use = false;
+    HipActBuf buf;
+};
+static HipActSlot g_act_slots[kMaxActSlots];
+
+inline void free_act_buf() {
+    for (int i = 0; i < kMaxActSlots; ++i) {
+        g_act_slots[i].buf.free_all();
+        g_act_slots[i].stream = nullptr;
+        g_act_slots[i].in_use = false;
+    }
+}
+
+inline HipActBuf* act_buf_for(cudaStream_t st) {
+    for (int i = 0; i < kMaxActSlots; ++i) {
+        if (g_act_slots[i].in_use && g_act_slots[i].stream == st) {
+            return (g_act_slots[i].buf.xq && g_act_slots[i].buf.xsc) ? &g_act_slots[i].buf : nullptr;
+        }
+    }
+    for (int i = 0; i < kMaxActSlots; ++i) {
+        if (!g_act_slots[i].in_use) {
+            if (!g_act_slots[i].buf.ensure()) return nullptr;
+            g_act_slots[i].stream = st;
+            g_act_slots[i].in_use = true;
+            return &g_act_slots[i].buf;
+        }
+    }
+    return nullptr;  // fail-closed: table full
+}
+
+inline bool init_act_buf(cudaStream_t second_st = nullptr) {
+    if (!act_buf_for(nullptr)) {
+        free_act_buf();
+        return false;
+    }
+    if (second_st != nullptr && !act_buf_for(second_st)) {
+        free_act_buf();
+        return false;
+    }
+    return true;
 }
 
 template <bool ACT>
@@ -548,22 +595,25 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     constexpr int RW = 2;
     const int ldy = ld_y > 0 ? ld_y : N;
     const dim3 grid(static_cast<unsigned>((N + 8 * RW - 1) / (8 * RW)));
-    if (K <= 12288 && M <= 8 && g_act_buf.xq && g_act_buf.xsc && (K <= 3072 || CODE == DC_Q8_0)) {
-        if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, g_act_buf.xq, g_act_buf.xsc);
-        if (M >= 2 && M <= 4 && (K <= 1536 || CODE == DC_Q8_0)) {
+    const bool use_l0 = (M >= 2 && M <= 4 && (K <= 1536 || CODE == DC_Q8_0));
+    const bool use_fast3k = !use_l0 && (K <= 3072);
+    HipActBuf* ab = (K <= 12288 && M <= 8 && (use_l0 || use_fast3k)) ? act_buf_for(st) : nullptr;
+    if (ab && ab->xq && ab->xsc) {
+        if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, ab->xq, ab->xsc);
+        if (use_l0) {
             const int total_blks = (N + 8 * RW - 1) / (8 * RW);
             const dim3 pgrid(static_cast<unsigned>(total_blks > 320 ? 320 : total_blks));
-            if (M == 2) k_gemv_iq_hip_l0<CODE, 2, RW, OutT><<<pgrid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else if (M == 3) k_gemv_iq_hip_l0<CODE, 3, RW, OutT><<<pgrid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else k_gemv_iq_hip_l0<CODE, 4, RW, OutT><<<pgrid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            if (M == 2) k_gemv_iq_hip_l0<CODE, 2, RW, OutT><<<pgrid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
+            else if (M == 3) k_gemv_iq_hip_l0<CODE, 3, RW, OutT><<<pgrid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
+            else k_gemv_iq_hip_l0<CODE, 4, RW, OutT><<<pgrid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
             return;
         }
-        if (K <= 3072) {
-            if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else if (M == 3) k_gemv_iq_hip_fast3k<CODE, 3, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else if (M == 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else k_gemv_iq_hip_fast3k<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        if (use_fast3k) {
+            if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
+            else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
+            else if (M == 3) k_gemv_iq_hip_fast3k<CODE, 3, RW, OutT><<<grid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
+            else if (M == 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
+            else k_gemv_iq_hip_fast3k<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, ab->xq, ab->xsc, M, N, K, y, ldy, y_off);
             return;
         }
     }
