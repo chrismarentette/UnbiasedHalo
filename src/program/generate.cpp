@@ -12858,6 +12858,20 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            if (batch_on() && strata::kernels::loop_adapter().capable()) {
+                // f7e966: reject a loop_passes mismatch BEFORE mutating global loop_adapter_set_passes or
+                // invalidating cached/session/spill state while co-resident batch slots are live.
+                int active_lp = -1;
+                for (size_t b = 0; b < bs.size(); ++b)
+                    if (bs[b].active && (int) b != admit_slot) { active_lp = bs[b].loop_passes; break; }
+                if (active_lp < 0) active_lp = strata::kernels::loop_adapter().num_passes;
+                if (strata::core::batch_admit_check(req_loop_passes, active_lp, true, false, true) ==
+                    strata::core::BatchAdmit::LoopPassesMismatch) {
+                    std::printf("ERR loop_passes differs from live batch slots (refused before mutating loop adapter)\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
@@ -13418,20 +13432,6 @@ int main(int argc, char** argv) {
                                  spill_store.size(), spill_store.bytes(), conversations.size());
                 }
                 spilled.reset();
-            }
-            if (batch_on() && strata::kernels::loop_adapter().capable()) {
-                // f7e966: reject a loop_passes mismatch BEFORE mutating global loop_adapter_set_passes or
-                // invalidating cached state while co-resident batch slots are live.
-                int active_lp = -1;
-                for (size_t b = 0; b < bs.size(); ++b)
-                    if (bs[b].active && (int) b != admit_slot) { active_lp = bs[b].loop_passes; break; }
-                if (active_lp < 0) active_lp = strata::kernels::loop_adapter().num_passes;
-                if (strata::core::batch_admit_check(req_loop_passes, active_lp, true, false, true) ==
-                    strata::core::BatchAdmit::LoopPassesMismatch) {
-                    std::printf("ERR loop_passes differs from live batch slots (refused before mutating loop adapter)\n");
-                    std::fflush(stdout);
-                    continue;
-                }
             }
             if (want_cvec != cvec_cached || req_loop_passes != loop_passes_cached) {
                 live_ok = false;
