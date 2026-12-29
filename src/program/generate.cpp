@@ -11500,7 +11500,7 @@ int main(int argc, char** argv) {
                 }
                 const bool synced = xcache.sync_queued(ferr, /*drain_on_failure=*/true);
                 if (!strata::core::refill_detail::commit_refill_if_synced(synced, [&] {
-                        assert(next_res.size() == host_res.size());
+                        if (next_res.size() != host_res.size()) std::abort();
                         std::copy(next_res.begin(), next_res.end(), host_res.begin());
                         vram_evicted.swap(keep_out);
                     })) {
