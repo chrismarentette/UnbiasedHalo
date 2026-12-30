@@ -1947,7 +1947,7 @@ void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cuda
     if (W.qtype == NcQuantType::FP8_B32 || W.is_fp8) {
         k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, dst_bf16, W.N, W.K);
     } else {
-        nc_dequant_to_bf16(W.qtype, W.raw, dst_bf16, total, stream);
+        nc_dequant_to_bf16(W.qtype, W.raw, dst_bf16, total, stream, W.q6k_packed);
     }
 }
 

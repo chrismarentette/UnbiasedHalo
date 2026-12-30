@@ -462,6 +462,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(test_nc_q51_wide_load_0ulp tests/test_nc_q51_wide_load_0ulp.cpp)
   add_test(NAME test_nc_q51_wide_load_0ulp COMMAND test_nc_q51_wide_load_0ulp)
   set_tests_properties(test_nc_q51_wide_load_0ulp PROPERTIES TIMEOUT 60)
+
+  add_executable(test_nc_q6k_repack_0ulp tests/test_nc_q6k_repack_0ulp.cpp)
+  target_include_directories(test_nc_q6k_repack_0ulp PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-nemochonk/src/nemochonk")
+  add_test(NAME test_nc_q6k_repack_0ulp COMMAND test_nc_q6k_repack_0ulp)
+  set_tests_properties(test_nc_q6k_repack_0ulp PROPERTIES TIMEOUT 60)
   # NemoChonk launch_topk_par + launch_gdp_in_iq6 + wide_step prebaked wiring test (unbiased-halo:5b43d8)
   add_executable(test_ncx_wire_topk_iq6 tests/test_ncx_wire_topk_iq6.cpp)
   target_compile_definitions(test_ncx_wire_topk_iq6 PRIVATE

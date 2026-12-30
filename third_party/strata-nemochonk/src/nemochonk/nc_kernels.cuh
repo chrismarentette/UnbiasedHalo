@@ -141,6 +141,8 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    bool           q6k_packed = false;    // true when raw stores planar [P1 | P2 | P3] Q6_K (210 B/sb)
+    int            q6k_plane_rows = 0;    // full allocated N used for nc_q6k_plane_layout when q6k_packed
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
@@ -166,13 +168,16 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
                               int M, int K, cudaStream_t stream);
 
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
-                        int64_t total_elems, cudaStream_t stream);
+                        int64_t total_elems, cudaStream_t stream, bool q6k_packed = false,
+                        int64_t q6k_plane_sb = 0);
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
-                       int64_t total_elems, cudaStream_t stream);
+                       int64_t total_elems, cudaStream_t stream, bool q6k_packed = false,
+                       int64_t q6k_plane_sb = 0);
 
 void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
-                       int64_t total_elems, cudaStream_t stream);
+                       int64_t total_elems, cudaStream_t stream, bool q6k_packed = false,
+                       int64_t q6k_plane_sb = 0);
 
 void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,
@@ -191,6 +196,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
 void nc_repack_q8_0_to_kquant(const uint8_t* src_q8_0, uint8_t* dst_kq,
                               int64_t total_elems, NcQuantType dst_qt, cudaStream_t stream);
 void nc_repack_f32_to_q8_0(const float* src_f32, uint8_t* dst_q8_0, int64_t total_elems, cudaStream_t stream);
+
+// Load-time Q6_K plane repack (Card C1): 210 B/sb -> planar [P1:192B | P2:16B | P3:2B] (0 extra bytes, 0-ULP).
+// dst_planes must not alias src_q6k. total_elems must be a multiple of 256.
+void nc_repack_q6k_to_planes(const uint8_t* src_q6k, uint8_t* dst_planes,
+                             int64_t total_elems, cudaStream_t stream);
 
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
@@ -326,9 +336,10 @@ struct GpuExpertGroup {
     int32_t count;        // 1..8 tokens in this group
 };
 
-// Include planar MXFP4 header at global scope after GpuExpertGroup is complete.
+// Include planar MXFP4 and Q6_K headers at global scope after GpuExpertGroup is complete.
 }  // namespace strata::nemochonk
 #include "nc_mxfp4_planar.cuh"
+#include "nc_q6k_planar.cuh"
 namespace strata::nemochonk {
 
 void nc_mxfp4_w1_act_grouped(
@@ -411,7 +422,9 @@ void nc_kquant_experts_gpu_batched(
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream,
-    const uint8_t* latent_act_pre = nullptr);
+    const uint8_t* latent_act_pre = nullptr,
+    bool w1_q6k_packed = false,
+    bool w2_q6k_packed = false);
 
 void nc_kquant_experts_gpu_grouped(
     NcQuantType w1_qt, NcQuantType w2_qt,
@@ -425,7 +438,9 @@ void nc_kquant_experts_gpu_grouped(
     uint8_t* inter_act_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool w1_q6k_packed = false,
+    bool w2_q6k_packed = false);
 
 // ---- Native CUDA Strata S_K (S4_K / S3_K / S2_K) fwht64 + Q8_1_G64 + DP4A GEMV ----
 struct NcBlockQ8_1_G64 {
