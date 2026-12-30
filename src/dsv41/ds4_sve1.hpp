@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +18,11 @@
 namespace strata::ds4::sve1 {
 
 constexpr int32_t kMagic = 0x31455653;   // "SVE1"
+
+// The front end caps a picture at 300 rows on the CPU (1024 with --mmproj-gpu); these parser ceilings keep a
+// malformed record from asking for multi-gigabyte buffers (e.g. 1<<20 rows at width 5120 was ~21 GiB).
+constexpr int64_t kMaxRows   = 1 << 16;  // 65,536 rows
+constexpr int64_t kMaxValues = 1 << 26;  // 67,108,864 F32 values = 256 MiB per record
 
 struct Record {
     int n = 0;
@@ -32,6 +38,10 @@ inline uint16_t f32_to_bf16(float x) {
 
 inline bool read(const std::string& path, int dim, std::vector<Record>& out, std::string& err) {
     out.clear();
+    if (dim < 1) {
+        err = "invalid embedding width " + std::to_string(dim);
+        return false;
+    }
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         err = "cannot open the pictures' file " + path;
@@ -41,21 +51,37 @@ inline bool read(const std::string& path, int dim, std::vector<Record>& out, std
         int32_t hdr[5];   // 'SVE1', rows, rows of a line, lines, a row's floats
         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
         if (got == 0) break;
-        if (got != 5 || hdr[0] != kMagic || hdr[1] < 1 || hdr[1] > (1 << 20) || hdr[2] < 1 || hdr[3] < 1 ||
-            hdr[4] != dim) {
+        const int64_t rows = got == 5 ? (int64_t) hdr[1] : 0;
+        const int64_t nx   = got == 5 ? (int64_t) hdr[2] : 0;
+        const int64_t ny   = got == 5 ? (int64_t) hdr[3] : 0;
+        if (got != 5 || hdr[0] != kMagic || rows < 1 || rows > kMaxRows || nx < 1 || ny < 1 ||
+            nx * ny != rows || hdr[4] != dim || rows * (int64_t) dim > kMaxValues) {
             std::fclose(f);
             err = "bad embeddings file (expected SVE1 records of width " + std::to_string(dim) + ")";
             return false;
         }
         Record r;
         r.n = hdr[1];
-        std::vector<float> fl((size_t) r.n * (size_t) dim);
+        std::vector<float> fl;
+        try {
+            fl.resize((size_t) rows * (size_t) dim);
+        } catch (const std::bad_alloc&) {
+            std::fclose(f);
+            err = "embeddings file record is too large";
+            return false;
+        }
         if (std::fread(fl.data(), sizeof(float), fl.size(), f) != fl.size()) {
             std::fclose(f);
             err = "short embeddings file";
             return false;
         }
-        r.rows.resize(fl.size());
+        try {
+            r.rows.resize(fl.size());
+        } catch (const std::bad_alloc&) {
+            std::fclose(f);
+            err = "embeddings file record is too large";
+            return false;
+        }
         for (size_t i = 0; i < fl.size(); ++i) r.rows[i] = f32_to_bf16(fl[i]);
         uint64_t h = 1469598103934665603ull;
         for (int32_t x : hdr)

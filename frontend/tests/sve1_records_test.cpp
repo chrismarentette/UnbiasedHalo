@@ -64,6 +64,46 @@ int main() {
     std::vector<int> ids2 = {129264, 129264, 129264};
     CHECK(strata::ds4::sve1::map(ids2, 129264, recs, spans, err) == false,
           "leftover image token rejected");
+
+    // Malformed headers are rejected before any allocation: nx*ny must equal rows, rows and total values are capped.
+    auto write_header = [&](const char * tag, int32_t rows, int32_t nx, int32_t ny, int32_t width) {
+        const std::string p2 = tmp_path(tag);
+        std::FILE * f = std::fopen(p2.c_str(), "wb");
+        if (f) {
+            const int32_t hdr[5] = {strata::ds4::sve1::kMagic, rows, nx, ny, width};
+            std::fwrite(hdr, sizeof hdr, 1, f);
+            std::fclose(f);
+        }
+        return p2;
+    };
+    std::vector<strata::ds4::sve1::Record> bad;
+    {
+        const std::string p2 = write_header("badgeom", 3, 2, 2, 3);
+        CHECK(strata::ds4::sve1::read(p2, 3, bad, err) == false, "nx*ny != rows rejected");
+        std::remove(p2.c_str());
+    }
+    {
+        const std::string p2 = write_header("caprows", strata::ds4::sve1::kMaxRows + 1,
+                                            strata::ds4::sve1::kMaxRows + 1, 1, 3);
+        CHECK(strata::ds4::sve1::read(p2, 3, bad, err) == false, "row cap rejected");
+        std::remove(p2.c_str());
+    }
+    {
+        // rows * width exceeds kMaxValues even though rows alone is under kMaxRows
+        const std::string p2 = write_header("capvals", 16384, 16384, 1, 5120);
+        CHECK(strata::ds4::sve1::read(p2, 5120, bad, err) == false, "value cap rejected before allocation");
+        std::remove(p2.c_str());
+    }
+    {
+        const std::string p2 = write_header("badwidth", 2, 2, 1, 4);
+        CHECK(strata::ds4::sve1::read(p2, 3, bad, err) == false, "width mismatch rejected");
+        std::remove(p2.c_str());
+    }
+    {
+        const std::string p2 = write_header("zero", 0, 0, 0, 3);
+        CHECK(strata::ds4::sve1::read(p2, 3, bad, err) == false, "zero geometry rejected");
+        std::remove(p2.c_str());
+    }
     std::remove(path.c_str());
     if (g_fails == 0) {
         std::printf("sve1_records_test: all checks passed\n");

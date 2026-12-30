@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cinttypes>
 #include <cstdio>
 #include <filesystem>
@@ -1063,8 +1064,11 @@ struct strata_context_impl {
                 const std::string key = model_arch + ".embedding_length";
                 const int64_t mk = gguf_find_key(mg, key.c_str());
                 if (mk >= 0) {
-                    if (gguf_get_kv_type(mg, mk) == GGUF_TYPE_UINT32) want = (int32_t) gguf_get_val_u32(mg, mk);
-                    else if (gguf_get_kv_type(mg, mk) == GGUF_TYPE_INT32) want = (int32_t) gguf_get_val_i32(mg, mk);
+                    const gguf_type mt = gguf_get_kv_type(mg, mk);
+                    if (mt == GGUF_TYPE_UINT32) want = (int32_t) gguf_get_val_u32(mg, mk);
+                    else if (mt == GGUF_TYPE_INT32) want = (int32_t) gguf_get_val_i32(mg, mk);
+                    else if (mt == GGUF_TYPE_UINT64) want = (int32_t) gguf_get_val_u64(mg, mk);
+                    else if (mt == GGUF_TYPE_INT64) want = (int32_t) gguf_get_val_i64(mg, mk);
                 }
                 gguf_free(mg);
             }
@@ -2711,9 +2715,15 @@ bool strata_context::load(common_params & params, std::string & err) {
         }
         // An architecture llama.cpp does not know (deepseek41) was loaded through the vocabulary-only path, which
         // renames general.architecture to "llama"; read the real one from the GGUF header for the vision/chat hooks.
-        if (params.model.path.size() > 5 && params.model.path.compare(params.model.path.size() - 5, 5, ".gguf") == 0) {
+        const std::string & model_path = params.model.path;
+        bool ends_gguf = model_path.size() > 5;
+        for (size_t i = 0; ends_gguf && i < 5; ++i) {
+            const char c = model_path[model_path.size() - 5 + i];
+            ends_gguf = std::tolower((unsigned char) c) == ".gguf"[i];
+        }
+        if (ends_gguf) {
             gguf_init_params gp{ /* no_alloc */ true, /* ctx */ nullptr };
-            gguf_context * gg = gguf_init_from_file(params.model.path.c_str(), gp);
+            gguf_context * gg = gguf_init_from_file(model_path.c_str(), gp);
             if (gg != nullptr) {
                 const int64_t k = gguf_find_key(gg, "general.architecture");
                 if (k >= 0 && gguf_get_kv_type(gg, k) == GGUF_TYPE_STRING) {
