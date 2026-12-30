@@ -7,7 +7,12 @@
 # model/weights, no GPU kernels, no installs, no downloads.
 # Phase B (device): gated on the kernel/loader workstreams having landed their Exl3PromptHooks and v8
 # loader integration; this script refuses to pretend a device bench happened (--require-device fails closed
-# with BLOCK until those symbols exist).
+# with BLOCK until those symbols exist).  Scheduled Phase B wrapper (per PREREG):
+#   python3 ~/house/jigs/node2-run.py --mode bench --max-jobs 4 --timeout 1800 -- \
+#     python3 ~/house/jigs/gpu_gate.py --gate 0405f2 --phase prompt-graph-e \
+#       --out ~/scratch/house/node2-gpu-gates -- \
+#       bash ~/work/wt/unbiased-halo/0405f2-exl3-prompt/bench/exl3_prompt_graph_window.sh \
+#         --go --require-device --out ~/scratch/unbiased-halo/0405f2-exl3-prompt/window-<utc>
 set -euo pipefail
 
 GO=0
@@ -89,6 +94,7 @@ timeout --kill-after=5 60 "$OUT/exl3_prompt_plan_bench" | tee "$OUT/plan_bench.j
 
 if [[ $REQUIRE_DEVICE -eq 1 ]]; then
   echo "BLOCK: device phase requires merged kernel/loader hooks (dequant_expert_f16, v8 resolve_expert, prefill call site); no device claim made" >&2
+  echo "BLOCK wrapper: python3 ~/house/jigs/node2-run.py --mode bench --max-jobs 4 --timeout 1800 -- python3 ~/house/jigs/gpu_gate.py --gate 0405f2 --phase prompt-graph-e --out ~/scratch/house/node2-gpu-gates -- bash $0 --go --require-device --out $OUT" >&2
   exit 3
 else
   echo "device_phase=BLOCKED(needs kernel/loader workstreams merged; no device build/bench run)"

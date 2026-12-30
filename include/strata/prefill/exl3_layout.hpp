@@ -58,9 +58,20 @@ struct V8LayerSummary {
     uint64_t span_bytes = 0;        ///< max(offset + blob_bytes) - min(offset)
 };
 
+/// Overflow-safe round-up to a power-of-two/multiple `a` (returns false in *out if v + pad overflows).
+inline bool align_up_u64_checked(uint64_t v, uint64_t a, uint64_t* out) {
+    if (a == 0) { if (out) *out = v; return true; }
+    const uint64_t rem = v % a;
+    if (rem == 0) { if (out) *out = v; return true; }
+    const uint64_t pad = a - rem;
+    if (v > UINT64_MAX - pad) return false;
+    if (out) *out = v + pad;
+    return true;
+}
+/// Convenience wrapper: UINT64_MAX signals overflow (callers on the placement path use the checked form).
 inline uint64_t align_up_u64(uint64_t v, uint64_t a) {
-    if (a == 0) return v;
-    return (v + (a - 1)) / a * a;
+    uint64_t out = 0;
+    return align_up_u64_checked(v, a, &out) ? out : UINT64_MAX;
 }
 
 /// Validate + summarize one layer's v8 table.  Fails closed on an empty/truncated table, negative types,
@@ -201,6 +212,67 @@ inline std::string peer_refusal_reason(const std::vector<V8LayerSummary>& layers
 #endif
 }
 
+/// Open-path seam verdicts (policy contract for the loader/ExpertCache/PeerExperts call sites):
+/// - v8_uniform_cache_open_verdict: ExpertCache::open() takes ONE blob_bytes for every slot/layer.  Uniform
+///   v8 is allowed only when every layer has one type/size/stride and all layers share that same blob_bytes;
+///   per-layer-uniform-but-different sizes must go through open_sized(); mixed v8 is refused.
+/// - v8_sized_cache_open_verdict: ExpertCache::open_sized() accepts one slot size per expert, so a mixed v8
+///   layer is placeable by passing the raw per-expert blob_bytes list (open_sized applies slot_stride with
+///   its configured guard internally).  Always allowed for valid tables; the non-uniform profile limitation
+///   is recorded in V8UniformityAudit.
+/// - v8_peer_open_verdict: PeerExperts::open() is refused for any non-uniform v8 layer (basin peer kernels
+///   take uniform per-layer strides/types); uniform per-layer v8 stays eligible.
+struct V8OpenVerdict {
+    bool allowed = true;
+    std::string refusal;
+};
+
+inline V8OpenVerdict v8_uniform_cache_open_verdict(const std::vector<V8LayerSummary>& layers) {
+    V8OpenVerdict v;
+    if (layers.empty()) { v.allowed = false; v.refusal = "v8 uniform cache open: no layers"; return v; }
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const V8LayerSummary& s = layers[i];
+        if (!s.valid) {
+            v.allowed = false; v.refusal = "v8 uniform cache open: layer " + std::to_string(i) + " invalid";
+            return v;
+        }
+        if (!s.uniform_types || !s.uniform_blob_bytes || !s.uniform_stride) {
+            v.allowed = false;
+            v.refusal = "v8 uniform cache open refused: layer " + std::to_string(i) +
+                        " is non-uniform (per-expert strides/types); use per-expert sized slots";
+            return v;
+        }
+        const V8LayerSummary& s0 = layers[0];
+        if (s.blob_bytes_per_expert != s0.blob_bytes_per_expert || !s.uniform_types ||
+            s.min_blob_bytes != s0.min_blob_bytes) {
+            v.allowed = false;
+            v.refusal = "v8 uniform cache open refused: per-layer blob sizes differ; use open_sized()";
+            return v;
+        }
+    }
+    return v;
+}
+
+inline V8OpenVerdict v8_sized_cache_open_verdict(const std::vector<V8LayerSummary>& layers) {
+    V8OpenVerdict v;
+    if (layers.empty()) { v.allowed = false; v.refusal = "v8 sized cache open: no layers"; return v; }
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (!layers[i].valid) {
+            v.allowed = false;
+            v.refusal = "v8 sized cache open: layer " + std::to_string(i) + " invalid";
+            return v;
+        }
+    }
+    return v;
+}
+
+inline V8OpenVerdict v8_peer_open_verdict(const std::vector<V8LayerSummary>& layers) {
+    V8OpenVerdict v;
+    v.refusal = peer_refusal_reason(layers);
+    v.allowed = v.refusal.empty();
+    return v;
+}
+
 /// Rejection / limitation record the placement path carries so callers cannot miss the v8 caveat.
 struct V8UniformityAudit {
     bool uniform_layout = true;
@@ -246,7 +318,7 @@ struct V8PlacementEntry {
     int64_t expert = -1;
     uint64_t offset = 0;        ///< pack-stream offset from the v8 record
     uint64_t blob_bytes = 0;
-    uint64_t slot_bytes = 0;    ///< 256-aligned blob + guard (VRAM); 0 for RAM/File
+    uint64_t slot_bytes = 0;    ///< actual 256-aligned blob + guard room (VRAM); 0 for RAM/File
     int32_t vram_slot = -1;     ///< index in vram_slot_sizes(), -1 if not VRAM placed
     uint64_t ram_offset = 0;    ///< 256-aligned RAM residency offset (when location == Ram)
     V8Location location = V8Location::File;
@@ -256,8 +328,13 @@ struct V8PlacementPlan {
     bool ok = false;
     std::string error;
     std::vector<V8PlacementEntry> entries;      ///< ranked order, deduplicated
-    std::vector<uint64_t> vram_slot_sizes;      ///< pass to ExpertCache::open_sized (per slot)
-    std::vector<uint64_t> vram_slot_offsets;    ///< slots + 1 cumulative aligned offsets
+    /// Raw blob_bytes per VRAM slot, in slot order: pass DIRECTLY to ExpertCache::open_sized() when its
+    /// set_slot_guard(guard_bytes) is set (open_sized applies slot_stride(blob, guard) internally, so
+    /// pre-adding the guard here would double it).  Entries' slot_bytes is the resulting arena room.
+    std::vector<uint64_t> vram_slot_sizes;
+    /// slots + 1 cumulative ARENA offsets (each slot room = slot_stride(raw_blob, guard)); hooks receive
+    /// offsets into this table, matching ExpertCache::slot_offsets() after open_sized().
+    std::vector<uint64_t> vram_slot_offsets;
     uint64_t vram_total_bytes = 0;
     uint64_t ram_total_bytes = 0;
     V8UniformityAudit audit;
@@ -323,25 +400,31 @@ inline V8PlacementPlan plan_v8_placement(const std::vector<V8LayerTable>& layers
         e.expert = pr.second;
         e.offset = offset;
         e.blob_bytes = bytes;
-        if (budgets.guard_bytes > UINT64_MAX - bytes) return fail("v8 placement: guard overflow");
-        const uint64_t need = align_up_u64(bytes + budgets.guard_bytes, kExl3SlotAlign);
-        (void) need;
+        if (budgets.guard_bytes > UINT64_MAX - bytes) {
+            return fail("v8 placement: blob_bytes + guard overflows uint64");
+        }
+        uint64_t room = 0;
+        if (!align_up_u64_checked(bytes + budgets.guard_bytes, kExl3SlotAlign, &room)) {
+            return fail("v8 placement: slot_stride alignment overflows uint64");
+        }
 #if defined(STRATA_NEGCTL_EXL3_PLACEMENT_SLOT_OVERLAP)
         // Planted negative control: neglect alignment/guard so slots overlap / claim the wrong size.
         const uint64_t slot_bytes_ctl = bytes;
 #else
-        const uint64_t slot_bytes_ctl = need;
+        const uint64_t slot_bytes_ctl = room;
 #endif
         const bool slot_budget_ok = (budgets.max_vram_slots <= 0 ||
                                      (int64_t) p.vram_slot_sizes.size() < budgets.max_vram_slots);
-        if (slot_budget_ok && vram_used + slot_bytes_ctl <= budgets.vram_bytes &&
-            vram_used + slot_bytes_ctl >= vram_used) {
+        const bool fits_vram = slot_budget_ok && vram_used <= budgets.vram_bytes &&
+                               slot_bytes_ctl <= budgets.vram_bytes - vram_used;
+        if (fits_vram) {
             e.location = V8Location::Vram;
             e.slot_bytes = slot_bytes_ctl;
             e.vram_slot = (int32_t) p.vram_slot_sizes.size();
-            p.vram_slot_sizes.push_back(slot_bytes_ctl);
+            // ExpertCache::open_sized takes RAW blob bytes and applies slot_stride(raw, guard) itself.
+            p.vram_slot_sizes.push_back(bytes);
             const uint64_t slot_off = vram_used;
-            vram_used += slot_bytes_ctl;
+            vram_used += slot_bytes_ctl;   // fits_vram proved no overflow against budgets.vram_bytes
 #if defined(STRATA_NEGCTL_EXL3_PLACEMENT_SLOT_OVERLAP)
             // Planted negative control: publish the slot's start as its end (zero room / overlap).
             p.vram_slot_offsets.push_back(slot_off);
@@ -349,8 +432,12 @@ inline V8PlacementPlan plan_v8_placement(const std::vector<V8LayerTable>& layers
             p.vram_slot_offsets.push_back(slot_off + slot_bytes_ctl);
 #endif
         } else {
-            const uint64_t ram_need = align_up_u64(bytes, kExl3SlotAlign);
-            if (ram_used + ram_need <= budgets.ram_bytes && ram_used + ram_need >= ram_used) {
+            uint64_t ram_need = 0;
+            if (!align_up_u64_checked(bytes, kExl3SlotAlign, &ram_need)) {
+                return fail("v8 placement: RAM alignment overflows uint64");
+            }
+            const bool fits_ram = ram_used <= budgets.ram_bytes && ram_need <= budgets.ram_bytes - ram_used;
+            if (fits_ram) {
                 e.location = V8Location::Ram;
                 e.ram_offset = ram_used;
                 ram_used += ram_need;

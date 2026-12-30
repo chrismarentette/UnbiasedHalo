@@ -16,7 +16,7 @@ Owned deliverables:
 | `include/strata/prefill/exl3_prompt.hpp` | EXL3 matrix/expert layout validation, FP16 scratch/layout contract, `Exl3PromptHooks` (loader/kernel interface), `plan_exl3_expert_dequant`, `run_exl3_prompt_expert` declaration |
 | `src/prefill/exl3_prompt.cpp` | host orchestration of resolve → dequantize-W-once → gate/up GEMM → swiglu → down GEMM |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | HIP graph capture-zone rules, EXL3 node accounting, chunk planner integration, 8192-node hang-guard fail-closed checks |
-| `tests/prefill/exl3_prompt_graph_test.cpp` | 131 host checks + 8 planted negative controls |
+| `tests/prefill/exl3_prompt_graph_test.cpp` | 157 host checks + 8 planted negative controls |
 | `bench/exl3_prompt_plan_bench.cpp` | synthetic QFN-48x512 mixed-v8 / Qwen4-40x256 uniform plan microbench (no GPU/model) |
 | `bench/exl3_prompt_graph_window.sh` | node2 window script: host suite + negctls + synthetic plan bench; device phase fails closed until hooks merge |
 | `docs/EXL3_PROMPT_GRAPH_PREREG.md` | frozen PREREG for the scheduled node2 window |
@@ -132,14 +132,24 @@ variant (4532 total) splits into ≥2 contiguous chunks, each ≤4096. A 5000-no
   byte budgets (`vram_bytes`, `ram_bytes`, `guard_bytes`, `max_vram_slots`). It:
   1. validates all layers and rejects duplicate layer ids / out-of-range profile pairs (first rank wins for
      duplicate pairs);
-  2. assigns ranked pairs to VRAM slots sized per expert as `align_up(blob_bytes + guard_bytes, 256)` (matching
-     `ExpertCache::slot_stride` / `open_sized`), recording `vram_slot_sizes` and cumulative
-     `vram_slot_offsets`; the 256 alignment/guard/size rules keep slots non-overlapping;
+  2. assigns ranked pairs to VRAM slots; `entry.slot_bytes` is the actual arena room
+     `align_up(blob_bytes + guard_bytes, 256)` (matching `ExpertCache::slot_stride(raw, guard)`), and
+     `vram_slot_offsets` is the cumulative actual-in-arena offset table (nonzero offsets when guard > 0);
+     `vram_slot_sizes` stores the **raw `blob_bytes` list in slot order** for direct pass to
+     `ExpertCache::open_sized()` (which applies `slot_stride(raw, guard)` internally, so pre-adding the
+     guard would double it). Uses overflow-checked add/align (`UINT64_MAX` neighborhood fails closed);
   3. assigns remaining ranked pairs to a 256-aligned RAM residency tier within `ram_bytes`;
   4. classifies the rest as file/offload (`V8Location::File`).
   It carries `V8UniformityAudit` so callers cannot miss the profile limitation or peer refusal.
 - **Hooks:** `apply_v8_placement_hooks` calls loader/cache/RAM hooks per planned entry (`on_vram_slot` with the
-  exact slot arena offset, `on_ram_resident`, `on_file_offload`); missing hook or false return fails closed.
+  exact slot arena offset from `vram_slot_offsets`, `on_ram_resident`, `on_file_offload`); missing hook or
+  false return fails closed.
+- **Open/peer seam verdicts (policy-only in this branch):** `v8_uniform_cache_open_verdict` refuses mixed v8
+  and directs per-layer-differing uniform sizes to `open_sized`; `v8_sized_cache_open_verdict` allows valid
+  mixed v8 with per-expert slot sizes; `v8_peer_open_verdict` refuses mixed v8 with the basin peer reason.
+  These are the concrete seam functions for `ExpertCache::open` / `open_sized` callers (`src/program/generate.cpp`)
+  and `PeerExperts::open` (`src/core/peer_experts.cpp`); those core/loader call sites are not edited on this
+  branch (cross-workstream merge owns the v8 table wiring), so the refusal remains policy-only until wired.
 
 Known limitation (deliberate, documented): `ExpertCache::open_sized` still cannot place an expert into a slot
 sized for a different expert's blob, so a v8 mixed-rate cache needs one sized slot per admitted expert (the
@@ -151,7 +161,8 @@ layers until a kernel/loader path accepts per-expert strides.
 Host-only test: `tests/prefill/exl3_prompt_graph_test.cpp` (+ `src/prefill/exl3_prompt.cpp`), compiled with
 `g++ -std=c++17 -O2 -Wall -Wextra -Iinclude` on node3 (no GPU, no model):
 
-- `exl3_prompt_graph_test: 131 checks, 0 failed` (normal build).
+- `exl3_prompt_graph_test: 157 checks, 0 failed` (normal build; includes raw-slot/guard contracts, nonzero
+  offset hooks, `UINT64_MAX` overflow cases, zero-row fail-closed checks, and open/peer seam verdicts).
 - Negative controls (each compiled separately with `-D...`; **all exited rc=1** with the expected failing check):
   `STRATA_NEGCTL_EXL3_LAYOUT_IGNORE_UNIFORM`, `_PEER_ALLOW_V8`, `_PLACEMENT_SLOT_OVERLAP`,
   `_PLACEMENT_HOOK_SKIP`, `_PROMPT_BAD_LAYOUT`, `_PROMPT_DEQUANT_PER_ROW`, `_GRAPH_ALLOW_HOST_PREP`,
@@ -160,17 +171,19 @@ Host-only test: `tests/prefill/exl3_prompt_graph_test.cpp` (+ `src/prefill/exl3_
   ranked pairs splits 7,769 VRAM / 2,603 RAM / 1,916 file under 6 GiB VRAM + 2 GiB RAM budgets, peer refused,
   profile non-uniform recorded, 2,880-node 1-chunk graph plan; Qwen4 40x256 uniform gives peer allowed,
   7,125/2,385/730 split, 2,400-node 1-chunk plan. Host planning cost ~0.5-1.1 ms per plan on node3 (synthetic
-  sizes; not a GPU throughput claim). Receipt: scratch `host-preflight-test/` (unit_normal.txt,
+  sizes; not a GPU throughput claim). Receipt: scratch `host-preflight-test2/` (unit_normal.txt,
   plan_bench.jsonl, receipt.sha256).
 - CMake target added (`exl3_prompt_graph_test`, timeout 60s).
 
 ## 6. Node2 window readiness / PREREG
 
-`docs/EXL3_PROMPT_GRAPH_PREREG.md` freezes the scheduled-window procedure and gates. `bench/exl3_prompt_graph_window.sh`
-runs phase A (host suite + 8 negctls + synthetic plan bench, writes receipts) under the node2 window wrapper;
-`--require-device` fails closed (rc 3) until the kernel `dequant_expert_f16` hook, loader v8 `resolve_expert`
-hook, and the `prefill.cpp` integration seam are merged by the owning workstreams. No device build/bench was
-run on node3 and no node2 heavy work was started by this workstream.
+`docs/EXL3_PROMPT_GRAPH_PREREG.md` freezes the scheduled-window procedure and gates, including the exact
+Phase A and Phase B wrapper commands (`gpu_gate.py --gate 0405f2 --phase prompt-graph-e` via `node2-run.py`).
+`bench/exl3_prompt_graph_window.sh` runs phase A (host suite + 8 negctls + synthetic plan bench, writes
+receipts) under the node2 window wrapper; `--require-device` fails closed (rc 3) until the kernel
+`dequant_expert_f16` hook, loader v8 `resolve_expert` hook, and the `prefill.cpp` integration seam are merged by
+the owning workstreams. No device build/bench was run on node3 and no node2 heavy work was started by this
+workstream.
 
 ## 7. Open items / handoff
 

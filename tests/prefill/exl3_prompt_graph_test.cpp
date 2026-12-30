@@ -193,6 +193,11 @@ void test_v8_placement() {
     check(p.entries.size() == ranked.size(), "v8 placement keeps every ranked pair");
     check(p.vram_slot_sizes.size() == 3, "v8 placement fills 3 VRAM slots under budget");
     check(p.vram_slot_offsets.size() == p.vram_slot_sizes.size() + 1, "v8 slot offset table size");
+    check(p.vram_slot_sizes[0] == 1000 && p.vram_slot_sizes[1] == 1600 && p.vram_slot_sizes[2] == 1400,
+          "v8 vram_slot_sizes is the raw-blob list (no guard/alignment pre-add)");
+    check(p.vram_slot_offsets[1] == 1280 && p.vram_slot_offsets[2] == 1280 + 1792 &&
+          p.vram_slot_offsets[3] == 1280 + 1792 + 1536,
+          "v8 arena offsets include slot_stride(blob, guard)");
     check(p.vram_total_bytes == 1280 + 1792 + 1536, "v8 VRAM total");
     int vram_n = 0, ram_n = 0, file_n = 0;
     for (size_t i = 0; i < p.entries.size(); ++i) {
@@ -204,13 +209,23 @@ void test_v8_placement() {
             check(e.slot_bytes % kExl3SlotAlign == 0, "v8 VRAM slot is 256-byte aligned");
             check(e.vram_slot >= 0, "v8 VRAM slot index valid");
             const size_t si = (size_t) e.vram_slot;
-            check(p.vram_slot_sizes[si] == e.slot_bytes, "v8 slot size matches entry");
+            check(p.vram_slot_sizes[si] == e.blob_bytes,
+                  "v8 vram_slot_sizes carries RAW blob bytes for ExpertCache::open_sized");
             check(p.vram_slot_offsets[si + 1] >= p.vram_slot_offsets[si],
                   "v8 slot offsets monotonic");
-            check(p.vram_slot_offsets[si + 1] - p.vram_slot_offsets[si] == p.vram_slot_sizes[si],
-                  "v8 slot has room for its own size (no zero/overlapping slot)");
+            check(p.vram_slot_offsets[si + 1] - p.vram_slot_offsets[si] == e.slot_bytes,
+                  "v8 arena offset room equals entry slot_bytes (blob+guard aligned)");
             check(p.vram_slot_offsets[si] % kExl3SlotAlign == 0, "v8 slot offset 256-aligned");
-            check(e.offset == t0.experts[(size_t) (i % 4)].offset || true, "offset recorded");
+            {
+                const V8LayerTable* src = nullptr;
+                for (const V8LayerTable* cand : {&t0, &t1}) if (cand->layer == e.layer) src = cand;
+                check(src != nullptr && e.expert >= 0 && e.expert < src->n_expert, "v8 entry maps to source layer");
+                if (src && e.expert >= 0 && e.expert < src->n_expert) {
+                    const V8Record& rec = src->experts[(size_t) e.expert];
+                    check(e.offset == rec.offset && e.blob_bytes == rec.blob_bytes,
+                          "v8 entry preserves source record offset and blob_bytes");
+                }
+            }
             if (e.layer == 1 && e.expert == 3) check(e.blob_bytes == 1600, "record 1600 B preserved");
             if (e.layer == 0 && e.expert == 0) check(e.blob_bytes == 1000, "record 1000 B preserved");
         } else if (e.location == V8Location::Ram) {
@@ -256,7 +271,83 @@ void test_v8_placement() {
         check(up.ok && up.audit.peer_allowed, "uniform v8 placement allows peer");
         check(up.audit.expert_profile_limitation.empty(), "uniform v8 has no profile limitation");
         check(up.vram_slot_sizes.size() == 2 && up.vram_slot_sizes[0] == 1024,
-              "uniform v8 slot sizes are blob size");
+              "uniform v8 raw slot size is blob size");
+        check(up.vram_slot_offsets[1] == 1024, "uniform v8 guard=0 slot room aligned to 256");
+    }
+    // Guard set vs guard=0: open_sized receives raw blobs and applies slot_stride itself (no double guard).
+    {
+        V8PlacementBudgets b0;
+        b0.vram_bytes = 2560;   // align(1000,256) + align(1400,256)
+        b0.ram_bytes = 0;
+        b0.guard_bytes = 0;
+        const V8PlacementPlan g0 = plan_v8_placement({t0}, {{0, 0}, {0, 1}}, b0);
+        check(g0.ok && g0.vram_slot_sizes.size() == 2, "guard=0 plan takes two mixed slots");
+        check(g0.vram_slot_sizes[0] == 1000 && g0.vram_slot_sizes[1] == 1400,
+              "guard=0 raw slot list preserves mixed blob bytes");
+        check(g0.entries[0].slot_bytes == align_up_u64(1000, 256),
+              "guard=0 entry slot_bytes is 256-aligned raw blob");
+        check(g0.vram_slot_offsets[2] == align_up_u64(1000, 256) + align_up_u64(1400, 256),
+              "guard=0 offsets cumulative aligned room");
+        V8PlacementBudgets bg;
+        bg.vram_bytes = 2048;
+        bg.ram_bytes = 0;
+        bg.guard_bytes = 512;
+        const V8PlacementPlan gg = plan_v8_placement({t0}, {{0, 0}}, bg);
+        check(gg.ok && gg.vram_slot_sizes.size() == 1 && gg.vram_slot_sizes[0] == 1000,
+              "guard>0 raw slot list still passes raw blob_bytes");
+        check(gg.entries[0].slot_bytes == align_up_u64(1000 + 512, 256),
+              "guard>0 entry slot_bytes matches ExpertCache::slot_stride(raw, guard)");
+        check(gg.vram_slot_offsets[1] == align_up_u64(1000 + 512, 256),
+              "guard>0 offset table uses slot_stride(raw, guard) once, not twice");
+    }
+    // Overflow near UINT64_MAX fails closed (guard addition and alignment).
+    {
+        V8LayerTable huge;
+        huge.layer = 0;
+        huge.n_expert = 1;
+        V8Record r;
+        r.gu_type = 200;
+        r.d_type = 200;
+        r.offset = 0;
+        r.blob_bytes = UINT64_MAX - 5;
+        huge.experts.push_back(r);
+        V8PlacementBudgets bo;
+        bo.vram_bytes = UINT64_MAX;
+        bo.ram_bytes = UINT64_MAX;
+        const V8PlacementPlan po = plan_v8_placement({huge}, {{0, 0}}, bo);
+        check(!po.ok && po.error.find("overflow") != std::string::npos,
+              "placement rejects align-up overflow near UINT64_MAX");
+        V8PlacementBudgets bg;
+        bg.vram_bytes = UINT64_MAX;
+        bg.guard_bytes = 16;
+        const V8PlacementPlan pg = plan_v8_placement({huge}, {{0, 0}}, bg);
+        check(!pg.ok && pg.error.find("overflow") != std::string::npos,
+              "placement rejects blob_bytes + guard overflow");
+        check(!align_up_u64_checked(UINT64_MAX - 5, 256, nullptr),
+              "align_up_u64_checked reports overflow");
+        check(align_up_u64_checked(1000, 256, nullptr) && align_up_u64(1000, 256) == 1024,
+              "align_up_u64_checked rounds normally");
+    }
+    // Open/peer refusal seam verdicts.
+    {
+        const V8LayerSummary su = summarize_v8_layer(make_uniform_layer(0, 4, 1024));
+        const V8LayerSummary su2 = summarize_v8_layer(make_uniform_layer(1, 4, 2048));
+        const V8LayerSummary sm = summarize_v8_layer(make_v8_mixed_layer(2));
+        const V8OpenVerdict uo = v8_uniform_cache_open_verdict({su});
+        check(uo.allowed, "uniform identical-size v8 allowed by uniform cache open seam");
+        const V8OpenVerdict up = v8_uniform_cache_open_verdict({su, su2});
+        check(!up.allowed && up.refusal.find("open_sized") != std::string::npos,
+              "per-layer differing blob sizes refused by uniform open, directed to open_sized");
+        const V8OpenVerdict um = v8_uniform_cache_open_verdict({su, sm});
+        check(!um.allowed && um.refusal.find("non-uniform") != std::string::npos,
+              "mixed v8 refused by uniform cache open seam");
+        const V8OpenVerdict sz = v8_sized_cache_open_verdict({su, su2, sm});
+        check(sz.allowed, "sized cache open seam allows valid mixed v8");
+        const V8OpenVerdict pv = v8_peer_open_verdict({su, su2});
+        check(pv.allowed, "peer open seam allows per-layer uniform v8");
+        const V8OpenVerdict pm = v8_peer_open_verdict({su, sm});
+        check(!pm.allowed && pm.refusal.find("basin peer") != std::string::npos,
+              "peer open seam refuses mixed v8 with basin reason");
     }
 
     // Hooks: invoked once per entry with the planned offsets.
@@ -418,6 +509,16 @@ void test_prompt_plan_and_run() {
     zero.routed_rows = 0;
     check(run_exl3_prompt_expert(zero, hooks, st, &err), "zero-row prompt run succeeds");
     check(st.dequant_calls == 0 && st.gemm_calls == 0 && fk.log.empty(), "zero rows does no work");
+    {
+        Exl3PromptHooks zero_missing = hooks;
+        zero_missing.resolve_expert = nullptr;
+        check(!run_exl3_prompt_expert(zero, zero_missing, st, &err),
+              "zero-row path still fails closed on a missing hook");
+        PromptRun zero_null = zero;
+        zero_null.x = nullptr;
+        check(!run_exl3_prompt_expert(zero_null, hooks, st, &err),
+              "zero-row path still fails closed on a null buffer");
+    }
 
     // Short blob and missing hooks fail closed.
     fk.bytes = blob_bytes - 1;
@@ -492,7 +593,12 @@ void test_graph_zone() {
         Exl3GraphZoneRules rules;
         rules.allowed_inside_capture = kCaptureOpHostAlloc;
         const Exl3GraphZonePlan hp = plan_exl3_graph_zone(hr, rules);
-        check(hp.ok || !hp.capture_safe, "explicit rule check");   // alloc allowed only when rules opt in
+        check(hp.ok && hp.capture_safe, "explicitly allowed capture op is accepted and marked capture-safe");
+        Exl3GraphRequest hs = req;
+        hs.host_ops_inside_capture = kCaptureOpHostSync;
+        const Exl3GraphZonePlan hps = plan_exl3_graph_zone(hs, rules);
+        check(!hps.ok && hps.error.find("host synchronization") != std::string::npos,
+              "allowing one op does not allow other host ops");
     }
 
     // Post-capture node-count validation.

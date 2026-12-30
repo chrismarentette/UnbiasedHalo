@@ -21,14 +21,13 @@ bool run_exl3_prompt_expert(const PromptRun& run, const Exl3PromptHooks& hooks, 
     const DequantPlan plan = plan_exl3_expert_dequant(*run.layout, run.n_embd, run.n_ff,
                                                       run.gu_capacity_bytes, run.down_capacity_bytes);
     if (!plan.eligible) return fail("exl3 prompt: " + plan.reason);
-    if (run.routed_rows == 0) return true;   // nothing routed to this expert: no dequant, no GEMM
-
     if (!hooks.resolve_expert || !hooks.dequant_expert_f16 || !hooks.gemm_f16 || !hooks.swiglu_interleaved) {
         return fail("exl3 prompt: missing loader/kernel hook");
     }
     if (!run.x || !run.gu16 || !run.down16 || !run.gu_acc || !run.h16 || !run.down_acc) {
         return fail("exl3 prompt: null activation/scratch/output buffer");
     }
+    if (run.routed_rows == 0) return true;   // nothing routed: validated config, no resolve/dequant/GEMM
 
     const uint8_t* blob = nullptr;
     uint64_t blob_bytes = 0;
