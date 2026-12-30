@@ -333,6 +333,71 @@ __device__ __forceinline__ void warp_dot_q6k(const uint8_t* const (&wr)[R], int 
     }
 }
 
+// Q6_K load-time plane repack (Card C1, 210 B/sb -> P1:192B + P2:16B + P3:2B, 0 extra bytes, 0-ULP):
+//   P1[sb * 192 + u * 12]: 3x aligned uint32 {qla, qlb, qh}
+//   P2[sb * 16 + ((n << 1) | sub) * 4]: 1x aligned uint32 {s0, s1, s2, s3}
+//   P3[sb * 2]: 1x aligned uint16 d
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q6k_packed(const uint8_t* const (&p1r)[R],
+                                                    const uint8_t* const (&p2r)[R],
+                                                    const uint8_t* const (&p3r)[R],
+                                                    int nsb, const uint8_t* xb, size_t cs,
+                                                    int K, int nc, int lane,
+                                                    float (&acc)[R][NC]) {
+    const int h      = lane >> 4;
+    const int u      = lane & 15;
+    const int n      = u >> 3;
+    const int up     = u & 7;
+    const int sub    = up >> 2;
+    const int sc_idx = (n << 1) | sub;
+    #pragma unroll 1
+    for (int sb0 = 0; sb0 < nsb; sb0 += 2) {
+        const int sb = sb0 + h;
+        if (sb < nsb) {
+            int qv[R][4], sc[R][4];
+            float d[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t* p1 = reinterpret_cast<const uint32_t*>(p1r[r] + (size_t)192 * sb + (size_t)12 * u);
+                const uint32_t qla = __ldg(p1 + 0);
+                const uint32_t qlb = __ldg(p1 + 1);
+                const uint32_t qh  = __ldg(p1 + 2);
+                const uint32_t sw  = __ldg(reinterpret_cast<const uint32_t*>(p2r[r] + (size_t)16 * sb + (size_t)4 * sc_idx));
+                d[r] = ld_f16_f32(p3r[r] + (size_t)2 * sb);
+                qv[r][0] = bias32_bytes((qla & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4));
+                qv[r][1] = bias32_bytes((qlb & 0x0F0F0F0Fu) | (((qh >> 2) & 0x03030303u) << 4));
+                qv[r][2] = bias32_bytes(((qla >> 4) & 0x0F0F0F0Fu) | (((qh >> 4) & 0x03030303u) << 4));
+                qv[r][3] = bias32_bytes(((qlb >> 4) & 0x0F0F0F0Fu) | (((qh >> 6) & 0x03030303u) << 4));
+                sc[r][0] = (int)(int8_t)(sw & 0xFFu);
+                sc[r][1] = (int)(int8_t)((sw >> 8) & 0xFFu);
+                sc[r][2] = (int)(int8_t)((sw >> 16) & 0xFFu);
+                sc[r][3] = (int)(int8_t)((sw >> 24) & 0xFFu);
+            }
+            const size_t blk = (size_t)8 * sb + 4 * n;
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const uint8_t* xc = xb + (size_t)j * cs;
+                    const float4 da = kq_ld_act<Smem>(reinterpret_cast<const float4*>(xc + K + 4 * blk));
+                    const int aq0 = kq_ld_act<Smem>(reinterpret_cast<const int*>(xc + 32 * (blk + 0) + 4 * up));
+                    const int aq1 = kq_ld_act<Smem>(reinterpret_cast<const int*>(xc + 32 * (blk + 1) + 4 * up));
+                    const int aq2 = kq_ld_act<Smem>(reinterpret_cast<const int*>(xc + 32 * (blk + 2) + 4 * up));
+                    const int aq3 = kq_ld_act<Smem>(reinterpret_cast<const int*>(xc + 32 * (blk + 3) + 4 * up));
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        float a = acc[r][j];
+                        a = fmaf((float)(sc[r][0] * STRATA_DP4A(qv[r][0], aq0, 0)), d[r] * da.x, a);
+                        a = fmaf((float)(sc[r][1] * STRATA_DP4A(qv[r][1], aq1, 0)), d[r] * da.y, a);
+                        a = fmaf((float)(sc[r][2] * STRATA_DP4A(qv[r][2], aq2, 0)), d[r] * da.z, a);
+                        a = fmaf((float)(sc[r][3] * STRATA_DP4A(qv[r][3], aq3, 0)), d[r] * da.w, a);
+                        acc[r][j] = a;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Q3_K (110 B / 256w, 2-byte aligned): 2 superblocks/warp-iter, branchless 3-bit signed decode!
 template <int NC, int R, bool Smem = false>
 __device__ __forceinline__ void warp_dot_q3k(const uint8_t* const (&wr)[R], int nsb,
@@ -1852,6 +1917,44 @@ void nc_kquant_experts_gpu_grouped(
     }
 }
 
+
+// Load-time Q6_K plane repack kernel (Card C1): 16 threads/superblock, 16 superblocks/block.
+// Emits verbatim byte-equal planes P1 (192B/sb), P2 (16B/sb), P3 (2B/sb).
+__global__ void __launch_bounds__(256) k_repack_q6k_to_planes(
+    const uint8_t* __restrict__ src_q6k,
+    uint8_t* __restrict__ dst_p1,
+    uint8_t* __restrict__ dst_p2,
+    uint8_t* __restrict__ dst_p3,
+    int64_t n_sb) {
+    const int tid = threadIdx.x;
+    const int u   = tid & 15;
+    const int64_t sb = (int64_t)blockIdx.x * 16 + (tid >> 4);
+    if (sb >= n_sb) return;
+
+    const uint8_t* p = src_q6k + (size_t)210 * (size_t)sb;
+    const int n   = u >> 3;
+    const int up  = u & 7;
+    const int sub = up >> 2;
+
+    uint32_t* p1 = reinterpret_cast<uint32_t*>(dst_p1 + (size_t)192 * (size_t)sb + (size_t)12 * u);
+    p1[0] = ld_u32_a2(p + 64 * n + 4 * up);
+    p1[1] = ld_u32_a2(p + 64 * n + 32 + 4 * up);
+    p1[2] = ld_u32_a2(p + 128 + 32 * n + 4 * up);
+
+    if ((up & 3) == 0) {
+        const int sc_idx = (n << 1) | sub;
+        const uint8_t* sp = p + 192 + 8 * n + sub;
+        const uint32_t sw = (uint32_t)sp[0]
+                          | ((uint32_t)sp[2] << 8)
+                          | ((uint32_t)sp[4] << 16)
+                          | ((uint32_t)sp[6] << 24);
+        reinterpret_cast<uint32_t*>(dst_p2 + (size_t)16 * (size_t)sb)[sc_idx] = sw;
+    }
+
+    if (u == 0) {
+        reinterpret_cast<uint16_t*>(dst_p3)[sb] = ld_u16(p + 208);
+    }
+}
 
 // ============================================================================
 // Load-time GPU Dense Repacking: Q8_0 -> Q4_K / Q5_K / Q6_K (0 spills, 0 SMEM)
