@@ -572,7 +572,7 @@ MatrixOffsets matrix_offsets(int k, int n, int k2) {
     if (k <= 0 || n <= 0 || !valid_k2(k2)) return o;
     o.suh = 0;
     o.svh = (size_t) 2 * (size_t) k;
-    o.trellis = (size_t) 2 * (size_t) (k + n);
+    o.trellis = (size_t) 2 * ((size_t) k + (size_t) n);
     o.total = o.trellis + (size_t) (k / kTileDim) * (size_t) (n / kTileDim) * trellis_bytes_per_tile(k2);
     return o;
 }
@@ -807,22 +807,28 @@ bool decode_matrix_weight_f32(int k, int n, int k2, int cb, const uint8_t* blob,
 // ------------------------------------------------------------------------------------------------
 // ring codec
 int ring_words_per_row(int K, int dim) {
-    if (K < 1 || K > 8 || dim <= 0 || (dim * K) % 16 != 0) return 0;
-    return 1 + dim * K / 16;
+    if (K < 1 || K > 8 || dim <= 0) return 0;
+    const int64_t dk = (int64_t) dim * (int64_t) K;
+    if (dk % 16 != 0) return 0;
+    const int64_t w = 1 + dk / 16;
+    if (w > 2147483647LL) return 0;
+    return (int) w;
 }
 
 void unpack_ring_states(int K, int dim, const uint16_t* row_words, uint16_t* states) {
+    if (K < 1 || K > 8 || dim <= 0 || !row_words || !states) return;
     const uint16_t* stream = row_words + 1;
-    const int words = (dim * K) / 16;
-    for (int i = 0; i < dim; ++i) {
+    const int64_t words64 = ((int64_t) dim * (int64_t) K) / 16;
+    if (words64 <= 0 || words64 > 2147483647LL) return;
+    const int64_t words = words64;
+    for (int64_t i = 0; i < (int64_t) dim; ++i) {
         uint32_t st = 0;
         for (int m = 0; m < 16; ++m) {
-            int pos = i - m / K;
+            int64_t pos = i - m / K;
             while (pos < 0) pos += dim;
-            // pos can at most wrap a few times for tiny dims; modulo is safe
-            if (pos >= dim) pos %= dim;
-            const int sb = pos * K + (m % K);
-            const int wi = sb >> 4;
+            pos %= dim;
+            const int64_t sb = pos * K + (m % K);
+            const int64_t wi = sb >> 4;
             if (wi < 0 || wi >= words) continue;
             const uint32_t bit = (stream[wi] >> (sb & 15)) & 1u;
             st |= bit << m;
@@ -832,14 +838,17 @@ void unpack_ring_states(int K, int dim, const uint16_t* row_words, uint16_t* sta
 }
 
 void pack_ring_states(int K, int dim, const uint16_t* states, uint16_t scale_f16_bits, uint16_t* row_words) {
-    const int words = (dim * K) / 16;
+    if (K < 1 || K > 8 || dim <= 0 || !states || !row_words) return;
+    const int64_t words64 = ((int64_t) dim * (int64_t) K) / 16;
+    if (words64 <= 0 || words64 > 2147483647LL) return;
+    const int64_t words = words64;
     row_words[0] = scale_f16_bits;
-    for (int w = 0; w < words; ++w) row_words[1 + w] = 0;
-    for (int i = 0; i < dim; ++i) {
+    for (int64_t w = 0; w < words; ++w) row_words[1 + w] = 0;
+    for (int64_t i = 0; i < (int64_t) dim; ++i) {
         const uint32_t sym = (uint32_t) states[i] & ((1u << K) - 1u);
         for (int b = 0; b < K; ++b) {
             if ((sym >> b) & 1u) {
-                const int sb = i * K + b;
+                const int64_t sb = i * K + b;
                 row_words[1 + (sb >> 4)] |= (uint16_t) (1u << (sb & 15));
             }
         }
@@ -1257,21 +1266,22 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + "bad token embedding shape/K";
                 return false;
             }
-            const int expect_groups = ((int) dim + kEmbedGroupDim - 1) / kEmbedGroupDim;
+            const int64_t expect_groups = ((int64_t) dim + kEmbedGroupDim - 1) / kEmbedGroupDim;
             if (groups != expect_groups) {
                 err = pfx + "groups != ceil(dim/256)";
                 return false;
             }
-            const int ring_words = 1 + 16 * (int) K;   // words_per_row(K, 256)
-            if (row_words != groups * ring_words) {
-                err = pfx + "row_words mismatch";
+            const int64_t ring_words = 1 + 16 * (int64_t) K;   // words_per_row(K, 256)
+            uint64_t group_words = 0, row_span_expect = 0, sign_span = 0;
+            if (!mul_u64((uint64_t) groups, (uint64_t) ring_words, group_words) ||
+                (uint64_t) row_words != group_words ||
+                !mul_u64(group_words, 2u, row_span_expect) ||
+                (uint64_t) row_bytes != row_span_expect) {
+                err = pfx + "row_words/row_bytes mismatch";
                 return false;
             }
-            if (row_bytes != row_words * 2) {
-                err = pfx + "row_bytes mismatch";
-                return false;
-            }
-            if (signs_bytes != groups * kEmbedGroupDim * 2) {
+            if (!mul_u64((uint64_t) groups, (uint64_t) kEmbedGroupDim * 2u, sign_span) ||
+                (uint64_t) signs_bytes != sign_span) {
                 err = pfx + "signs_bytes mismatch";
                 return false;
             }
@@ -1323,23 +1333,28 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + err;
                 return false;
             }
+            const int64_t dk = (int64_t) dim * (int64_t) K;
             if (!i32_pos(rows) || !i32_pos(dim) || !i32_nonneg(K) || K < 1 || K > 8 ||
-                !i32_nonneg(k2) || k2 != 2 * K || (dim * K) % 16 != 0 || !i32_pos(row_words) ||
+                !i32_nonneg(k2) || k2 != 2 * K || dk % 16 != 0 || !i32_pos(row_words) ||
                 !i32_pos(num_heads) || row_off < 0 || row_bytes < 0 || hb_off < 0 || hb_bytes < 0 ||
                 ho_off < 0 || ho_bytes < 0 || hv_off < 0 || hv_bytes < 0 || lm_off < 0 || lm_bytes < 0) {
                 err = pfx + "bad ngram shape/K";
                 return false;
             }
-            if (row_words != 1 + (int) dim * (int) K / 16) {
+            const int64_t expect_row_words = 1 + dk / 16;
+            if (expect_row_words > kMaxI32 || row_words != expect_row_words) {
                 err = pfx + "row_words mismatch";
                 return false;
             }
-            if (row_bytes != row_words * 2) {
+            if (row_bytes != (int64_t) 2 * (int64_t) row_words) {
                 err = pfx + "row_bytes mismatch";
                 return false;
             }
-            if (num_heads <= 0 || hb_bytes != num_heads * dim * 2 || ho_bytes != num_heads * 8 ||
-                hv_bytes != num_heads * 8 || lm_bytes < 0 || lm_bytes % 8 != 0) {
+            uint64_t nh_dim = 0, hb_need = 0, heads8 = 0;
+            if (!mul_u64((uint64_t) num_heads, (uint64_t) dim, nh_dim) ||
+                !mul_u64(nh_dim, 2u, hb_need) || !mul_u64((uint64_t) num_heads, 8u, heads8) ||
+                (uint64_t) hb_bytes != hb_need || (uint64_t) ho_bytes != heads8 ||
+                (uint64_t) hv_bytes != heads8 || lm_bytes < 0 || lm_bytes % 8 != 0) {
                 err = pfx + "bad ngram aux sizes";
                 return false;
             }
@@ -2015,23 +2030,32 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
               [](const TokenEmbeddingInput& a, const TokenEmbeddingInput& b) { return a.name < b.name; });
     for (const auto& e : tembs) {
         if (!claim_tensor_name(e.name, "token embedding")) return false;
-        if (e.rows <= 0 || e.dim <= 0 || e.K < 1 || e.K > 8) {
+        if (!i32_pos(e.rows) || !i32_pos(e.dim) || e.K < 1 || e.K > 8 || e.groups < 0 ||
+            e.groups > kMaxI32) {
             err = "writer: token embedding '" + e.name + "' bad shape/K";
             return false;
         }
-        const int expect_groups = (e.dim + kEmbedGroupDim - 1) / kEmbedGroupDim;
-        const int groups = e.groups > 0 ? e.groups : expect_groups;
-        if (groups != expect_groups) {
+        const int64_t expect_groups = ((int64_t) e.dim + kEmbedGroupDim - 1) / kEmbedGroupDim;
+        const int64_t groups = e.groups > 0 ? e.groups : expect_groups;
+        if (groups != expect_groups || groups > kMaxI32) {
             err = "writer: token embedding '" + e.name + "' groups != ceil(dim/256)";
             return false;
         }
-        const int ring_words = 1 + 16 * e.K;
-        const int row_words = groups * ring_words;
-        if (e.trellis_words.size() != (size_t) e.rows * (size_t) row_words) {
+        const int64_t ring_words = 1 + 16 * (int64_t) e.K;
+        uint64_t groups_ring = 0, expect_trellis = 0, expect_signs = 0;
+        if (!mul_u64((uint64_t) groups, (uint64_t) ring_words, groups_ring) ||
+            groups_ring > (uint64_t) kMaxI32) {
+            err = "writer: token embedding '" + e.name + "' row_words overflow";
+            return false;
+        }
+        const int64_t row_words = (int64_t) groups_ring;
+        if (!mul_u64((uint64_t) e.rows, (uint64_t) row_words, expect_trellis) ||
+            e.trellis_words.size() != (size_t) expect_trellis) {
             err = "writer: token embedding '" + e.name + "' trellis size mismatch";
             return false;
         }
-        if (e.signs_bits.size() != (size_t) groups * kEmbedGroupDim) {
+        if (!mul_u64((uint64_t) groups, (uint64_t) kEmbedGroupDim, expect_signs) ||
+            e.signs_bits.size() != (size_t) expect_signs) {
             err = "writer: token embedding '" + e.name + "' signs size mismatch";
             return false;
         }
@@ -2069,19 +2093,31 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
               [](const NgramTableInput& a, const NgramTableInput& b) { return a.name < b.name; });
     for (const auto& n : ngrams) {
         if (!claim_tensor_name(n.name, "ngram table")) return false;
-        if (n.rows <= 0 || n.dim <= 0 || n.K < 1 || n.K > 8 ||
-            (n.dim * n.K) % 16 != 0 || n.num_heads <= 0) {
+        if (!i32_pos(n.rows) || !i32_pos(n.dim) || n.K < 1 || n.K > 8 || !i32_pos(n.num_heads)) {
             err = "writer: ngram table '" + n.name + "' bad shape/K/heads";
             return false;
         }
-        const int row_words = 1 + n.dim * n.K / 16;
-        if (n.trellis_words.size() != (size_t) n.rows * (size_t) row_words) {
+        const int64_t dk = (int64_t) n.dim * (int64_t) n.K;
+        if (dk % 16 != 0) {
+            err = "writer: ngram table '" + n.name + "' dim*K not a multiple of 16";
+            return false;
+        }
+        const int64_t row_words64 = 1 + dk / 16;
+        if (row_words64 > kMaxI32) {
+            err = "writer: ngram table '" + n.name + "' row_words overflow";
+            return false;
+        }
+        const int row_words = (int) row_words64;
+        uint64_t expect_trellis = 0, expect_bias = 0;
+        if (!mul_u64((uint64_t) n.rows, (uint64_t) row_words, expect_trellis) ||
+            n.trellis_words.size() != (size_t) expect_trellis) {
             err = "writer: ngram table '" + n.name + "' trellis size mismatch";
             return false;
         }
-        if (n.head_bias_bits.size() != (size_t) n.num_heads * (size_t) n.dim ||
-            (int) n.head_offsets.size() != n.num_heads || (int) n.head_vocab_sizes.size() != n.num_heads ||
-            n.layer_multipliers.empty()) {
+        if (!mul_u64((uint64_t) n.num_heads, (uint64_t) n.dim, expect_bias) ||
+            n.head_bias_bits.size() != (size_t) expect_bias ||
+            n.head_offsets.size() != (size_t) n.num_heads ||
+            n.head_vocab_sizes.size() != (size_t) n.num_heads || n.layer_multipliers.empty()) {
             err = "writer: ngram table '" + n.name + "' aux size mismatch";
             return false;
         }
@@ -2182,9 +2218,14 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
         std::vector<uint8_t> bytes;
     };
     std::vector<PendingTable> pending_tables;
+    std::set<int> seen_expert_layers;
     for (const auto& lay : elites) {
         if (lay.name.empty() || lay.layer < 0) {
             err = "writer: expert layer name/layer invalid";
+            return false;
+        }
+        if (!seen_expert_layers.insert(lay.layer).second) {
+            err = "writer: duplicate expert layer " + std::to_string(lay.layer);
             return false;
         }
         if (lay.n_embd <= 0 || lay.n_ff <= 0 || lay.n_embd % kHadamard || lay.n_ff % kHadamard ||

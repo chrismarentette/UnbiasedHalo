@@ -683,6 +683,65 @@ class ConverterTests(unittest.TestCase):
             X.PackFile(p)
         p.unlink()
 
+    def test_reader_strict_manifest_parity(self):
+        pack = self.tmp / "parity.exl3pack"
+        X.convert_checkpoint(self.fx, pack)
+        good = pack.read_bytes()
+        base_man = json.loads(_manifest_of(good))
+
+        def expect_fail(new_man: dict | str, what: str):
+            text = new_man if isinstance(new_man, str) else json.dumps(new_man, separators=(",", ":"))
+            raw = _rewrite_manifest(good, pack, text)
+            p = self.tmp / "parity_bad.exl3pack"
+            p.write_bytes(raw)
+            with self.assertRaises(X.PackError, msg=what):
+                X.PackFile(p)
+            p.unlink()
+
+        def clone():
+            return json.loads(json.dumps(base_man))
+
+        # manifest version true (bool) must be rejected (1 == True in Python)
+        m = clone()
+        m["version"] = True
+        expect_fail(m, "version true")
+        # dense placement missing must be rejected like C++
+        m = clone()
+        dn = next(t for t in m["tensors"] if t["kind"] == "dense")
+        del dn["placement"]
+        expect_fail(m, "dense placement missing")
+        # dense placement True must be rejected (True == 1 in Python)
+        m = clone()
+        dn = next(t for t in m["tensors"] if t["kind"] == "dense")
+        dn["placement"] = True
+        expect_fail(m, "dense placement true")
+        # expert placement_default False must be rejected (False == 0 in Python)
+        m = clone()
+        m["expert_layouts"][0]["placement_default"] = False
+        expect_fail(m, "expert placement_default false")
+        # expert roles k/n float 128.0 must be rejected (C++ requires JSON int)
+        for key in ("k", "n"):
+            m = clone()
+            m["expert_layouts"][0]["roles"][0][key] = float(m["expert_layouts"][0]["roles"][0][key])
+            expect_fail(m, f"expert role {key} float")
+        # int32-max dims rejected fail-closed (no overflow; Python big ints)
+        m = clone()
+        tok = next(t for t in m["tensors"] if t["kind"] == "exl3_token_embedding")
+        tok["dim"] = 2147483647
+        tok["groups"] = 8388608
+        tok["row_words"] = 276824064
+        tok["row_bytes"] = 553648128
+        tok["rows"] = 1
+        tok["signs_bytes"] = 4294967296
+        expect_fail(m, "token int32-max dim")
+        m = clone()
+        ng = next(t for t in m["tensors"] if t["kind"] == "exl3_ngram_table")
+        ng["dim"] = 2147483640
+        ng["row_words"] = 268435456
+        ng["row_bytes"] = 536870912
+        ng["rows"] = 1
+        expect_fail(m, "ngram int32-max dim")
+
     def test_writer_negctls_python(self):
         rng = np.random.default_rng(33)
 

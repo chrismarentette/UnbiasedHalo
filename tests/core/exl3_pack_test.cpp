@@ -641,6 +641,31 @@ void test_container() {
         CHECK(r.read_dense(dd, out, err));
         CHECK(out.size() == 16 && out[0] == 1 && out[15] == 16);
     }
+    {
+        // P3-2: int32-max token/ngram dims must fail closed without signed-int overflow
+        std::string man = manifest_of(good);
+        auto replace_once = [&](std::string& text, const std::string& from, const std::string& to) {
+            size_t at = text.find(from);
+            CHECK(at != std::string::npos);
+            text.replace(at, from.size(), to);
+        };
+        std::string m1 = man;
+        replace_once(m1, "\"dim\":256", "\"dim\":2147483647");
+        replace_once(m1, "\"groups\":1", "\"groups\":8388608");
+        replace_once(m1, "\"row_words\":33", "\"row_words\":276824064");
+        replace_once(m1, "\"row_bytes\":66", "\"row_bytes\":553648128");
+        replace_once(m1, "\"rows\":3", "\"rows\":1");
+        replace_once(m1, "\"signs_bytes\":512", "\"signs_bytes\":4294967296");
+        auto bad_tok = rewrite_manifest(good, m1);
+        expect_open_fail(bad_tok, "token embedding int32-max dim overflow");
+        std::string m2 = man;
+        replace_once(m2, "\"dim\":160", "\"dim\":2147483640");
+        replace_once(m2, "\"row_words\":21", "\"row_words\":268435456");
+        replace_once(m2, "\"row_bytes\":42", "\"row_bytes\":536870912");
+        replace_once(m2, "\"rows\":4", "\"rows\":1");
+        auto bad_ng = rewrite_manifest(good, m2);
+        expect_open_fail(bad_ng, "ngram int32-max dim overflow");
+    }
     // ---- writer negctls: duplicate tensor names and unsafe/duplicate aux names must fail
     {
         xp::PackWriter wd;
@@ -683,6 +708,45 @@ void test_container() {
         wd.add_aux_file(af);
         std::string werr;
         CHECK(!wd.write(dir + "/dup_aux.exl3pack", werr));
+    }
+    {
+        // P2-1: writer rejects duplicate expert layer index
+        xp::PackWriter wd;
+        xp::ExpertLayerInput lay = build_inputs().experts;
+        wd.add_expert_layer(lay);
+        wd.add_expert_layer(lay);
+        std::string werr;
+        CHECK(!wd.write(dir + "/dup_expert_layer.exl3pack", werr));
+        CHECK(werr.find("duplicate expert layer") != std::string::npos);
+    }
+    {
+        // P3-2: writer int32-max token/ngram inputs fail closed (no overflow UB)
+        xp::PackWriter wt;
+        xp::TokenEmbeddingInput te;
+        te.name = "emb";
+        te.rows = 1;
+        te.dim = 2147483647;
+        te.K = 2;
+        te.groups = 8388608;
+        te.trellis_words.resize(1);
+        te.signs_bits.resize(1);
+        wt.add_token_embedding(te);
+        std::string werr;
+        CHECK(!wt.write(dir + "/overflow_token.exl3pack", werr));
+        xp::PackWriter wn;
+        xp::NgramTableInput ng;
+        ng.name = "ng";
+        ng.rows = 1;
+        ng.dim = 2147483640;
+        ng.K = 2;
+        ng.num_heads = 1;
+        ng.trellis_words.resize(1);
+        ng.head_bias_bits.resize(1);
+        ng.head_offsets = {0};
+        ng.head_vocab_sizes = {1};
+        ng.layer_multipliers = {1};
+        wn.add_ngram_table(ng);
+        CHECK(!wn.write(dir + "/overflow_ngram.exl3pack", werr));
     }
     // reopening a different pack replaces state completely (no union)
     {

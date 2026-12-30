@@ -546,9 +546,11 @@ Coverage:
   decode; negctls (bad magic/version, truncation, bad manifest JSON, invalid k2=9 and cb=3
   mutations, k=2^32+128 overflow, K=4.5/k2=8 mismatch, missing K, non-zero header reserved
   fields, unsafe aux traversal, duplicate aux names, expert table outside tables section, bad
-  expert placement/type tag, wrong blob size, out-of-range row/read) plus transactional
-  reopen (same pack, different pack, failed reopen leaves prior state intact) and writer
-  duplicate tensor/aux/unsafe-aux rejection.
+  expert placement/type tag, wrong blob size, out-of-range row/read, int32-max token/ngram
+  dimension overflow negctls) plus transactional reopen (same pack, different pack, failed
+  reopen leaves prior state intact) and writer duplicate tensor/aux/unsafe-aux/duplicate
+  expert-layer/overflow-input rejection; the C++ suite passes under
+  `-fsanitize=undefined -fno-sanitize-recover=undefined`.
 - Python tests: independent numpy references for codebook/tile/ring/token embedding/ngram
   decode; converter fixture conversion determinism and exact payload/matrix-bias preservation;
   sharded ngram; legacy `.su/.sv` sign expansion; direct expert naming styles
@@ -560,7 +562,9 @@ Coverage:
   invalid K=4.5, expert index gap, token embedding row-width mismatch, missing ngram aux,
   truncated safetensors, corrupted pack manifest/duplicate tensor/aux traversal/dup aux/
   k-overflow/K mismatch/missing K/expert table containment/dense shape/header reserved/
-  ngram hash codebook, writer duplicate/unsafe rejections, and `verify --json` CLI.
+  ngram hash codebook, strict Python/C++ manifest parity (bool version, missing/bool
+  placement, bool placement_default, float role dims, int32-max dims), writer
+  duplicate/unsafe rejections, and `verify --json` CLI.
 
 Synthetic fixture regeneration (deterministic seed 1234):
 

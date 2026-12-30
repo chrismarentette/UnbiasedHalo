@@ -900,7 +900,10 @@ class PackFile:
             raise PackError(f"manifest: invalid JSON: {e}") from e
         _require(isinstance(self.manifest, dict), "manifest: root not object")
         _require(self.manifest.get("format") == "uh-exl3-pack" and
-                 self.manifest.get("version") == FORMAT_VERSION, "manifest: format/version mismatch")
+                 isinstance(self.manifest.get("format"), str) and
+                 _is_int(self.manifest.get("version")) and
+                 self.manifest.get("version") == FORMAT_VERSION,
+                 "manifest: format/version mismatch")
         self.model_config = self.manifest.get("model_config")
         self.tensors: dict[str, dict] = {}
         self.matrices: dict[str, dict] = {}
@@ -981,7 +984,8 @@ class PackFile:
                 _require(_is_int(t.get("blob_offset")) and t["blob_offset"] >= 0 and
                          _is_int(t.get("blob_bytes")) and t["blob_bytes"] >= 0,
                          f"{name}: bad blob fields")
-                _require(t.get("placement", 0) in PLACE_NAMES, f"{name}: bad placement")
+                _require(_is_int(t.get("placement")) and t["placement"] in PLACE_NAMES,
+                         f"{name}: bad placement")
                 if "shape" in t:
                     shp = t["shape"]
                     _require(isinstance(shp, list) and shp, f"{name}: dense shape must be non-empty array")
@@ -1088,7 +1092,7 @@ class PackFile:
                 _require(isinstance(lo, dict), "expert layout not object")
                 for key in ("layer", "n_experts", "n_embd", "n_ff", "record_bytes", "table_offset",
                             "table_bytes"):
-                    _require(isinstance(lo.get(key), int), f"expert layout: missing {key}")
+                    _require(_is_int(lo.get(key)), f"expert layout: missing/invalid {key}")
                 name = lo.get("name")
                 _require(isinstance(name, str) and name, "expert layout: missing name")
                 ne, nemb, nff = lo["n_experts"], lo["n_embd"], lo["n_ff"]
@@ -1099,7 +1103,10 @@ class PackFile:
                 _require(nemb % HADAMARD == 0 and nff % HADAMARD == 0, f"{name}: bad dims")
                 _require(lo["record_bytes"] == EXPERT_RECORD_BYTES, f"{name}: record_bytes != 32")
                 _require(lo["table_bytes"] == ne * EXPERT_RECORD_BYTES, f"{name}: table_bytes mismatch")
-                _require(lo.get("placement_default", 0) in PLACE_NAMES, f"{name}: bad placement_default")
+                if "placement_default" in lo:
+                    _require(_is_int(lo["placement_default"]) and
+                             lo["placement_default"] in PLACE_NAMES,
+                             f"{name}: bad placement_default")
                 to, tb = lo["table_offset"], lo["table_bytes"]
                 _require(_is_int(to) and _is_int(tb) and to >= 0 and tb >= 0,
                          f"{name}: bad table offset/bytes")
@@ -1113,8 +1120,11 @@ class PackFile:
                 want_roles = [("gate", nemb, nff, "gu_type"), ("up", nemb, nff, "gu_type"),
                               ("down", nff, nemb, "d_type")]
                 for r, (rn, rk, rnn, rsrc) in zip(roles, want_roles):
-                    _require(isinstance(r, dict) and r.get("role") == rn and r.get("k") == rk and
-                             r.get("n") == rnn and r.get("type_source") == rsrc,
+                    _require(isinstance(r, dict) and isinstance(r.get("role"), str) and
+                             r.get("role") == rn and _is_int(r.get("k")) and r.get("k") == rk and
+                             _is_int(r.get("n")) and r.get("n") == rnn and
+                             isinstance(r.get("type_source"), str) and
+                             r.get("type_source") == rsrc,
                              f"{name}: bad roles array")
                 fp.seek(lo["table_offset"])
                 raw = fp.read(lo["table_bytes"])
