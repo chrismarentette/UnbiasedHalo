@@ -36,22 +36,22 @@ Per layer (FP32 unless noted; MiB = 2^20):
 
 | kernel | traffic | bytes/layer | MiB/layer |
 |---|---|---:|---:|
-| `moe_combine` | `Dm` read `T*K*N*4` | 416,022,528 | 396.7 |
-| | `shared` read `T*N*4` | 52,022,016 | 49.6 |
-| | `bo` write `T*N*4` | 52,022,016 | 49.6 |
-| | slot/w/sg | 431,868 | 0.4 |
-| | **combine total** | **520,498,428** | **496.4** |
-| `gr_write_norm_rs` | `bo` read `T*HC*N*4` (4x redundant: one block per `(t,c)` row reads the full row) | 208,088,064 | 198.4 |
-| | `R` read `T*D*4` | 208,088,064 | 198.4 |
-| | `R` write `T*D*4` | 208,088,064 | 198.4 |
-| | `xn16` write `T*D*2` | 104,044,032 | 99.2 |
-| | `xn16_lo` write if `STRATA_PREFILL_BF16X2=1` | 104,044,032 | 99.2 |
-| | `inj`/`w_norm`/`rs` | 236,000 | 0.2 |
-| | **norm total (no lo / with lo)** | **728,456,224 / 832,500,256** | **694.7 / 794.0** |
-| **both** | **per layer (no lo / with lo)** | **1,248,954,652 / 1,352,998,684** | **1,191.1 / 1,290.4** |
-| **both x 40 layers** | **total (no lo / with lo)** | **49.96 / 54.12 GB** | **46.6 / 50.4 GiB** |
+| `moe_combine` | `Dm` read `T*K*N*4` | 416,219,136 | 396.9 |
+| | `shared` read `T*N*4` | 52,027,392 | 49.6 |
+| | `bo` write `T*N*4` | 52,027,392 | 49.6 |
+| | slot/w/sg (`T*K*4 + T*K*4 + T*4`) | 431,868 | 0.4 |
+| | **combine total** | **520,705,788** | **496.6** |
+| `gr_write_norm_rs` | `bo` read `T*HC*N*4` (4x redundant: one block per `(t,c)` row reads the full row) | 208,109,568 | 198.5 |
+| | `R` read `T*D*4` | 208,109,568 | 198.5 |
+| | `R` write `T*D*4` | 208,109,568 | 198.5 |
+| | `xn16` write `T*D*2` | 104,054,784 | 99.2 |
+| | `xn16_lo` write if `STRATA_PREFILL_BF16X2=1` | 104,054,784 | 99.2 |
+| | `inj`/`w_norm`/`rs` (`T*HC*4 + HC*N*4 + T*HC*4`) | 236,000 | 0.2 |
+| | **norm total (no lo / with lo)** | **728,619,488 / 832,674,272** | **694.9 / 794.1** |
+| **both** | **per layer (no lo / with lo)** | **1,249,325,276 / 1,353,380,060** | **1,191.4 / 1,290.7** |
+| **both x 40 layers** | **total (no lo / with lo)** | **49.97 / 54.14 GB** | **46.54 / 50.42 GiB** |
 
-At 399 ms the phase moves ~125 GB/s (no lo) to ~136 GB/s (with lo), about half of the 256 GB/s theoretical UMA
+At 399 ms the phase moves ~125.2 GB/s (no lo) to ~135.7 GB/s (with lo), about half of the 256 GB/s theoretical UMA
 peak; the expert `Dm` gather is random-row and the phase is two kernels with a `bo` intermediate. It is
 bandwidth-bound, not compute-bound (~4.2 GFLOP of expert FMAs over 40 layers, trivial at 399 ms).
 
@@ -59,19 +59,19 @@ bandwidth-bound, not compute-bound (~4.2 GFLOP of expert FMAs over 40 layers, tr
 
 | traffic | bytes/layer | MiB/layer |
 |---|---:|---:|
-| `Dm` read | 416,022,528 | 396.7 |
-| `shared` read | 52,022,016 | 49.6 |
-| `R` read | 208,088,064 | 198.4 |
-| `R` write | 208,088,064 | 198.4 |
-| `xn16` write | 104,044,032 | 99.2 |
-| `xn16_lo` write (if enabled) | 104,044,032 | 99.2 |
-| misc | ~431,868 | 0.4 |
-| **fused total (no lo / with lo)** | **988,697,000 / 1,092,741,000** | **942.9 / 1,042.1** |
+| `Dm` read | 416,219,136 | 396.9 |
+| `shared` read | 52,027,392 | 49.6 |
+| `R` read | 208,109,568 | 198.5 |
+| `R` write | 208,109,568 | 198.5 |
+| `xn16` write | 104,054,784 | 99.2 |
+| `xn16_lo` write (if enabled) | 104,054,784 | 99.2 |
+| misc (`slot/w/sg` + `inj`/`w_norm`/`rs`) | 667,868 | 0.6 |
+| **fused total (no lo / with lo)** | **989,188,316 / 1,093,243,100** | **943.4 / 1,042.6** |
 
-Savings: **260.1 MB/layer** (20.8% no lo; 19.2% with lo), **10.4 GB over 40 layers**; at the observed effective
-bandwidth that is ~77–83 ms of the 399 ms phase (~2.0–2.2% of the 3774 ms GPU timeline), plus one fewer kernel
-launch and no `bo` intermediate write/read. The dominant term is the 4x redundant `bo` read (208 MB/layer) plus
-its write (52 MB/layer), all eliminated by computing `bo` once per token in registers.
+Savings: **260,136,960 B/layer = 248.1 MiB/layer** (20.8% no lo; 19.2% with lo), **10.41 GB over 40 layers**; at
+the observed effective bandwidth that is ~76.5–83.2 ms of the 399 ms phase (~2.0–2.2% of the 3774 ms GPU timeline),
+plus one fewer kernel launch and no `bo` intermediate write/read. The dominant term is the 4x redundant `bo` read
+(208.1 MB/layer) plus its write (52.0 MB/layer), all eliminated by computing `bo` once per token in registers.
 
 ## 3. Exactness argument (bit-preserving by construction)
 
@@ -116,6 +116,8 @@ python3 tools/check_doc_citations.py .     # rc=0 PASS: 42 symbol anchors resolv
 python3 -m py_compile bench/combine_norm_fuse_gate.py   # rc=0
 python3 bench/combine_norm_fuse_gate.py --mode parity --base-engine /tmp/base --fused-engine /tmp/fused \
   --outdir /tmp/dry754 --dry-run                        # rc=0, plan only, no node2 contact
+# preflight payload selftest: accepts [] / {"running": []}, rejects {"running": [1]}, {"running": true},
+# {"foo": 1}, null, invalid JSON (fail-closed)
 git diff --check                           # rc=0
 ```
 
@@ -124,14 +126,19 @@ vs the fused path for q4_lite (`N=2048, HC=4, KU=8`) and flash_next (`N=2560, HC
 `ldx=D` and `ldx=D+64`, `f16img` on/off, `xn16_lo` on/off, `row_sd` on/off; source wiring for the compile-time
 guard, exact arithmetic expressions, `row_sd` tail condition, and the retained default two-kernel path.
 
+**Host model stand-ins (not GPU exactness):** the host model uses `std::exp` (`sigm_host`), `1/sqrt`
+(`rsqrt_host`), a non-identity stand-in for the FP16 image conversion (`f16img_host`), and host `std::fmaf`; it
+proves the two paths' *order and expression equivalence* in that model, not GPU bit-exactness. **Device G2 parity
+(output SHA + `STRATA_PREFILL_DUMP_R` memcmp on the real GPU) is the real exactness gate.**
+
 File sha256 (frozen):
 - `include/strata/prefill/combine_norm_fuse.hpp` `d7bd68e52a3b3373fa001da9b9b7189c669e7f2f8566265502b6919ecee8d3e6`
 - `tests/prefill/combine_norm_fuse_test.cpp` `59738caf4b7d9cce1bed4500930640deea671e65440c4b609cd17cd7e7c95253`
-- `bench/combine_norm_fuse_gate.py` `4ae118a37397c46e5bd7f95c267e61bfc798c133d34187d7074d6800c52aa542`
+- `bench/combine_norm_fuse_gate.py` `23ea3d5638df25e07fccc9141b89e620fcf532577d947d0304c453b8913ce273`
 - `src/prefill/kernels.cu` `474132fe58f3b7537316fb30d125af96bdfdb8baabf75664a44ab82f2cd352e1`
 - `src/prefill/prefill.cpp` `2f9033d7ce957db4e512f1ab0b342a21de5af225b40580c889e374b21d1ebc9b`
 - `include/strata/prefill/kernels.hpp` `8a6b8b15772300450b55c1412bb21d1225f0d9e9d540915408783c11a954a3a3`
-- `CMakeLists.txt` `908ca97a4686a2522c20c0585487d33b9227758dcba872412e32234ef2ae0163`
+- `CMakeLists.txt` `4376b740f08aa65ee74c62a00322f73e77ab4fe3d64fd460d9b4038706a59f21`
 
 ## 5. Node2 window PREREG (ready, NOT RUN)
 
@@ -204,9 +211,11 @@ Then `python3 ~/house/jigs/gpu_gate.py --report ~/scratch/house/node2-gpu-gates`
   differs, classify as bit-changing, stop, and do not promote; a bit-changing arm would need the strict
   `docs/CHECKPOINT_GATE.md` KLD/top-1/determinism gate as a separate card.
 - **G3 ABBA (only after G2 passes):** 4 rounds, rc=0, no guard abort; `output_sha_match` true for every prompt and
-  round; paired long-prompt prefill tok/s **>= +1.0%** (expected ~+2.0–2.2% from the 20.8% phase traffic cut);
-  long-prompt `combine` phase median **>= 10% lower** (expected ~20%); short prompts and decode not regressed beyond
-  noise; same ring/cache/borrow counts. Promotion/default change is out of scope for this card.
+  round; paired long-prompt prefill tok/s median and mean **>= +1.0%** (expected ~+2.0–2.2% from the 20.8% phase
+  traffic cut); long-prompt `combine` phase median **>= 10% lower** (expected ~20%); decode median **>= -3.0%** on
+  every prompt and short-prompt prefill median **>= -2.0%**; same ring/cache/borrow counts. The harness enforces
+  these thresholds and fails closed on missing pairs/timing (no silent `ok`). Promotion/default change is out of
+  scope for this card.
 - **Abort safety:** `node2-run.py` require-unloaded + `gpu_gate.py` sampling + harness `MemoryGuard` (abort own
   process group on `/proc/pressure/memory` avg10 > 5 or MemAvailable < 12 GiB). No `:8086` or live config/binary
   mutation.

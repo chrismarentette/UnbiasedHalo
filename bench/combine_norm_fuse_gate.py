@@ -14,8 +14,9 @@ Two modes (both run ONLY on node2 inside node2-run.py + gpu_gate.py; --dry-run i
           - short prompt / decode not regressed beyond noise
 
 The harness never stops/restarts :8086 or edits live config/binaries.  It refuses if :8086/running is loaded or the
-isolated port 18092 is busy, guards memory pressure (avg10 > 5 or MemAvailable < 12 GiB aborts its own process
-group), and writes a JSON receipt under --outdir.
+isolated port 18092 is busy, fails closed on any unexpected :8086/running payload (accepts only a list or a dict
+with a `running` list, mirroring `scripts/verify_exl3_env.py`), guards memory pressure (avg10 > 5 or MemAvailable
+< 12 GiB aborts its own process group), and writes a JSON receipt under --outdir.
 """
 from __future__ import annotations
 
@@ -233,15 +234,32 @@ def port_free(port: int) -> bool:
 
 
 def preflight() -> dict:
+    # Mirror scripts/verify_exl3_env.py: accept a list or a dict with a `running` list; fail closed on ANY other
+    # payload (non-dict, missing/non-list `running`, invalid JSON).  Connection refused/unreachable is expected in an
+    # exclusive window and is recorded, not treated as a loaded service.
+    running = None
+    note = "ok"
     try:
-        run = json.loads(urllib.request.urlopen("http://10.42.0.2:8086/running", timeout=5).read().decode())
-    except Exception as e:
-        raise RuntimeError(f":8086/running unreadable: {e}")
-    if isinstance(run, dict) and run.get("running"):
-        raise RuntimeError(f":8086 still loaded: {run}")
+        with urllib.request.urlopen("http://10.42.0.2:8086/running", timeout=5) as r:
+            raw = r.read().decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001
+        note = f"not_listening_or_unreachable ({type(e).__name__})"
+    else:
+        try:
+            data = json.loads(raw)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"unexpected :8086/running payload (invalid JSON): {raw!r}") from e
+        if isinstance(data, list):
+            running = data
+        elif isinstance(data, dict) and isinstance(data.get("running"), list):
+            running = data["running"]
+        else:
+            raise RuntimeError(f"unexpected :8086/running payload: {data!r}")
+        if running:
+            raise RuntimeError(f":8086 still loaded: {running!r}")
     if not port_free(PORT):
         raise RuntimeError(f"port {PORT} busy")
-    return {"running": run, "port_free": True}
+    return {"running": running if running is not None else note, "port_free": True}
 
 
 def chat(prompt: str, max_tokens: int = 256) -> dict:
@@ -399,7 +417,21 @@ def main() -> int:
                     if rec.get("error"):
                         raise RuntimeError(f"r{rnd}/{arm}: {rec['error']}")
             summary = {"output_sha_match": {}, "paired_long_prompt_pct": None,
+                       "paired_decode_pct": {}, "paired_short_prompt_pct": {},
                        "combine_ms": {}, "gpu_ms": {}}
+            def paired_rows(pname: str, metric: str):
+                b_vals, f_vals = [], []
+                for rnd in range(a.rounds):
+                    br = next((r for r in receipt["runs"] if r.get("round") == rnd and r.get("arm") == "base"), None)
+                    fr = next((r for r in receipt["runs"] if r.get("round") == rnd and r.get("arm") == "fused"), None)
+                    if not br or not fr:
+                        continue
+                    b = next((r for r in br.get("rows", []) if r["name"] == pname), None)
+                    f = next((r for r in fr.get("rows", []) if r["name"] == pname), None)
+                    if b and f and b.get(metric) and f.get(metric):
+                        b_vals.append(b[metric])
+                        f_vals.append(f[metric])
+                return paired_ratio(f_vals, b_vals)
             for pname, _ in PROMPTS:
                 eq = []
                 for rnd in range(a.rounds):
@@ -412,20 +444,12 @@ def main() -> int:
                     if b and f:
                         eq.append(b["content_sha256"] == f["content_sha256"])
                 summary["output_sha_match"][pname] = eq
-            # paired long prompt prefill tok/s
-            b_long, f_long = [], []
-            for rnd in range(a.rounds):
-                br = next((r for r in receipt["runs"] if r.get("round") == rnd and r.get("arm") == "base"), None)
-                fr = next((r for r in receipt["runs"] if r.get("round") == rnd and r.get("arm") == "fused"), None)
-                if not br or not fr:
-                    continue
-                b = next((r for r in br.get("rows", []) if r["name"] == "long"), None)
-                f = next((r for r in fr.get("rows", []) if r["name"] == "long"), None)
-                if b and f and b.get("prompt_tps") and f.get("prompt_tps"):
-                    b_long.append(b["prompt_tps"])
-                    f_long.append(f["prompt_tps"])
-            summary["paired_long_prompt_pct"] = paired_ratio(f_long, b_long)
+                summary["paired_decode_pct"][pname] = paired_rows(pname, "decode_tps")
+                if pname != "long":
+                    summary["paired_short_prompt_pct"][pname] = paired_rows(pname, "prompt_tps")
+            summary["paired_long_prompt_pct"] = paired_rows("long", "prompt_tps")
             # combine phase medians on long prompt (tokens >= 4000)
+            long_timing_counts = {}
             for arm in ("base", "fused"):
                 comb, gpu = [], []
                 for run in receipt["runs"]:
@@ -435,11 +459,36 @@ def main() -> int:
                         if t.get("tokens", 0) >= 4000:
                             comb.append(t["phases"].get("combine"))
                             gpu.append(t["gpu_timeline_ms"])
+                long_timing_counts[arm] = len([x for x in comb if x is not None])
                 summary["combine_ms"][arm] = statistics.median([x for x in comb if x is not None]) if any(x is not None for x in comb) else None
                 summary["gpu_ms"][arm] = statistics.median([x for x in gpu if x is not None]) if any(x is not None for x in gpu) else None
+            summary["long_timing_counts"] = long_timing_counts
             receipt["summary"] = summary
-            all_sha = all(all(v) for v in summary["output_sha_match"].values())
-            receipt["status"] = "ok" if (all_sha and not guard.aborted and not receipt.get("error")) else "fail"
+            # G3 gates (fail-closed: missing timing or missing pairs fails; no silent ok).
+            gates = {}
+            gates["output_sha_all_match"] = all(
+                len(v) == a.rounds and all(v) for v in summary["output_sha_match"].values())
+            lp = summary["paired_long_prompt_pct"]
+            gates["long_prompt_prefill_ge_1pct"] = (
+                lp.get("n_pairs") == a.rounds and lp.get("median_pct") is not None and
+                lp.get("mean_pct") is not None and lp["median_pct"] >= 1.0 and lp["mean_pct"] >= 1.0)
+            cb, cf = summary["combine_ms"].get("base"), summary["combine_ms"].get("fused")
+            gates["combine_phase_ge_10pct_lower"] = (
+                cb is not None and cf is not None and cb > 0 and cf <= cb * 0.90)
+            gates["long_timing_present"] = (
+                long_timing_counts.get("base", 0) >= a.rounds and
+                long_timing_counts.get("fused", 0) >= a.rounds and
+                summary["gpu_ms"].get("base") is not None and summary["gpu_ms"].get("fused") is not None)
+            gates["decode_not_regressed"] = all(
+                d.get("n_pairs") == a.rounds and d.get("median_pct") is not None and d["median_pct"] >= -3.0
+                for d in summary["paired_decode_pct"].values())
+            gates["short_prompts_not_regressed"] = all(
+                d.get("n_pairs") == a.rounds and d.get("median_pct") is not None and d["median_pct"] >= -2.0
+                for d in summary["paired_short_prompt_pct"].values())
+            gates["no_guard_abort"] = not guard.aborted
+            gates["no_errors"] = not receipt.get("error") and all(not r.get("error") for r in receipt["runs"])
+            receipt["gates"] = gates
+            receipt["status"] = "ok" if all(gates.values()) else "fail"
     except Exception as e:
         receipt["error"] = repr(e)
         receipt["status"] = "failed"
@@ -448,7 +497,7 @@ def main() -> int:
         receipt["guard"] = guard.summary()
         receipt["wall_s"] = round(time.time() - t_start, 1)
         (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(json.dumps({k: receipt.get(k) for k in ("status", "parity", "summary", "error", "guard") if k in receipt},
+    print(json.dumps({k: receipt.get(k) for k in ("status", "parity", "summary", "gates", "error", "guard") if k in receipt},
                      indent=2))
     return 0 if receipt["status"] in ("pass", "ok") else 1
 
