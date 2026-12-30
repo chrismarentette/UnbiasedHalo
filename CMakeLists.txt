@@ -2837,7 +2837,7 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   target_link_libraries(strata_llama_server PUBLIC llama-common llama mtmd cpp-httplib Threads::Threads)
   target_compile_features(strata_llama_server PUBLIC cxx_std_17)
 
-  add_executable(unbiased-strata frontend/main.cpp frontend/strata_context.cpp)
+  add_executable(unbiased-strata frontend/main.cpp frontend/strata_context.cpp frontend/gguf_vocab.cpp)
   target_include_directories(unbiased-strata PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
   target_link_libraries(unbiased-strata PRIVATE strata_llama_server)
   target_compile_features(unbiased-strata PRIVATE cxx_std_20)
@@ -2868,6 +2868,12 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
 
   # The literal marking (frontend/literals.hpp) over llama.cpp's vendored nlohmann json, which has the same interface
   # as common_json: no model, no llama.cpp library.
+  # Zero-tensor GGUF vocab-only loader unit test (custom ggml_type 101/103 + negctls).
+  add_executable(gguf_vocab_test EXCLUDE_FROM_ALL frontend/tests/gguf_vocab_test.cpp frontend/gguf_vocab.cpp)
+  target_include_directories(gguf_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+  target_link_libraries(gguf_vocab_test PRIVATE llama)
+  target_compile_features(gguf_vocab_test PRIVATE cxx_std_20)
+
   add_executable(hy4_sampling_test EXCLUDE_FROM_ALL frontend/tests/hy4_sampling_test.cpp)
   target_compile_features(hy4_sampling_test PRIVATE cxx_std_17)
   add_executable(literals_test EXCLUDE_FROM_ALL frontend/tests/literals_test.cpp)

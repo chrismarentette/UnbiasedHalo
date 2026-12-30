@@ -6,6 +6,7 @@
 #include "strata_context.hpp"
 #include <cstdlib>
 #include "engine.hpp"
+#include "gguf_vocab.hpp"
 #include "hy4_vocab.hpp"
 #include "inkling.hpp"
 #include "literals.hpp"
@@ -2406,39 +2407,16 @@ bool strata_context::load(common_params & params, std::string & err) {
         I.model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     }
     if (I.model == nullptr && !I.engine_is_hy4) {
-        // An architecture this llama.cpp does not know (GLM 5.3 Flash's file says "glm5-next", from neurall's fork)
-        // still has an ordinary vocabulary and chat template; the engine, not llama.cpp, runs the tensors. A
-        // vocabulary-only load reads nothing architecture-specific, so the name is overridden to one llama.cpp knows.
-        LOG_WRN("vocabulary load failed; retrying with general.architecture overridden to \"llama\" (vocabulary only)\n");
-        llama_model_kv_override ov[3] = {};
-        snprintf(ov[0].key, sizeof(ov[0].key), "%s", "general.architecture");
-        ov[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
-        snprintf(ov[0].val_str, sizeof(ov[0].val_str), "%s", "llama");
-        // Inkling 2 uses o200k's Unicode-mark-aware split and whole-piece BPE hits.
-        // The pinned llama.cpp exposes this combination under its Granite embedding pre-tokenizer.
-        gguf_context_ptr meta(gguf_init_from_file(params.model.path.c_str(), {true, nullptr}));
-        auto meta_string = [&](const char * key) -> std::string {
-            int64_t id = meta ? gguf_find_key(meta.get(), key) : -1;
-            return id >= 0 && gguf_get_kv_type(meta.get(), id) == GGUF_TYPE_STRING
-                ? gguf_get_val_str(meta.get(), id) : "";
-        };
-        const std::string m_arch = meta_string("general.architecture");
-        const std::string pre = meta_string("tokenizer.ggml.pre");
-        if (m_arch == "inkling2" || m_arch == "inkling2_loop") {
-            if (pre == "inkling2" || pre == "inkling" || pre == "gpt-4o") {
-                snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
-                ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
-                snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "granite-embed-multi-97m");
-            }
-        } else if (m_arch == "qwen4exp" && pre == "qwen4") {
-            snprintf(ov[0].val_str, sizeof(ov[0].val_str), "%s", "qwen4exp");
-            snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
-            ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
-            snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "qwen35");
+        // An architecture this llama.cpp does not know (e.g. GLM 5.3 Flash's "glm5-next") or a GGUF whose
+        // tensor table uses custom ggml types (e.g. ROCmFPX 101/103) still has an ordinary vocabulary and
+        // chat template; the engine, not llama.cpp, runs the tensors. Parse only the GGUF header + KV section
+        // (skipping the tensor table) and load vocabulary-only.
+        LOG_WRN("vocabulary load failed; retrying from GGUF KV metadata only (0 tensors, vocabulary only)\n");
+        std::string kv_err;
+        I.model = load_gguf_vocab_only(params.model.path, mparams, kv_err);
+        if (I.model == nullptr && err.empty()) {
+            err = kv_err;
         }
-        meta.reset();
-        mparams.kv_overrides = ov;
-        I.model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     }
     if (I.model == nullptr) {
         if (err.empty()) err = "could not read the vocabulary from " + params.model.path;
