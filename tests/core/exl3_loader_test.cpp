@@ -54,6 +54,13 @@ void write_bytes(const fs::path& p, const void* data, size_t n) {
 void write_text(const fs::path& p, const std::string& s) {
     write_bytes(p, s.data(), s.size());
 }
+void write_sparse_oversize(const fs::path& p, uint64_t size) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.put('{');
+    f.seekp(static_cast<std::streamoff>(size));
+    f.put(' ');
+    if (!f) throw std::runtime_error("cannot write sparse file " + p.string());
+}
 
 std::vector<uint8_t> container_bytes(uint32_t version, uint32_t header_bytes, uint32_t flags, uint32_t reserved,
                                      uint64_t payload_bytes, size_t total_size, uint8_t seed) {
@@ -344,6 +351,12 @@ int main(int argc, char** argv) {
     negctl_load(tmp, "bad-json", "malformed manifest JSON refused",
                 [](const fs::path& d) { write_text(d / "manifest.json", "{\"format\": \"exl3-pack\","); },
                 "JSON byte");
+    negctl_load(tmp, "deep-json", "deeply nested manifest JSON refused by depth guard (no stack overflow)",
+                [](const fs::path& d) { write_text(d / "manifest.json", std::string(10000, '[')); },
+                "JSON nesting too deep");
+    negctl_load(tmp, "oversize-manifest", "oversized metadata file refused by 64 MiB cap",
+                [](const fs::path& d) { write_sparse_oversize(d / "manifest.json", (64ull << 20) + 1); },
+                "exceeds 64 MiB cap");
     negctl_load(tmp, "bad-format", "wrong manifest format refused",
                 [](const fs::path& d) { mutate_manifest(d, [](std::string s) { return replace_once(s, "\"exl3-pack\"", "\"ggml\""); }); },
                 "expected 'exl3-pack'");
@@ -443,6 +456,41 @@ int main(int argc, char** argv) {
                     return replace_once(s, "\"kind\": \"dense\",", "\"file\": \"../weights.bin\",\n      \"kind\": \"dense\",");
                 }); },
                 "without '..'");
+    negctl_load(tmp, "data-file-alias", "manifest data_file './weights.bin' alias refused",
+                [](const fs::path& d) { mutate_manifest(d, [](std::string s) {
+                    return replace_once(s, "\"data_file\": \"weights.bin\"", "\"data_file\": \"./weights.bin\"");
+                }); },
+                "normalized relative path");
+    negctl_load(tmp, "tensor-file-alias", "tensor file './weights.bin' alias refused",
+                [](const fs::path& d) { mutate_manifest(d, [](std::string s) {
+                    return replace_once(s, "\"kind\": \"dense\",", "\"file\": \"./weights.bin\",\n      \"kind\": \"dense\",");
+                }); },
+                "normalized relative path");
+    negctl_load(tmp, "symlink-config-escape", "config symlink escaping pack root refused",
+                [](const fs::path& d) {
+                    const fs::path outside = d.parent_path() / "outside-config.json";
+                    write_text(outside, kValidConfig);
+                    fs::remove(d / "config.json");
+                    fs::create_symlink(outside, d / "config.json");
+                },
+                "escapes the pack directory");
+    negctl_load(tmp, "symlink-tokenizer-escape", "tokenizer symlink escaping pack root refused",
+                [](const fs::path& d) {
+                    const fs::path outside = d.parent_path() / "outside-tokenizer.json";
+                    write_text(outside, kValidTokenizer);
+                    fs::remove_all(d / "tokenizer");
+                    fs::create_symlink(outside, d / "tokenizer");
+                },
+                "escapes the pack directory");
+    negctl_load(tmp, "symlink-manifest-escape", "manifest symlink escaping pack root refused",
+                [](const fs::path& d) {
+                    const fs::path outside = d.parent_path() / "outside-manifest.json";
+                    write_text(outside, kBaseManifest);
+                    fs::remove(d / "manifest.json");
+                    fs::create_symlink(outside, d / "manifest.json");
+                    // point root at directory, manifest symlink resolves outside the root
+                },
+                "escapes the pack directory");
 
     // ---- fail-closed negative controls: binary container headers
     negctl_load(tmp, "hdr-magic", "bad container magic refused",
@@ -486,6 +534,22 @@ int main(int argc, char** argv) {
                 "missing required key 'hidden_size'");
     negctl_load(tmp, "tok-json", "malformed tokenizer.json refused",
                 [](const fs::path& d) { write_text(d / "tokenizer" / "tokenizer.json", "{\"model\":"); }, "JSON byte");
+    negctl_load(tmp, "tok-nonjson-ext", "garbage non-.json tokenizer path refused (content validated regardless of extension)",
+                [](const fs::path& d) {
+                    write_text(d / "tok.bin", "not json tokenizer garbage");
+                    mutate_manifest(d, [](std::string s) {
+                        return replace_once(s, "\"tokenizer_path\": \"tokenizer\"", "\"tokenizer_path\": \"tok.bin\"");
+                    });
+                },
+                "JSON byte");
+    negctl_load(tmp, "tok-nonjson-bpe", "non-.json tokenizer path with wrong model type refused",
+                [](const fs::path& d) {
+                    write_text(d / "tok.bin", R"({"version":"1.0","model":{"type":"WordPiece"}})");
+                    mutate_manifest(d, [](std::string s) {
+                        return replace_once(s, "\"tokenizer_path\": \"tokenizer\"", "\"tokenizer_path\": \"tok.bin\"");
+                    });
+                },
+                "model.type must be 'BPE'");
     negctl_load(tmp, "tok-type", "non-BPE tokenizer refused for LFM3",
                 [](const fs::path& d) {
                     write_text(d / "tokenizer" / "tokenizer.json", R"({"version":"1.0","model":{"type":"WordPiece"}})");

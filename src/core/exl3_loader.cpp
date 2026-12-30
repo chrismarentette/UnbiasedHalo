@@ -188,7 +188,7 @@ private:
         out.raw_number = s_.substr(start, pos_ - start);
         return true;
     }
-    bool array(JsonValue& out) {
+    bool array(JsonValue& out, int depth) {
         ++pos_;  // '['
         out.type = JsonValue::Type::Array;
         skip_ws();
@@ -199,7 +199,7 @@ private:
         for (;;) {
             JsonValue item;
             skip_ws();
-            if (!value(item, 0)) return false;
+            if (!value(item, depth)) return false;
             out.array.push_back(std::move(item));
             skip_ws();
             if (pos_ >= s_.size()) return fail("unterminated array");
@@ -211,7 +211,7 @@ private:
             ++pos_;
         }
     }
-    bool object(JsonValue& out) {
+    bool object(JsonValue& out, int depth) {
         ++pos_;  // '{'
         out.type = JsonValue::Type::Object;
         skip_ws();
@@ -228,7 +228,7 @@ private:
             ++pos_;
             skip_ws();
             JsonValue val;
-            if (!value(val, 0)) return false;
+            if (!value(val, depth)) return false;
             if (out.object.count(key)) return fail("duplicate object key '" + key + "'");
             out.object.emplace(std::move(key), std::move(val));
             skip_ws();
@@ -246,8 +246,8 @@ private:
         skip_ws();
         if (pos_ >= s_.size()) return fail("unexpected end of JSON");
         const char c = s_[pos_];
-        if (c == '{') return object(out);
-        if (c == '[') return array(out);
+        if (c == '{') return object(out, depth + 1);
+        if (c == '[') return array(out, depth + 1);
         if (c == '"') {
             out.type = JsonValue::Type::String;
             return string(out.str);
@@ -274,7 +274,19 @@ private:
     }
 };
 
+constexpr uint64_t kMaxMetadataBytes = 64ull << 20;  // bounded JSON metadata (manifest/config/tokenizer)
+
 bool read_text_file(const fs::path& path, std::string& out, std::string& err) {
+    std::error_code ec;
+    const uint64_t sz = fs::file_size(path, ec);
+    if (ec) {
+        err = "cannot stat " + path.string() + ": " + ec.message();
+        return false;
+    }
+    if (sz > kMaxMetadataBytes) {
+        err = "metadata file exceeds 64 MiB cap (" + std::to_string(sz) + " bytes): " + path.string();
+        return false;
+    }
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         err = "cannot open " + path.string();
@@ -360,37 +372,63 @@ bool require_u64(const JsonValue& obj, const std::string& key, const std::string
 
 // ---- path and container helpers -----------------------------------------------------------------------------
 
-bool safe_relative_path(const std::string& p) {
-    if (p.empty()) return false;
-    const fs::path fp(p);
-    if (fp.is_absolute()) return false;
-    for (const auto& part : fp) {
-        if (part == "..") return false;
-        if (part == "/" || part == "\\") return false;
+bool normalize_relative_path(const std::string& p, std::string& out) {
+    if (p.empty() || p[0] == '/' || p.find('\\') != std::string::npos) return false;
+    std::string norm;
+    size_t start = 0;
+    for (;;) {
+        const size_t slash = p.find('/', start);
+        const size_t end = slash == std::string::npos ? p.size() : slash;
+        if (end == start) return false;  // leading/trailing/double slash
+        const std::string part = p.substr(start, end - start);
+        if (part == "." || part == "..") return false;
+        if (!norm.empty()) norm.push_back('/');
+        norm += part;
+        if (slash == std::string::npos) break;
+        start = slash + 1;
     }
+    if (norm.empty()) return false;
+    out = norm;
     return true;
+}
+
+bool path_within_canonical(const fs::path& root, const fs::path& candidate) {
+    const std::string r = root.lexically_normal().string();
+    const std::string c = candidate.lexically_normal().string();
+    if (r.empty() || c.size() <= r.size() || c.compare(0, r.size(), r) != 0) return false;
+    const char sep = fs::path::preferred_separator;
+    return r.back() == sep || c[r.size()] == sep;
 }
 
 bool resolve_under(const fs::path& root_abs, const std::string& rel, const std::string& what, fs::path& out,
                    std::string& err) {
-    if (!safe_relative_path(rel)) {
-        err = what + " path '" + rel + "' must be a non-empty relative path without '..'";
+    std::string norm;
+    if (!normalize_relative_path(rel, norm)) {
+        err = what + " path '" + rel +
+              "' must be a non-empty normalized relative path without '..', '.', empty components or absolute paths";
         return false;
     }
-    const fs::path candidate = (root_abs / fs::path(rel)).lexically_normal();
-    const std::string root_s = root_abs.string();
-    const std::string cand_s = candidate.string();
-    if (cand_s == root_s) {
-        err = what + " path '" + rel + "' resolves to the pack directory itself";
-        return false;
-    }
-    const bool prefix_ok = cand_s.size() > root_s.size() && cand_s.compare(0, root_s.size(), root_s) == 0 &&
-                           (root_s.back() == fs::path::preferred_separator || cand_s[root_s.size()] == fs::path::preferred_separator);
-    if (!prefix_ok) {
+    const fs::path candidate = (root_abs / fs::path(norm)).lexically_normal();
+    if (!path_within_canonical(root_abs, candidate)) {
         err = what + " path '" + rel + "' escapes the pack directory";
         return false;
     }
-    out = candidate;
+    std::error_code ec;
+    const fs::path canon_root = fs::weakly_canonical(root_abs, ec);
+    if (ec) {
+        err = "cannot canonicalize pack directory '" + root_abs.string() + "': " + ec.message();
+        return false;
+    }
+    const fs::path canon_candidate = fs::weakly_canonical(candidate, ec);
+    if (ec) {
+        err = "cannot canonicalize " + what + " path '" + rel + "': " + ec.message();
+        return false;
+    }
+    if (!path_within_canonical(canon_root, canon_candidate)) {
+        err = what + " path '" + rel + "' escapes the pack directory";
+        return false;
+    }
+    out = canon_candidate;
     return true;
 }
 
@@ -504,23 +542,23 @@ bool validate_lfm3_tokenizer(const fs::path& path, std::string& err) {
         err = "LFM3 tokenizer file is empty: " + file.string();
         return false;
     }
-    if (file.extension() == ".json") {
-        JsonValue root;
-        if (!parse_json_file(file, root, err)) return false;
-        if (!root.is_object()) {
-            err = "LFM3 tokenizer.json must be a JSON object: " + file.string();
-            return false;
-        }
-        const JsonValue* model = root.get("model");
-        if (!model || !model->is_object()) {
-            err = "LFM3 tokenizer.json has no 'model' object: " + file.string();
-            return false;
-        }
-        const JsonValue* type = model->get("type");
-        if (!type || !type->is_string() || type->str != "BPE") {
-            err = "LFM3 tokenizer.json model.type must be 'BPE' (GPT-2 byte-level BPE): " + file.string();
-            return false;
-        }
+    // Validate content/schema regardless of file extension: an unsupported or garbage tokenizer file is refused
+    // fail-closed rather than trusted by name.
+    JsonValue root;
+    if (!parse_json_file(file, root, err)) return false;
+    if (!root.is_object()) {
+        err = "LFM3 tokenizer file must be a JSON object: " + file.string();
+        return false;
+    }
+    const JsonValue* model = root.get("model");
+    if (!model || !model->is_object()) {
+        err = "LFM3 tokenizer file has no 'model' object: " + file.string();
+        return false;
+    }
+    const JsonValue* type = model->get("type");
+    if (!type || !type->is_string() || type->str != "BPE") {
+        err = "LFM3 tokenizer model.type must be 'BPE' (GPT-2 byte-level BPE): " + file.string();
+        return false;
     }
     return true;
 }
@@ -675,8 +713,20 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
         root = input.parent_path();
         if (root.empty()) root = ".";
     }
-    root = fs::absolute(root).lexically_normal();
-    manifest_path = fs::absolute(manifest_path).lexically_normal();
+    root = fs::weakly_canonical(fs::absolute(root).lexically_normal(), ec);
+    if (ec) {
+        err = "cannot canonicalize EXL3 pack directory '" + path + "': " + ec.message();
+        return false;
+    }
+    manifest_path = fs::weakly_canonical(fs::absolute(manifest_path).lexically_normal(), ec);
+    if (ec) {
+        err = "cannot canonicalize EXL3 pack manifest '" + path + "': " + ec.message();
+        return false;
+    }
+    if (!path_within_canonical(root, manifest_path)) {
+        err = "EXL3 pack manifest path escapes the pack directory: " + manifest_path.string();
+        return false;
+    }
     if (!fs::exists(manifest_path, ec) || !fs::is_regular_file(manifest_path, ec)) {
         err = "EXL3 pack manifest is missing: " + manifest_path.string();
         return false;
@@ -714,21 +764,22 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
         }
         m.model_name = name->str;
     }
+    auto normalize_manifest_path = [&](const std::string& key, std::string& dst) -> bool {
+        std::string norm;
+        if (!normalize_relative_path(dst, norm)) {
+            err = where + ": " + key + " '" + dst +
+                  "' must be a normalized relative path without '..', '.', empty components or absolute paths";
+            return false;
+        }
+        dst = std::move(norm);
+        return true;
+    };
     if (!require_string(doc, "data_file", where, m.data_file, err)) return false;
-    if (!safe_relative_path(m.data_file)) {
-        err = where + ": data_file '" + m.data_file + "' must be a relative path without '..'";
-        return false;
-    }
+    if (!normalize_manifest_path("data_file", m.data_file)) return false;
     if (!require_string(doc, "config_path", where, m.config_path, err)) return false;
-    if (!safe_relative_path(m.config_path)) {
-        err = where + ": config_path '" + m.config_path + "' must be a relative path without '..'";
-        return false;
-    }
+    if (!normalize_manifest_path("config_path", m.config_path)) return false;
     if (!require_string(doc, "tokenizer_path", where, m.tokenizer_path, err)) return false;
-    if (!safe_relative_path(m.tokenizer_path)) {
-        err = where + ": tokenizer_path '" + m.tokenizer_path + "' must be a relative path without '..'";
-        return false;
-    }
+    if (!normalize_manifest_path("tokenizer_path", m.tokenizer_path)) return false;
     const JsonValue* tensors = require_key(doc, "tensors", where, err);
     if (!tensors) return false;
     if (!tensors->is_array()) {
@@ -764,10 +815,13 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
                 return false;
             }
             file = f->str;
-            if (!safe_relative_path(file)) {
-                err = tw + ": file '" + file + "' must be a relative path without '..'";
+            std::string norm_file;
+            if (!normalize_relative_path(file, norm_file)) {
+                err = tw + ": file '" + file +
+                      "' must be a normalized relative path without '..', '.', empty components or absolute paths";
                 return false;
             }
+            file = std::move(norm_file);
         }
         std::string kind;
         if (!require_string(jt, "kind", tw, kind, err)) return false;
@@ -901,6 +955,16 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
         err = "EXL3 pack tokenizer path is neither a file nor a directory: " + tokenizer_path.string();
         return false;
     }
+    if (fs::is_directory(tokenizer_path, ec)) {
+        fs::path tok_json;
+        if (!resolve_under(root, out.manifest.tokenizer_path + "/tokenizer.json", "tokenizer tokenizer.json",
+                           tok_json, err))
+            return false;
+        if (!fs::exists(tok_json, ec) || !fs::is_regular_file(tok_json, ec)) {
+            err = "EXL3 pack tokenizer directory has no tokenizer.json: " + tokenizer_path.string();
+            return false;
+        }
+    }
     out.config_path = config_path.string();
     out.tokenizer_path = tokenizer_path.string();
 
@@ -910,9 +974,16 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
         std::string what;
     };
     std::map<std::string, ContainerInfo> containers;
+    std::map<std::string, std::string> container_key_by_rel;
     std::map<std::string, std::vector<PlaneRange>> ranges;
     auto check_plane = [&](const Exl3Plane& plane, uint64_t align, const std::string& what,
-                           const std::string& file_key) -> bool {
+                           const std::string& rel_key) -> bool {
+        auto rk = container_key_by_rel.find(rel_key);
+        if (rk == container_key_by_rel.end()) {
+            err = "internal: container not prevalidated: " + rel_key;
+            return false;
+        }
+        const std::string& file_key = rk->second;
         auto it = containers.find(file_key);
         if (it == containers.end()) {
             err = "internal: container not prevalidated: " + file_key;
@@ -942,14 +1013,26 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
         return true;
     };
 
+    auto add_checked = [&](uint64_t& dst, uint64_t v, const char* what) -> bool {
+        if (dst > std::numeric_limits<uint64_t>::max() - v) {
+            err = std::string("total ") + what + " bytes overflows uint64";
+            return false;
+        }
+        dst += v;
+        return true;
+    };
     for (const auto& t : out.manifest.tensors) {
         auto ensure_container = [&](const std::string& rel, const std::string& what) -> bool {
-            if (containers.count(rel)) return true;
+            if (container_key_by_rel.count(rel)) return true;
             fs::path full;
             if (!resolve_under(root, rel, what, full, err)) return false;
-            ContainerInfo ci;
-            if (!validate_container(full, ci, err)) return false;
-            containers.emplace(rel, std::move(ci));
+            const std::string canonical_key = full.string();
+            if (!containers.count(canonical_key)) {
+                ContainerInfo ci;
+                if (!validate_container(full, ci, err)) return false;
+                containers.emplace(canonical_key, std::move(ci));
+            }
+            container_key_by_rel.emplace(rel, canonical_key);
             return true;
         };
         if (t.kind == Exl3TensorKind::Exl3) {
@@ -961,13 +1044,16 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
                 !check_plane(t.svh, 2, "tensor '" + t.name + "' svh", t.svh.file))
                 return false;
             out.exl3_tensors++;
-            out.exl3_bytes += t.trellis.bytes + t.suh.bytes + t.svh.bytes;
+            if (!add_checked(out.exl3_bytes, t.trellis.bytes, "EXL3") ||
+                !add_checked(out.exl3_bytes, t.suh.bytes, "EXL3") ||
+                !add_checked(out.exl3_bytes, t.svh.bytes, "EXL3"))
+                return false;
         } else {
             if (!ensure_container(t.dense.file, "dense file")) return false;
             const uint64_t align = (t.dtype == "f32") ? 4 : 2;
             if (!check_plane(t.dense, align, "tensor '" + t.name + "' dense", t.dense.file)) return false;
             out.dense_tensors++;
-            out.dense_bytes += t.dense.bytes;
+            if (!add_checked(out.dense_bytes, t.dense.bytes, "dense")) return false;
         }
     }
     for (auto& kv : ranges) {

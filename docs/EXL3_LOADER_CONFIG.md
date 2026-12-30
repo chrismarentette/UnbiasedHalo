@@ -77,8 +77,11 @@ plane of every tensor sharing a file (root-cause fail-closed; a shared plane is 
 ```
 
 - Required top-level keys: `format`, `version`, `family`, `data_file`, `config_path`, `tokenizer_path`, `tensors`.
-  `model_name` is optional. `data_file`, `config_path`, `tokenizer_path` are relative paths inside the pack dir;
-  absolute paths and any `..` component are refused. A tensor may override `data_file` with its own `"file"` (shards).
+  `model_name` is optional. `data_file`, `config_path`, `tokenizer_path` are normalized relative paths inside the
+  pack dir; absolute paths, `..`, `.`/empty components and aliases such as `./weights.bin` or `a//b` are refused,
+  and every resolved path (and `manifest.json` itself) is canonicalized so symlinks escaping the pack root are
+  refused fail-closed. A tensor may override `data_file` with its own `"file"` (shards); container/overlap keys use
+  the canonical resolved path, so two spellings or symlink aliases of one file cannot bypass overlap checks.
 - EXL3 tensor (`kind: "exl3"`): `k` inputs, `n` outputs, `K` bits (1..8), `cb` codebook (0 3inst, 1 mcg, 2 mul1).
   Loader requires `k % 128 == 0`, `n % 128 == 0` (the Hadamard blocks and UH kernels) and exact byte lengths:
   - `trellis = (k/16)*(n/16)*32*K` (exl3's 16x16 tiles, `include/strata/dsv41/exl3.hpp`)
@@ -89,7 +92,9 @@ plane of every tensor sharing a file (root-cause fail-closed; a shared plane is 
   `dense.bytes == product(shape) * element_bytes`. Anything that is not a 128-aligned EXL3 matrix (e.g. LFM3's
   `attn_gate.weight` with output axis 16) stays dense.
 - Duplicate tensor names, empty tensor lists, zero-byte planes, unknown kinds/dtypes and malformed JSON are refused
-  with the offending tensor/key named.
+  with the offending tensor/key named. JSON nesting is capped at depth 64 (fail-closed, no stack overflow), and
+  metadata files (manifest/config/tokenizer JSON) are capped at 64 MiB before being read. Byte totals are checked for
+  uint64 overflow.
 
 **Interface note for b:** if pack format work lands a different on-disk container, keep this header/schema or adapt
 at the boundary; the owned validator constants/API in `include/strata/exl3_loader.hpp` are what tests and selection
@@ -119,8 +124,10 @@ use. `exl3_loader_test --check <pack_dir>` is the cheap preflight b/e can run on
   auto-detection of GGUF/native/EXL3; family hooks; and negative controls for malformed JSON, wrong format/version,
   unknown family, explicit `qwen4exp` not-implemented, empty/duplicate/unknown tensors, `K`/`cb`/axis/tile/size
   mismatches, alignment, overlap, in-header/past-EOF offsets, dense dtype/size, path traversal (manifest + tensor),
-  every container header field, truncation, missing/escaping config/tokenizer, LFM3 config model_type/layer_types/
-  required keys, and tokenizer JSON/BPE checks.
+  path aliases (`./weights.bin`), symlink escapes (manifest/config/tokenizer), deep-nesting JSON (depth guard),
+  oversized metadata (64 MiB cap), every container header field, truncation, missing/escaping config/tokenizer,
+  non-`.json` tokenizer garbage/BPE checks, LFM3 config model_type/layer_types/required keys, and tokenizer JSON/BPE
+  checks.
 - `load_exl3_pack` is the single validation entry point; e should not duplicate checks in Python. b/e can run
   `--check` on any synthetic or future pack without reading payload bytes.
 - d/reference: config/tokenizer are derived from on-hand GGUF metadata (LFM3 bootstrap branch:
@@ -141,7 +148,8 @@ use. `exl3_loader_test --check <pack_dir>` is the cheap preflight b/e can run on
   `sliding_attention` with length `num_hidden_layers`, and optional boolean `tie_word_embeddings`.
 - LFM3 tokenizer validation: file or dir with `tokenizer.json`, non-empty valid JSON object containing a `model`
   object whose `type` is `BPE` (GPT-2 byte-level BPE; the GGUF's `lfm2` pre-tokenizer is implemented by
-  `tools/strata_tokenizer.py` on the bootstrap branch).
+  `tools/strata_tokenizer.py` on the bootstrap branch). Content/schema is validated regardless of file extension
+  (a garbage non-`.json` tokenizer path is refused, not trusted by suffix).
 
 ## 5. Selection: manifest / config / CLI / env
 
@@ -196,7 +204,7 @@ error rather than a config mismatch.
 Executed in this worktree (no GPU, no downloads, no model weights):
 
 - `g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude tests/core/exl3_loader_test.cpp src/core/exl3_loader.cpp -o /tmp/exl3_loader_test && /tmp/exl3_loader_test`
-  -> `ALL PASSED` (valid pack + 40+ negctls listed in §3).
+  -> `ALL PASSED` (75 checks: valid pack + 50+ negctls listed in §3, including the cold-review P1/P2/P3 controls).
 - `python3 tools/check_switches.py .` -> `PASS: 852 registered switches == 852 literal env reads, ceiling 852 ... 25 dynamic-name read sites not gated`.
 - No `cmake` full build or GPU/device test was run (card policy: node3 light code/unit tests only; node2 windows
   are orchestrator-scheduled). The CMake target is registered for a later build/gate.
