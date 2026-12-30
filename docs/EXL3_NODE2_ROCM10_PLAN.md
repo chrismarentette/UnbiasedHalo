@@ -309,11 +309,12 @@ fail-closed verify/smoke recipe below, **not** a reinstall/overwrite of that ven
 
 | Path (under `~/scratch/unbiased-halo/exl3-node2-rocm10-plan/`) | Size / contents |
 |---|---|
-| `wheelhouse/` | **2,181,775,118 bytes** = **53 wheels** + `rocm-10.0.0.tar.gz` meta sdist (54 payload files) + `SHA256SUMS` + `requirements.lock` |
+| `wheelhouse/` | **2,181,775,118 bytes** = **53 wheels** + `rocm-10.0.0.tar.gz` meta sdist (54 payload files) + `SHA256SUMS` (now covers `requirements.lock`, 55 entries) + `requirements.lock` (sha256 `c764b7e6e853ac6d1b3ec53fd74e3a2c3c4b1a6c79199c39e78cf0c325f5e07b`) |
 | `source/exllamav3-v1.7.6.tar.gz` | 10,191,707 B pinned ExLlamaV3 source tag v1.7.6 (`ae654789ee8e...`), sha256 `395e488959e2926fb2d4f3a5be61ed6bcb21c38bdaa7163623475cb080b92d0c`; `source/SHA256SUMS` |
-| `MANIFEST.tsv` / `MANIFEST.json` | every payload filename, normalized package/version, byte size, sha256, exact URL (55 entries incl. source) |
-| `scripts/install_exl3_rocm10_venv.sh` | idempotent offline venv installer + rollback (also committed at repo `scripts/`, copied into scratch `scripts/`) |
-| `scripts/verify_exl3_env.py` | fail-closed import/device smoke (committed at repo `scripts/`) |
+| `MANIFEST.tsv` / `MANIFEST.json` | every payload filename, normalized package/version, byte size, sha256, exact URL (55 entries incl. source); locally built rocm wheel row now uses the real source sdist URL + `note` (sha256 `a50fb0762873fd43d82c81a7555461999d01bcfbc0fa81943b7a979377e3ece8`) |
+| `scripts/install_exl3_rocm10_venv.sh` | idempotent offline venv installer + rollback; verifies `SHA256SUMS`, compares wheelhouse lock to committed lock, rejects `PYTHONHOME`/`PYTHONPATH`, guards :8086 (sha256 `d757c311b7fc4a767f3f4ddf553df7211957c79164549bb9f765d129f34b46fa`) |
+| `scripts/verify_exl3_env.py` | fail-closed import/device smoke; exact ROCm version match, `PYTHONHOME`/`PYTHONPATH`/foreign-ROCm rejection, `--check-8086`, `--selftest` negctl (sha256 `fdb9af4bad0478a96b3210e79e42130a6ba7ab544ebed4cfd922cfb3980506a3`) |
+| `scripts/run_exl3_w1.sh` | **actual W1 node2 exclusive-window driver**, all 9 phases wrapped in `node2-run.py` + `gpu_gate.py --gate exl3-m1`; supports `--dry-run` (sha256 `e4f8eee1047606cf68898461590845c4163fa8e8aa56156a3527b6d0023fcb6e`) |
 | `scripts/exl3_rocm10_requirements.lock` | 53 exact pins, identical to `wheelhouse/requirements.lock` |
 | `.venv-selftest/` | node3 scratch selftest venv (8.7 GiB extracted; can be deleted after W1) |
 
@@ -359,59 +360,134 @@ install). Exact URLs are in `MANIFEST.tsv`.
   `safetensors 0.8.0`, `transformers 5.27.1`, `numpy 2.6.0` import OK.
 - `scripts/verify_exl3_env.py` sanity-checked on node3 with no GPU: emits structured JSON and
   exits 1 on `cuda_available=false` (fail-closed). On node2 gfx1151 wave32 all checks should pass.
-- `scripts/install_exl3_rocm10_venv.sh`: `bash -n` clean; checksum validation + fail-closed
+- `scripts/install_exl3_rocm10_venv.sh`: `bash -n` clean; checksum validation (lock covered in
+  `wheelhouse/SHA256SUMS`), committed-lock comparison, `PYTHONHOME`/`:8086` guards and fail-closed
   non-managed-directory refusal tested on node3. Normal W1 does **not** need to run this script
   because the coordinator already pre-installed `/home/ctmar/venvs/exl3-rocm10`; use it only for
   a fresh rebuild after moving/removing that venv (`--replace` handles only managed by this script).
+- `scripts/verify_exl3_env.py --selftest`: PASS; exact ROCm match negctl rejects `10.1.0`, `10.2.0`,
+  `10.0`, `10.0.0+local`, `None` while accepting `10.0.0`; rejects `PYTHONHOME`, `PYTHONPATH`, and
+  foreign `LD_LIBRARY_PATH`/`ROCM_PATH`/`HIP_PATH` (log `logs/verify-selftest-negctl.txt`).
+- `scripts/run_exl3_w1.sh`: `bash -n` PASS; `--dry-run` produces all 9 phases in order:
+  `install-smoke, preflight, quant-k4, quant-k3-optional, score-ref, score-exl3-4, score-exl3-3,
+  score-reload, gate` (`logs/w1-driver-dryrun.txt`).
 
-### 5.3 Exact W1 smoke command (node2, after W0/757cb3 finishes)
+### 5.3 Exact W1 command sequence (node2, after W0/757cb3 finishes)
 
-Assumptions: wheelhouse/source/scripts copied to node2 scratch at
-`/home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/`; pre-installed venv at
-`/home/ctmar/venvs/exl3-rocm10`. **Do not reinstall/overwrite the venv.** Run inside the
-bounded exclusive window so `:8086` cannot co-schedule/reload:
+**Canonical W1 driver:** `scripts/run_exl3_w1.sh` (sha256
+`e4f8eee1047606cf68898461590845c4163fa8e8aa56156a3527b6d0023fcb6e`), synced on node2 to
+`/home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/run_exl3_w1.sh`. It is
+self-contained (configurable `EXL3_*` env vars) and invokes the staged pipeline tools under
+`/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/code/tools/` with the staged HF/GGUF/ruler
+paths. An already-staged equivalent driver also exists at
+`/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/exl3_node2_driver.sh` (sha256
+`7b2ba0487278450bc19bcec8da416b2028bea593ffdfd547e0d8e258326fc1be`; same 9 phases/gpu_gate
+wiring). Run **only** after `757cb3` tears down and orchestrator/manager GO; **do not run during
+W0**. Do not reinstall/overwrite `/home/ctmar/venvs/exl3-rocm10`.
 
-```bash
-# 1) outer exclusive window on node2 (drains/pauses lane, hard-stops :8086, restores :8086 in finally)
-python3 ~/house/jigs/node2-exclusive-window.py run --tag exl3-lfm3 --ports 18092 \
-  --min-mem-gib 80 --timeout-s 2700 -- bash /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/run_exl3_w1.sh
-```
+1. **Node3 dry-run check (no node2 contact):**
 
-Inside the driver (every node2 command wrapped per policy; `--allow-loaded` is required only
-because the exclusive window intentionally hard-stopped `:8086`):
+   ```bash
+   cd /home/ctmar/work/wt/unbiased-halo/exl3-node2-rocm10-plan
+   bash -n scripts/run_exl3_w1.sh
+   bash scripts/run_exl3_w1.sh --dry-run
+   ```
 
-```bash
-python3 ~/house/jigs/node2-run.py --mode bench --allow-loaded --min-avail-gib 80 \
-  --max-jobs 4 --timeout 300 -- \
-  env -u LD_LIBRARY_PATH -u ROCM_PATH -u ROCM_HOME -u HIP_PATH -u HIP_PLATFORM \
-      -u PYTHONPATH -u PYTHONHOME \
-  /home/ctmar/venvs/exl3-rocm10/bin/python \
-  /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/verify_exl3_env.py \
-  --expected-gfx gfx1151 --expected-torch 2.13.0+rocm10.0.0 --expected-rocm 10.0.0 \
-  --json-out /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/W1_VERIFY_SMOKE.json
-```
+   Must print exactly 9 `DRY-RUN phase=...` lines and `DRY-RUN OK`:
+   `install-smoke`, `preflight`, `quant-k4`, `quant-k3-optional`, `score-ref`,
+   `score-exl3-4`, `score-exl3-3`, `score-reload`, `gate`. Every phase command has the shape:
 
-If orchestrator instead authorizes a non-stopping bounded slot while `:8086` is confirmed idle
-and no client can trigger auto-reload, replace outer window with
-`python3 ~/house/jigs/node2-run.py --mode bench --require-unloaded --min-avail-gib 80 --max-jobs 4 --timeout 2700 -- <driver>`
-and drop `--allow-loaded`; the exclusive hard-stop + lane pause is the default/safest for any GPU
-quantization work. W1 smoke must exit 0 with `"ok": true`, `gcn_arch_name` starting `gfx1151`,
-`warp_size` 32, `exllamav3_ext_precompiled: true`; any nonzero exit or mismatch is fail-closed
-(abort node2 quant, do not touch venv unless rebuild is explicitly chosen, fall back to node1
-exclusive CUDA window only if node2 genuinely cannot run).
+   ```
+   python3 /home/ctmar/house/jigs/node2-run.py --mode bench --allow-loaded \
+     --min-avail-gib 80 --max-jobs 4 --timeout 900 -- \
+     python3 /home/ctmar/house/jigs/gpu_gate.py --gate exl3-m1 --phase <phase> \
+       --out /home/ctmar/scratch/house/node2-gpu-gates -- \
+     env -u LD_LIBRARY_PATH -u ROCM_PATH -u ROCM_HOME -u HIP_PATH -u HIP_PLATFORM \
+         -u PYTHONPATH -u PYTHONHOME <phase command...>
+   ```
 
-Ready-to-run checklist after `757cb3` teardown:
-1. Confirm W0/window finished and node2 clean (`:8086/running` empty, no bench/build procs, PSI
-   avg10 <=2, MemAvailable >=80 GiB, port 18092 free); copy/verify staged bundle SHA256SUMS and
-   scripts on node2; confirm pre-installed venv exists and is not modified.
-2. Fire the exclusive window above; capture `W1_VERIFY_SMOKE.json` and resource usage
-   (pre/post MemAvailable, PSI) plus `:8086` restore health; verify prod config/binary sha256s
-   unchanged and lane resumed.
-3. On smoke PASS proceed with HF dir byte-check, `convert.py` K=4 (4.0 bpw primary) then optional
-   K=3 (3.0 bpw ladder), and frozen 5x1000-token ruler scoring vs BF16 ref inside the same/next
-   bounded exclusive window; record all receipts. On smoke FAIL stop and report exact failure.
-4. Node2 scratch/disk after W1: venv ~8.7 GiB, wheelhouse ~2.1 GiB; delete node3 `.venv-selftest`
-   and temp logs if desired (node3 has ~205 GiB free). No node2 changes were made by this prep.
+2. **Preflight sync check (node3 -> node2 scratch, small scripts only; no live/venv changes):**
+
+   ```bash
+   ssh node2 'ls -l /home/ctmar/venvs/exl3-rocm10/bin/python \
+     /home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/exl3_node2_driver.sh \
+     /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/verify_exl3_env.py \
+     /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/run_exl3_w1.sh'
+   ```
+
+   Confirm node2 staged driver/verify sha256 match the hashes above (sync committed
+   `scripts/run_exl3_w1.sh`, `scripts/verify_exl3_env.py`,
+   `scripts/install_exl3_rocm10_venv.sh`, `scripts/exl3_rocm10_requirements.lock` to
+   `/home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/` before W1).
+
+3. **Fire the exclusive window (outer `timeout` on ssh; window hard-stops :8086, pauses
+   `lane:node2`, requires MemAvailable >=80 GiB, reaps and restores :8086 + lane in finally):**
+
+   ```bash
+   # from node3:
+   ssh node2 'timeout --kill-after=5 3000 python3 /home/ctmar/house/jigs/node2-exclusive-window.py run --tag exl3-lfm3 --ports 18092 --min-mem-gib 80 --timeout-s 2700 -- bash /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/run_exl3_w1.sh'
+
+   # equivalent local-on-node2 form:
+   python3 ~/house/jigs/node2-exclusive-window.py run --tag exl3-lfm3 --ports 18092 \
+     --min-mem-gib 80 --timeout-s 2700 -- \
+     bash /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/run_exl3_w1.sh
+   ```
+
+   Driver phases (all wrapped by `node2-run.py --mode bench --allow-loaded --min-avail-gib 80
+   --max-jobs 4 --timeout 900 -- gpu_gate.py --gate exl3-m1 --phase <phase> --out
+   /home/ctmar/scratch/house/node2-gpu-gates -- ...`):
+   - `install-smoke` — fail-closed isolated ROCm10 venv smoke (`verify_exl3_env.py
+     --expected-gfx gfx1151 --expected-torch 2.13.0+rocm10.0.0 --expected-rocm 10.0.0
+     --check-8086 --json-out .../W1_VERIFY_SMOKE.json`). Standalone equivalent if needed:
+     ```bash
+     python3 ~/house/jigs/node2-run.py --mode bench --allow-loaded --min-avail-gib 80 \
+       --max-jobs 4 --timeout 300 -- \
+       python3 ~/house/jigs/gpu_gate.py --gate exl3-m1 --phase install-smoke \
+         --out /home/ctmar/scratch/house/node2-gpu-gates -- \
+       env -u LD_LIBRARY_PATH -u ROCM_PATH -u ROCM_HOME -u HIP_PATH -u HIP_PLATFORM \
+           -u PYTHONPATH -u PYTHONHOME \
+       /home/ctmar/venvs/exl3-rocm10/bin/python \
+       /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/verify_exl3_env.py \
+       --expected-gfx gfx1151 --expected-torch 2.13.0+rocm10.0.0 --expected-rocm 10.0.0 \
+       --check-8086 --json-out /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/W1_VERIFY_SMOKE.json
+     ```
+     PASS requires rc=0, `"ok": true`, gfx1151 wave32, precompiled exllamav3 ext, and no
+     running `:8086` job.
+   - `preflight` — G0/G0b/G0c receipts, pinned venv smoke, host guards (MemAvailable >=80 GiB,
+     PSI avg10 <=5, disk >=15 GiB).
+   - `quant-k4` — 4.0 bpw primary (K=4, mul1, head_bits=6, embed_bits=16).
+   - `quant-k3-optional` — 3.0 bpw ladder (K=3, same flags; `EXL3_WITH_LADDER=0` to skip both
+     3bpw phases).
+   - `score-ref` — frozen ruler BF16 HF reference + greedy prompts.
+   - `score-exl3-4` — frozen ruler `exl3_4` + greedy prompts.
+   - `score-exl3-3` — frozen ruler `exl3_3` descriptive (ladder).
+   - `score-reload` — `exl3_4` reload probe subset (100 positions/segment).
+   - `gate` — G0/G0b/G0c/P0/P1 + descriptive ladder/greedy; writes `receipts/gate.json`;
+     exits nonzero on failure.
+
+4. **GPU gate report step (after window teardown/restore):**
+
+   Per-phase JSON/JSONL live in `/home/ctmar/scratch/house/node2-gpu-gates/` on node2
+   (`exl3-m1--<phase>.json`/`.jsonl`). After the window, run the read-only report and save the
+   table (on node2 via `node2-run.py --mode script --allow-loaded --min-avail-gib 2 --max-jobs 4
+   --timeout 60 -- python3 ~/house/jigs/gpu_gate.py --report /home/ctmar/scratch/house/node2-gpu-gates`
+   or copy the JSONs to node3 and run the same jig there):
+
+   ```bash
+   python3 ~/house/jigs/gpu_gate.py --report /home/ctmar/scratch/house/node2-gpu-gates \
+     | tee /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/receipts/gpu_gate_report.md
+   ```
+
+   Report per phase: wall, GPU busy mean/median/p90/max, active ratio, VRAM/GTT max, MemAvail
+   min, PSI max, exit code, LOW_GPU flags. Record the table in the results report with the gate
+   JSON and node2 clean/sha receipts. Do not edit deploy/node2-gpu-window-ledger.yaml or taskq;
+   manager/coordinator updates ledger.
+
+5. **Post-window:** confirm `:8086` service active/health and `/running` ready, prod config and
+   binary sha256s unchanged, lane resumed, no stray procs/port 18092 free; copy `receipts/` and
+   `scores/` back to node3 scratch. Any nonzero exit in a phase aborts fail-closed
+   (settle/restore by window teardown); do not overwrite the venv unless rebuild is explicitly
+   chosen, and fall back to node1 exclusive CUDA window only if node2 smoke genuinely fails.
 
 ### 5.4 Coordination note (pi-node3-hipcc)
 
@@ -421,3 +497,19 @@ devkit, or system Python, and did not contact node2. `verify_exl3_env.py` explic
 `LD_LIBRARY_PATH`/`ROCM_PATH`/`ROCM_HOME`/`HIP_PATH`/`HIP_PLATFORM` and fails closed if they
 point at node2's TheRock 7.14.1 or system ROCm, so the isolated pip ROCm 10.0.0 venv never
 mixes with the live engine stack.
+
+### 5.5 Review rework (9c8679538 -> current branch HEAD)
+
+- **P1 fixed:** committed actual W1 driver `scripts/run_exl3_w1.sh` (all 9 phases, preflight,
+  quant-k4/k3-optional, score-ref/exl3-4/exl3-3/reload, gate), with `bash -n` and `--dry-run`
+  evidence; docs now point to the exact staged driver paths/sha256 and sync list.
+- **P2 fixed:** every driver phase (including `install-smoke`) runs under
+  `node2-run.py --mode bench --allow-loaded --min-avail-gib 80 --max-jobs 4 --timeout 900 --
+  gpu_gate.py --gate exl3-m1 --phase <phase> --out ~/scratch/house/node2-gpu-gates -- ...`;
+  report step documented (`gpu_gate.py --report`).
+- **P2 fixed:** `verify_exl3_env.py` now requires exact `torch.version.rocm == --expected-rocm`
+  (10.1.0/10.2.0/10.0/10.0.0+local/None fail; `--selftest` negctl passes).
+- **P3 fixed:** `wheelhouse/SHA256SUMS` now covers `requirements.lock`; installer compares
+  wheelhouse lock against committed `scripts/exl3_rocm10_requirements.lock`; manifest rocm-wheel
+  row uses the real AMD sdist URL + `note`; verify/installer check/reject `PYTHONHOME`; verify
+  adds optional `--check-8086` collision guard passed by the W1 driver.

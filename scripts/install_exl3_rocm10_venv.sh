@@ -74,6 +74,11 @@ done
 [ -f "$VERIFY_SCRIPT" ] || { echo "ERROR: verify script missing: $VERIFY_SCRIPT" >&2; exit 1; }
 [ -f "$WHEELHOUSE/SHA256SUMS" ] || { echo "ERROR: wheelhouse/SHA256SUMS missing" >&2; exit 1; }
 [ -f "$SOURCE_DIR/SHA256SUMS" ] || { echo "ERROR: source/SHA256SUMS missing" >&2; exit 1; }
+COMMITTED_LOCK="$SCRIPT_DIR/exl3_rocm10_requirements.lock"
+[ -f "$COMMITTED_LOCK" ] || { echo "ERROR: committed lock reference missing: $COMMITTED_LOCK" >&2; exit 1; }
+cmp -s "$REQUIREMENTS_LOCK" "$COMMITTED_LOCK" || {
+    echo "ERROR: $REQUIREMENTS_LOCK differs from committed $COMMITTED_LOCK" >&2; exit 1;
+}
 
 # Safety: non-root, Linux x86_64, never system Python / system paths.
 [ "$(id -u)" -ne 0 ] || { echo "ERROR: refusing to run as root; use an unprivileged user and an isolated venv" >&2; exit 1; }
@@ -89,6 +94,25 @@ command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "ERROR: python not found: $PY
 PY_VER="$("$PYTHON_BIN" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
 [ "$PY_VER" = "3.14" ] || { echo "ERROR: wheelhouse is cp314; need Python 3.14, got $PY_VER ($PYTHON_BIN)" >&2; exit 1; }
 [ -z "${PYTHONPATH:-}" ] || { echo "ERROR: PYTHONPATH is set; run with a clean env" >&2; exit 1; }
+[ -z "${PYTHONHOME:-}" ] || { echo "ERROR: PYTHONHOME is set; run with a clean env" >&2; exit 1; }
+
+# Collision guard: refuse if node2 :8086 reports active jobs (legal refusal = exclusive window hard-stop).
+if [ "${EXL3_SKIP_8086_CHECK:-0}" != "1" ]; then
+    python3 - <<'PY8086' || { echo "ERROR: node2 :8086 collision guard failed (running jobs or unexpected payload); use an exclusive window or EXL3_SKIP_8086_CHECK=1 only when intentional" >&2; exit 1; }
+import json, urllib.request
+try:
+    with urllib.request.urlopen("http://10.42.0.2:8086/running", timeout=1.5) as r:
+        d = json.loads(r.read().decode("utf-8", "replace"))
+except Exception:
+    raise SystemExit(0)  # connection refused expected inside exclusive window
+running = d if isinstance(d, list) else d.get("running") if isinstance(d, dict) else None
+if not isinstance(running, list):
+    raise SystemExit(1)
+if running:
+    print(f"node2 :8086 is loaded ({len(running)} running job(s)); refusing to install/run beside inference", flush=True)
+    raise SystemExit(1)
+PY8086
+fi
 
 # Clean ROCm env so the pip SDK is used, never node2's TheRock 7.14.1 / system 6.2.
 unset LD_LIBRARY_PATH ROCM_PATH ROCM_HOME HIP_PATH HIP_PLATFORM PYTHONHOME PYTHONPATH || true
