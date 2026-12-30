@@ -156,6 +156,7 @@ struct DenseDesc {
     std::string name;
     std::string dtype;          // F16 / BF16 / F32 / raw safetensors dtype
     uint64_t rows = 0, cols = 0;   // 0 when unknown/rank != 2
+    std::vector<uint64_t> shape;   // optional full row-major shape (positive dims)
     uint64_t blob_offset = 0, blob_bytes = 0;
     int16_t placement = kPlaceUnplaced;
 };
@@ -292,6 +293,7 @@ struct MatrixInput {
 struct DenseInput {
     std::string name, dtype;
     uint64_t rows = 0, cols = 0;
+    std::vector<uint64_t> shape;   // optional full shape (empty: emit rows/cols only)
     int16_t placement = kPlaceUnplaced;
     std::vector<uint8_t> bytes;
 };

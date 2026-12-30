@@ -440,10 +440,6 @@ bool j_int(const Json& o, const char* key, int64_t& out, std::string& err, bool 
         out = v->i;
         return true;
     }
-    if (v->type == Json::Double && std::floor(v->d) == v->d) {
-        out = (int64_t) v->d;
-        return true;
-    }
     err = std::string("field '") + key + "' is not an integer";
     return false;
 }
@@ -476,7 +472,58 @@ bool j_bool(const Json& o, const char* key, bool& out, std::string& err, bool re
     return true;
 }
 
+bool j_double(const Json& o, const char* key, double& out, std::string& err, bool required = false) {
+    const Json* v = o.get(key);
+    if (!v) {
+        if (!required) return true;
+        err = std::string("missing field '") + key + "'";
+        return false;
+    }
+    if (v->type == Json::Int) {
+        out = (double) v->i;
+        return true;
+    }
+    if (v->type == Json::Double) {
+        out = v->d;
+        return true;
+    }
+    err = std::string("field '") + key + "' is not a number";
+    return false;
+}
+
 bool place_ok(int64_t p) { return p >= kPlaceUnplaced && p <= kPlaceCpuLane; }
+constexpr int64_t kMaxI32 = 2147483647LL;
+bool i32_pos(int64_t v) { return v > 0 && v <= kMaxI32; }
+bool i32_nonneg(int64_t v) { return v >= 0 && v <= kMaxI32; }
+bool mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0 && b > UINT64_MAX / a) return false;
+    out = a * b;
+    return true;
+}
+
+// Strict safe relative aux-file / sidecar path: one or more non-empty segments of
+// [A-Za-z0-9._+-], no leading/trailing slash, no backslash, no ':', no '.'/'..' segments.
+bool safe_aux_name(const std::string& name) {
+    if (name.empty() || name.size() > 1024) return false;
+    if (name.front() == '/' || name.back() == '/') return false;
+    size_t seg_len = 0;
+    size_t seg_start = 0;
+    for (size_t i = 0; i <= name.size(); ++i) {
+        if (i == name.size() || name[i] == '/') {
+            if (seg_len == 0 || seg_len > 255) return false;
+            const std::string seg = name.substr(seg_start, seg_len);
+            if (seg == "." || seg == "..") return false;
+            seg_len = 0;
+            seg_start = i + 1;
+        } else {
+            const unsigned char c = (unsigned char) name[i];
+            if (c == '\\' || c == ':' || c < 0x21 || c > 0x7e) return false;
+            if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '+')) return false;
+            ++seg_len;
+        }
+    }
+    return true;
+}
 
 // ------------------------------------------------------------------------------------------------
 // tile bitstream helpers (msb-first in little-endian uint32 words)
@@ -927,8 +974,8 @@ static bool check_range(uint64_t off, uint64_t bytes, uint64_t data_offset, uint
 }
 
 bool PackReader::open(const std::string& path, std::string& err) {
-    close();
     err.clear();
+    auto next = std::make_unique<Impl>();
     std::ifstream fp(path, std::ios::binary);
     if (!fp.is_open()) {
         err = "cannot open pack: " + path;
@@ -954,6 +1001,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
     const uint32_t version = rd32(hdr + 8);
     const uint32_t header_bytes = rd32(hdr + 12);
     const uint32_t flags = rd32(hdr + 16);
+    const uint32_t reserved0 = rd32(hdr + 20);
     const uint64_t manifest_offset = rd64(hdr + 24);
     const uint64_t manifest_bytes = rd64(hdr + 32);
     const uint64_t tables_offset = rd64(hdr + 40);
@@ -961,6 +1009,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
     const uint64_t data_offset = rd64(hdr + 56);
     const uint64_t file_bytes = rd64(hdr + 64);
     const uint32_t alignment = rd32(hdr + 72);
+    const uint32_t reserved1 = rd32(hdr + 76);
     if (version != kFormatVersion) {
         err = "pack: unsupported format version";
         return false;
@@ -971,6 +1020,10 @@ bool PackReader::open(const std::string& path, std::string& err) {
     }
     if (flags != 0) {
         err = "pack: unsupported header flags";
+        return false;
+    }
+    if (reserved0 != 0 || reserved1 != 0) {
+        err = "pack: header reserved field is non-zero";
         return false;
     }
     if (alignment < 16 || alignment > (1u << 20) || (alignment & (alignment - 1)) != 0) {
@@ -1033,7 +1086,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
             err = "manifest: model_config is not an object";
             return false;
         }
-        im_->model_config_json = json_text(*mc);
+        next->model_config_json = json_text(*mc);
     }
 
     // ---- tensors
@@ -1068,12 +1121,16 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + err;
                 return false;
             }
-            if (k <= 0 || n <= 0 || k % kHadamard || n % kHadamard) {
-                err = pfx + "k/n must be positive multiples of 128";
+            if (!i32_pos(k) || !i32_pos(n) || k % kHadamard || n % kHadamard) {
+                err = pfx + "k/n must be positive multiples of 128 (int32-sized)";
                 return false;
             }
-            if (cb < 0 || cb > 2 || !valid_k2((int) k2)) {
+            if (!i32_nonneg(k2) || k2 > 32 || !i32_nonneg(cb) || cb > 2 || !valid_k2((int) k2)) {
                 err = pfx + "bad k2/cb";
+                return false;
+            }
+            if (!i32_nonneg(type_id) || type_id > 65535) {
+                err = pfx + "type_id out of range";
                 return false;
             }
             const uint16_t expect_tid = exl3_type_id((int) cb, (int) k2);
@@ -1081,8 +1138,21 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + "type_id does not match cb/k2";
                 return false;
             }
+            double kfield = 0.0;
+            if (!j_double(t, "K", kfield, err, true)) {
+                err = pfx + err;
+                return false;
+            }
+            if (!std::isfinite(kfield) || std::fabs(kfield - K_of_k2((int) k2)) > 1e-9) {
+                err = pfx + "K field disagrees with k2";
+                return false;
+            }
             if (!place_ok(po)) {
                 err = pfx + "bad placement";
+                return false;
+            }
+            if (bb < 0 || bo < 0 || bias_off < 0 || bias_bytes < 0) {
+                err = pfx + "negative matrix blob/bias offset or size";
                 return false;
             }
             if ((uint64_t) bb != matrix_blob_bytes((int) k, (int) n, (int) k2)) {
@@ -1113,7 +1183,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
             m.placement = (int16_t) po;
             m.bias_offset = (uint64_t) bias_off;
             m.bias_bytes = (uint64_t) bias_bytes;
-            im_->matrices.push_back(std::move(m));
+            next->matrices.push_back(std::move(m));
         } else if (kind == "dense") {
             DenseDesc d;
             d.name = name;
@@ -1124,9 +1194,38 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + err;
                 return false;
             }
-            if (d.dtype.empty() || bb < 0 || rows < 0 || cols < 0 || !place_ok(po)) {
+            if (d.dtype.empty() || !i32_nonneg(rows) || !i32_nonneg(cols) || bb < 0 || bo < 0 ||
+                !place_ok(po)) {
                 err = pfx + "bad dense fields";
                 return false;
+            }
+            if (const Json* shp = t.get("shape")) {
+                if (shp->type != Json::Array || shp->arr.empty()) {
+                    err = pfx + "dense shape must be a non-empty array";
+                    return false;
+                }
+                uint64_t elems = 1;
+                for (const Json& dimj : shp->arr) {
+                    if (dimj.type != Json::Int || dimj.i <= 0 || dimj.i > kMaxI32) {
+                        err = pfx + "dense shape dimensions must be positive int32 integers";
+                        return false;
+                    }
+                    if (!mul_u64(elems, (uint64_t) dimj.i, elems)) {
+                        err = pfx + "dense shape product overflows";
+                        return false;
+                    }
+                    d.shape.push_back((uint64_t) dimj.i);
+                }
+                uint64_t elem_bytes = 0;
+                if (d.dtype == "F16" || d.dtype == "BF16") elem_bytes = 2;
+                else if (d.dtype == "F32") elem_bytes = 4;
+                if (elem_bytes != 0) {
+                    uint64_t want = 0;
+                    if (!mul_u64(elems, elem_bytes, want) || want != (uint64_t) bb) {
+                        err = pfx + "dense shape*dtype size does not match blob_bytes";
+                        return false;
+                    }
+                }
             }
             if (!check_range((uint64_t) bo, (uint64_t) bb, data_offset, file_bytes, true, pfx.c_str(), err))
                 return false;
@@ -1135,7 +1234,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
             d.blob_offset = (uint64_t) bo;
             d.blob_bytes = (uint64_t) bb;
             d.placement = (int16_t) po;
-            im_->dense.push_back(std::move(d));
+            next->dense.push_back(std::move(d));
         } else if (kind == "exl3_token_embedding") {
             EmbeddingDesc e;
             e.name = name;
@@ -1152,7 +1251,9 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + err;
                 return false;
             }
-            if (rows <= 0 || dim <= 0 || K < 1 || K > 8 || k2 != 2 * K) {
+            if (!i32_pos(rows) || !i32_pos(dim) || !i32_nonneg(K) || K < 1 || K > 8 ||
+                !i32_nonneg(k2) || k2 != 2 * K || !i32_pos(groups) || !i32_pos(row_words) ||
+                row_off < 0 || row_bytes < 0 || signs_off < 0 || signs_bytes < 0) {
                 err = pfx + "bad token embedding shape/K";
                 return false;
             }
@@ -1178,8 +1279,9 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + "bad placement";
                 return false;
             }
-            if (!check_range((uint64_t) row_off, (uint64_t) rows * (uint64_t) row_bytes, data_offset,
-                             file_bytes, true, pfx.c_str(), err))
+            uint64_t row_span = 0;
+            if (!mul_u64((uint64_t) rows, (uint64_t) row_bytes, row_span) ||
+                !check_range((uint64_t) row_off, row_span, data_offset, file_bytes, true, pfx.c_str(), err))
                 return false;
             if (!check_range((uint64_t) signs_off, (uint64_t) signs_bytes, data_offset, file_bytes, true,
                              pfx.c_str(), err))
@@ -1196,7 +1298,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
             e.signs_bytes = (uint64_t) signs_bytes;
             e.swappable = swappable;
             e.placement = (int16_t) po;
-            im_->embeddings.push_back(std::move(e));
+            next->embeddings.push_back(std::move(e));
         } else if (kind == "exl3_ngram_table") {
             EmbeddingDesc e;
             e.name = name;
@@ -1221,7 +1323,10 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + err;
                 return false;
             }
-            if (rows <= 0 || dim <= 0 || K < 1 || K > 8 || k2 != 2 * K || (dim * K) % 16 != 0) {
+            if (!i32_pos(rows) || !i32_pos(dim) || !i32_nonneg(K) || K < 1 || K > 8 ||
+                !i32_nonneg(k2) || k2 != 2 * K || (dim * K) % 16 != 0 || !i32_pos(row_words) ||
+                !i32_pos(num_heads) || row_off < 0 || row_bytes < 0 || hb_off < 0 || hb_bytes < 0 ||
+                ho_off < 0 || ho_bytes < 0 || hv_off < 0 || hv_bytes < 0 || lm_off < 0 || lm_bytes < 0) {
                 err = pfx + "bad ngram shape/K";
                 return false;
             }
@@ -1242,8 +1347,9 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + "bad placement";
                 return false;
             }
-            if (!check_range((uint64_t) row_off, (uint64_t) rows * (uint64_t) row_bytes, data_offset,
-                             file_bytes, true, pfx.c_str(), err))
+            uint64_t row_span = 0;
+            if (!mul_u64((uint64_t) rows, (uint64_t) row_bytes, row_span) ||
+                !check_range((uint64_t) row_off, row_span, data_offset, file_bytes, true, pfx.c_str(), err))
                 return false;
             if (!check_range((uint64_t) hb_off, (uint64_t) hb_bytes, data_offset, file_bytes, true,
                              pfx.c_str(), err))
@@ -1261,6 +1367,12 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 if (hj->type != Json::Object) {
                     err = pfx + "hash is not an object";
                     return false;
+                }
+                if (const Json* cbj = hj->get("codebook")) {
+                    if (cbj->type != Json::String || cbj->s != "mul1") {
+                        err = pfx + "ngram hash codebook must be 'mul1' in pack v1";
+                        return false;
+                    }
                 }
                 e.hash_json = json_text(*hj);
             }
@@ -1282,7 +1394,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
             e.layer_multipliers_bytes = (uint64_t) lm_bytes;
             e.swappable = swappable;
             e.placement = (int16_t) po;
-            im_->embeddings.push_back(std::move(e));
+            next->embeddings.push_back(std::move(e));
         } else {
             err = pfx + "unknown tensor kind '" + kind + "'";
             return false;
@@ -1306,16 +1418,22 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 !j_int(f, "blob_bytes", bytes, err)) {
                 return false;
             }
-            if (a.name.empty() || bytes < 0) {
-                err = "manifest: bad file entry";
+            if (!safe_aux_name(a.name) || bytes < 0 || off < 0) {
+                err = "manifest: bad/unsafe aux file entry '" + a.name + "'";
                 return false;
+            }
+            for (const auto& prev : next->aux_files) {
+                if (prev.name == a.name) {
+                    err = "manifest: duplicate aux file name '" + a.name + "'";
+                    return false;
+                }
             }
             if (!check_range((uint64_t) off, (uint64_t) bytes, data_offset, file_bytes, true,
                              ("file '" + a.name + "'").c_str(), err))
                 return false;
             a.offset = (uint64_t) off;
             a.bytes = (uint64_t) bytes;
-            im_->aux_files.push_back(std::move(a));
+            next->aux_files.push_back(std::move(a));
         }
     }
 
@@ -1341,7 +1459,12 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 return false;
             }
             std::string pfx = "expert layout '" + lay.name + "': ";
-            if (n_experts <= 0 || n_embd <= 0 || n_ff <= 0 || n_embd % kHadamard || n_ff % kHadamard) {
+            if (lay.name.empty()) {
+                err = "expert layout: empty name";
+                return false;
+            }
+            if (!i32_nonneg(layer) || !i32_pos(n_experts) || !i32_pos(n_embd) || !i32_pos(n_ff) ||
+                n_embd % kHadamard || n_ff % kHadamard) {
                 err = pfx + "bad expert/layer dims";
                 return false;
             }
@@ -1349,7 +1472,8 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + "record_bytes != 32";
                 return false;
             }
-            if (tbytes != n_experts * (int64_t) kExpertRecordBytes) {
+            if (n_experts > (int64_t) (UINT64_MAX / kExpertRecordBytes) ||
+                tbytes != n_experts * (int64_t) kExpertRecordBytes) {
                 err = pfx + "table_bytes != n_experts*32";
                 return false;
             }
@@ -1357,8 +1481,19 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + "bad placement_default";
                 return false;
             }
-            if (!check_range((uint64_t) toff, (uint64_t) tbytes, kHeaderBytes, file_bytes, false, pfx.c_str(), err))
+            if (toff < 0 || tbytes < 0 ||
+                (uint64_t) toff < tables_offset ||
+                (uint64_t) toff + (uint64_t) tbytes < (uint64_t) toff ||
+                (uint64_t) toff + (uint64_t) tbytes > tables_offset + tables_bytes) {
+                err = pfx + "expert table not contained in header tables section";
                 return false;
+            }
+            for (const auto& prev : next->expert_layouts) {
+                if (prev.layer == (int) layer) {
+                    err = pfx + "duplicate expert layout layer";
+                    return false;
+                }
+            }
             // roles array
             const Json* roles = lo.get("roles");
             if (!roles || roles->type != Json::Array || roles->arr.size() != 3) {
@@ -1374,8 +1509,8 @@ bool PackReader::open(const std::string& path, std::string& err) {
                     !j_str(ro, "type_source", src, err)) {
                     return false;
                 }
-                if (src != "gu_type" && src != "d_type") {
-                    err = pfx + "bad role type_source";
+                if ((src != "gu_type" && src != "d_type") || !i32_pos(rk) || !i32_pos(rn)) {
+                    err = pfx + "bad role type_source/dims";
                     return false;
                 }
                 r.k = (int) rk;
@@ -1444,7 +1579,7 @@ bool PackReader::open(const std::string& path, std::string& err) {
                     return false;
                 lay.records[(size_t) e] = r;
             }
-            im_->expert_layouts.push_back(std::move(lay));
+            next->expert_layouts.push_back(std::move(lay));
         }
     }
 
@@ -1458,29 +1593,29 @@ bool PackReader::open(const std::string& path, std::string& err) {
             }
             return true;
         };
-        for (const auto& m : im_->matrices)
+        for (const auto& m : next->matrices)
             if (!addname(m.name, "matrix")) return false;
-        for (const auto& d : im_->dense)
+        for (const auto& d : next->dense)
             if (!addname(d.name, "dense")) return false;
-        for (const auto& e : im_->embeddings)
+        for (const auto& e : next->embeddings)
             if (!addname(e.name, "embedding")) return false;
     }
 
-    // commit impl state
-    im_->version = version;
-    im_->alignment = alignment;
-    im_->flags = flags;
-    im_->file_bytes = file_bytes;
-    im_->manifest_offset = manifest_offset;
-    im_->manifest_bytes = manifest_bytes;
-    im_->tables_offset = tables_offset;
-    im_->tables_bytes = tables_bytes;
-    im_->data_offset = data_offset;
-    im_->raw_manifest = std::move(manifest);
-    im_->fp = std::move(fp);
-    // data_offset check: data blobs don't need to cover everything if pack has only tables? require data_offset <= file_bytes
-    // (already checked above)
-    im_->open = true;
+    // commit impl state transactionally: only a fully validated pack replaces the previous one
+    next->version = version;
+    next->alignment = alignment;
+    next->flags = flags;
+    next->file_bytes = file_bytes;
+    next->manifest_offset = manifest_offset;
+    next->manifest_bytes = manifest_bytes;
+    next->tables_offset = tables_offset;
+    next->tables_bytes = tables_bytes;
+    next->data_offset = data_offset;
+    next->raw_manifest = std::move(manifest);
+    next->fp = std::move(fp);
+    next->open = true;
+    close();
+    im_ = std::move(next);
     return true;
 }
 
@@ -1756,12 +1891,21 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
     }
 
     Json tensors = Json::make_arr();
-    // ---- matrices
-    for (const auto& m : matrices) {
-        if (m.name.empty()) {
-            err = "writer: empty matrix name";
+    std::set<std::string> tensor_names;
+    auto claim_tensor_name = [&](const std::string& nm, const char* what) -> bool {
+        if (nm.empty()) {
+            err = std::string("writer: empty ") + what + " name";
             return false;
         }
+        if (!tensor_names.insert(nm).second) {
+            err = std::string("writer: duplicate tensor name '") + nm + "' (" + what + ")";
+            return false;
+        }
+        return true;
+    };
+    // ---- matrices
+    for (const auto& m : matrices) {
+        if (!claim_tensor_name(m.name, "matrix")) return false;
         if (m.k <= 0 || m.n <= 0 || m.k % kHadamard || m.n % kHadamard) {
             err = "writer: matrix '" + m.name + "' bad dims";
             return false;
@@ -1812,13 +1956,41 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
     }
     // ---- dense
     for (const auto& d : dense) {
-        if (d.name.empty() || d.dtype.empty()) {
-            err = "writer: dense tensor missing name/dtype";
+        if (!claim_tensor_name(d.name, "dense")) return false;
+        if (d.dtype.empty()) {
+            err = "writer: dense tensor missing dtype";
             return false;
         }
         if (!place_ok(d.placement)) {
             err = "writer: dense tensor '" + d.name + "' bad placement";
             return false;
+        }
+        if (d.rows > (uint64_t) kMaxI32 || d.cols > (uint64_t) kMaxI32) {
+            err = "writer: dense tensor '" + d.name + "' rows/cols out of range";
+            return false;
+        }
+        if (!d.shape.empty()) {
+            uint64_t elems = 1;
+            for (uint64_t dim : d.shape) {
+                if (dim == 0 || dim > (uint64_t) kMaxI32) {
+                    err = "writer: dense tensor '" + d.name + "' bad shape dimension";
+                    return false;
+                }
+                if (!mul_u64(elems, dim, elems)) {
+                    err = "writer: dense tensor '" + d.name + "' shape overflows";
+                    return false;
+                }
+            }
+            uint64_t eb = 0;
+            if (d.dtype == "F16" || d.dtype == "BF16") eb = 2;
+            else if (d.dtype == "F32") eb = 4;
+            if (eb != 0) {
+                uint64_t want = 0;
+                if (!mul_u64(elems, eb, want) || want != d.bytes.size()) {
+                    err = "writer: dense tensor '" + d.name + "' shape*dtype != bytes";
+                    return false;
+                }
+            }
         }
         const uint64_t off = sink.add(d.bytes);
         Json t = Json::make_obj();
@@ -1827,6 +1999,11 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
         t.set("dtype", Json::make_str(d.dtype));
         t.set("rows", Json::make_int((int64_t) d.rows));
         t.set("cols", Json::make_int((int64_t) d.cols));
+        if (!d.shape.empty()) {
+            Json sj = Json::make_arr();
+            for (uint64_t dim : d.shape) sj.push(Json::make_int((int64_t) dim));
+            t.set("shape", sj);
+        }
         t.set("blob_offset", Json::make_int((int64_t) off));
         t.set("blob_bytes", Json::make_int((int64_t) d.bytes.size()));
         t.set("placement", Json::make_int(d.placement));
@@ -1837,7 +2014,8 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
     std::sort(tembs.begin(), tembs.end(),
               [](const TokenEmbeddingInput& a, const TokenEmbeddingInput& b) { return a.name < b.name; });
     for (const auto& e : tembs) {
-        if (e.name.empty() || e.rows <= 0 || e.dim <= 0 || e.K < 1 || e.K > 8) {
+        if (!claim_tensor_name(e.name, "token embedding")) return false;
+        if (e.rows <= 0 || e.dim <= 0 || e.K < 1 || e.K > 8) {
             err = "writer: token embedding '" + e.name + "' bad shape/K";
             return false;
         }
@@ -1890,7 +2068,8 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
     std::sort(ngrams.begin(), ngrams.end(),
               [](const NgramTableInput& a, const NgramTableInput& b) { return a.name < b.name; });
     for (const auto& n : ngrams) {
-        if (n.name.empty() || n.rows <= 0 || n.dim <= 0 || n.K < 1 || n.K > 8 ||
+        if (!claim_tensor_name(n.name, "ngram table")) return false;
+        if (n.rows <= 0 || n.dim <= 0 || n.K < 1 || n.K > 8 ||
             (n.dim * n.K) % 16 != 0 || n.num_heads <= 0) {
             err = "writer: ngram table '" + n.name + "' bad shape/K/heads";
             return false;
@@ -1956,6 +2135,16 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
                 err = "writer: ngram hash JSON invalid: " + perr;
                 return false;
             }
+            if (hj.type != Json::Object) {
+                err = "writer: ngram hash JSON must be an object";
+                return false;
+            }
+            if (const Json* cbj = hj.get("codebook")) {
+                if (cbj->type != Json::String || cbj->s != "mul1") {
+                    err = "writer: ngram hash codebook must be 'mul1' in pack v1";
+                    return false;
+                }
+            }
             t.set("hash", hj);
         }
         tensors.push(t);
@@ -1966,9 +2155,14 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
     // ---- aux files
     if (!aux.empty()) {
         Json files = Json::make_arr();
+        std::set<std::string> aux_names;
         for (const auto& f : aux) {
-            if (f.name.empty()) {
-                err = "writer: aux file empty name";
+            if (!safe_aux_name(f.name)) {
+                err = "writer: unsafe aux file name '" + f.name + "'";
+                return false;
+            }
+            if (!aux_names.insert(f.name).second) {
+                err = "writer: duplicate aux file name '" + f.name + "'";
                 return false;
             }
             const uint64_t off = sink.add(f.bytes);

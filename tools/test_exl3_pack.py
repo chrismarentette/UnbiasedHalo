@@ -81,6 +81,25 @@ def _ngram_ref(trellis: np.ndarray, head_bias: np.ndarray, offsets: np.ndarray, 
     return out
 
 
+def _rewrite_manifest(good: bytes, manifest_path: pathlib.Path, new_man: str) -> bytes:
+    hdr = X.HEADER_STRUCT.unpack(good[:X.HEADER_BYTES])
+    moff, mbytes = hdr[5], hdr[6]
+    assert moff <= len(good)
+    out = bytearray(good[:moff])
+    out.extend(new_man.encode("utf-8"))
+    hdr_list = list(hdr)
+    hdr_list[6] = len(new_man.encode("utf-8"))
+    hdr_list[10] = len(out)
+    out[:X.HEADER_BYTES] = X.HEADER_STRUCT.pack(*hdr_list)
+    return bytes(out)
+
+
+def _manifest_of(good: bytes) -> str:
+    hdr = X.HEADER_STRUCT.unpack(good[:X.HEADER_BYTES])
+    moff, mbytes = hdr[5], hdr[6]
+    return good[moff:moff + mbytes].decode("utf-8")
+
+
 class CodecTests(unittest.TestCase):
     def test_tile_roundtrip_and_half_steps(self):
         rng = np.random.default_rng(1)
@@ -258,9 +277,13 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(pf.model_config["hidden_size"], 256)
         self.assertIn("tokenizer.json", [f["name"] for f in pf.aux_files])
         self.assertIn("config.json", [f["name"] for f in pf.aux_files])
-        # dense passthrough exact bytes
+        # dense passthrough exact bytes and non-expert matrix bias preserved
         src = X.SafeTensors(self.fx / "model.safetensors")
         self.assertEqual(pf.read_dense("model.norm.weight"), src.read_bytes("model.norm.weight"))
+        qm = pf.matrices["model.layers.0.self_attn.q_proj"]
+        self.assertEqual(qm["bias_bytes"], 2 * 256)
+        self.assertEqual(pf.read_at(qm["bias_offset"], qm["bias_bytes"]),
+                         src.read_bytes("model.layers.0.self_attn.q_proj.bias"))
 
     def test_committed_fixture_reproducible(self):
         committed = REPO / "tests/data/exl3/synthetic.exl3pack"
@@ -380,6 +403,348 @@ class ConverterTests(unittest.TestCase):
         ref = _ngram_ref(all_tr, hb_f, ho, K, dim)
         got = pf.decode_embedding_rows(pfx, [0, 4, 6, 9])
         self.assertTrue(np.allclose(got, ref[[0, 4, 6, 9]], rtol=0, atol=1e-5))
+
+    def test_fixture_expert_hook_rectangular_layout(self):
+        pack = self.tmp / "hook.exl3pack"
+        X.convert_checkpoint(self.fx, pack)
+        pf = X.PackFile(pack)
+        lay = pf.expert_layouts[0]
+        # gate/up 256x128 rectangular, down 128x256 (PackedExpertHook contract dims)
+        self.assertEqual((lay["n_embd"], lay["n_ff"]), (256, 128))
+        for e in range(2):
+            rec = lay["records"][e]
+            gcb, gk2 = X.parse_exl3_type_id(rec["gu_type"])
+            dcb, dk2 = X.parse_exl3_type_id(rec["d_type"])
+            gate_bytes = X.matrix_blob_bytes(256, 128, gk2)
+            up_off = X.align_up(gate_bytes, 64)
+            down_off = up_off + X.align_up(gate_bytes, 64)
+            down_bytes = X.matrix_blob_bytes(128, 256, dk2)
+            self.assertEqual(rec["gate_up_bytes"], down_off)
+            self.assertEqual(rec["blob_bytes"], down_off + down_bytes)
+            g = pf.expert_matrix_desc(lay, e, 0)
+            u = pf.expert_matrix_desc(lay, e, 1)
+            d = pf.expert_matrix_desc(lay, e, 2)
+            self.assertEqual((g["k"], g["n"], g["k2"], g["cb"]), (256, 128, gk2, gcb))
+            self.assertEqual((u["k"], u["n"], u["k2"], u["cb"]), (256, 128, gk2, gcb))
+            self.assertEqual((d["k"], d["n"], d["k2"], d["cb"]), (128, 256, dk2, dcb))
+            self.assertEqual((g["blob_offset"], u["blob_offset"], d["blob_offset"]),
+                             (rec["offset"], rec["offset"] + up_off, rec["offset"] + down_off))
+
+    def test_direct_expert_naming_styles(self):
+        d = self.tmp / "direct"
+        d.mkdir()
+        rng = np.random.default_rng(21)
+
+        def mat(prefix: str, k: int, n: int, K: int, cb: int, tl: list):
+            k2 = 2 * K
+            suh = rng.integers(0x2000, 0x2FFF, size=k, dtype=np.uint16)
+            svh = rng.integers(0x3C00, 0x3FFF, size=n, dtype=np.uint16)
+            tr = rng.integers(0, 65536, size=(k // 16, n // 16, 8 * k2), dtype=np.uint16)
+            tl += [(prefix + ".suh", "F16", [k], suh.tobytes()),
+                   (prefix + ".svh", "F16", [n], svh.tobytes()),
+                   (prefix + ".trellis", "I16", [k // 16, n // 16, 8 * k2], tr.tobytes())]
+            if cb == X.CB_MUL1:
+                tl.append((prefix + ".mul1", "I32", [], struct.pack("<I", X.MUL1_MULT)))
+        tl: list = []
+        # style 1: blk.1.experts.<e>.w1/w2/w3, rectangular 256x128
+        mat("blk.1.experts.0.w1", 256, 128, 2, X.CB_MUL1, tl)
+        mat("blk.1.experts.0.w3", 256, 128, 2, X.CB_MUL1, tl)
+        mat("blk.1.experts.0.w2", 128, 256, 1, X.CB_MUL1, tl)
+        # style 2: model.layers.0.experts.<e>.gate_proj/up_proj/down_proj, square
+        mat("model.layers.0.experts.0.gate_proj", 128, 128, 3, X.CB_MUL1, tl)
+        mat("model.layers.0.experts.0.up_proj", 128, 128, 3, X.CB_MUL1, tl)
+        mat("model.layers.0.experts.0.down_proj", 128, 128, 2, X.CB_MUL1, tl)
+        X.write_safetensors(d / "model.safetensors", tl)
+        pack = self.tmp / "direct.exl3pack"
+        X.convert_checkpoint(d, pack)
+        pf = X.PackFile(pack)
+        self.assertEqual(len(pf.expert_layouts), 2)
+        self.assertEqual(len(pf.matrices), 0)
+        by_layer = {l["layer"]: l for l in pf.expert_layouts}
+        self.assertEqual((by_layer[1]["n_embd"], by_layer[1]["n_ff"], by_layer[1]["n_experts"]),
+                         (256, 128, 1))
+        self.assertEqual((by_layer[0]["n_embd"], by_layer[0]["n_ff"], by_layer[0]["n_experts"]),
+                         (128, 128, 1))
+        # down type independent from gu type in each layer
+        g1 = X.parse_exl3_type_id(by_layer[1]["records"][0]["gu_type"])
+        d1 = X.parse_exl3_type_id(by_layer[1]["records"][0]["d_type"])
+        self.assertEqual((g1, d1), ((2, 4), (2, 2)))
+        g0 = X.parse_exl3_type_id(by_layer[0]["records"][0]["gu_type"])
+        d0 = X.parse_exl3_type_id(by_layer[0]["records"][0]["d_type"])
+        self.assertEqual((g0, d0), ((2, 6), (2, 4)))
+
+    def test_expert_bias_fails_closed(self):
+        d = self.tmp / "expbias"
+        d.mkdir()
+        rng = np.random.default_rng(22)
+        tl: list = []
+        for role, k, n in (("gate_proj", 128, 128), ("up_proj", 128, 128), ("down_proj", 128, 128)):
+            p = f"model.layers.0.mlp.experts.0.{role}"
+            tr = rng.integers(0, 65536, size=(8, 8, 32), dtype=np.uint16).view("<i2")
+            tl += [(p + ".suh", "F16", [k], rng.integers(0x2000, 0x2FFF, k).astype("<u2").tobytes()),
+                   (p + ".svh", "F16", [n], rng.integers(0x3C00, 0x3FFF, n).astype("<u2").tobytes()),
+                   (p + ".trellis", "I16", [8, 8, 32], tr.tobytes())]
+            if role == "gate_proj":
+                tl.append((p + ".bias", "F16", [n], rng.integers(0, 0x0FFF, n).astype("<u2").tobytes()))
+        X.write_safetensors(d / "model.safetensors", tl)
+        with self.assertRaises(X.PackError) as cm:
+            X.convert_checkpoint(d, self.tmp / "o.exl3pack")
+        self.assertIn("bias", str(cm.exception).lower())
+
+    def test_ngram_codebook_mcg_rejected(self):
+        d = self.tmp / "ngmcg"
+        d.mkdir()
+        X.write_safetensors(d / "model.safetensors", [("d.weight", "F16", [2], b"\0" * 4)])
+        pfx = "ng"
+        rw = 1 + 160 * 2 // 16
+        X.write_safetensors(d / "ngram_embedding.safetensors", [
+            (pfx + ".trellis", "I16", [4, rw], b"\0" * (4 * rw * 2)),
+            (pfx + ".head_bias", "F16", [1, 160], b"\0" * 320),
+            (pfx + ".head_offsets", "I64", [1], struct.pack("<q", 0)),
+            (pfx + ".head_vocab_sizes", "I64", [1], struct.pack("<q", 4)),
+            (pfx + ".layer_multipliers", "I64", [1], struct.pack("<q", 1)),
+        ], metadata={"format": "exl3_ngram_trellis", "version": "1", "K": "2", "codebook": "mcg",
+                     "row_dim": "160", "rows": "4", "shard_rows": "4"})
+        with self.assertRaises(X.PackError) as cm:
+            X.convert_checkpoint(d, self.tmp / "o.exl3pack")
+        self.assertIn("codebook", str(cm.exception).lower())
+
+    def test_index_shard_traversal_rejected(self):
+        for fn in ("../evil.safetensors", "/tmp/evil.safetensors", "sub/../../evil.safetensors",
+                   "..\\evil.safetensors"):
+            d = self.tmp / ("idx_" + str(abs(hash(fn))))
+            d.mkdir()
+            (d / "config.json").write_text(json.dumps({"hidden_size": 128}) + "\n")
+            (d / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": {"d.weight": fn}}) + "\n")
+            with self.assertRaises(X.PackError, msg=fn):
+                X.convert_checkpoint(d, self.tmp / "o.exl3pack")
+
+    def test_loader_v1_adapter_positive(self):
+        b = X.PackBuilder()
+        cfg = {"model_type": "lfm3", "hidden_size": 128, "intermediate_size": 128,
+               "num_hidden_layers": 1, "num_attention_heads": 1, "vocab_size": 8,
+               "norm_eps": 1e-5, "layer_types": ["conv"], "tie_word_embeddings": False}
+        b.model_config = cfg
+        rng = np.random.default_rng(31)
+        suh = rng.integers(0x2000, 0x2FFF, 128, dtype=np.uint16)
+        svh = rng.integers(0x3C00, 0x3FFF, 128, dtype=np.uint16)
+        tr = rng.integers(0, 65536, size=(8, 8, 64), dtype=np.uint16)
+        b.add_matrix("blk.0.ffn_gate.weight", 128, 128, 8, X.CB_MUL1, suh, svh, tr)
+        dense = np.arange(16, dtype="<f4")
+        b.add_dense("blk.0.attn_gate.weight", "F32", [4, 4], data=dense.tobytes())
+        b.add_aux_file("tokenizer.json", b'{"model":{"type":"BPE"}}')
+        pack = self.tmp / "rep.exl3pack"
+        b.write(pack)
+        out = self.tmp / "loader_v1"
+        rep = X.export_loader_v1(pack, out)
+        self.assertEqual(rep["family"], "lfm3")
+        self.assertEqual(rep["tensors"], 2)
+        man = json.loads((out / "manifest.json").read_text())
+        self.assertEqual((man["format"], man["version"], man["family"]), ("exl3-pack", 1, "lfm3"))
+        self.assertEqual((man["data_file"], man["config_path"], man["tokenizer_path"]),
+                         ("weights.bin", "config.json", "tokenizer"))
+        by_name = {t["name"]: t for t in man["tensors"]}
+        mt = by_name["blk.0.ffn_gate.weight"]
+        self.assertEqual((mt["kind"], mt["k"], mt["n"], mt["K"], mt["cb"]), ("exl3", 128, 128, 4, 2))
+        self.assertEqual(mt["trellis"]["bytes"], (128 // 16) * (128 // 16) * 32 * 4)
+        self.assertEqual((mt["suh"]["bytes"], mt["svh"]["bytes"]), (256, 256))
+        dt = by_name["blk.0.attn_gate.weight"]
+        self.assertEqual((dt["kind"], dt["dtype"], dt["shape"]), ("dense", "f32", [4, 4]))
+        wb = (out / "weights.bin").read_bytes()
+        magic, ver, hb, flags, reserved, payload = struct.unpack("<8sIIIIQ", wb[:32])
+        self.assertEqual((magic, ver, hb, flags, reserved), (b"EXL3PK01", 1, 32, 0, 0))
+        self.assertEqual(payload, len(wb) - 32)
+        planes = []
+        for t in man["tensors"]:
+            if t["kind"] == "exl3":
+                for key, align in (("trellis", 4), ("suh", 2), ("svh", 2)):
+                    p = t[key]
+                    self.assertEqual(p["offset"] % align, 0)
+                    self.assertGreaterEqual(p["offset"], 32)
+                    self.assertLessEqual(p["offset"] + p["bytes"], len(wb))
+                    planes.append((p["offset"], p["offset"] + p["bytes"]))
+            else:
+                p = t["dense"]
+                self.assertEqual(p["offset"] % 4, 0)
+                planes.append((p["offset"], p["offset"] + p["bytes"]))
+        planes.sort()
+        for (a0, a1), (b0, b1) in zip(planes, planes[1:]):
+            self.assertLessEqual(a1, b0)
+        self.assertEqual((out / "config.json").read_text().strip()[0], "{")
+        self.assertEqual(json.loads((out / "tokenizer/tokenizer.json").read_text())["model"]["type"], "BPE")
+
+    def test_loader_v1_adapter_negctls(self):
+        # canonical fixture has experts + embeddings + half-step -> fail closed, never drop silently
+        pack = self.tmp / "full.exl3pack"
+        X.convert_checkpoint(self.fx, pack)
+        with self.assertRaises(X.PackError) as cm:
+            X.export_loader_v1(pack, self.tmp / "la_full")
+        self.assertTrue("expert" in str(cm.exception).lower() or "embedding" in str(cm.exception).lower())
+        # half-step integer-only pack
+        b = X.PackBuilder()
+        b.model_config = {"model_type": "lfm3"}
+        rng = np.random.default_rng(32)
+        b.add_matrix("m", 128, 128, 3, X.CB_MUL1,
+                     rng.integers(0x2000, 0x2FFF, 128, dtype=np.uint16),
+                     rng.integers(0x3C00, 0x3FFF, 128, dtype=np.uint16),
+                     rng.integers(0, 65536, size=(8, 8, 24), dtype=np.uint16))
+        b.add_aux_file("tokenizer.json", b'{"model":{"type":"BPE"}}')
+        p_half = self.tmp / "half.exl3pack"
+        b.write(p_half)
+        with self.assertRaises(X.PackError) as cm:
+            X.export_loader_v1(p_half, self.tmp / "la_half")
+        self.assertIn("half-step", str(cm.exception).lower())
+        # matrix bias
+        b2 = X.PackBuilder()
+        b2.add_matrix_blob("m", 128, 128, 8, X.CB_MUL1, b"\0" * 256, b"\0" * 256,
+                           [("bytes", b"\0" * 8192)], bias_bytes=b"\0" * 256)
+        p_bias = self.tmp / "bias.exl3pack"
+        b2.write(p_bias)
+        with self.assertRaises(X.PackError) as cm:
+            X.export_loader_v1(p_bias, self.tmp / "la_bias")
+        self.assertIn("bias", str(cm.exception).lower())
+        # dense unsupported dtype (I64) and missing tokenizer/config
+        b3 = X.PackBuilder()
+        b3.model_config = {"model_type": "lfm3"}
+        b3.add_dense("i", "I64", [1], data=b"\0" * 8)
+        p_i64 = self.tmp / "i64.exl3pack"
+        b3.write(p_i64)
+        with self.assertRaises(X.PackError) as cm:
+            X.export_loader_v1(p_i64, self.tmp / "la_i64")
+        self.assertIn("dtype", str(cm.exception).lower())
+
+    def test_reader_negctls_duplicates_aux_bounds(self):
+        pack = self.tmp / "goodbase.exl3pack"
+        X.convert_checkpoint(self.fx, pack)
+        good = pack.read_bytes()
+        pf = X.PackFile(pack)
+        base_man = json.loads(_manifest_of(good))
+
+        def expect_fail(new_man: dict | str, what: str):
+            text = new_man if isinstance(new_man, str) else json.dumps(new_man, sort_keys=True, separators=(",", ":"))
+            raw = _rewrite_manifest(good, pack, text)
+            p = self.tmp / "mut.exl3pack"
+            p.write_bytes(raw)
+            with self.assertRaises(X.PackError, msg=what):
+                X.PackFile(p)
+            p.unlink()
+
+        # duplicate same-kind tensor name
+        m = json.loads(json.dumps(base_man))
+        m["tensors"].append(json.loads(json.dumps(m["tensors"][0])))
+        expect_fail(m, "duplicate same-kind tensor")
+        # duplicate cross-kind name
+        m = json.loads(json.dumps(base_man))
+        dense_idx = next(i for i, t in enumerate(m["tensors"]) if t["kind"] == "dense")
+        m["tensors"][dense_idx]["name"] = m["tensors"][0]["name"]
+        expect_fail(m, "duplicate cross-kind tensor")
+        # aux path traversal / absolute / backslash / duplicate
+        for badname in ("../evil.json", "/etc/passwd", "a\\b.json", "a/../b.json", "./x.json", "a//b.json"):
+            m = json.loads(json.dumps(base_man))
+            m["files"][0]["name"] = badname
+            expect_fail(m, f"aux unsafe {badname}")
+        m = json.loads(json.dumps(base_man))
+        m["files"].append(dict(m["files"][0]))
+        expect_fail(m, "duplicate aux")
+        # k overflow / K disagreement / missing K
+        m = json.loads(json.dumps(base_man))
+        mat0 = next(t for t in m["tensors"] if t["kind"] == "exl3_matrix")
+        mat0["k"] = 4294967424
+        expect_fail(m, "k overflow")
+        m = json.loads(json.dumps(base_man))
+        mat0 = next(t for t in m["tensors"] if t["kind"] == "exl3_matrix")
+        mat0["K"] = 4.5
+        expect_fail(m, "K mismatch")
+        m = json.loads(json.dumps(base_man))
+        mat0 = next(t for t in m["tensors"] if t["kind"] == "exl3_matrix")
+        del mat0["K"]
+        expect_fail(m, "missing K")
+        # expert table outside tables region
+        m = json.loads(json.dumps(base_man))
+        m["expert_layouts"][0]["table_offset"] = pf.tables_offset - 1
+        expect_fail(m, "expert table containment")
+        # dense shape mismatch
+        m = json.loads(json.dumps(base_man))
+        dn = next(t for t in m["tensors"] if t["kind"] == "dense")
+        dn["shape"] = [255]
+        expect_fail(m, "dense shape size mismatch")
+        # ngram hash codebook non-mul1
+        m = json.loads(json.dumps(base_man))
+        ng = next(t for t in m["tensors"] if t["kind"] == "exl3_ngram_table")
+        ng["hash"]["codebook"] = "mcg"
+        expect_fail(m, "ngram codebook in manifest")
+        # header reserved field nonzero
+        raw = bytearray(good)
+        raw[20] = 1
+        p = self.tmp / "mut.exl3pack"
+        p.write_bytes(bytes(raw))
+        with self.assertRaises(X.PackError):
+            X.PackFile(p)
+        p.unlink()
+
+    def test_writer_negctls_python(self):
+        rng = np.random.default_rng(33)
+
+        def mat_input(name: str, k2: int = 8):
+            return (name, 128, 128, k2, X.CB_MUL1,
+                    rng.integers(0x2000, 0x2FFF, 128, dtype=np.uint16),
+                    rng.integers(0x3C00, 0x3FFF, 128, dtype=np.uint16),
+                    rng.integers(0, 65536, size=(8, 8, 8 * k2), dtype=np.uint16))
+        # duplicate matrix names
+        b = X.PackBuilder()
+        args = mat_input("dup")
+        b.add_matrix(*args)
+        with self.assertRaises(X.PackError):
+            b.add_matrix(*args)
+        # duplicate cross-kind name
+        b = X.PackBuilder()
+        b.add_matrix(*mat_input("same"))
+        with self.assertRaises(X.PackError):
+            b.add_dense("same", "F32", [1], data=b"\0" * 4)
+        # unsafe/duplicate aux
+        b = X.PackBuilder()
+        with self.assertRaises(X.PackError):
+            b.add_aux_file("../evil.json", b"x")
+        b.add_aux_file("ok.json", b"{}")
+        with self.assertRaises(X.PackError):
+            b.add_aux_file("ok.json", b"{}")
+        # duplicate expert layer
+        b = X.PackBuilder()
+        ex = {"placement": 0, "gu_type": (2, 8), "d_type": (2, 8)}
+        for role in ("gate", "up"):
+            ex[f"{role}_suh"] = b"\0" * 256
+            ex[f"{role}_svh"] = b"\0" * 256
+            ex[f"{role}_trellis_segments"] = [("bytes", b"\0" * 8192)]
+        ex["down_suh"] = b"\0" * 256
+        ex["down_svh"] = b"\0" * 256
+        ex["down_trellis_segments"] = [("bytes", b"\0" * 8192)]
+        b.add_expert_layer_blob(0, "layers.0.experts", 128, 128, [ex])
+        with self.assertRaises(X.PackError):
+            b.add_expert_layer_blob(0, "layers.0.experts", 128, 128, [ex])
+        # ngram hash codebook not mul1
+        b = X.PackBuilder()
+        with self.assertRaises(X.PackError):
+            b.add_ngram_table_blob("ng", 1, 160, 2, [("bytes", b"\0" * 42)], 42,
+                                   b"\0" * 320, [0], [1], [1], 1, hash_obj={"codebook": "mcg"})
+        # dense shape/bytes mismatch
+        b = X.PackBuilder()
+        with self.assertRaises(X.PackError):
+            b.add_dense("d", "F32", [4], data=b"\0" * 8)
+
+    def test_verify_json_cli(self):
+        pack = self.tmp / "v.exl3pack"
+        X.convert_checkpoint(self.fx, pack)
+        r = subprocess.run([sys.executable, str(REPO / "tools/exl3_pack.py"), "verify",
+                            "--pack", str(pack), "--json"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["matrices"], 4)
+        jf = self.tmp / "summary.json"
+        r = subprocess.run([sys.executable, str(REPO / "tools/exl3_pack.py"), "inspect",
+                            "--pack", str(pack), "--json", str(jf)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(jf.read_text())["expert_layers"], 1)
 
     # ---- negative controls
     def _write_bad_matrix_ckpt(self, d: pathlib.Path, tensors: list) -> None:

@@ -109,6 +109,32 @@ def _seg_len(s: tuple) -> int:
     raise PackError(f"internal: bad segment {s!r}")
 
 
+MAX_I32 = 2147483647
+_SAFE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")
+
+
+def safe_aux_name(name: str) -> bool:
+    """Strict safe relative sidecar path, identical to the C++ safe_aux_name."""
+    if not isinstance(name, str) or not name or len(name) > 1024:
+        return False
+    if name.startswith("/") or name.endswith("/"):
+        return False
+    segs = name.split("/")
+    if any(not seg or len(seg) > 255 or seg in (".", "..") for seg in segs):
+        return False
+    return all(all(ch in _SAFE_CHARS for ch in seg) for seg in segs)
+
+
+def _is_int(v) -> bool:
+    return type(v) is int
+
+
+def _need_int(v, lo: int, hi: int, what: str) -> int:
+    if not _is_int(v) or v < lo or v > hi:
+        raise PackError(f"{what}: expected integer in [{lo}, {hi}], got {v!r}")
+    return v
+
+
 def _require(ok: bool, msg: str) -> None:
     if not ok:
         raise PackError(msg)
@@ -491,6 +517,14 @@ class PackBuilder:
         self.expert_layers: list[dict] = []
         self.aux_files: list[dict] = []
         self._used_types: set[tuple[int, int]] = set()
+        self._tensor_names: set[str] = set()
+        self._aux_names: set[str] = set()
+        self._expert_layers: set[int] = set()
+
+    def _claim_name(self, name: str, what: str) -> None:
+        _require(isinstance(name, str) and name, f"writer: empty {what} name")
+        _require(name not in self._tensor_names, f"writer: duplicate tensor name '{name}' ({what})")
+        self._tensor_names.add(name)
 
     # -- low-level data placement
     def _add_segments(self, segments: list[tuple], total_bytes: int) -> int:
@@ -513,7 +547,7 @@ class PackBuilder:
     def add_matrix_blob(self, name: str, k: int, n: int, k2: int, cb: int, suh_bytes: bytes,
                         svh_bytes: bytes, trellis_segments: list[tuple], placement: int = 0,
                         bias_bytes: bytes | None = None) -> None:
-        _require(name and name not in {m["name"] for m in self.matrices}, f"duplicate/empty matrix name {name}")
+        self._claim_name(name, "matrix")
         _require(k > 0 and n > 0 and k % HADAMARD == 0 and n % HADAMARD == 0, f"{name}: bad dims {k}x{n}")
         _require(valid_k2(k2) and 0 <= cb <= 2, f"{name}: bad k2/cb")
         total = matrix_blob_bytes(k, n, k2)
@@ -552,24 +586,40 @@ class PackBuilder:
 
     def add_dense(self, name: str, dtype: str, shape: list[int], data: bytes | None = None,
                   segments: list[tuple] | None = None, placement: int = 0) -> None:
-        _require(name and name not in {d["name"] for d in self.dense}, f"dense name {name}")
+        self._claim_name(name, "dense")
+        _require(isinstance(dtype, str) and dtype, f"{name}: missing dtype")
         _require(placement in PLACE_NAMES, f"{name}: bad placement")
+        _require(isinstance(shape, list) and all(_is_int(d) and 0 <= d <= MAX_I32 for d in shape),
+                 f"{name}: bad shape")
+        eb = None
+        elems = 1
+        if shape:
+            _require(all(d > 0 for d in shape), f"{name}: non-positive shape dim")
+            for d in shape:
+                elems *= d
+            eb = {"F16": 2, "BF16": 2, "F32": 4}.get(dtype)
         if segments is None:
             _require(data is not None, f"{name}: dense data missing")
             segments = [("bytes", bytes(data))]
         total = sum(_seg_len(s) for s in segments)
+        if shape and eb is not None:
+            _require(elems * eb == total, f"{name}: shape*dtype size does not match bytes")
         off = self._add_segments(segments, total)
         rows = shape[0] if len(shape) >= 1 else 0
         cols = shape[1] if len(shape) >= 2 else 0
-        self.dense.append({
+        entry = {
             "name": name, "kind": "dense", "dtype": dtype, "rows": rows, "cols": cols,
             "blob_offset": off, "blob_bytes": total, "placement": placement,
-        })
+        }
+        if shape:
+            entry["shape"] = list(shape)
+        self.dense.append(entry)
 
     def add_token_embedding_blob(self, name: str, rows: int, dim: int, K: int, groups: int,
                                  row_segments: list[tuple], row_bytes: int,
                                  signs_bytes: bytes, swappable: bool = True, placement: int = 0) -> None:
-        _require(name and 1 <= K <= 8 and rows > 0 and dim > 0, f"{name}: bad token embedding")
+        self._claim_name(name, "token embedding")
+        _require(1 <= K <= 8 and rows > 0 and dim > 0, f"{name}: bad token embedding")
         _require(groups == (dim + EMBED_GROUP_DIM - 1) // EMBED_GROUP_DIM, f"{name}: groups mismatch")
         ring_words = 1 + 16 * K
         row_words = groups * ring_words
@@ -592,7 +642,13 @@ class PackBuilder:
                              head_vocab_sizes: list[int], layer_multipliers: list[int],
                              num_heads: int, hash_obj: dict | None = None, swappable: bool = True,
                              placement: int = 0) -> None:
-        _require(name and 1 <= K <= 8 and rows > 0 and dim > 0 and (dim * K) % 16 == 0,
+        self._claim_name(name, "ngram table")
+        if hash_obj is not None:
+            _require(isinstance(hash_obj, dict), f"{name}: hash must be object")
+            if "codebook" in hash_obj:
+                _require(hash_obj["codebook"] == "mul1",
+                         f"{name}: ngram hash codebook must be 'mul1' in pack v1")
+        _require(1 <= K <= 8 and rows > 0 and dim > 0 and (dim * K) % 16 == 0,
                  f"{name}: bad ngram shape/K")
         row_words = 1 + dim * K // 16
         _require(row_bytes == row_words * 2, f"{name}: row_bytes mismatch")
@@ -623,8 +679,11 @@ class PackBuilder:
                               experts: list[dict]) -> None:
         """experts[e] = {"placement": int, "gu_type": (cb,k2), "d_type": (cb,k2),
                          "gate_suh","gate_svh","gate_trellis_segments", ...}"""
-        _require(layer >= 0 and name and n_embd > 0 and n_ff > 0 and n_embd % HADAMARD == 0 and
-                 n_ff % HADAMARD == 0, f"bad expert layer {name}")
+        _require(isinstance(layer, int) and 0 <= layer <= MAX_I32 and name and
+                 n_embd > 0 and n_ff > 0 and n_embd % HADAMARD == 0 and n_ff % HADAMARD == 0,
+                 f"bad expert layer {name}")
+        _require(layer not in self._expert_layers, f"duplicate expert layer {layer}")
+        self._expert_layers.add(layer)
         _require(len(experts) > 0, f"{name}: no experts")
         records = bytearray()
         for ei, ex in enumerate(experts):
@@ -676,7 +735,9 @@ class PackBuilder:
         })
 
     def add_aux_file(self, name: str, data: bytes) -> None:
-        _require(name, "aux file name empty")
+        _require(safe_aux_name(name), f"unsafe aux file name '{name}'")
+        _require(name not in self._aux_names, f"duplicate aux file name '{name}'")
+        self._aux_names.add(name)
         off = self._add_bytes(data)
         self.aux_files.append({"name": name, "blob_offset": off, "blob_bytes": len(data)})
 
@@ -809,13 +870,15 @@ class PackFile:
         _require(self.size >= HEADER_BYTES, "pack shorter than header")
         with open(self.path, "rb") as f:
             hdr = f.read(HEADER_BYTES)
-            (self.magic, self.version, self.header_bytes, self.flags, _r0,
+            (self.magic, self.version, self.header_bytes, self.flags, self.reserved0,
              self.manifest_offset, self.manifest_bytes, self.tables_offset, self.tables_bytes,
-             self.data_offset, self.file_bytes, self.alignment, _r1) = HEADER_STRUCT.unpack(hdr)
+             self.data_offset, self.file_bytes, self.alignment, self.reserved1) = HEADER_STRUCT.unpack(hdr)
             _require(self.magic == MAGIC, "pack: bad magic")
             _require(self.version == FORMAT_VERSION, "pack: unsupported format version")
             _require(self.header_bytes == HEADER_BYTES, "pack: bad header_bytes")
             _require(self.flags == 0, "pack: unsupported header flags")
+            _require(self.reserved0 == 0 and self.reserved1 == 0,
+                     "pack: header reserved field is non-zero")
             _require(self.alignment >= 16 and self.alignment <= (1 << 20) and
                      (self.alignment & (self.alignment - 1)) == 0, "pack: bad alignment")
             _require(self.file_bytes == self.size, "pack: file size != header file_bytes")
@@ -866,48 +929,82 @@ class PackFile:
     def _parse_tensors(self) -> None:
         arr = self.manifest.get("tensors")
         _require(isinstance(arr, list), "manifest: missing tensors array")
+        seen_all: set[str] = set()
         for t in arr:
             _require(isinstance(t, dict), "manifest: tensor entry not object")
             name, kind = t.get("name"), t.get("kind")
             _require(isinstance(name, str) and name and isinstance(kind, str), "manifest: bad tensor")
+            if name in seen_all:
+                raise PackError(f"duplicate tensor name '{name}'")
+            seen_all.add(name)
             if kind == "exl3_matrix":
                 for key in ("k", "n", "k2", "cb", "type_id", "blob_offset", "blob_bytes", "placement"):
-                    _require(isinstance(t.get(key), int), f"{name}: missing/invalid {key}")
-                k, n, k2, cb = t["k"], t["n"], t["k2"], t["cb"]
-                _require(k > 0 and n > 0 and k % HADAMARD == 0 and n % HADAMARD == 0,
-                         f"{name}: k/n must be multiples of 128")
-                _require(valid_k2(k2) and 0 <= cb <= 2, f"{name}: bad k2/cb")
-                _require(t["type_id"] == exl3_type_id(cb, k2), f"{name}: type_id mismatch")
+                    _require(_is_int(t.get(key)), f"{name}: missing/invalid {key}")
+                k = _need_int(t["k"], 1, MAX_I32, f"{name}.k")
+                n = _need_int(t["n"], 1, MAX_I32, f"{name}.n")
+                k2 = _need_int(t["k2"], 0, 32, f"{name}.k2")
+                cb = _need_int(t["cb"], 0, 2, f"{name}.cb")
+                tid = _need_int(t["type_id"], 0, 65535, f"{name}.type_id")
+                _require(k % HADAMARD == 0 and n % HADAMARD == 0,
+                         f"{name}: k/n must be positive multiples of 128")
+                _require(valid_k2(k2), f"{name}: bad k2")
+                _require(tid == exl3_type_id(cb, k2), f"{name}: type_id mismatch")
                 _require(t["placement"] in PLACE_NAMES, f"{name}: bad placement")
+                _require(_is_int(t["blob_offset"]) and t["blob_offset"] >= 0 and
+                         _is_int(t["blob_bytes"]) and t["blob_bytes"] >= 0,
+                         f"{name}: bad blob offset/bytes")
                 _require(t["blob_bytes"] == matrix_blob_bytes(k, n, k2), f"{name}: blob_bytes mismatch")
                 self._range_ok(t["blob_offset"], t["blob_bytes"], f"{name}")
                 bias_off, bias_bytes = t.get("bias_offset", 0), t.get("bias_bytes", 0)
+                _require(_is_int(bias_off) and bias_off >= 0 and _is_int(bias_bytes) and bias_bytes >= 0,
+                         f"{name}: bad bias offset/bytes")
                 if bias_bytes:
                     _require(bias_bytes == 2 * n, f"{name}: bias_bytes != 2*n")
                     self._range_ok(bias_off, bias_bytes, f"{name} bias")
                 else:
                     _require(bias_off == 0, f"{name}: bias_offset without bytes")
                     bias_off, bias_bytes = 0, 0
-                if ("K" in t) and abs(float(t["K"]) - k2 / 2.0) > 1e-9:
-                    raise PackError(f"{name}: K field disagrees with k2")
+                _require("K" in t and not isinstance(t["K"], bool) and
+                         isinstance(t["K"], (int, float)),
+                         f"{name}: missing/invalid K field")
+                _require(abs(float(t["K"]) - k2 / 2.0) <= 1e-9, f"{name}: K field disagrees with k2")
                 d = dict(t)
                 d["bias_offset"], d["bias_bytes"] = bias_off, bias_bytes
                 self.matrices[name] = d
                 self.matrix_list.append(d)
             elif kind == "dense":
                 _require(isinstance(t.get("dtype"), str) and t["dtype"], f"{name}: missing dtype")
-                _require(isinstance(t.get("blob_offset"), int) and isinstance(t.get("blob_bytes"), int)
-                         and t["blob_bytes"] >= 0, f"{name}: bad blob fields")
+                rows = t.get("rows", 0)
+                cols = t.get("cols", 0)
+                _require(_is_int(rows) and 0 <= rows <= MAX_I32 and
+                         _is_int(cols) and 0 <= cols <= MAX_I32, f"{name}: bad rows/cols")
+                _require(_is_int(t.get("blob_offset")) and t["blob_offset"] >= 0 and
+                         _is_int(t.get("blob_bytes")) and t["blob_bytes"] >= 0,
+                         f"{name}: bad blob fields")
                 _require(t.get("placement", 0) in PLACE_NAMES, f"{name}: bad placement")
+                if "shape" in t:
+                    shp = t["shape"]
+                    _require(isinstance(shp, list) and shp, f"{name}: dense shape must be non-empty array")
+                    elems = 1
+                    for dim in shp:
+                        _need_int(dim, 1, MAX_I32, f"{name}.shape")
+                        elems *= dim
+                    eb = {"F16": 2, "BF16": 2, "F32": 4}.get(t["dtype"])
+                    if eb is not None:
+                        _require(elems * eb == t["blob_bytes"],
+                                 f"{name}: dense shape*dtype size does not match blob_bytes")
                 self._range_ok(t["blob_offset"], t["blob_bytes"], name)
                 self.dense[name] = t
             elif kind == "exl3_token_embedding":
                 for key in ("rows", "dim", "K", "k2", "groups", "row_words", "row_offset", "row_bytes",
                             "signs_offset", "signs_bytes", "placement"):
-                    _require(isinstance(t.get(key), int), f"{name}: missing/invalid {key}")
-                rows, dim, K, k2, groups = t["rows"], t["dim"], t["K"], t["k2"], t["groups"]
-                _require(rows > 0 and dim > 0 and 1 <= K <= 8 and k2 == 2 * K,
-                         f"{name}: bad token embedding shape/K")
+                    _require(_is_int(t.get(key)), f"{name}: missing/invalid {key}")
+                rows = _need_int(t["rows"], 1, MAX_I32, f"{name}.rows")
+                dim = _need_int(t["dim"], 1, MAX_I32, f"{name}.dim")
+                K = _need_int(t["K"], 1, 8, f"{name}.K")
+                k2 = _need_int(t["k2"], 2, 16, f"{name}.k2")
+                groups = _need_int(t["groups"], 1, MAX_I32, f"{name}.groups")
+                _require(k2 == 2 * K, f"{name}: bad k2/K")
                 _require(groups == (dim + EMBED_GROUP_DIM - 1) // EMBED_GROUP_DIM,
                          f"{name}: groups mismatch")
                 row_words = groups * (1 + 16 * K)
@@ -915,6 +1012,8 @@ class PackFile:
                 _require(t["row_bytes"] == row_words * 2, f"{name}: row_bytes mismatch")
                 _require(t["signs_bytes"] == groups * EMBED_GROUP_DIM * 2, f"{name}: signs_bytes mismatch")
                 _require(t["placement"] in PLACE_NAMES, f"{name}: bad placement")
+                for key in ("row_offset", "signs_offset"):
+                    _require(t[key] >= 0, f"{name}: negative {key}")
                 self._range_ok(t["row_offset"], rows * t["row_bytes"], f"{name} rows")
                 self._range_ok(t["signs_offset"], t["signs_bytes"], f"{name} signs")
                 _require(isinstance(t.get("swappable", True), bool), f"{name}: swappable not bool")
@@ -925,19 +1024,27 @@ class PackFile:
                             "head_bias_offset", "head_bias_bytes", "head_offsets_offset",
                             "head_offsets_bytes", "head_vocab_sizes_offset", "head_vocab_sizes_bytes",
                             "layer_multipliers_offset", "layer_multipliers_bytes", "placement"):
-                    _require(isinstance(t.get(key), int), f"{name}: missing/invalid {key}")
-                rows, dim, K, k2 = t["rows"], t["dim"], t["K"], t["k2"]
-                _require(rows > 0 and dim > 0 and 1 <= K <= 8 and k2 == 2 * K and
-                         (dim * K) % 16 == 0, f"{name}: bad ngram shape/K")
+                    _require(_is_int(t.get(key)), f"{name}: missing/invalid {key}")
+                rows = _need_int(t["rows"], 1, MAX_I32, f"{name}.rows")
+                dim = _need_int(t["dim"], 1, MAX_I32, f"{name}.dim")
+                K = _need_int(t["K"], 1, 8, f"{name}.K")
+                k2 = _need_int(t["k2"], 2, 16, f"{name}.k2")
+                nh = _need_int(t["num_heads"], 1, MAX_I32, f"{name}.num_heads")
+                _require(k2 == 2 * K and (dim * K) % 16 == 0, f"{name}: bad ngram shape/K")
                 row_words = 1 + dim * K // 16
                 _require(t["row_words"] == row_words, f"{name}: row_words mismatch")
                 _require(t["row_bytes"] == row_words * 2, f"{name}: row_bytes mismatch")
-                nh = t["num_heads"]
-                _require(nh > 0 and t["head_bias_bytes"] == nh * dim * 2 and
+                _require(t["head_bias_bytes"] == nh * dim * 2 and
                          t["head_offsets_bytes"] == nh * 8 and t["head_vocab_sizes_bytes"] == nh * 8 and
                          t["layer_multipliers_bytes"] >= 0 and t["layer_multipliers_bytes"] % 8 == 0,
                          f"{name}: bad ngram aux sizes")
                 _require(t["placement"] in PLACE_NAMES, f"{name}: bad placement")
+                for key, bkey in (("row_offset", "row_bytes"),
+                                  ("head_bias_offset", "head_bias_bytes"),
+                                  ("head_offsets_offset", "head_offsets_bytes"),
+                                  ("head_vocab_sizes_offset", "head_vocab_sizes_bytes"),
+                                  ("layer_multipliers_offset", "layer_multipliers_bytes")):
+                    _require(t[key] >= 0, f"{name}: negative {key}")
                 self._range_ok(t["row_offset"], rows * t["row_bytes"], f"{name} rows")
                 for key, bkey in (("head_bias_offset", "head_bias_bytes"),
                                   ("head_offsets_offset", "head_offsets_bytes"),
@@ -947,6 +1054,9 @@ class PackFile:
                 _require(isinstance(t.get("swappable", True), bool), f"{name}: swappable not bool")
                 if "hash" in t:
                     _require(isinstance(t["hash"], dict), f"{name}: hash not object")
+                    if "codebook" in t["hash"]:
+                        _require(t["hash"]["codebook"] == "mul1",
+                                 f"{name}: ngram hash codebook must be 'mul1' in pack v1")
                 self.embeddings[name] = t
                 self.embedding_list.append(t)
             else:
@@ -955,10 +1065,17 @@ class PackFile:
     def _parse_files(self) -> None:
         files = self.manifest.get("files", [])
         _require(isinstance(files, list), "manifest: files not array")
+        seen: set[str] = set()
         for f in files:
             _require(isinstance(f, dict) and isinstance(f.get("name"), str) and f["name"],
                      "manifest: bad file entry")
-            _require(isinstance(f.get("blob_offset"), int) and isinstance(f.get("blob_bytes"), int),
+            if not safe_aux_name(f["name"]):
+                raise PackError(f"manifest: unsafe aux file name '{f['name']}'")
+            if f["name"] in seen:
+                raise PackError(f"manifest: duplicate aux file name '{f['name']}'")
+            seen.add(f["name"])
+            _require(_is_int(f.get("blob_offset")) and f["blob_offset"] >= 0 and
+                     _is_int(f.get("blob_bytes")) and f["blob_bytes"] >= 0,
                      f"{f['name']}: bad file offsets")
             self._range_ok(f["blob_offset"], f["blob_bytes"], f["name"])
             self.aux_files.append(f)
@@ -975,12 +1092,22 @@ class PackFile:
                 name = lo.get("name")
                 _require(isinstance(name, str) and name, "expert layout: missing name")
                 ne, nemb, nff = lo["n_experts"], lo["n_embd"], lo["n_ff"]
-                _require(lo["layer"] >= 0 and ne > 0 and nemb > 0 and nff > 0 and
-                         nemb % HADAMARD == 0 and nff % HADAMARD == 0, f"{name}: bad dims")
+                layer = _need_int(lo["layer"], 0, MAX_I32, f"{name}.layer")
+                ne = _need_int(ne, 1, MAX_I32, f"{name}.n_experts")
+                nemb = _need_int(nemb, 1, MAX_I32, f"{name}.n_embd")
+                nff = _need_int(nff, 1, MAX_I32, f"{name}.n_ff")
+                _require(nemb % HADAMARD == 0 and nff % HADAMARD == 0, f"{name}: bad dims")
                 _require(lo["record_bytes"] == EXPERT_RECORD_BYTES, f"{name}: record_bytes != 32")
                 _require(lo["table_bytes"] == ne * EXPERT_RECORD_BYTES, f"{name}: table_bytes mismatch")
                 _require(lo.get("placement_default", 0) in PLACE_NAMES, f"{name}: bad placement_default")
-                self._range_ok(lo["table_offset"], lo["table_bytes"], f"{name} table", need_data=False)
+                to, tb = lo["table_offset"], lo["table_bytes"]
+                _require(_is_int(to) and _is_int(tb) and to >= 0 and tb >= 0,
+                         f"{name}: bad table offset/bytes")
+                _require(self.tables_offset <= to and to + tb <= self.tables_offset + self.tables_bytes,
+                         f"{name}: expert table not contained in header tables section")
+                _require(all(l.get("layer") != layer for l in self.expert_layouts),
+                         f"{name}: duplicate expert layout layer")
+                self._range_ok(to, tb, f"{name} table", need_data=False)
                 roles = lo.get("roles")
                 _require(isinstance(roles, list) and len(roles) == 3, f"{name}: roles must have 3 entries")
                 want_roles = [("gate", nemb, nff, "gu_type"), ("up", nemb, nff, "gu_type"),
@@ -1133,7 +1260,7 @@ class PackFile:
 # ------------------------------------------------------------------------------------------------
 # ExLlamaV3 checkpoint -> UH pack converter
 _EXPERT_RE = re.compile(
-    r"^(?P<prefix>.*(?:layers|blk|layer)[._](?P<layer>\d+)\..*?)[._]experts?[._](?P<e>\d+)\."
+    r"^(?P<prefix>.*?(?:layers|blk|layer)[._](?P<layer>\d+)(?:\..*?)?)[._]experts?[._](?P<e>\d+)\."
     r"(?P<role>w1|w2|w3|gate_proj|up_proj|down_proj|gate|up|down)$")
 _ROLE_MAP = {
     "w1": "gate", "gate_proj": "gate", "gate": "gate",
@@ -1245,8 +1372,15 @@ def _discover_tensors(ckpt: pathlib.Path) -> tuple[dict[str, tuple[SafeTensors, 
             wm = json.loads(index.read_text(encoding="utf-8")).get("weight_map", {})
         except Exception as e:
             raise PackError(f"model.safetensors.index.json: {e}") from e
+        _require(isinstance(wm, dict), "model.safetensors.index.json: weight_map not object")
         seen = []
+        root_canon = ckpt.resolve()
         for fn in wm.values():
+            _require(isinstance(fn, str) and safe_aux_name(fn),
+                     f"model.safetensors.index.json: unsafe shard path {fn!r}")
+            cand = (ckpt / fn).resolve()
+            _require(cand == root_canon or root_canon in cand.parents,
+                     f"model.safetensors.index.json: shard path escapes checkpoint dir: {fn!r}")
             if fn not in seen:
                 seen.append(fn)
         files = [ckpt / fn for fn in seen]
@@ -1313,6 +1447,8 @@ def convert_checkpoint(ckpt_dir: str | pathlib.Path, out_path: str | pathlib.Pat
                  f"{st.path}: not an exl3_ngram_trellis safetensors file")
         K = int(st.metadata.get("K", "0"))
         _require(1 <= K <= 8, f"{st.path}: bad ngram K")
+        _require(st.metadata.get("codebook", "mul1") == "mul1",
+                 f"{st.path}: unsupported ngram codebook {st.metadata.get('codebook')!r} (pack v1 requires mul1)")
         row_dim = int(st.metadata.get("row_dim", "160"))
         _require(row_dim > 0 and (row_dim * K) % 16 == 0, f"{st.path}: bad ngram row_dim")
         # group .trellis / .shard_N.trellis by prefix
@@ -1492,6 +1628,10 @@ def convert_checkpoint(ckpt_dir: str | pathlib.Path, out_path: str | pathlib.Pat
                      f"layer {layer} expert {e}: dims disagree with gate {n_embd}x{n_ff}")
             _require(gate["cb"] == up["cb"] and gate["k2"] == up["k2"],
                      f"layer {layer} expert {e}: gate/up type differ")
+            for role in ("gate", "up", "down"):
+                _require(ed[role]["bias"] is None,
+                         f"layer {layer} expert {e} {role}: routed-expert bias is not representable in pack v1 "
+                         f"v8 expert layouts (no bias slot); refusing to drop bias")
             inputs.append({
                 "placement": PLACE_UNPLACED,
                 "gu_type": (gate["cb"], gate["k2"]),
@@ -1552,6 +1692,187 @@ def convert_checkpoint(ckpt_dir: str | pathlib.Path, out_path: str | pathlib.Pat
 
 
 # ------------------------------------------------------------------------------------------------
+# loader v1 adapter (merged loader 16cab6 boundary: directory + EXL3PK01 32 B container)
+def export_loader_v1(pack_path: str | pathlib.Path, out_dir: str | pathlib.Path, *,
+                     family: str | None = None, model_name: str | None = None,
+                     config_file: str | pathlib.Path | None = None,
+                     tokenizer_file: str | pathlib.Path | None = None) -> dict:
+    """Exports a canonical single-file UHX3PACK pack to the merged loader v1 directory schema.
+
+    The merged loader v1 (include/strata/exl3_loader.hpp, docs/EXL3_LOADER_CONFIG.md) can only
+    represent directory packs with `manifest.json` format "exl3-pack" v1, an EXL3PK01 32-byte
+    binary container, EXL3 matrices with integer K=1..8 and dense bf16/f16/f32 tensors.  It has
+    no half-step K, no bias plane, no token/ngram embedding kinds and no v8 per-expert layout
+    table.  This adapter fails closed on any such feature instead of silently dropping it; the
+    canonical UHX3PACK pack remains the full format for kernel/quant/loader follow-up.
+    """
+    pf = PackFile(pathlib.Path(pack_path))
+    if pf.expert_layouts:
+        layers = ", ".join(str(l["layer"]) for l in pf.expert_layouts)
+        raise PackError(f"loader v1 cannot represent v8 per-expert layout tables (layers {layers}); "
+                        f"use canonical UHX3PACK and align loader v1 in the loader follow-up")
+    if pf.embeddings:
+        names = ", ".join(sorted(pf.embeddings))
+        raise PackError(f"loader v1 cannot represent EXL3 embedding/ngram tables ({names}); "
+                        f"use canonical UHX3PACK")
+    entries: list[dict] = []   # {"name","kind",..., "planes":[(off,bytes,src_off)]}
+    cursor = 32
+    for m in sorted(pf.matrices.values(), key=lambda x: x["name"]):
+        name = m["name"]
+        if m["k2"] % 2 != 0:
+            raise PackError(f"loader v1 cannot represent half-step K={m['k2']/2:g} matrix '{name}' "
+                            f"(manifest v1 requires integer K=1..8)")
+        if m["bias_bytes"]:
+            raise PackError(f"loader v1 has no matrix bias plane for '{name}' (bias_bytes={m['bias_bytes']})")
+        k, n, K = m["k"], m["n"], m["k2"] // 2
+        tr_bytes = (k // 16) * (n // 16) * 32 * K
+        suh_off = m["blob_offset"]
+        svh_off = suh_off + 2 * k
+        tr_off = svh_off + 2 * n
+        planes = []
+        cursor = align_up(cursor, 4)
+        tr_plane = (cursor, tr_bytes, tr_off)
+        cursor += tr_bytes
+        cursor = align_up(cursor, 2)
+        suh_plane = (cursor, 2 * k, suh_off)
+        cursor += 2 * k
+        cursor = align_up(cursor, 2)
+        svh_plane = (cursor, 2 * n, svh_off)
+        cursor += 2 * n
+        entries.append({
+            "name": name, "kind": "exl3", "k": k, "n": n, "K": K, "cb": m["cb"],
+            "trellis": tr_plane, "suh": suh_plane, "svh": svh_plane,
+            "planes": [tr_plane, suh_plane, svh_plane],
+        })
+    dtype_map = {"F16": "f16", "BF16": "bf16", "F32": "f32"}
+    eb_map = {"f16": 2, "bf16": 2, "f32": 4}
+    for d in sorted(pf.dense.values(), key=lambda x: x["name"]):
+        name = d["name"]
+        ldtype = dtype_map.get(d["dtype"])
+        if ldtype is None:
+            raise PackError(f"loader v1 cannot represent dense dtype '{d['dtype']}' for '{name}' "
+                            f"(only bf16/f16/f32)")
+        shape = list(d.get("shape") or [])
+        if not shape:
+            rows, cols = int(d.get("rows", 0)), int(d.get("cols", 0))
+            if rows > 0 and cols > 0:
+                shape = [rows, cols]
+            elif rows > 0:
+                shape = [rows]
+            else:
+                raise PackError(f"loader v1 needs a positive shape for dense tensor '{name}'")
+        _require(all(_is_int(x) and 0 < x <= MAX_I32 for x in shape),
+                 f"{name}: dense shape must be positive int32 dims")
+        elems = 1
+        for x in shape:
+            elems *= x
+        eb = eb_map[ldtype]
+        _require(elems * eb == d["blob_bytes"],
+                 f"{name}: dense bytes {d['blob_bytes']} != shape*dtype {elems * eb}")
+        cursor = align_up(cursor, eb)
+        plane = (cursor, d["blob_bytes"], d["blob_offset"])
+        cursor += d["blob_bytes"]
+        entries.append({
+            "name": name, "kind": "dense", "dtype": ldtype, "shape": shape,
+            "dense": plane, "planes": [plane],
+        })
+    _require(entries, "loader v1 requires at least one tensor; canonical pack has none")
+    payload_end = cursor
+    payload_bytes = payload_end - 32
+
+    # config.json (canonical model_config or override)
+    cfg_obj = None
+    cfg_bytes = None
+    if config_file is not None:
+        cfg_path = pathlib.Path(config_file)
+        _require(cfg_path.is_file(), f"config file not found: {cfg_path}")
+        cfg_bytes = cfg_path.read_bytes()
+        try:
+            cfg_obj = json.loads(cfg_bytes.decode("utf-8"))
+        except Exception as e:
+            raise PackError(f"config file {cfg_path}: {e}") from e
+        _require(isinstance(cfg_obj, dict), f"config file {cfg_path}: not an object")
+    elif isinstance(pf.model_config, dict):
+        cfg_obj = pf.model_config
+        cfg_bytes = (json.dumps(cfg_obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    else:
+        try:
+            cfg_bytes = pf.read_aux_file("config.json")
+            cfg_obj = json.loads(cfg_bytes.decode("utf-8"))
+        except (PackError, ValueError) as e:
+            raise PackError(f"loader v1 needs config.json (canonical model_config/aux/config override): {e}") from e
+        _require(isinstance(cfg_obj, dict), "canonical aux config.json is not an object")
+    fam = family or (cfg_obj.get("model_type") if isinstance(cfg_obj, dict) else None)
+    _require(isinstance(fam, str) and fam, "loader v1 needs --family or model_type in config.json")
+
+    # tokenizer/tokenizer.json (canonical aux tokenizer.json or override file/dir)
+    if tokenizer_file is not None:
+        tp = pathlib.Path(tokenizer_file)
+        if tp.is_dir():
+            tp = tp / "tokenizer.json"
+        _require(tp.is_file(), f"tokenizer file not found: {tp}")
+        tok_bytes = tp.read_bytes()
+    else:
+        tok_names = [f["name"] for f in pf.aux_files if f["name"].endswith("tokenizer.json")]
+        _require(tok_names, "canonical pack has no tokenizer.json aux file (pass --tokenizer)")
+        tok_bytes = pf.read_aux_file("tokenizer.json" if "tokenizer.json" in tok_names else tok_names[0])
+    try:
+        tok_obj = json.loads(tok_bytes.decode("utf-8"))
+    except Exception as e:
+        raise PackError(f"tokenizer.json invalid: {e}") from e
+    _require(isinstance(tok_obj, dict), "tokenizer.json must be a JSON object")
+
+    out = pathlib.Path(out_dir)
+    if out.exists():
+        _require(out.is_dir(), f"output path exists and is not a directory: {out}")
+        _require(not any(out.iterdir()), f"output directory not empty: {out}")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_bytes(cfg_bytes)
+    (out / "tokenizer").mkdir(exist_ok=True)
+    (out / "tokenizer" / "tokenizer.json").write_bytes(tok_bytes)
+    # weights.bin: EXL3PK01 32 B header + payload streaming
+    with open(out / "weights.bin", "wb") as wf:
+        wf.write(struct.pack("<8sIIIIQ", b"EXL3PK01", 1, 32, 0, 0, payload_bytes))
+        pos = 32
+        all_planes = sorted(((e["name"], p) for e in entries for p in e["planes"]),
+                            key=lambda x: x[1][0])
+        for _, (off, nbytes, src_off) in all_planes:
+            _require(off >= pos, "internal: overlapping adapter planes")
+            _write_pad(wf, off - pos)
+            _copy_slice(wf, str(pf.path), src_off, nbytes)
+            pos = off + nbytes
+        _write_pad(wf, payload_end - pos)
+        _require(wf.tell() == payload_end, "internal: adapter payload size mismatch")
+
+    def put_plane(p: tuple[int, int, int]) -> dict:
+        return {"offset": p[0], "bytes": p[1]}
+
+    tensors = []
+    for e in entries:
+        if e["kind"] == "exl3":
+            tensors.append({
+                "name": e["name"], "kind": "exl3", "k": e["k"], "n": e["n"], "K": e["K"], "cb": e["cb"],
+                "trellis": put_plane(e["trellis"]), "suh": put_plane(e["suh"]),
+                "svh": put_plane(e["svh"]),
+            })
+        else:
+            tensors.append({
+                "name": e["name"], "kind": "dense", "dtype": e["dtype"], "shape": e["shape"],
+                "dense": put_plane(e["dense"]),
+            })
+    manifest = {
+        "format": "exl3-pack", "version": 1, "family": fam,
+        "data_file": "weights.bin", "config_path": "config.json",
+        "tokenizer_path": "tokenizer", "tensors": tensors,
+    }
+    if model_name:
+        manifest["model_name"] = model_name
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return {"out_dir": str(out), "family": fam, "tensors": len(tensors), "weights_bytes": payload_end,
+            "canonical_pack": str(pf.path)}
+
+
+# ------------------------------------------------------------------------------------------------
 # synthetic fixtures
 def make_fixture(out_dir: pathlib.Path, seed: int = 1234) -> dict:
     """Writes a deterministic synthetic ExLlamaV3-format checkpoint directory."""
@@ -1587,6 +1908,8 @@ def make_fixture(out_dir: pathlib.Path, seed: int = 1234) -> dict:
     tensors.append(("model.norm.weight", "F16", [256], dense.tobytes()))
     # non-expert EXL3 matrices: K=4 mul1, K=1.5 mul1, K=3 mcg, K=2 3inst
     mk_matrix("model.layers.0.self_attn.q_proj", 256, 256, 4, CB_MUL1, tensors)
+    q_bias = rnd_bits(256, 0, 0x0FFF).view("<f2")
+    tensors.append(("model.layers.0.self_attn.q_proj.bias", "F16", [256], q_bias.tobytes()))
     mk_matrix("model.layers.0.self_attn.k_proj", 128, 128, 1.5, CB_MUL1, tensors)
     mk_matrix("model.layers.0.self_attn.v_proj", 128, 128, 3, CB_MCG, tensors)
     mk_matrix("model.layers.0.self_attn.o_proj", 128, 128, 2, CB_3INST, tensors)
@@ -1601,7 +1924,9 @@ def make_fixture(out_dir: pathlib.Path, seed: int = 1234) -> dict:
     K = 2
     rows = 8
     row_words = 1 + 16 * K
-    emb_tr = rng.integers(0, 65536, size=(rows, row_words), dtype=np.uint16).view("<i2")
+    emb_tr = rng.integers(0, 65536, size=(rows, row_words), dtype=np.uint16)
+    emb_tr[:, 0] = (0x3C00 + rng.integers(0, 0x03FF, size=rows)).astype(np.uint16)
+    emb_tr = emb_tr.view("<i2")
     signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float16), size=(1, EMBED_GROUP_DIM))
     tensors.append(("model.embed_tokens.trellis", "I16", [rows, row_words], emb_tr.tobytes()))
     tensors.append(("model.embed_tokens.signs", "F16", [1, EMBED_GROUP_DIM], signs.tobytes()))
@@ -1610,7 +1935,9 @@ def make_fixture(out_dir: pathlib.Path, seed: int = 1234) -> dict:
     # ngram table file: rows 16, dim 160, K=2, 4 heads
     nK, ndim, nrows, nheads = 2, 160, 16, 4
     nrw = 1 + ndim * nK // 16
-    ntr = rng.integers(0, 65536, size=(nrows, nrw), dtype=np.uint16).view("<i2")
+    ntr = rng.integers(0, 65536, size=(nrows, nrw), dtype=np.uint16)
+    ntr[:, 0] = (0x3C00 + rng.integers(0, 0x03FF, size=nrows)).astype(np.uint16)
+    ntr = ntr.view("<i2")
     hb = rnd_bits(nheads * ndim, 0, 0x0FFF).view("<f2")
     ho = np.array([0, 4, 8, 12], dtype="<i8")
     hv = np.array([4, 4, 4, 4], dtype="<i8")
@@ -1656,9 +1983,13 @@ def cmd_verify(a) -> int:
         print(f"VERIFY FAILED: {e}", file=sys.stderr)
         return 1
     s = pf.summary()
-    if a.json:
-        pathlib.Path(a.json).write_text(json.dumps(s, indent=2, sort_keys=True) + "\n")
-    if not a.quiet:
+    if a.json is not None:
+        js = json.dumps(s, indent=2, sort_keys=True) + "\n"
+        if a.json in ("-", ""):
+            sys.stdout.write(js)
+            return 0
+        pathlib.Path(a.json).write_text(js)
+    if not getattr(a, "quiet", False):
         print(f"OK {a.pack}: {s['file_bytes']} bytes, matrices={s['matrices']} dense={s['dense']} "
               f"token_emb={s['token_embeddings']} ngram={s['ngram_tables']} "
               f"expert_layers={s['expert_layers']} experts={s['experts']} files={s['aux_files']}")
@@ -1703,6 +2034,20 @@ def cmd_decode(a) -> int:
         return 1
     np.asarray(arr, dtype="<f4").tofile(a.out)
     print(f"wrote {a.out}: {arr.shape} float32")
+    return 0
+
+
+def cmd_export_loader_v1(a) -> int:
+    try:
+        rep = export_loader_v1(a.pack, a.out_dir, family=a.family, model_name=a.model_name,
+                               config_file=a.config, tokenizer_file=a.tokenizer)
+    except PackError as e:
+        print(f"EXPORT FAILED: {e}", file=sys.stderr)
+        return 1
+    if a.json:
+        pathlib.Path(a.json).write_text(json.dumps(rep, indent=2, sort_keys=True) + "\n")
+    print(f"wrote loader-v1 dir {a.out_dir}: family={rep['family']} tensors={rep['tensors']} "
+          f"weights_bytes={rep['weights_bytes']}")
     return 0
 
 
@@ -1828,12 +2173,12 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     v = sub.add_parser("verify")
     v.add_argument("--pack", required=True)
-    v.add_argument("--json")
+    v.add_argument("--json", nargs="?", const="-")
     v.add_argument("--quiet", action="store_true")
     v.set_defaults(fn=cmd_verify)
     ins = sub.add_parser("inspect")
     ins.add_argument("--pack", required=True)
-    ins.add_argument("--json")
+    ins.add_argument("--json", nargs="?", const="-")
     ins.set_defaults(fn=cmd_verify)
     c = sub.add_parser("convert")
     c.add_argument("--checkpoint", required=True)
@@ -1850,6 +2195,15 @@ def main() -> int:
     d.add_argument("--weight", action="store_true")
     d.add_argument("--out", required=True)
     d.set_defaults(fn=cmd_decode)
+    ex = sub.add_parser("export-loader-v1")
+    ex.add_argument("--pack", required=True)
+    ex.add_argument("--out-dir", required=True)
+    ex.add_argument("--family")
+    ex.add_argument("--model-name")
+    ex.add_argument("--config")
+    ex.add_argument("--tokenizer")
+    ex.add_argument("--json")
+    ex.set_defaults(fn=cmd_export_loader_v1)
     f = sub.add_parser("fixture")
     f.add_argument("--out-dir", required=True)
     f.add_argument("--seed", type=int, default=1234)

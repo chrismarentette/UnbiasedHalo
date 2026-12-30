@@ -57,7 +57,7 @@ LE loads/stores; tile words are interpreted as LE `uint32`).
 | 8 | 4 | `version` | `1` |
 | 12 | 4 | `header_bytes` | `80` |
 | 16 | 4 | `flags` | `0` (unknown bits rejected) |
-| 20 | 4 | reserved | `0` |
+| 20 | 4 | reserved | must be `0` (reader rejects non-zero) |
 | 24 | 8 | `manifest_offset` | absolute byte offset of manifest JSON |
 | 32 | 8 | `manifest_bytes` | manifest UTF-8 byte length |
 | 40 | 8 | `tables_offset` | absolute byte offset of layout tables (may be 0-length) |
@@ -65,7 +65,7 @@ LE loads/stores; tile words are interpreted as LE `uint32`).
 | 56 | 8 | `data_offset` | absolute byte offset of data blobs; multiple of `alignment` |
 | 64 | 8 | `file_bytes` | must equal the file size |
 | 72 | 4 | `alignment` | power of two, 16..1 MiB; writer uses `64` |
-| 76 | 4 | reserved | `0` |
+| 76 | 4 | reserved | must be `0` (reader rejects non-zero) |
 
 Validation (both implementations, fail-closed): magic, version, header size, flags,
 alignment power-of-two, exact `file_bytes`, ranges inside file, manifest/tables must not
@@ -239,7 +239,10 @@ row[i] = fp16_codebook_mul1(state_i) * scale + head_bias[head][i]
 No Hadamard is undone for n-gram rows (the quantizer encodes source rows directly; ExLlamaV3
 `ngram_codec.dequant_rows` adds the head bias). `dim * K` must be a multiple of 16.
 
-Manifest additionally carries optional `"hash"` metadata copied from the exl3 file metadata
+Pack v1 n-gram tables are **mul1-only**: the converter rejects `exl3_ngram_trellis` files whose
+metadata `codebook` is not `"mul1"`, and readers/writers reject a manifest `hash.codebook` that
+is present and not `"mul1"` (no silent mcg-as-mul1 decode). Manifest additionally carries
+optional `"hash"` metadata copied from the exl3 file metadata
 (`format`, `version`, `codebook`, `codebook_scale`, `rows`, `shard_rows`) plus config hints
 (`ngram_size`, `heads_per_ngram`, `eos_token_id`) when present in `config.json`. Sharded
 source files (`<prefix>.shard_N.trellis`) are concatenated in shard order into one
@@ -303,10 +306,18 @@ Padding between parts is zero bytes. `gate` and `up` share `gu_type` (same cb/k2
 by giving different experts different `gu_type`/`d_type` records, each with its own tightly
 sized `blob_bytes` and offset, no padding to the widest expert).
 
+Each layout table must lie wholly inside the header's `[tables_offset, tables_offset+tables_bytes)`
+region (both readers enforce containment), and no two layouts may claim the same layer.
 Placement enum (`int16`): `0=unplaced`, `1=vram`, `2=ram`, `3=nvme`, `4=cpu_lane`. Placement
 is a loader hint and never changes blob parsing; loader/e may rewrite placement metadata in a
 side table or rebuild the manifest without touching blob bytes. The converter defaults every
 expert to `0=unplaced`; placement integration (workstream e/f) owns assignment.
+
+**Routed-expert bias:** the v8 expert blob record has no bias slot. A source checkpoint that
+carries `<expert matrix>.bias` on a routed expert is **rejected fail-closed** by the converter
+with an explicit error naming the layer/expert/role (never silently dropped). Non-expert
+matrix biases are preserved in the canonical pack as `bias_offset`/`bias_bytes` fp16 `[n]`
+blobs; the loader-v1 adapter also refuses them because loader v1 has no bias plane.
 
 Converter expert discovery: EXL3 matrices whose base name matches
 
@@ -315,7 +326,10 @@ Converter expert discovery: EXL3 matrices whose base name matches
 <layer_prefix>.expert[.]<e>....
 ```
 
-with `<layer_prefix>` containing `layers.<N>`, `layer.<N>` or `blk.<N>` are grouped per layer;
+covering both direct patterns such as `blk.1.experts.0.w1` and
+`model.layers.0.experts.0.gate_proj`, and module-nested forms such as
+`model.layers.0.mlp.experts.0.gate_proj`. `<layer_prefix>` contains `layers.<N>`, `layer.<N>`
+or `blk.<N>`;
 expert indices must be contiguous from 0; each expert must supply gate+up+down; gate/up must
 share cb/k2; dims must agree (`gate/up k=n_embd,n=n_ff`, `down k=n_ff,n=n_embd`); anything
 else fails closed. Fused stacked expert tensors are not part of ExLlamaV3's checkpoint output
@@ -349,8 +363,11 @@ above; `swappable` bool defaults true if omitted):
   placement, bias_offset, bias_bytes`. `bias_offset/bytes` are `0,0` when absent; when present
   they hold fp16 `[n]` bias bits (`bias_bytes = 2*n`). `K` is int or half `.5`; must agree with
   `k2`.
-- `dense`: `name, kind, dtype, rows, cols, blob_offset, blob_bytes, placement`.
-  `rows`/`cols` are 0 for rank>2/unknown.
+- `dense`: `name, kind, dtype, rows, cols, shape (optional), blob_offset, blob_bytes, placement`.
+  `rows`/`cols` are 0 for rank>2/unknown; `shape` is the full row-major shape array (positive
+  int32 dims). Converter/writer emit `shape` for every dense tensor; readers validate
+  `shape*dtype_size == blob_bytes` when the dtype is F16/BF16/F32. Loader-v1 adapter requires
+  `shape` (or rank<=2 `rows`/`cols`) and bf16/f16/f32 dtype.
 - `exl3_token_embedding`: `name, kind, rows, dim, K, k2=2K, groups, row_words,
   row_offset, row_bytes (=row_words*2), signs_offset, signs_bytes, swappable, placement`.
   Stored row array spans `rows*row_bytes`.
@@ -362,7 +379,15 @@ above; `swappable` bool defaults true if omitted):
 Aux `files` are raw sidecar files (config.json, tokenizer.json, tokenizer_config.json,
 special_tokens_map.json, generation_config.json, chat_template.jinja, etc., <=64 MiB)
 embedded in the pack so loader/f can materialize a model directory without re-reading the
-checkpoint.
+checkpoint. Aux names are strictly validated relative segment paths
+(`[A-Za-z0-9._+-]+` per `/`-separated segment, no `.`/`..`, no leading `/`, no `\\`, no `:`),
+must be unique, and both readers and writers reject traversal/absolute/duplicate names.
+
+Manifest validation is strict and symmetric between the C++ and Python readers: integer
+fields are type-checked and bounded (k,n, rows/cols/experts/shapes int32 positive/non-negative;
+`type_id` uint16; offsets/sizes non-negative uint64 and in-bounds), `K` is **required** and must
+equal `k2/2`, duplicate tensor names across matrix/dense/embedding kinds are rejected, and
+expert layers must be unique and their tables contained inside the header's tables section.
 
 ## 7. Converter bridge (ExLlamaV3 checkpoint → UH pack)
 
@@ -397,10 +422,13 @@ EXL3 matrix mapping (`<base>` is the tensor key without suffix):
 
 The converter streams bulk trellis bytes from the source file slices directly into the pack
 output (no full weight load into RAM), is deterministic (sorted keys, deterministic blob/
-tensor/layout ordering), and fails closed (PackError) on bad marker values, both markers,
-missing suh/suh variants, invalid k2 (e.g. K=4.5), misaligned dims, malformed trellis shapes,
-expert index gaps / missing roles / dim or type disagreement, token embedding row-width/group
-mismatch, malformed ngram metadata/aux, duplicate tensor names, truncated safetensors.
+tensor/layout ordering; no path-dependent fields), and fails closed (PackError) on bad marker
+values, both markers, missing suh/svh variants, invalid k2 (e.g. K=4.5), misaligned dims,
+malformed trellis shapes, expert index gaps / missing roles / dim or type disagreement,
+routed-expert bias, token embedding row-width/group mismatch, malformed ngram metadata/aux or
+non-mul1 ngram codebook, duplicate tensor names, truncated safetensors, and unsafe/escaping
+`model.safetensors.index.json` shard paths (validated as safe relative paths contained under
+the checkpoint directory).
 
 ## 8. Interface contract
 
@@ -409,6 +437,18 @@ mismatch, malformed ngram metadata/aux, duplicate tensor names, truncated safete
 - Consume `MatrixDesc` / manifest descriptors or `PackReader::expert_matrix_desc(lay,e,role)`;
   the matrix blob is exactly §3.2: `suh` at 0 (`2k` bytes), `svh` at `2k` (`2n` bytes),
   trellis at `2(k+n)` with tile order `[k/16][n/16]` and each tile `8*k2` uint16 LE words.
+- **Wave32 seam (kernel 54aa90 rework `06ef75d8b`):** the kernel contract's
+  `PackedExpertHook` / `packed_expert_mats` (`include/strata/kernels/exl3_wave32.hpp`,
+  `docs/EXL3_WAVE32_KERNEL.md` §2.3) consumes exactly this §3.2/§5 layout: matrix blob =
+  `suh` fp16[k] @0, `svh` fp16[n] @2k, trellis `uint32[k/16][n/16][4*k2]` @2(k+n); type tag
+  `0xE300|(cb<<5)|k2`; gate/up shared `gu_type` with `n_embd -> n_ff`; align64-padded up;
+  transposed down `n_ff -> n_embd` with independent `d_type`; `gate_bytes`/`up`/`down_off`
+  and exact `blob_bytes` per §5. `expert_matrix_desc` and `packed_expert_mats` produce the
+  same zero-copy views (verified against `tests/data/exl3/synthetic.exl3pack`, whose experts
+  are rectangular 256×128 gate/up and 128×256 down: expert 0 gu K3/down K2 -> layout_ok and
+  native_ok; expert 1 gu K4/down K1.5 -> layout_ok, native_ok=false because the native Wave32
+  dispatch specialises integer K=1..8 (even k2), while odd half-step k2 routes through the
+  portable generic reference).
 - Type dispatch is `(cb, k2)` from `type_id`; half steps use the alternating `KA/KA+1`
   pattern mask `0xAAAA` (even p = floor(K), odd p = ceil(K)); step bit widths and window
   extraction are §3.3; tile fragment placement is §3.3 `PERM`.
@@ -463,6 +503,26 @@ mismatch, malformed ngram metadata/aux, duplicate tensor names, truncated safete
   for placement/cache profiling (v8 per-expert offsets/strides are non-uniform; update any
   loader/profile assumption that experts are uniformly strided).
 - Bias: `MatrixDesc::bias_offset/bytes` points to fp16 `[n]` if present.
+- **Merged loader v1 boundary (16cab6):** the loader branch merged into `main` validates a
+  **different** directory schema (`manifest.json` format `"exl3-pack"` v1 + `EXL3PK01` 32-byte
+  binary container, integer K=1..8 only, dense bf16/f16/f32 only, no bias/embeddings/ngram/
+  v8 experts; `include/strata/exl3_loader.hpp`, `docs/EXL3_LOADER_CONFIG.md`). The canonical
+  pack stays the full single-file `UHX3PACK` format; do not silently feed it to loader v1.
+  Bridge with the versioned adapter:
+
+  ```
+  python3 tools/exl3_pack.py export-loader-v1 --pack PACK.exl3pack --out-dir DIR \
+      [--family lfm3] [--model-name NAME] [--config FILE] [--tokenizer FILE]
+  ```
+
+  It writes `manifest.json`, `weights.bin` (EXL3PK01 header + aligned non-overlapping
+  `trellis`/`suh`/`svh`/`dense` planes), `config.json` and `tokenizer/tokenizer.json`.
+  It **fails closed** on anything loader v1 cannot represent: half-step `k2` (3/5/7),
+  matrix bias, `exl3_token_embedding`/`exl3_ngram_table`, `expert_layouts`, dense dtype other
+  than F16/BF16/F32, missing/invalid shapes, or missing config/tokenizer. Output was checked
+  with the merged loader's `--check` preflight (`exl3_loader_test --check DIR` -> `EXL3 pack
+  OK: family=lfm3 exl3_tensors=1 dense_tensors=1`). Loader follow-up aligns loader v1 to the
+  canonical full pack (half-steps, embeddings, v8 expert layouts, bias).
 
 ## 9. Tests, fixtures and negative controls
 
@@ -473,6 +533,8 @@ python3 tools/exl3_pack.py selftest
 python3 -m unittest tools.test_exl3_pack -v
 g++ -std=c++20 -O2 -Wall -Wextra -I include src/core/exl3_pack.cpp tests/core/exl3_pack_test.cpp -o /tmp/exl3_pack_test && /tmp/exl3_pack_test
 python3 tools/exl3_pack.py verify --pack tests/data/exl3/synthetic.exl3pack
+python3 tools/exl3_pack.py verify --pack tests/data/exl3/synthetic.exl3pack --json
+python3 tools/exl3_pack.py export-loader-v1 --pack <representable.exl3pack> --out-dir /tmp/loader_v1
 ```
 
 Coverage:
@@ -480,15 +542,25 @@ Coverage:
 - C++ self-tests: geometry/type-id validation; tile pack/unpack exact roundtrip for every
   valid K (integer + half) and known-answer K=1 bit orientation; codebook cb0/1/2; ring
   codec vs independent state definition; matrix encode/decode + weight decode + sensitivity;
-  container write/read roundtrip, deterministic bytes, dense/embedding/expert decode; negctls
-  (bad magic/version, truncation, bad manifest JSON, invalid k2=9 and cb=3 mutations, bad
-  expert placement/type tag, wrong blob size, out-of-range row/read).
+  container write/read roundtrip, deterministic bytes, dense shape/bias/embedding/expert
+  decode; negctls (bad magic/version, truncation, bad manifest JSON, invalid k2=9 and cb=3
+  mutations, k=2^32+128 overflow, K=4.5/k2=8 mismatch, missing K, non-zero header reserved
+  fields, unsafe aux traversal, duplicate aux names, expert table outside tables section, bad
+  expert placement/type tag, wrong blob size, out-of-range row/read) plus transactional
+  reopen (same pack, different pack, failed reopen leaves prior state intact) and writer
+  duplicate tensor/aux/unsafe-aux rejection.
 - Python tests: independent numpy references for codebook/tile/ring/token embedding/ngram
-  decode; converter fixture conversion determinism and exact payload preservation; sharded
-  ngram; legacy `.su/.sv` sign expansion; C++↔Python cross-read and bit-exact inner decode
-  across all three codebooks + half step; negctls for bad markers (value/both/missing svh),
+  decode; converter fixture conversion determinism and exact payload/matrix-bias preservation;
+  sharded ngram; legacy `.su/.sv` sign expansion; direct expert naming styles
+  (`blk.1.experts.0.w1` and `model.layers.0.experts.0.gate_proj`); rectangular fixture expert
+  hook layout (256×128 gate/up, 128×256 down); loader-v1 adapter positive + fail-closed
+  negctls (experts/embeddings/half-step/bias/unsupported dense dtype); C++↔Python cross-read
+  and bit-exact inner decode across all three codebooks + half step; negctls for bad markers
+  (value/both/missing svh), expert bias, ngram codebook=mcg, index.json shard traversal,
   invalid K=4.5, expert index gap, token embedding row-width mismatch, missing ngram aux,
-  truncated safetensors, corrupted pack manifest/types/placement/row_bytes.
+  truncated safetensors, corrupted pack manifest/duplicate tensor/aux traversal/dup aux/
+  k-overflow/K mismatch/missing K/expert table containment/dense shape/header reserved/
+  ngram hash codebook, writer duplicate/unsafe rejections, and `verify --json` CLI.
 
 Synthetic fixture regeneration (deterministic seed 1234):
 
@@ -497,8 +569,11 @@ python3 tools/exl3_pack.py fixture --out-dir /tmp/exl3_fixture
 python3 tools/exl3_pack.py convert --checkpoint /tmp/exl3_fixture --out tests/data/exl3/synthetic.exl3pack
 ```
 
-`tools/exl3_pack.py inspect/verify` reports pack summary as JSON with `--json`; the C++
-`PackReader` and Python `PackFile` implement the same validation rules.
+`tools/exl3_pack.py verify|inspect --pack FILE [--json [FILE]]` prints a human summary, or the
+JSON summary to stdout with `--json`/`--json -`, or writes it to `FILE` with `--json FILE`.
+The C++ `PackReader` and Python `PackFile` implement the same validation rules. The committed
+fixture now includes a non-expert matrix bias on q_proj; fixture expert 0 is gu K3/down K2 and
+expert 1 is gu K4/down K1.5 (both rectangular 256×128/128×256).
 
 ## 10. Known limits / follow-ups
 

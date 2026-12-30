@@ -55,6 +55,34 @@ void write_f32(const std::string& p, const std::vector<float>& v) {
     CHECK(f.good());
 }
 
+// Replaces the manifest of a good pack at the same manifest_offset and fixes header sizes/EOF.
+std::vector<uint8_t> rewrite_manifest(const std::vector<uint8_t>& good, const std::string& new_manifest) {
+    auto rd64 = [](const std::vector<uint8_t>& b, size_t off) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= (uint64_t) b[off + (size_t) i] << (8 * i);
+        return v;
+    };
+    auto wr64 = [](std::vector<uint8_t>& b, size_t off, uint64_t v) {
+        for (int i = 0; i < 8; ++i) b[off + (size_t) i] = (uint8_t) ((v >> (8 * i)) & 0xff);
+    };
+    const uint64_t moff = rd64(good, 24);
+    CHECK(moff <= good.size());
+    std::vector<uint8_t> out(good.begin(), good.begin() + (std::ptrdiff_t) moff);
+    out.insert(out.end(), new_manifest.begin(), new_manifest.end());
+    wr64(out, 32, (uint64_t) new_manifest.size());
+    wr64(out, 64, (uint64_t) out.size());
+    return out;
+}
+std::string manifest_of(const std::vector<uint8_t>& good) {
+    auto rd64 = [](const std::vector<uint8_t>& b, size_t off) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= (uint64_t) b[off + (size_t) i] << (8 * i);
+        return v;
+    };
+    const uint64_t moff = rd64(good, 24), mlen = rd64(good, 32);
+    return std::string((const char*) good.data() + moff, (size_t) mlen);
+}
+
 // ------------------------------------------------------------------------------------------------ codec
 void test_geometry() {
     CHECK(xp::valid_k2(2) && xp::valid_k2(16) && xp::valid_k2(3) && xp::valid_k2(5) && xp::valid_k2(7));
@@ -343,6 +371,8 @@ void write_built(const xp::PackWriter& w, const std::string& path) {
 // Fills the standard synthetic pack (also used by --write-pack for the Python cross-check).
 void fill_standard_writer(xp::PackWriter& w) {
     Built b = build_inputs();
+    b.mat.bias_f16.resize((size_t) 2 * b.mat.n);
+    for (size_t i = 0; i < b.mat.bias_f16.size(); ++i) b.mat.bias_f16[i] = (uint8_t) (i * 7 + 3);
     w.set_model_config_json("{\"hidden_size\":128,\"model_type\":\"synthetic\"}");
     w.set_source_json("{\"tool\":\"exl3_pack_test\",\"exllamav3\":{\"commit\":\"ae654789\"}}");
     w.add_matrix(b.mat);
@@ -355,6 +385,7 @@ void fill_standard_writer(xp::PackWriter& w) {
     d.dtype = "F32";
     d.rows = 4;
     d.cols = 0;
+    d.shape = {4};
     d.bytes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     w.add_dense(d);
     xp::AuxFileInput af;
@@ -388,6 +419,21 @@ void test_container() {
     CHECK(!r.model_config_json().empty());
     CHECK(r.aux_files()[0].name == "tokenizer.json");
 
+    // reopen same pack works (transactional reset, no duplicate-name false failure)
+    CHECK(r.open(p1, err));
+    CHECK(r.matrices().size() == 2 && r.embeddings().size() == 2);
+    // failed reopen leaves the previous valid state intact
+    CHECK(!r.open(dir + "/does_not_exist.exl3pack", err));
+    CHECK(r.is_open() && r.matrices().size() == 2 && r.embeddings().size() == 2);
+    // bias + dense shape descriptors
+    {
+        const xp::MatrixDesc* bm = r.find_matrix("model.layers.0.self_attn.q_proj");
+        CHECK(bm && bm->bias_bytes == (uint64_t) 2 * bm->n && bm->bias_offset >= r.data_offset());
+        std::vector<uint8_t> bias_blob((size_t) bm->bias_bytes);
+        CHECK(r.read_at(bm->bias_offset, bias_blob.data(), bias_blob.size(), err));
+        CHECK(bias_blob[0] == 3 && bias_blob[1] == 10);
+        CHECK(r.dense_tensors()[0].shape.size() == 1 && r.dense_tensors()[0].shape[0] == 4);
+    }
     // matrix decode equals direct blob decode
     {
         const xp::MatrixDesc* m = r.find_matrix("model.layers.0.self_attn.q_proj");
@@ -509,16 +555,84 @@ void test_container() {
         bad[(size_t) moff + at + 5] = '3';
         expect_open_fail(bad, "invalid cb=3 in manifest");
     }
-    if (tlen > 0) {
-        // corrupt expert record placement (at offset 20 within first record) -> 99
+    {
+        // k overflow: 2^32 + 128 must be rejected (no int truncation)
+        std::string man = manifest_of(good);
+        size_t at = man.find("\"k\":128");
+        CHECK(at != std::string::npos);
+        man.replace(at, 7, "\"k\":4294967424");
+        auto bad = rewrite_manifest(good, man);
+        expect_open_fail(bad, "k=2^32+128 overflow");
+    }
+    {
+        // K field must agree with k2 (K=4.5 with k2=8 rejected)
+        std::string man = manifest_of(good);
+        size_t at = man.find("\"K\":4");
+        CHECK(at != std::string::npos);
+        man.replace(at, 5, "\"K\":4.5");
+        auto bad = rewrite_manifest(good, man);
+        expect_open_fail(bad, "K=4.5 disagrees with k2=8");
+    }
+    {
+        // missing K field rejected
+        std::string man = manifest_of(good);
+        size_t at = man.find("\"K\":4,");
+        CHECK(at != std::string::npos);
+        man.erase(at, 6);
+        auto bad = rewrite_manifest(good, man);
+        expect_open_fail(bad, "missing K field");
+    }
+    {
+        // header reserved field must be zero
         auto bad = good;
-        bad[(size_t) toff + 20] = 99;
-        expect_open_fail(bad, "bad expert placement");
-        // corrupt expert type tag -> 0
+        bad[20] = 1;
+        expect_open_fail(bad, "header reserved0 non-zero");
         bad = good;
-        bad[(size_t) toff + 16] = 0;
-        bad[(size_t) toff + 17] = 0;
-        expect_open_fail(bad, "bad expert type tag");
+        bad[76] = 1;
+        expect_open_fail(bad, "header reserved1 non-zero");
+    }
+    {
+        // unsafe aux path traversal rejected by reader
+        std::string man = manifest_of(good);
+        size_t at = man.find("\"name\":\"tokenizer.json\"");
+        CHECK(at != std::string::npos);
+        man.replace(at, 23, "\"name\":\"../evil.json\"");
+        auto bad = rewrite_manifest(good, man);
+        expect_open_fail(bad, "unsafe aux traversal name");
+    }
+    {
+        // duplicate aux file names rejected by reader
+        std::string man = manifest_of(good);
+        size_t at = man.find("\"files\":[");
+        CHECK(at != std::string::npos);
+        size_t obj_end = man.find(']', at);
+        CHECK(obj_end != std::string::npos);
+        std::string obj = man.substr(at + 9, obj_end - (at + 9));
+        // insert a duplicate entry before ']'
+        man.insert(obj_end, "," + obj);
+        auto bad = rewrite_manifest(good, man);
+        expect_open_fail(bad, "duplicate aux name");
+    }
+    if (tlen > 0) {
+        // expert table outside header tables section rejected
+        std::string man = manifest_of(good);
+        size_t at = man.find("\"table_offset\":");
+        CHECK(at != std::string::npos);
+        size_t val_start = at + 15;
+        size_t val_end = man.find(',', val_start);
+        CHECK(val_end != std::string::npos);
+        man.replace(val_start, val_end - val_start, std::to_string(toff - 1));
+        auto bad = rewrite_manifest(good, man);
+        expect_open_fail(bad, "expert table outside tables section");
+        // corrupt expert record placement (at offset 20 within first record) -> 99
+        auto bad2 = good;
+        bad2[(size_t) toff + 20] = 99;
+        expect_open_fail(bad2, "bad expert placement");
+        // corrupt expert type tag -> 0
+        bad2 = good;
+        bad2[(size_t) toff + 16] = 0;
+        bad2[(size_t) toff + 17] = 0;
+        expect_open_fail(bad2, "bad expert type tag");
     }
     // dense extraction
     {
@@ -526,6 +640,66 @@ void test_container() {
         std::vector<uint8_t> out;
         CHECK(r.read_dense(dd, out, err));
         CHECK(out.size() == 16 && out[0] == 1 && out[15] == 16);
+    }
+    // ---- writer negctls: duplicate tensor names and unsafe/duplicate aux names must fail
+    {
+        xp::PackWriter wd;
+        xp::MatrixInput a = build_inputs().mat;
+        xp::MatrixInput b2 = a;
+        b2.name = a.name;
+        wd.add_matrix(a);
+        wd.add_matrix(b2);
+        std::string werr;
+        CHECK(!wd.write(dir + "/dup_tensor.exl3pack", werr));
+        CHECK(dir + "/dup_tensor.exl3pack" != "" && !std::filesystem::exists(dir + "/dup_tensor.exl3pack"));
+    }
+    {
+        xp::PackWriter wd;
+        xp::MatrixInput a = build_inputs().mat;
+        wd.add_matrix(a);
+        xp::DenseInput dd;
+        dd.name = a.name;
+        dd.dtype = "F32";
+        dd.bytes = {1, 2, 3, 4};
+        wd.add_dense(dd);
+        std::string werr;
+        CHECK(!wd.write(dir + "/dup_mixed.exl3pack", werr));
+    }
+    {
+        xp::PackWriter wd;
+        xp::AuxFileInput af;
+        af.name = "../evil.json";
+        af.bytes = {'x'};
+        wd.add_aux_file(af);
+        std::string werr;
+        CHECK(!wd.write(dir + "/bad_aux.exl3pack", werr));
+    }
+    {
+        xp::PackWriter wd;
+        xp::AuxFileInput af;
+        af.name = "dup.json";
+        af.bytes = {'x'};
+        wd.add_aux_file(af);
+        wd.add_aux_file(af);
+        std::string werr;
+        CHECK(!wd.write(dir + "/dup_aux.exl3pack", werr));
+    }
+    // reopening a different pack replaces state completely (no union)
+    {
+        xp::PackWriter wo;
+        Built bo = build_inputs();
+        wo.add_matrix(bo.mat2);   // single matrix
+        std::string werr;
+        CHECK(wo.write(dir + "/other.exl3pack", werr));
+        xp::PackReader ro;
+        CHECK(ro.open(p1, werr));
+        CHECK(ro.matrices().size() == 2);
+        CHECK(ro.open(dir + "/other.exl3pack", werr));
+        CHECK(ro.matrices().size() == 1);
+        CHECK(ro.find_matrix("model.layers.0.self_attn.q_proj") == nullptr);
+        CHECK(ro.find_matrix("model.layers.0.self_attn.k_proj") != nullptr);
+        CHECK(ro.open(p1, werr));   // same-pack reopen after different pack
+        CHECK(ro.matrices().size() == 2);
     }
     std::filesystem::remove_all(dir);
 }
