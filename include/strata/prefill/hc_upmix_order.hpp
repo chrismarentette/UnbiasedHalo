@@ -11,6 +11,12 @@
 
 #include <cstdint>
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRATA_HC_UPMIX_HOST_DEVICE __host__ __device__
+#else
+#define STRATA_HC_UPMIX_HOST_DEVICE
+#endif
+
 namespace strata::prefill {
 
 inline constexpr int64_t kHcUpmixTokenTile = 96;   // solution 1177's M tile (MT96x96)
@@ -19,7 +25,7 @@ inline constexpr int64_t kHcUpmixStartStride = 128; // 4 k-tiles of 32 values pe
 
 /// First K value (multiple of 64) the solution-1177 GEMM accumulates for a row in `token_tile`
 /// (row / kHcUpmixTokenTile).  K must be a positive multiple of 64.
-inline int64_t hc_upmix_rot_k(int64_t k, int64_t token_tile) {
+inline STRATA_HC_UPMIX_HOST_DEVICE int64_t hc_upmix_rot_k(int64_t k, int64_t token_tile) {
 #if defined(STRATA_NEGCTL_HC_UPMIX_LINEAR_ORDER)
     (void) k;
     (void) token_tile;
