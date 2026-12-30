@@ -145,6 +145,12 @@ Per `docs/EXL3_NODE2_ROCM10_PLAN.md` §2.2/§2.4. Verify exact wheel filenames a
 window receipt before installing; do not export `LD_LIBRARY_PATH`/`ROCM_PATH` to `~/rocm/install` in this shell.
 The venv lives outside the repo/worktree and is removable with `rm -rf`.
 
+Staging is compatible with the pre-staged node2 layout
+`/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/{code,exllamav3-src,hf_lfm3_bf16,probe.json,hf_validate.json,g0c.json,wheelhouse}`:
+if `wheelhouse/` is populated, replace each `$P install <spec>` below with
+`$P install --no-index --find-links /home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/wheelhouse <spec>`
+(no network inside the window); otherwise use the AMD/GitHub indexes as shown.
+
 ```sh
 ssh node2 'bash -lc "
 set -euo pipefail
