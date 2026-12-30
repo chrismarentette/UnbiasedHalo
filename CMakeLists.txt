@@ -2917,6 +2917,7 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   target_compile_features(frontend_multislot_test PRIVATE cxx_std_20)
   if(STRATA_BUILD_TESTS)
     add_test(NAME frontend_multislot_test COMMAND frontend_multislot_test)
+    set_tests_properties(frontend_multislot_test PROPERTIES TIMEOUT 60)
   endif()
   # strata-hy4's DONE speculative-telemetry wire (card c78201): the hy4 DONE line format (kept byte-identical to
   # src/hy4flash/run/hy4_serve.hip.h, checked from the source tree) + the front end's solo-DONE parse of the

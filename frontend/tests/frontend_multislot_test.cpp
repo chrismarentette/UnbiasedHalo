@@ -1,6 +1,10 @@
 // Pure-host unit test for frontend/multislot_router.hpp (card 91e5f5).
 // Directly #includes the production header — zero shadow copy.
-// Supports planted negative controls via -DNEGCTL_1 and -DNEGCTL_2 (both must fail RED rc=1).
+// Supports planted negative controls (all must compile cleanly and fail RED rc=1):
+//   -DNEGCTL_1, -DNEGCTL_2, -DNEGCTL_PREFIX_FIFO, -DNEGCTL_BDONE_STATS (legacy)
+//   -DNEGCTL_IGNORE_PREFIX_AFFINITY (header ignores prefix longest-match affinity)
+//   -DNEGCTL_PREFIX_NO_EXACT       (header matches length/hash only, not exact tokens)
+//   -DNEGCTL_RELEASE_CORRUPT       (header drops cached prefix on release/cancel)
 
 #include "../multislot_router.hpp"
 
@@ -364,6 +368,173 @@ static void test_slots_kv_metrics_lifecycle() {
           "reset() clears n_prompt_tokens and prefill_done");
 }
 
+static void test_shared_prefix_metadata_and_donor_routing() {
+    MultiSlotRouter r(3);
+    std::vector<int32_t> big;
+    big.reserve(800);
+    for (int i = 0; i < 800; ++i) {
+        big.push_back(1000 + i);
+    }
+
+    CHECK(r.try_admit(0, 1100, 64, (uint64_t) big.size()), "admit slot 0 for prefix metadata");
+    r.record_prompt_prefix(0, big);
+
+    CHECK(r.prefix_len(0) == 512, "prefix metadata bounded to first 512 tokens");
+    CHECK(r.prefix_hash(0) != 0, "recorded prefix hash is nonzero");
+    const auto * meta0 = r.shared_prefix(0);
+    CHECK(meta0 != nullptr && meta0->valid(), "slot 0 shared prefix metadata valid");
+    CHECK(meta0->prefix_tokens.size() == 512, "slot 0 prefix_tokens bounded to 512");
+    CHECK(meta0->prefix_tokens.front() == 1000 && meta0->prefix_tokens.back() == 1511,
+          "prefix_tokens retain exact first 512 IDs");
+
+    // Deterministic hash: same first 512 tokens in another router gives byte-identical tag.
+    MultiSlotRouter r_hash(2);
+    CHECK(r_hash.try_admit(0, 1, 8, (uint64_t) big.size()), "admit r_hash slot 0");
+    r_hash.record_prompt_prefix(0, big);
+    CHECK(r_hash.prefix_hash(0) == r.prefix_hash(0), "prefix_hash is deterministic");
+    std::vector<int32_t> flipped = big;
+    flipped[0] += 1;
+    r_hash.record_prompt_prefix(0, flipped);
+    CHECK(r_hash.prefix_hash(0) != r.prefix_hash(0), "prefix_hash changes when retained prefix changes");
+
+    // Active sibling sharing the prefix: admission picks free slot 1, tags active donor 0.
+    CHECK(r.route_line("BADM 0 1").kind == MultiSlotEventKind::ADM_OK, "slot 0 ACTIVE");
+    const strata_frontend::SlotSelection sel = r.pick_slot_for_tokens(big);
+    CHECK(sel.slot == 1, "identical-prefix sibling selects free slot 1");
+    CHECK(sel.cached_prefix_len == 0, "empty free slot has no own cached prefix");
+    CHECK(sel.uncached_prompt_tokens == 800, "uncached estimate = full prompt for empty free slot");
+    CHECK(sel.active_donor_slot == 0, "active sibling donor slot 0 tagged");
+    CHECK(sel.active_donor_prefix_len == 512, "active sibling donor prefix length = bounded 512");
+
+    const strata_frontend::PrefixDonorMatch donor = r.find_prefix_donor(big);
+    CHECK(donor.slot == 0 && donor.matched_prefix_len == 512 && donor.active,
+          "find_prefix_donor sees active sibling 0 with exact 512-token match");
+    CHECK(donor.prefix_hash == r.prefix_hash(0), "donor match carries donor prefix hash");
+
+    CHECK(r.try_admit(sel.slot, 1101, 64, (uint64_t) big.size()), "admit sibling slot 1");
+    r.record_prompt_prefix(sel.slot, big);
+    CHECK(r.donor_slot(1) == 0, "admitted slot 1 tags active donor slot 0");
+    CHECK(r.donor_prefix_len(1) == 512, "admitted slot 1 donor prefix length 512");
+
+    // Free slot reuse picks the free slot with longest matching prefix and estimates uncached tokens.
+    MultiSlotRouter r_free(3);
+    const std::vector<int32_t> p_short = { 1, 2, 3, 4 };
+    const std::vector<int32_t> p_long  = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const std::vector<int32_t> q       = { 1, 2, 3, 4, 5, 6, 7, 8, 99 };
+    r_free.record_prompt_prefix(0, p_short);
+    r_free.record_prompt_prefix(1, p_long);
+    const auto sel_free = r_free.pick_slot_for_tokens(q);
+    CHECK(sel_free.slot == 1, "free slot 1 with 8-token prefix beats free slot 0 with 4");
+    CHECK(sel_free.cached_prefix_len == 8, "selected free slot reports exact cached prefix 8");
+    CHECK(sel_free.uncached_prompt_tokens == 1, "uncached estimate = 9 - 8 = 1");
+    CHECK(sel_free.active_donor_slot == -1, "no active donor when all slots are free");
+    CHECK(r_free.estimate_uncached_prompt_tokens(0, q.data(), q.size()) == 5, "slot 0 uncached = 9-4=5");
+    CHECK(r_free.estimate_uncached_prompt_tokens(1, q.data(), q.size()) == 1, "slot 1 uncached = 9-8=1");
+    CHECK(r_free.estimate_uncached_prompt_tokens(2, q.data(), q.size()) == 9, "empty slot 2 uncached = 9");
+    const auto d_free = r_free.find_prefix_donor(q);
+    CHECK(d_free.slot == 1 && d_free.matched_prefix_len == 8 && !d_free.active,
+          "find_prefix_donor prefers longest exact free-slot match");
+
+    // Equal-length match: FREE donor preferred over active sibling.
+    MultiSlotRouter r_tie(3);
+    r_tie.record_prompt_prefix(0, p_long);
+    CHECK(r_tie.try_admit(1, 1200, 8, 9), "admit tie router slot 1");
+    r_tie.record_prompt_prefix(1, p_long);
+    const auto d_tie = r_tie.find_prefix_donor(q);
+    CHECK(d_tie.slot == 0 && !d_tie.active && d_tie.matched_prefix_len == 8,
+          "equal-length free donor beats active sibling");
+}
+
+static void test_diverging_prefix_no_false_donor() {
+    MultiSlotRouter r(3);
+    const std::vector<int32_t> p    = { 10, 20, 30, 40, 50 };
+    const std::vector<int32_t> near = { 10, 20, 99, 40, 50 }; // exact LCP=2, not 5
+    const std::vector<int32_t> none = { 777, 888, 999 };
+    CHECK(r.try_admit(0, 1300, 32, 5), "admit slot 0");
+    r.record_prompt_prefix(0, p);
+    CHECK(r.route_line("BADM 0 1").kind == MultiSlotEventKind::ADM_OK, "slot 0 active");
+
+    const auto d_near = r.find_prefix_donor(near);
+    CHECK(d_near.slot == 0 && d_near.active && d_near.matched_prefix_len == 2,
+          "diverging prefix donor exact LCP stops at first mismatch (2 not 5)");
+    const auto sel_near = r.pick_slot_for_tokens(near);
+    CHECK(sel_near.slot == 1, "near-prefix request falls back to free slot 1");
+    CHECK(sel_near.active_donor_slot == 0 && sel_near.active_donor_prefix_len == 2,
+          "near-prefix active donor metadata carries exact 2-token LCP");
+
+    const auto d_none = r.find_prefix_donor(none);
+    CHECK(d_none.slot == -1 && d_none.matched_prefix_len == 0 && !d_none.active,
+          "diverging prompt has zero false donor match");
+    const auto sel_none = r.pick_slot_for_tokens(none);
+    CHECK(sel_none.slot == 1, "diverging prompt uses standard lowest-free slot admission");
+    CHECK(sel_none.active_donor_slot == -1 && sel_none.active_donor_prefix_len == 0,
+          "diverging prompt carries zero active donor metadata");
+    CHECK(r.try_admit(1, 1301, 32, 3), "admit diverging prompt on slot 1");
+    r.record_prompt_prefix(1, none);
+    CHECK(r.donor_slot(1) == -1 && r.donor_prefix_len(1) == 0, "no donor tag on diverging slot");
+}
+
+static void test_solo_mode_prefix_untouched() {
+    MultiSlotRouter r(1);
+    const std::vector<int32_t> p = { 1, 2, 3, 4, 5 };
+    const std::vector<int32_t> q = { 1, 2, 3, 4, 99 };
+    CHECK(!r.enabled() && r.capacity() == 1, "capacity 1 solo router disabled");
+    CHECK(r.select_free_slot_for_prompt(p) == 0, "solo select ignores prompt");
+    r.record_prompt_prefix(0, p);
+    CHECK(r.prefix_len(0) == 0 && r.prefix_hash(0) == 0 && r.donor_slot(0) == -1,
+          "solo mode stores zero prefix metadata");
+    const auto sel = r.pick_slot_for_tokens(q);
+    CHECK(sel.slot == 0, "solo pick returns slot 0");
+    CHECK(sel.cached_prefix_len == 0 && sel.uncached_prompt_tokens == q.size(),
+          "solo pick does not consult prefix metadata");
+    CHECK(sel.active_donor_slot == -1, "solo pick has no donor");
+    CHECK(r.find_prefix_donor(p).slot == -1, "solo find_prefix_donor none");
+    CHECK(r.estimate_uncached_prompt_tokens(0, q.data(), q.size()) == q.size(),
+          "solo uncached full prompt");
+    CHECK(r.try_admit(0, 1400, 16, 5), "solo admit slot 0");
+    r.route_line("BADM 0 1");
+    const auto sel2 = r.pick_slot_for_tokens(p);
+    CHECK(sel2.slot == -1, "solo active returns -1 like find_free_slot");
+}
+
+static void test_release_preserves_prefix_and_clears_donor() {
+    MultiSlotRouter r(3);
+    const std::vector<int32_t> p = { 100, 101, 102, 103, 104, 105, 106, 107 };
+    CHECK(r.try_admit(0, 1500, 64, (uint64_t) p.size()), "admit slot 0");
+    r.record_prompt_prefix(0, p);
+    CHECK(r.route_line("BADM 0 1").kind == MultiSlotEventKind::ADM_OK, "slot 0 active");
+    const auto sel = r.pick_slot_for_tokens(p);
+    CHECK(sel.slot == 1, "sibling selects free slot 1");
+    CHECK(r.try_admit(1, 1501, 64, (uint64_t) p.size()), "admit slot 1");
+    r.record_prompt_prefix(1, p);
+    CHECK(r.donor_slot(1) == 0 && r.donor_prefix_len(1) == p.size(),
+          "slot 1 tagged donor slot 0 before release");
+
+    CHECK(r.route_line("BDONE 0 8 stop 10.0").kind == MultiSlotEventKind::DONE, "finish slot 0");
+    CHECK(r.prefix_len(0) == p.size() && r.prefix_hash(0) != 0, "release preserves slot prefix cache");
+    CHECK(r.donor_slot(0) == -1 && r.donor_prefix_len(0) == 0, "released slot own donor tag cleared");
+    CHECK(r.donor_slot(1) == -1 && r.donor_prefix_len(1) == 0,
+          "stale donor reference cleared on sibling");
+
+    const auto sel_reuse = r.pick_slot_for_tokens(p);
+    CHECK(sel_reuse.slot == 0, "new identical-prefix task reuses released slot 0 cache");
+    CHECK(sel_reuse.cached_prefix_len == p.size(), "reused slot reports full cached prefix");
+    CHECK(sel_reuse.uncached_prompt_tokens == 0, "reused slot has zero uncached prompt tokens");
+    CHECK(sel_reuse.active_donor_slot == 1 && sel_reuse.active_donor_prefix_len == p.size(),
+          "while sibling 1 still active, active donor metadata points to 1");
+
+    // Cancel path: STOPPING -> BDONE cancel releases slot 1 but preserves its prefix metadata.
+    CHECK(r.mark_stop_sent(1), "mark slot 1 stopping");
+    CHECK(r.route_line("BDONE 1 0 cancel 1.0").kind == MultiSlotEventKind::DONE,
+          "cancel releases slot 1");
+    CHECK(r.prefix_len(1) == p.size() && r.prefix_hash(1) != 0, "cancel release preserves prefix cache");
+    CHECK(r.donor_slot(0) == -1, "donor tag clean after cancel release");
+
+    r.clear_prompt_prefix(0);
+    CHECK(r.prefix_len(0) == 0 && r.prefix_hash(0) == 0 && r.donor_slot(0) == -1,
+          "clear_prompt_prefix resets metadata cleanly");
+}
+
 int main() {
     test_admission_and_slots_accounting();
     test_badm_refusal_and_confirm();
@@ -375,6 +546,10 @@ int main() {
     test_longest_prefix_slot_routing();
     test_bdone_mtp_stats_and_2slot_overlap();
     test_slots_kv_metrics_lifecycle();
+    test_shared_prefix_metadata_and_donor_routing();
+    test_diverging_prefix_no_false_donor();
+    test_solo_mode_prefix_untouched();
+    test_release_preserves_prefix_and_clears_donor();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "frontend_multislot_test: FAILED (%d checks)\n", g_fails);

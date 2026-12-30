@@ -51,6 +51,45 @@ struct MultiSlotEntry {
     bool active() const { return state != MultiSlotState::FREE; }
 };
 
+// Shared-prefix cache metadata for one batch slot (card f0fc35).
+// Only the first kMaxPrefixTokens IDs are retained so memory stays tiny and deterministic;
+// prefix_hash is a deterministic FNV-1a digest of exactly those retained IDs, used as a
+// fast metadata tag - exact token comparison always decides a prefix match.
+struct SharedPrefixSlot {
+    uint64_t             prefix_hash      = 0;
+    size_t               prefix_len       = 0;
+    std::vector<int32_t> prefix_tokens;
+    int                  donor_slot       = -1;  // active sibling matching at admission (-1: none)
+    size_t               donor_prefix_len = 0;
+
+    bool valid() const { return prefix_len > 0 && !prefix_tokens.empty(); }
+
+    void clear() {
+        prefix_hash      = 0;
+        prefix_len       = 0;
+        prefix_tokens.clear();
+        donor_slot       = -1;
+        donor_prefix_len = 0;
+    }
+};
+
+// Result of donor-aware prefix lookup against all recorded slots.
+struct PrefixDonorMatch {
+    int      slot               = -1;
+    size_t   matched_prefix_len = 0;
+    uint64_t prefix_hash        = 0;
+    bool     active             = false;  // donor is an ACTIVE/ADMITTING/STOPPING sibling
+};
+
+// Result of donor-aware free-slot admission selection.
+struct SlotSelection {
+    int      slot                    = -1;
+    size_t   cached_prefix_len       = 0;  // exact prefix match on the selected free slot
+    uint64_t uncached_prompt_tokens  = 0;  // n_prompt - cached_prefix_len (saturating)
+    int      active_donor_slot       = -1; // best active sibling donor sharing prefix (-1: none)
+    size_t   active_donor_prefix_len = 0;
+};
+
 enum class MultiSlotEventKind {
     NONE = 0,
     TOKEN,
@@ -90,7 +129,7 @@ public:
             e.id = i;
             slots_.push_back(e);
         }
-        slot_prefixes_.assign(static_cast<size_t>(cap), {});
+        slot_prefix_info_.assign(static_cast<size_t>(cap), SharedPrefixSlot{});
     }
 
     int capacity() const { return static_cast<int>(slots_.size()); }
@@ -132,38 +171,148 @@ public:
         if (slots_.size() <= 1 || prompt_ids == nullptr || n_prompt == 0) {
             return find_free_slot();
         }
+#ifdef NEGCTL_IGNORE_PREFIX_AFFINITY
+        return find_free_slot();
+#else
         int    best_slot = -1;
         size_t best_lcp  = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].state != MultiSlotState::FREE) {
                 continue;
             }
-            const size_t lcp = (i < slot_prefixes_.size())
-                ? longest_common_prefix(slot_prefixes_[i], prompt_ids, n_prompt)
-                : 0;
+            const size_t lcp = slot_prefix_lcp(i, prompt_ids, n_prompt);
             if (best_slot < 0 || lcp > best_lcp) {
                 best_slot = slots_[i].id;
                 best_lcp  = lcp;
             }
         }
         return best_slot;
+#endif
     }
 
     int select_free_slot_for_prompt(const std::vector<int32_t> & prompt_ids) const {
         return select_free_slot_for_prompt(prompt_ids.data(), prompt_ids.size());
     }
 
+    // Best exact matching recorded prefix across all slots, preferring a FREE (idle/finished)
+    // slot over an active sibling on an equal-length tie, then the lowest slot id.
+    PrefixDonorMatch find_prefix_donor(const int32_t * prompt_ids, size_t n_prompt) const {
+        PrefixDonorMatch best;
+        if (slots_.size() <= 1 || prompt_ids == nullptr || n_prompt == 0) {
+            return best;
+        }
+        for (size_t i = 0; i < slots_.size() && i < slot_prefix_info_.size(); ++i) {
+            const auto & meta = slot_prefix_info_[i];
+            if (!meta.valid()) {
+                continue;
+            }
+#ifdef NEGCTL_PREFIX_NO_EXACT
+            // Planted negative control: length/hash metadata only, ignoring the actual token IDs.
+            const size_t lcp = std::min(meta.prefix_len, n_prompt);
+#else
+            const size_t lcp = longest_common_prefix(meta.prefix_tokens, prompt_ids, n_prompt);
+#endif
+            if (lcp == 0) {
+                continue;
+            }
+            const bool active = slots_[i].active();
+            if (best.slot < 0 || lcp > best.matched_prefix_len ||
+                (lcp == best.matched_prefix_len &&
+                 ((!active && best.active) || (active == best.active && static_cast<int>(i) < best.slot)))) {
+                best.slot               = slots_[i].id;
+                best.matched_prefix_len = lcp;
+                best.prefix_hash        = meta.prefix_hash;
+                best.active             = active;
+            }
+        }
+        return best;
+    }
+
+    PrefixDonorMatch find_prefix_donor(const std::vector<int32_t> & prompt_ids) const {
+        return find_prefix_donor(prompt_ids.data(), prompt_ids.size());
+    }
+
+    // Donor-aware admission selection: the free slot with the longest exact cached prefix
+    // (fewest uncached prompt tokens), plus active sibling donor metadata when it exists.
+    SlotSelection pick_slot_for_tokens(const int32_t * prompt_ids, size_t n_prompt) const {
+        SlotSelection sel;
+        if (slots_.size() <= 1) {
+            // Solo mode is 100% untouched: no prefix metadata path is consulted.
+            sel.slot = find_free_slot();
+            sel.uncached_prompt_tokens = static_cast<uint64_t>(n_prompt);
+            return sel;
+        }
+        sel.slot = select_free_slot_for_prompt(prompt_ids, n_prompt);
+        if (sel.slot < 0) {
+            return sel;
+        }
+        if (prompt_ids != nullptr && n_prompt > 0) {
+            const size_t cached = slot_prefix_lcp(static_cast<size_t>(sel.slot), prompt_ids, n_prompt);
+            sel.cached_prefix_len = cached;
+            sel.uncached_prompt_tokens = cached < n_prompt ? static_cast<uint64_t>(n_prompt - cached) : 0;
+            // Prefer an active sibling donor metadata tag (never the slot we are about to allocate).
+            size_t best_lcp = 0;
+            for (size_t i = 0; i < slots_.size() && i < slot_prefix_info_.size(); ++i) {
+                if (slots_[i].id == sel.slot || !slots_[i].active() || !slot_prefix_info_[i].valid()) {
+                    continue;
+                }
+                const size_t lcp = slot_prefix_lcp(i, prompt_ids, n_prompt);
+                if (lcp > best_lcp) {
+                    best_lcp = lcp;
+                    sel.active_donor_slot = slots_[i].id;
+                    sel.active_donor_prefix_len = lcp;
+                }
+            }
+        } else {
+            sel.uncached_prompt_tokens = static_cast<uint64_t>(n_prompt);
+        }
+        return sel;
+    }
+
+    SlotSelection pick_slot_for_tokens(const std::vector<int32_t> & prompt_ids) const {
+        return pick_slot_for_tokens(prompt_ids.data(), prompt_ids.size());
+    }
+
+    uint64_t estimate_uncached_prompt_tokens(int slot, const int32_t * prompt_ids, size_t n_prompt) const {
+        if (slot < 0 || slot >= static_cast<int>(slots_.size())) {
+            return static_cast<uint64_t>(n_prompt);
+        }
+        if (slots_.size() <= 1 || prompt_ids == nullptr || n_prompt == 0) {
+            return static_cast<uint64_t>(n_prompt);
+        }
+        const size_t cached = slot_prefix_lcp(static_cast<size_t>(slot), prompt_ids, n_prompt);
+        return cached < n_prompt ? static_cast<uint64_t>(n_prompt - cached) : 0;
+    }
+
     void record_prompt_prefix(int slot, const int32_t * prompt_ids, size_t n_prompt) {
-        if (slot < 0 || slot >= static_cast<int>(slot_prefixes_.size())) {
+        if (slots_.size() <= 1 || slot < 0 || slot >= static_cast<int>(slot_prefix_info_.size())) {
             return;
         }
-        auto & dst = slot_prefixes_[static_cast<size_t>(slot)];
+        auto & dst = slot_prefix_info_[static_cast<size_t>(slot)];
+        dst.clear();
         if (prompt_ids == nullptr || n_prompt == 0) {
-            dst.clear();
             return;
         }
         const size_t copy_n = std::min(n_prompt, kMaxPrefixTokens);
-        dst.assign(prompt_ids, prompt_ids + copy_n);
+        dst.prefix_tokens.assign(prompt_ids, prompt_ids + copy_n);
+        dst.prefix_len  = dst.prefix_tokens.size();
+        dst.prefix_hash = hash_tokens(dst.prefix_tokens.data(), dst.prefix_len);
+        // Tag donor metadata only for an admitted/active slot: the best active sibling sharing prefix.
+        if (slots_[static_cast<size_t>(slot)].active()) {
+            size_t best_lcp = 0;
+            for (size_t i = 0; i < slots_.size() && i < slot_prefix_info_.size(); ++i) {
+                if (static_cast<int>(i) == slot || !slots_[i].active() || !slot_prefix_info_[i].valid()) {
+                    continue;
+                }
+                const size_t lcp = longest_common_prefix(
+                    slot_prefix_info_[i].prefix_tokens, prompt_ids, n_prompt);
+                if (lcp > best_lcp) {
+                    best_lcp       = lcp;
+                    dst.donor_slot = slots_[i].id;
+                }
+            }
+            dst.donor_prefix_len = best_lcp;
+        }
     }
 
     void record_prompt_prefix(int slot, const std::vector<int32_t> & prompt_ids) {
@@ -171,10 +320,38 @@ public:
     }
 
     void clear_prompt_prefix(int slot) {
-        if (slot < 0 || slot >= static_cast<int>(slot_prefixes_.size())) {
+        if (slot < 0 || slot >= static_cast<int>(slot_prefix_info_.size())) {
             return;
         }
-        slot_prefixes_[static_cast<size_t>(slot)].clear();
+        slot_prefix_info_[static_cast<size_t>(slot)].clear();
+    }
+
+    // Prefix metadata accessors (bounded to first kMaxPrefixTokens token IDs).
+    const SharedPrefixSlot * shared_prefix(int slot) const {
+        if (slot < 0 || slot >= static_cast<int>(slot_prefix_info_.size())) {
+            return nullptr;
+        }
+        return &slot_prefix_info_[static_cast<size_t>(slot)];
+    }
+
+    size_t prefix_len(int slot) const {
+        const SharedPrefixSlot * p = shared_prefix(slot);
+        return p != nullptr ? p->prefix_len : 0;
+    }
+
+    uint64_t prefix_hash(int slot) const {
+        const SharedPrefixSlot * p = shared_prefix(slot);
+        return p != nullptr ? p->prefix_hash : 0;
+    }
+
+    int donor_slot(int slot) const {
+        const SharedPrefixSlot * p = shared_prefix(slot);
+        return p != nullptr ? p->donor_slot : -1;
+    }
+
+    size_t donor_prefix_len(int slot) const {
+        const SharedPrefixSlot * p = shared_prefix(slot);
+        return p != nullptr ? p->donor_prefix_len : 0;
     }
 
     int find_slot_by_task(int32_t task_id) const {
@@ -295,6 +472,25 @@ public:
         s.prefill_done    = 0;
 #endif
         s.stop_sent       = false;
+#ifdef NEGCTL_RELEASE_CORRUPT
+        // Planted negative control: wrongly drop the slot's cached prompt prefix on release.
+        if (slot >= 0 && slot < static_cast<int>(slot_prefix_info_.size())) {
+            slot_prefix_info_[static_cast<size_t>(slot)].clear();
+        }
+#else
+        // Keep prefix_tokens/hash/len cached for future reuse after the slot finishes; only the
+        // active donor links are cleared so no slot keeps a stale reference to a released sibling.
+        if (slot >= 0 && slot < static_cast<int>(slot_prefix_info_.size())) {
+            slot_prefix_info_[static_cast<size_t>(slot)].donor_slot       = -1;
+            slot_prefix_info_[static_cast<size_t>(slot)].donor_prefix_len = 0;
+            for (auto & meta : slot_prefix_info_) {
+                if (meta.donor_slot == slot) {
+                    meta.donor_slot       = -1;
+                    meta.donor_prefix_len = 0;
+                }
+            }
+        }
+#endif
     }
 
     // Converts "GEN <max_new> ..." -> "BGEN <slot> <max_new> ... <id,id,...>\n"
@@ -439,7 +635,7 @@ public:
     }
 
 private:
-    static constexpr size_t kMaxPrefixTokens = 4096;
+    static constexpr size_t kMaxPrefixTokens = 512;
 
     static size_t longest_common_prefix(const std::vector<int32_t> & a, const int32_t * b, size_t b_len) {
         const size_t n = std::min(a.size(), b_len);
@@ -450,8 +646,33 @@ private:
         return i;
     }
 
-    std::vector<MultiSlotEntry>        slots_;
-    std::vector<std::vector<int32_t>>  slot_prefixes_;
+    static uint64_t hash_tokens(const int32_t * ids, size_t n) {
+        uint64_t h = 1469598103934665603ULL;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t v = static_cast<uint32_t>(ids[i]);
+            for (int shift = 0; shift < 32; shift += 8) {
+                h ^= static_cast<uint64_t>((v >> shift) & 0xffU);
+                h *= 1099511628211ULL;
+            }
+        }
+        return h;
+    }
+
+    size_t slot_prefix_lcp(size_t slot, const int32_t * prompt_ids, size_t n_prompt) const {
+        if (slot >= slot_prefix_info_.size() || slot_prefix_info_[slot].prefix_len == 0) {
+            return 0;
+        }
+        const auto & meta = slot_prefix_info_[slot];
+#ifdef NEGCTL_PREFIX_NO_EXACT
+        (void) prompt_ids;
+        return std::min(meta.prefix_len, n_prompt);
+#else
+        return longest_common_prefix(meta.prefix_tokens, prompt_ids, n_prompt);
+#endif
+    }
+
+    std::vector<MultiSlotEntry>     slots_;
+    std::vector<SharedPrefixSlot>   slot_prefix_info_;
 };
 
 } // namespace strata_frontend
