@@ -298,6 +298,11 @@ add_library(strata_artifact INTERFACE)
 target_include_directories(strata_artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_artifact INTERFACE strata_warnings)
 
+# UH EXL3 pack format reader/writer + codec (card dd955f): host-only, no CUDA/HIP.
+add_library(strata_exl3_pack STATIC src/core/exl3_pack.cpp)
+target_include_directories(strata_exl3_pack PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(strata_exl3_pack PUBLIC strata_warnings)
+
 add_executable(strata-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(strata-gguf PRIVATE strata_artifact)
 
@@ -318,6 +323,11 @@ else()
                  "registry + ceiling ratchet is NOT being checked in this build")
 endif()
 if(STRATA_BUILD_TESTS)
+  # UH EXL3 pack format (card dd955f): pure-host codec/container/negctl test.
+  add_executable(exl3_pack_test tests/core/exl3_pack_test.cpp)
+  target_link_libraries(exl3_pack_test PRIVATE strata_exl3_pack strata_artifact)
+  add_test(NAME exl3_pack_test COMMAND exl3_pack_test)
+  set_tests_properties(exl3_pack_test PROPERTIES TIMEOUT 60)
   add_executable(logit_bias_test src/core/logit_bias_test.cpp)
   target_include_directories(logit_bias_test PRIVATE include)
   add_test(NAME logit_bias_test COMMAND logit_bias_test)
