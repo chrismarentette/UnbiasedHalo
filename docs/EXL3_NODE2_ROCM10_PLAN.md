@@ -295,3 +295,129 @@ from GitHub/PyPI/AMD indexes into node3 `/tmp`. Raw node2 inventory receipts:
   index listings.
 - No merge, no card-done, no node2 mutation. Card `dc1438` handed to review with OOB to
   `w2:pQS` and taskq note/state.
+
+## 5. W1 pre-stage: node3 wheelhouse + offline isolated-venv bundle (2026-12-30 17:30 EST)
+
+Follow-up to `dc1438`: staged the complete Python 3.14 cp314 / gfx1151 tooling on
+node3 scratch while W0 (`757cb3`) runs on node2. **No node2 contact, no model-weight
+downloads, no system Python/ROCm installs.** Coordinator reports W0 pre-installed the
+isolated venv on node2 from this wheelhouse `requirements.lock` (53 packages) at
+`/home/ctmar/venvs/exl3-rocm10` (`VENV_INSTALL_OK`); W1 therefore needs only the
+fail-closed verify/smoke recipe below, **not** a reinstall/overwrite of that venv.
+
+### 5.1 Staged artifacts (node3 scratch; sync the same paths to node2 for W1)
+
+| Path (under `~/scratch/unbiased-halo/exl3-node2-rocm10-plan/`) | Size / contents |
+|---|---|
+| `wheelhouse/` | **2,181,775,118 bytes** = **53 wheels** + `rocm-10.0.0.tar.gz` meta sdist (54 payload files) + `SHA256SUMS` + `requirements.lock` |
+| `source/exllamav3-v1.7.6.tar.gz` | 10,191,707 B pinned ExLlamaV3 source tag v1.7.6 (`ae654789ee8e...`), sha256 `395e488959e2926fb2d4f3a5be61ed6bcb21c38bdaa7163623475cb080b92d0c`; `source/SHA256SUMS` |
+| `MANIFEST.tsv` / `MANIFEST.json` | every payload filename, normalized package/version, byte size, sha256, exact URL (55 entries incl. source) |
+| `scripts/install_exl3_rocm10_venv.sh` | idempotent offline venv installer + rollback (also committed at repo `scripts/`, copied into scratch `scripts/`) |
+| `scripts/verify_exl3_env.py` | fail-closed import/device smoke (committed at repo `scripts/`) |
+| `scripts/exl3_rocm10_requirements.lock` | 53 exact pins, identical to `wheelhouse/requirements.lock` |
+| `.venv-selftest/` | node3 scratch selftest venv (8.7 GiB extracted; can be deleted after W1) |
+
+Key pinned payloads / SHA256 (full list in `MANIFEST.tsv`):
+
+| Package / file | Bytes | SHA256 |
+|---|---:|---|
+| `torch-2.13.0+rocm10.0.0-cp314-cp314-linux_x86_64.whl` | 202,641,679 | `e1f00f488314b0df571afa46bdf6d0a7537b21776e8e5b0d71ef750299d9eb65` |
+| `amd_torch_device_gfx1151-2.13.0+rocm10.0.0-cp314-cp314-linux_x86_64.whl` | 50,080,892 | `40992103421690e58bf3f0da04fc49b20358a423f2fed77aaff7e459a1cbc68e` |
+| `triton-3.8.0+git4cff872c.rocm10.0.0-cp314-cp314-linux_x86_64.whl` | 427,336,698 | `48accc1ac1a4e15f0b6c4af73dc548aaea626f3f9751ab1d727979d7c1e53832` |
+| `rocm_sdk_core-10.0.0-py3-none-linux_x86_64.whl` | 414,668,671 | `3bf4a72d11aa2a4ee1e90572c73630f937d38c1b7af4dda45b483b54655138a7` |
+| `rocm_sdk_libraries-10.0.0-py3-none-linux_x86_64.whl` | 143,349,785 | `bbe83a550cb8ceeb306abf6d57df6617857a1b19384549526db2ec81a4374e57` |
+| `rocm_sdk_devel-10.0.0-py3-none-linux_x86_64.whl` | 597,982,714 | `867f06bfe06fc26cfbcd5c30cc9ba88d8b4de86345c3295a3885bfd963346086` |
+| `rocm_sdk_device_gfx1151-10.0.0-py3-none-linux_x86_64.whl` | 173,730,308 | `ec705df531e523777a5cd47b2dfadb2272935927c46c122effb11fcdcedb73d0` |
+| `rocm-10.0.0-py3-none-any.whl` (built from AMD sdist `rocm-10.0.0.tar.gz` sha `65b59822...`) | 29,168 | `8aadb828d0c150b798d51babf8ab7452d2c92139dc48be433945ee65663f95f3` |
+| `rocm_bootstrap-0.3.0-py3-none-any.whl` | 30,532 | `62d0160ecdd86f7132dbab9aec257cb2c96327df2592b0633aa6bb56399cc095` |
+| `exllamav3-1.7.6+rocm10.0.torch2.13.0-cp314-cp314-linux_x86_64.whl` | 99,723,495 | `f90236d7660665f868fab69a5c029cc4aa70ceaffbb608a13253cdaa24380d9f` |
+| `transformers-5.27.1-py3-none-any.whl` | 14,024,846 | `fa82934c056b7cbec8f5db14b2a9ed6ea80ca9e61594f35e434ce208ed5f3ca8` |
+| `exllamav3-v1.7.6.tar.gz` (source) | 10,191,707 | `395e488959e2926fb2d4f3a5be61ed6bcb21c38bdaa7163623475cb080b92d0c` |
+
+Dependency closure also includes `tokenizers 0.23.3`, `safetensors 0.8.0`, `numpy 2.6.0`,
+`llguidance 1.11.0`, `marisa-trie 1.4.2`, `pydantic 2.14.4`, `rich 15.0.0`, `ninja 1.13.2`,
+`pillow 13.0.0`, `pyyaml 6.0.5`, `sympy 1.14.0`, `networkx 3.7`, `setuptools 84.2.1`, and
+`transformers` transitives. `peft` is not in ExLlamaV3 v1.7.6's `pyproject.toml` or conversion
+guide and is intentionally omitted; LFM3 conversion needs only the HF dir (`config.json`,
+`tokenizer.json`, `.safetensors`), which the existing bootstrap ruler/GGUF-derived prep supplies.
+All 53 wheels are cp314/abi3/Python-3 for Linux x86_64 (no source builds needed for normal
+install). Exact URLs are in `MANIFEST.tsv`.
+
+### 5.2 Node3 selftest result (offline install validated)
+
+- Offline install into scratch `~/scratch/unbiased-halo/exl3-node2-rocm10-plan/.venv-selftest`
+  using `python3.14 -m venv` + `pip install --no-index --find-links wheelhouse -r requirements.lock`:
+  **RC=0, 53 packages installed**, extracted size 8.7 GiB, log `logs/offline-install-selftest.log`.
+  This exercises the exact wheelhouse/requirements.lock used for the node2 pre-install.
+- `torch 2.13.0+rocm10.0.0`, `torch.version.rocm 10.0.0`, `torch.version.hip 7.15.26333`,
+  `torch.version.cuda None`, `torch.cuda.is_available() True` on node3 (node3 exposes an AMD
+  Vega 10 iGPU as device 0).
+- ExLlamaV3 import on node3 **fails closed** because node3's visible device is
+  `gfx902:xnack-` (wave64) and `exllamav3/util/arch_list.py` rejects non-wave32 devices — expected
+  and desired on node3. With `HIP_VISIBLE_DEVICES=""`, `exllamav3 1.7.6` imports and
+  `exllamav3.ext.is_precompiled_extension_available()` is **True**; `tokenizers 0.23.3`,
+  `safetensors 0.8.0`, `transformers 5.27.1`, `numpy 2.6.0` import OK.
+- `scripts/verify_exl3_env.py` sanity-checked on node3 with no GPU: emits structured JSON and
+  exits 1 on `cuda_available=false` (fail-closed). On node2 gfx1151 wave32 all checks should pass.
+- `scripts/install_exl3_rocm10_venv.sh`: `bash -n` clean; checksum validation + fail-closed
+  non-managed-directory refusal tested on node3. Normal W1 does **not** need to run this script
+  because the coordinator already pre-installed `/home/ctmar/venvs/exl3-rocm10`; use it only for
+  a fresh rebuild after moving/removing that venv (`--replace` handles only managed by this script).
+
+### 5.3 Exact W1 smoke command (node2, after W0/757cb3 finishes)
+
+Assumptions: wheelhouse/source/scripts copied to node2 scratch at
+`/home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/`; pre-installed venv at
+`/home/ctmar/venvs/exl3-rocm10`. **Do not reinstall/overwrite the venv.** Run inside the
+bounded exclusive window so `:8086` cannot co-schedule/reload:
+
+```bash
+# 1) outer exclusive window on node2 (drains/pauses lane, hard-stops :8086, restores :8086 in finally)
+python3 ~/house/jigs/node2-exclusive-window.py run --tag exl3-lfm3 --ports 18092 \
+  --min-mem-gib 80 --timeout-s 2700 -- bash /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/run_exl3_w1.sh
+```
+
+Inside the driver (every node2 command wrapped per policy; `--allow-loaded` is required only
+because the exclusive window intentionally hard-stopped `:8086`):
+
+```bash
+python3 ~/house/jigs/node2-run.py --mode bench --allow-loaded --min-avail-gib 80 \
+  --max-jobs 4 --timeout 300 -- \
+  env -u LD_LIBRARY_PATH -u ROCM_PATH -u ROCM_HOME -u HIP_PATH -u HIP_PLATFORM \
+      -u PYTHONPATH -u PYTHONHOME \
+  /home/ctmar/venvs/exl3-rocm10/bin/python \
+  /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/scripts/verify_exl3_env.py \
+  --expected-gfx gfx1151 --expected-torch 2.13.0+rocm10.0.0 --expected-rocm 10.0.0 \
+  --json-out /home/ctmar/scratch/unbiased-halo/exl3-node2-rocm10-plan/W1_VERIFY_SMOKE.json
+```
+
+If orchestrator instead authorizes a non-stopping bounded slot while `:8086` is confirmed idle
+and no client can trigger auto-reload, replace outer window with
+`python3 ~/house/jigs/node2-run.py --mode bench --require-unloaded --min-avail-gib 80 --max-jobs 4 --timeout 2700 -- <driver>`
+and drop `--allow-loaded`; the exclusive hard-stop + lane pause is the default/safest for any GPU
+quantization work. W1 smoke must exit 0 with `"ok": true`, `gcn_arch_name` starting `gfx1151`,
+`warp_size` 32, `exllamav3_ext_precompiled: true`; any nonzero exit or mismatch is fail-closed
+(abort node2 quant, do not touch venv unless rebuild is explicitly chosen, fall back to node1
+exclusive CUDA window only if node2 genuinely cannot run).
+
+Ready-to-run checklist after `757cb3` teardown:
+1. Confirm W0/window finished and node2 clean (`:8086/running` empty, no bench/build procs, PSI
+   avg10 <=2, MemAvailable >=80 GiB, port 18092 free); copy/verify staged bundle SHA256SUMS and
+   scripts on node2; confirm pre-installed venv exists and is not modified.
+2. Fire the exclusive window above; capture `W1_VERIFY_SMOKE.json` and resource usage
+   (pre/post MemAvailable, PSI) plus `:8086` restore health; verify prod config/binary sha256s
+   unchanged and lane resumed.
+3. On smoke PASS proceed with HF dir byte-check, `convert.py` K=4 (4.0 bpw primary) then optional
+   K=3 (3.0 bpw ladder), and frozen 5x1000-token ruler scoring vs BF16 ref inside the same/next
+   bounded exclusive window; record all receipts. On smoke FAIL stop and report exact failure.
+4. Node2 scratch/disk after W1: venv ~8.7 GiB, wheelhouse ~2.1 GiB; delete node3 `.venv-selftest`
+   and temp logs if desired (node3 has ~205 GiB free). No node2 changes were made by this prep.
+
+### 5.4 Coordination note (pi-node3-hipcc)
+
+No conflict: this prep only wrote node3 scratch (`wheelhouse/`, `source/`, `.venv-selftest/`,
+`scripts/`, `MANIFEST*`) and repo scripts/docs; it did not modify node3 `/opt/rocm`, `/usr`,
+devkit, or system Python, and did not contact node2. `verify_exl3_env.py` explicitly unsets
+`LD_LIBRARY_PATH`/`ROCM_PATH`/`ROCM_HOME`/`HIP_PATH`/`HIP_PLATFORM` and fails closed if they
+point at node2's TheRock 7.14.1 or system ROCm, so the isolated pip ROCm 10.0.0 venv never
+mixes with the live engine stack.
