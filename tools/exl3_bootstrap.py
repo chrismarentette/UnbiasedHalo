@@ -60,14 +60,23 @@ def _require(ok: bool, msg: str) -> None:
 _LAYER_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 
 
+# Verified against pinned ExLlamaV3 source v1.7.6 (commit ae654789ee8e6d836c6f9ff9f9fec0200454c850,
+# exllamav3/architecture/lfm3.py Lfm3Model/Lfm3Config): every key below is the exact tensor/config name that
+# Lfm3Model loads. rope_freqs.weight has no exllamav3 loader consumer (not read by Lfm3Config/Model) and is kept
+# under a lossless extra key.
+EXLLAMAV3_REPO = "https://github.com/turboderp-org/exllamav3"
+EXLLAMAV3_TAG = "v1.7.6"
+EXLLAMAV3_COMMIT = "ae654789ee8e6d836c6f9ff9f9fec0200454c850"
+
+
 def hf_name(name: str) -> tuple[str, bool]:
-    """(proposed HF tensor name, verified_convention). verified=False means LFM3-only spelling to check upstream."""
+    """(HF tensor name, verified_against_exllamav3_v1.7.6). False only for tensors no exllamav3 module reads."""
     if name == "token_embd.weight":
-        return "model.embed_tokens.weight", True
+        return "model.embed_tokens.weight", True            # Embedding key "model.embed_tokens"
     if name == "output_norm.weight":
-        return "model.embedding_norm.weight", True          # llama.cpp LFM2 mapping: model.embedding_norm
+        return "model.embedding_norm.weight", True          # RMSNorm key "model.embedding_norm"
     if name == "rope_freqs.weight":
-        return "model.rotary_emb.inv_freq", False            # derived/ignored by HF loaders
+        return "model.rotary_emb.inv_freq", False           # extra/ignored by exllamav3 Lfm3 (lossless keep)
     m = _LAYER_RE.match(name)
     if not m:
         return name, False
@@ -75,46 +84,27 @@ def hf_name(name: str) -> tuple[str, bool]:
     table = {
         "attn_norm.weight": ("model.layers.{i}.operator_norm.weight", True),
         "ffn_norm.weight": ("model.layers.{i}.ffn_norm.weight", True),
-        "post_attention_norm.weight": ("model.layers.{i}.post_attention_norm.weight", False),
-        "post_ffw_norm.weight": ("model.layers.{i}.post_ffw_norm.weight", False),
-        "ffn_gate.weight": ("model.layers.{i}.feed_forward.gate_proj.weight", True),
-        "ffn_up.weight": ("model.layers.{i}.feed_forward.up_proj.weight", True),
-        "ffn_down.weight": ("model.layers.{i}.feed_forward.down_proj.weight", True),
+        "post_attention_norm.weight": ("model.layers.{i}.post_operator_norm.weight", True),
+        "post_ffw_norm.weight": ("model.layers.{i}.post_ffn_norm.weight", True),
+        # GatedMLP key_up="w3", key_gate="w1", key_down="w2" in Lfm3Model
+        "ffn_gate.weight": ("model.layers.{i}.feed_forward.w1.weight", True),
+        "ffn_up.weight": ("model.layers.{i}.feed_forward.w3.weight", True),
+        "ffn_down.weight": ("model.layers.{i}.feed_forward.w2.weight", True),
         "shortconv.in_proj.weight": ("model.layers.{i}.conv.in_proj.weight", True),
         "shortconv.out_proj.weight": ("model.layers.{i}.conv.out_proj.weight", True),
         "shortconv.conv.weight": ("model.layers.{i}.conv.conv.weight", True),
         "attn_q.weight": ("model.layers.{i}.self_attn.q_proj.weight", True),
         "attn_k.weight": ("model.layers.{i}.self_attn.k_proj.weight", True),
         "attn_v.weight": ("model.layers.{i}.self_attn.v_proj.weight", True),
-        "attn_output.weight": ("model.layers.{i}.self_attn.out_proj.weight", True),
-        "attn_q_norm.weight": ("model.layers.{i}.self_attn.q_layernorm.weight", False),
-        "attn_k_norm.weight": ("model.layers.{i}.self_attn.k_layernorm.weight", False),
-        "attn_gate.weight": ("model.layers.{i}.self_attn.gate_proj.weight", False),
+        "attn_output.weight": ("model.layers.{i}.self_attn.o_proj.weight", True),
+        "attn_q_norm.weight": ("model.layers.{i}.self_attn.q_norm.weight", True),
+        "attn_k_norm.weight": ("model.layers.{i}.self_attn.k_norm.weight", True),
+        "attn_gate.weight": ("model.layers.{i}.self_attn.gate_proj.weight", True),
     }
     if rest not in table:
         return name, False
     fmt, verified = table[rest]
     return fmt.format(i=i), verified
-
-
-def role_of(name: str) -> str:
-    if name == "token_embd.weight":
-        return "embed"
-    if name in ("output_norm.weight", "rope_freqs.weight"):
-        return "norm/rope"
-    if "shortconv.conv" in name:
-        return "conv1d"
-    if ".shortconv." in name:
-        return "shortconv_matrix"
-    if any(x in name for x in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight")):
-        return "attn_matrix"
-    if "attn_" in name:
-        return "attn_norm"
-    if "ffn_" in name and name.endswith(".weight") and "norm" not in name:
-        return "ffn_matrix"
-    if "norm" in name:
-        return "norm"
-    return "other"
 
 
 # ------------------------------------------------------------------------------------------------ probe
@@ -214,35 +204,68 @@ def inspect_gguf(path: pathlib.Path) -> dict:
             quantizable.append(t)
         else:
             dense_only.append(t)
+    def exl3_bytes(k: int, n: int, K: int) -> int:
+        return (k // 16) * (n // 16) * 32 * K + 2 * k + 2 * n   # trellis + fp16 suh/svh
+
+    emb_t = next((t for t in g.tensors if t.name == "token_embd.weight"), None)
     layout = []
     for K in (3, 4):
-        # quantize every quantizable BF16 matrix except the tied token embedding (kept BF16), plus a variant where the
-        # embedding is quantized too; F32 norms/conv/rope and the non-128 attn_gate stay dense.
-        def total(include_embed: bool) -> dict:
+        # ExLlamaV3 convert always writes a separate lm_head (cloned from the tied embed_tokens, quantized at
+        # head_bits, default 6) next to the unquantized embedding table (embed_bits default 16). Also report the
+        # embed-quantized variant and unquantized head.
+        def total(include_embed: bool, head_bits: int) -> dict:
             qbytes = 0
             for t in quantizable:
                 if t.name == "token_embd.weight" and not include_embed:
                     continue
                 k, n = int(t.shape[0]), int(t.shape[1])
-                qbytes += (k // 16) * (n // 16) * 32 * K + 2 * k + 2 * n   # trellis + fp16 suh/svh
+                qbytes += exl3_bytes(k, n, K)
             dbytes = sum(t.expected_bytes() or 0 for t in dense_only)
-            if not include_embed:
-                emb = next((t for t in g.tensors if t.name == "token_embd.weight"), None)
-                if emb is not None:
-                    dbytes += emb.expected_bytes() or 0
-            return {"quant_bytes": qbytes, "dense_bytes": dbytes, "total_bytes": qbytes + dbytes,
-                    "total_gib": round((qbytes + dbytes) / 2**30, 3)}
-        layout.append({"K": K, "bpw": float(K), "embed_bf16": total(False), "embed_exl3": total(True)})
+            head_bytes = 0
+            if emb_t is not None:
+                lk, ln = int(emb_t.shape[0]), int(emb_t.shape[1])
+                if not include_embed:
+                    dbytes += emb_t.expected_bytes() or 0
+                head_bytes = (lk * ln * 2) if head_bits == 16 else exl3_bytes(lk, ln, head_bits)
+            return {"quant_bytes": qbytes, "dense_bytes": dbytes, "lm_head_bytes": head_bytes,
+                    "total_bytes": qbytes + dbytes + head_bytes,
+                    "total_gib": round((qbytes + dbytes + head_bytes) / 2**30, 3)}
+        layout.append({
+            "K": K, "bpw": float(K),
+            "embed_bf16": total(False, 16),
+            "embed_exl3": total(True, K),
+            "exllamav3_default_head6_embed16": total(False, 6),
+            "head4_embed16": total(False, 4),
+        })
 
-    # 6. proposed HF config (keys derived from GGUF metadata; keep source key beside each)
+    # 6. HF config verified against ExLlamaV3 v1.7.6 Lfm3Config (exllamav3/architecture/lfm3.py):
+    #    required keys without defaults: hidden_size, num_attention_heads, intermediate_size, norm_eps,
+    #    num_hidden_layers; optional: head_dim, num_key_value_heads, conv_L_cache (default 3), conv_bias (must
+    #    be False if present), hidden_act (must be "silu"), use_sandwich_norm (default True), sliding_window,
+    #    tie_word_embeddings, layer_types (values conv / full_attention / sliding_attention), rope_parameters.
+    sw = md.get(f"{arch}.attention.sliding_window_pattern") if arch else None
     layer_types = []
     if kv:
-        layer_types = ["conv" if h == 0 else "full_attention" for h in kv]
-    sw = md.get(f"{arch}.attention.sliding_window_pattern") if arch else None
+        if sw is not None and len(sw) != len(kv):
+            issues.append(f"sliding_window_pattern length {len(sw)} != head_count_kv length {len(kv)}")
+        for i, h in enumerate(kv):
+            if h == 0:
+                layer_types.append("conv")
+            elif sw is not None and i < len(sw) and sw[i]:
+                layer_types.append("sliding_attention")
+            else:
+                layer_types.append("full_attention")
+    rope_full_theta = md.get(f"{arch}.rope.freq_base") if arch else None
+    rope_slide_theta = md.get(f"{arch}.rope.freq_base_swa") if arch else None
     proposed_config = {
-        "_status": "PROPOSED - verify against upstream ExLlamaV3 Lfm3ForCausalLM / HF config before quantizing",
+        "_status": "key names and values verified against ExLlamaV3 v1.7.6 Lfm3ForCausalLM and matched against "
+                   "the text_config of LiquidAI/LFM3-Omni-2B config.json (small metadata fetch, verification only; "
+                   "emitted config is derived from the on-hand GGUF)",
         "architectures": ["Lfm3ForCausalLM"],
         "model_type": arch,
+        "bos_token_id": md.get("tokenizer.ggml.bos_token_id"),
+        "eos_token_id": md.get("tokenizer.ggml.eos_token_id"),
+        "pad_token_id": md.get("tokenizer.ggml.padding_token_id"),
         "hidden_size": md.get(f"{arch}.embedding_length"),
         "intermediate_size": md.get(f"{arch}.feed_forward_length"),
         "num_hidden_layers": n_layer,
@@ -251,20 +274,29 @@ def inspect_gguf(path: pathlib.Path) -> dict:
         "head_dim": md.get(f"{arch}.attention.key_length"),
         "vocab_size": len(toks),
         "max_position_embeddings": md.get(f"{arch}.context_length"),
-        "rms_norm_eps": md.get(f"{arch}.attention.layer_norm_rms_epsilon"),
-        "rope_theta": md.get(f"{arch}.rope.freq_base"),
-        "rope_theta_swa": md.get(f"{arch}.rope.freq_base_swa"),
-        "sliding_window": md.get(f"{arch}.attention.sliding_window"),
-        "sliding_window_pattern": sw,
-        "layer_types": layer_types,
+        "initializer_range": 0.02,
+        # GGUF stores the F32 approximation of 1e-5; round to the decimal the source config carries
+        "norm_eps": (round(md.get(f"{arch}.attention.layer_norm_rms_epsilon"), 12)
+                     if isinstance(md.get(f"{arch}.attention.layer_norm_rms_epsilon"), (int, float))
+                     else md.get(f"{arch}.attention.layer_norm_rms_epsilon")),
         "conv_L_cache": md.get(f"{arch}.shortconv.l_cache"),
-        "bos_token_id": md.get("tokenizer.ggml.bos_token_id"),
-        "eos_token_id": md.get("tokenizer.ggml.eos_token_id"),
-        "pad_token_id": md.get("tokenizer.ggml.padding_token_id"),
+        "conv_bias": False,
+        "use_sandwich_norm": True,
+        "use_cache": True,
+        "sliding_window": md.get(f"{arch}.attention.sliding_window"),
+        "layer_types": layer_types,
+        "rope_parameters": {
+            "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": rope_full_theta,
+                               "rope_type": "default"},
+            "sliding_attention": {"rope_theta": rope_slide_theta, "rope_type": "default"},
+        },
         "tie_word_embeddings": not any(t.name == "output.weight" for t in g.tensors),
         "_sources": {
-            "layer_types": f"{arch}.attention.head_count_kv (0 -> conv, >0 -> full_attention)",
+            "layer_types": f"{arch}.attention.head_count_kv (0 -> conv) + "
+                           f"{arch}.attention.sliding_window_pattern (True -> sliding_attention)",
             "num_key_value_heads": f"nonzero value in {arch}.attention.head_count_kv",
+            "rope_parameters": f"{arch}.rope.freq_base / {arch}.rope.freq_base_swa",
+            "upstream": f"{EXLLAMAV3_REPO} {EXLLAMAV3_TAG} ({EXLLAMAV3_COMMIT}) exllamav3/architecture/lfm3.py",
         },
     }
 
@@ -292,6 +324,9 @@ def inspect_gguf(path: pathlib.Path) -> dict:
             "has_chat_template": bool(md.get("tokenizer.chat_template")),
         },
         "proposed_config": proposed_config,
+        "exllamav3_upstream": {"repo": EXLLAMAV3_REPO, "tag": EXLLAMAV3_TAG, "commit": EXLLAMAV3_COMMIT,
+                               "verified_config_and_tensor_keys": "exllamav3/architecture/lfm3.py, "
+                               "modules/short_conv.py, modules/attn.py, modules/mlp.py"},
         "proposed_tensor_map": tensors,
         "unmapped": unmapped,
         "unverified_names": unverified,
@@ -322,10 +357,10 @@ def cmd_probe(a) -> int:
         print(f"  ... {len(r['dense_only']) - 8} more (see --json)")
     for row in r["footprint"]:
         e = row["embed_bf16"]
-        x = row["embed_exl3"]
-        print(f"EXL3 K={row['K']}: embed_bf16 total {e['total_gib']:.3f} GiB "
-              f"(quant {e['quant_bytes'] / 2**20:.0f} MiB + dense {e['dense_bytes'] / 2**20:.0f} MiB); "
-              f"embed_exl3 total {x['total_gib']:.3f} GiB")
+        d = row["exllamav3_default_head6_embed16"]
+        print(f"EXL3 K={row['K']}: converter default (head6/embed16) total {d['total_gib']:.3f} GiB "
+              f"(quant {d['quant_bytes'] / 2**20:.0f} + dense embed {d['dense_bytes'] / 2**20:.0f} + "
+              f"lm_head {d['lm_head_bytes'] / 2**20:.0f} MiB); embed_bf16/head16 {e['total_gib']:.3f} GiB")
     print(f"unmapped ({len(r['unmapped'])}): {r['unmapped'][:10]}")
     print(f"unverified-name-convention tensors ({len(r['unverified_names'])}): {r['unverified_names'][:10]}")
     if r["issues"]:
@@ -363,9 +398,13 @@ def cmd_tokenize(a) -> int:
         text_hashes[name] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         print(f"{name}: {len(ids)} tokens, kept {a.seg_tokens}")
     out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        source_set = str(set_dir.resolve().relative_to(HERE.parent.resolve()))
+    except ValueError:
+        source_set = set_dir.name
     payload = {
         "version": "v1_lfm3",
-        "source_set": str(set_dir),
+        "source_set": source_set,
         "source_text_sha256": text_hashes,
         "gguf": {"name": gguf.name, "size": gguf.stat().st_size},
         "tokenizer": {"model": "gpt2", "pre": "lfm2", "vocab": len(tok.tokens)},
@@ -413,7 +452,7 @@ def _write_synthetic_gguf(path: pathlib.Path, tensor_type: int) -> None:
         struct.pack("<IQ", tensor_type, 0)
     pos = len(head) + len(body) + len(tinfo)
     data_start = (pos + 31) // 32 * 32
-    payload_size = 32 * 4 if tensor_type == 0 else (32 * 64 // 32 * 18 if tensor_type == 2 else 32 * 64 * 2)
+    payload_size = 32 * 64 * 4 if tensor_type == 0 else (32 * 64 // 32 * 18 if tensor_type == 2 else 32 * 64 * 2)
     path.write_bytes(head + body + tinfo + b"\0" * (data_start - pos) + b"\0" * payload_size)
 
 
