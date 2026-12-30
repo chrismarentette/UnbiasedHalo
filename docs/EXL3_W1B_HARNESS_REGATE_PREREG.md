@@ -43,8 +43,9 @@ is needed.
   `argmax_matches_tokens` true / argmaxes equal tokens, and repeat token/EOS determinism (`repeat_matches` true,
   `repeat_token_ids` >= 2 identical runs).
 - New `P0_greedy_policy_parity_ref_vs_exl3_4`: ref and EXL3 must share identical prompts/prompt ids and policy
-  (`max_new_tokens`, sampler, stop_conditions, stop_on_loop, decode_special_tokens, greedy_repeats), and identical
-  per-prompt `eos_reason` termination behavior. Token divergence under greedy is reported descriptively (prefix
+  (`max_new_tokens`, sampler, stop_conditions, stop_on_loop, decode_special_tokens, greedy_repeats), canonical
+  `GREEDY_PROMPTS` content (tampered identical trivial prompts fail closed), and identical per-prompt `eos_reason`
+  termination behavior. Token divergence under greedy is reported descriptively (prefix
   equality/margins), not required exact, because BF16 ref vs quant near-tie token divergence is expected.
 - **Repetition is not waived:** loop metrics remain in the receipt/report; it cannot fail a finite/bounded/
   deterministic/policy-parity run of this base model (rationale above), while non-finite/error/unbounded/partial/
@@ -68,6 +69,9 @@ is needed.
   - `max_argmax_mismatch = 2 * baseline_argmax_mismatch` (zero when baseline is zero)
   plus same-policy/positions/finite checks and fail-closed missing baseline/receipt. Detail records baseline and
   EXL3 deltas/argmax/mean KL plus applied tolerances.
+- Range/gate receipt bindings: greedy docs and reload TSVs are bound to their pipeline receipt `outputs[path].sha256`
+  + size (fail-closed if receipt/path missing or bytes tampered). Greedy receipt paths are passed to `gate` via
+  `--greedy-ref-receipt` / `--greedy-exl3-4-receipt`.
 - Negctls/tamper tests: missing baseline, non-finite baseline/reload, noisy baseline > hard cap, reload delta
   above 4x calibrated baseline, topk delta 0.5 tamper, partial/wrong `limit_positions` policy mismatch all fail;
   calibrated in-noise delta passes (zero-baseline still enforces 1e-5 floor and 0 argmax mismatch).
@@ -131,9 +135,21 @@ gate completes and cold review is green. **No node2 job was started by this work
 
 ## 6. Node3 verification receipts (this branch)
 
-- `python3 tools/test_exl3_quant_pipeline.py -v`: 22/22 PASS (includes new greedy determinism/nonfinite/bounded/
+- `python3 tools/test_exl3_quant_pipeline.py -v`: 23/23 PASS (includes new greedy determinism/nonfinite/bounded/
   policy-EOS negctls and reload baseline-calibration/tamper/missing/policy negctls).
 - `python3 tools/exl3_quant_pipeline.py selftest`: PASS.
 - `bash -n scripts/run_exl3_w1b.sh` + `bash scripts/run_exl3_w1b.sh --dry-run`: 4 phases
   `load,greedy,reload,gate` (`exl3-w1b`) PASS.
 - Existing node3 selftests re-run: `tools/test_exl3_bootstrap.py`, `tools/test_exl3_ruler.py` (see report).
+
+## 7. Cold-review rework (commit after 3d47df3f2)
+
+- **P0 fixed:** `scripts/run_exl3_w1b.sh` `LOAD_CMD` embedded Python used single quotes inside the shell
+  single-quoted script (bash stripped them -> `NameError` in load phase). Inner Python strings now use double quotes;
+  added `test_w1b_driver_embedded_scripts_parse` which verifies `bash -n`, extracts every `*_CMD` block, rejects
+  embedded single quotes, `bash -n` parses each embedded command, Python-compiles the embedded LOAD_CMD heredoc, and
+  asserts `--dry-run` emits only `load,greedy,reload,gate` with `--gate exl3-w1b`.
+- **P2 fixed:** `validate_greedy_pair` now enforces canonical `GREEDY_PROMPTS` for both docs; tampered identical
+  non-canonical prompt docs fail parity (negctl added).
+- **P3 fixed:** `validate_greedy` requires `repeat_eos_reasons` present (>=2) and identical; gate binds greedy docs
+  and reload/base-reload TSVs to receipt output sha256+size with fail-closed tamper negctls.

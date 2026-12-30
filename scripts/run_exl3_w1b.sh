@@ -150,7 +150,7 @@ for name in ("ref", "exl3_4", "exl3_3"):
     if meta.get("ruler_sha256") != want[ruler]:
         issues.append(f"{name}: base ruler_sha mismatch")
     if meta.get("limit_positions") is not None or meta.get("positions_total") != 4995 or meta.get("bos") is not False:
-        issues.append(f"{name}: base score is not full no-bos 4995 policy: limit={meta.get('limit_positions')} pos={meta.get('positions_total')} bos={meta.get('bos')}")
+        issues.append(f"{name}: base score is not full no-bos 4995 policy: limit={meta.get("limit_positions")} pos={meta.get("positions_total")} bos={meta.get("bos")}")
     receipt_path = rec / f"score_{name}.json"
     if receipt_path.is_file():
         rr = json.loads(receipt_path.read_text())
@@ -220,6 +220,8 @@ set -euo pipefail
   --reload-baseline-tsv "$EXL3_SCORES/ref_reload.tsv" \
   --greedy-ref "$EXL3_SCORES/greedy_ref.json" \
   --greedy-exl3-4 "$EXL3_SCORES/greedy_exl3_4.json" \
+  --greedy-ref-receipt "$EXL3_RECEIPTS/score_greedy_ref.json" \
+  --greedy-exl3-4-receipt "$EXL3_RECEIPTS/score_greedy_exl3_4.json" \
   --out "$EXL3_RECEIPTS/gate.json"
 '
 run_phase gate 120 bash -c "$GATE_CMD"

@@ -1045,8 +1045,13 @@ def validate_greedy(doc: dict, expected_prompts: int = 3) -> dict:
             if any(list(r) != list(ids) for r in rep_ids):
                 issues.append(f"prompt {i}: greedy repeats are not deterministic")
         rep_eos = p.get("repeat_eos_reasons")
-        if rep_eos is not None and any(x != reason for x in rep_eos):
-            issues.append(f"prompt {i}: greedy repeat eos_reason drift {rep_eos!r}")
+        if not isinstance(rep_eos, list) or len(rep_eos) < 2:
+            issues.append(f"prompt {i}: repeat_eos_reasons missing (<2 runs)")
+        else:
+            if repeats is not None and len(rep_eos) != repeats:
+                issues.append(f"prompt {i}: repeat_eos_reasons len {len(rep_eos)} != greedy_repeats={repeats}")
+            if any(x != reason for x in rep_eos):
+                issues.append(f"prompt {i}: greedy repeat eos_reason drift {rep_eos!r}")
         if p.get("repeat_matches") is not True:
             issues.append(f"prompt {i}: repeat_matches={p.get('repeat_matches')!r}")
     return {"ok": not issues, "issues": issues}
@@ -1064,11 +1069,16 @@ def validate_greedy_pair(ref_doc: dict, run_doc: dict) -> dict:
     ap = run_doc.get("prompts") or []
     if len(rp) != len(ap):
         issues.append(f"prompt count mismatch {len(rp)} != {len(ap)}")
+    if len(rp) != len(GREEDY_PROMPTS):
+        issues.append(f"prompt count {len(rp)} != canonical {len(GREEDY_PROMPTS)}")
     rows = []
     for i in range(min(len(rp), len(ap))):
         r, a = rp[i], ap[i]
         if r.get("prompt") != a.get("prompt") or r.get("prompt_ids") != a.get("prompt_ids"):
             issues.append(f"prompt {i}: prompt/prompt_ids differ")
+        if i >= len(GREEDY_PROMPTS) or r.get("prompt") != GREEDY_PROMPTS[i] or a.get("prompt") != GREEDY_PROMPTS[i]:
+            issues.append(f"prompt {i}: not canonical GREEDY_PROMPTS[{i}] "
+                          f"(ref={r.get('prompt')!r} run={a.get('prompt')!r})")
         if r.get("eos_reason") != a.get("eos_reason"):
             issues.append(f"prompt {i}: eos_reason mismatch ref={r.get('eos_reason')!r} "
                           f"run={a.get('eos_reason')!r}")
@@ -1108,6 +1118,27 @@ def greedy_parity(ref_doc: dict, run_doc: dict) -> dict:
             "run_margin_at_divergence": am[div] if div is not None and div < len(am) else None,
         })
     return {"prompts": rows, "all_prefix_equality": sum(x["prefix_equality"] for x in rows) / max(len(rows), 1)}
+
+def _bind_receipt_output(receipt: dict | None, path: Any, label: str) -> tuple[bool, list[str]]:
+    """Bind an artifact file to its pipeline receipt output sha256:size (fail-closed)."""
+    if receipt is None:
+        return False, [f"{label}: missing receipt (fail-closed)"]
+    if path is None:
+        return False, [f"{label}: missing artifact path (fail-closed)"]
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return False, [f"{label}: artifact missing {p}"]
+    outputs = receipt.get("outputs") or {}
+    ent = outputs.get(str(p))
+    if ent is None:
+        return False, [f"{label}: receipt has no output entry for {p}"]
+    got_sha = sha256_file(p)
+    if ent.get("sha256") != got_sha:
+        return False, [f"{label}: receipt output sha256 mismatch for {p}: {got_sha} != {ent.get('sha256')}"]
+    if ent.get("size") is not None and int(ent["size"]) != p.stat().st_size:
+        return False, [f"{label}: receipt output size mismatch for {p}: {p.stat().st_size} != {ent.get('size')}"]
+    return True, []
+
 
 def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> dict:
     """Pure gate evaluator over loaded receipts/TSVs/greedy docs.
@@ -1173,6 +1204,14 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
 
     gr = validate_greedy(receipts.get("greedy_ref") or {})
     g4 = validate_greedy(receipts.get("greedy_exl3_4") or {})
+    gr_bind_ok, gr_bind_issues = _bind_receipt_output(
+        receipts.get("greedy_ref_receipt"), receipts.get("greedy_ref_path"), "greedy_ref")
+    g4_bind_ok, g4_bind_issues = _bind_receipt_output(
+        receipts.get("greedy_exl3_4_receipt"), receipts.get("greedy_exl3_4_path"), "greedy_exl3_4")
+    gr["issues"] = gr["issues"] + gr_bind_issues
+    g4["issues"] = g4["issues"] + g4_bind_issues
+    gr["ok"] = bool(gr["ok"] and gr_bind_ok)
+    g4["ok"] = bool(g4["ok"] and g4_bind_ok)
     add("P0_greedy_terminates_ref", gr["ok"], gr["issues"])
     add("P0_greedy_terminates_exl3_4", g4["ok"], g4["issues"])
     gpair = validate_greedy_pair(receipts.get("greedy_ref") or {}, receipts.get("greedy_exl3_4") or {})
@@ -1203,6 +1242,8 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
         mb = cmpb["metrics"]["all"]
         srb = receipts.get("score_reload_baseline") or {}
         rb_finite = bool((srb.get("score_metadata") or {}).get("all_finite")) and bool(rb_meta.get("all_finite"))
+        rb_bind_ok, rb_bind_issues = _bind_receipt_output(
+            srb, receipts.get("reload_baseline_tsv"), "reload_baseline")
         same_b, same_b_checks = _same_policy(ref_meta, rb_meta,
                                              sum(len(v) for v in ref_run.values()),
                                              sum(len(v) for v in rb.values()))
@@ -1210,7 +1251,7 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
         base_pos_expected = int(ref_meta.get("positions_total") or 0)
         base_am_frac = mb["argmax_mismatch"] / max(mb["positions"], 1)
         baseline_ok = bool(
-            cmpb["ok"] and same_b and mb["positions"] > 0 and
+            cmpb["ok"] and same_b and rb_bind_ok and mb["positions"] > 0 and
             mb["positions"] == base_pos_expected and rb_finite and
             mb["max_abs_target_logp_delta"] <= RELOAD_BASELINE_HARD_MAX_LOGP_DELTA and
             mb["max_abs_topk_logp_delta"] <= RELOAD_BASELINE_HARD_MAX_LOGP_DELTA and
@@ -1218,7 +1259,8 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
         )
         baseline_metrics = mb
         baseline_detail = {
-            "issues": cmpb["issues"], "same_policy": same_b, "same_policy_checks": same_b_checks,
+            "issues": cmpb["issues"], "receipt_binding_issues": rb_bind_issues,
+            "same_policy": same_b, "same_policy_checks": same_b_checks,
             "positions": mb["positions"], "positions_expected": base_pos_expected,
             "finite": rb_finite,
             "max_abs_target_logp_delta": mb["max_abs_target_logp_delta"],
@@ -1238,6 +1280,7 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
         m = cmpr["metrics"]["all"]
         sr = receipts.get("score_reload") or {}
         reload_finite = bool((sr.get("score_metadata") or {}).get("all_finite")) and bool(run_r_meta.get("all_finite"))
+        r_bind_ok, r_bind_issues = _bind_receipt_output(sr, receipts.get("reload_tsv"), "reload")
         same_r, same_r_checks = _same_policy(run4_meta, run_r_meta,
                                              sum(len(v) for v in run4.values()),
                                              sum(len(v) for v in run_r.values()))
@@ -1246,13 +1289,14 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
             tol_kd = max(RELOAD_MAX_LOGP_DELTA, RELOAD_NOISE_FACTOR * baseline_metrics["max_abs_topk_logp_delta"])
             allowed_am = int(baseline_metrics["argmax_mismatch"] * RELOAD_ARGMAX_FACTOR)
             reload_ok = bool(
-                cmpr["ok"] and same_r and m["positions"] > 0 and
+                cmpr["ok"] and same_r and r_bind_ok and m["positions"] > 0 and
                 m["positions"] == int(run4_meta.get("positions_total") or 0) and reload_finite and
                 m["max_abs_target_logp_delta"] <= tol_td and
                 m["max_abs_topk_logp_delta"] <= tol_kd and
                 m["argmax_mismatch"] <= allowed_am
             )
-            reload_detail = {"issues": cmpr["issues"], "same_policy": same_r,
+            reload_detail = {"issues": cmpr["issues"], "receipt_binding_issues": r_bind_issues,
+                             "same_policy": same_r,
                              "same_policy_checks": same_r_checks, "positions": m["positions"],
                              "positions_expected": int(run4_meta.get("positions_total") or 0),
                              "max_abs_target_logp_delta": m["max_abs_target_logp_delta"],
@@ -1336,6 +1380,10 @@ def cmd_gate(a) -> int:
         "greedy_ref": read_json(a.greedy_ref) if a.greedy_ref else None,
         "greedy_exl3_4": read_json(a.greedy_exl3_4) if a.greedy_exl3_4 else None,
         "greedy_exl3_3": read_json(a.greedy_exl3_3) if a.greedy_exl3_3 else None,
+        "greedy_ref_path": pathlib.Path(a.greedy_ref) if a.greedy_ref else None,
+        "greedy_exl3_4_path": pathlib.Path(a.greedy_exl3_4) if a.greedy_exl3_4 else None,
+        "greedy_ref_receipt": read_json(a.greedy_ref_receipt) if a.greedy_ref_receipt else None,
+        "greedy_exl3_4_receipt": read_json(a.greedy_exl3_4_receipt) if a.greedy_exl3_4_receipt else None,
     }
     report = evaluate_gate(receipts, expected_positions=a.expected_positions)
     if a.out:
@@ -1800,6 +1848,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--greedy-ref")
     g.add_argument("--greedy-exl3-4")
     g.add_argument("--greedy-exl3-3")
+    g.add_argument("--greedy-ref-receipt")
+    g.add_argument("--greedy-exl3-4-receipt")
     g.add_argument("--expected-positions", type=int)
     g.add_argument("--out")
     g.set_defaults(fn=cmd_gate)
