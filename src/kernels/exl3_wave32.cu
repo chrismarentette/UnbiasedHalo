@@ -31,13 +31,33 @@ constexpr int kTileWordsMax = 64;
 
 struct BlockSmem {
     __half xhat[kMaxVerifyT * kChunkInputs];   // [T][128] rotated FP16 activations (2 KB)
-    float out[kMaxVerifyT * kBand];            // [T][128] raw tile sums before output rotation (2 KB)
     uint32_t stage[kWarpsPerBlock * kStageWordsPerWarp];   // per-wave tile staging for K != 4 (2 KB)
     // Per-lane FP32 chunk accumulators (columns g, g+8 per token, 8 KB). Kept in LDS because the T=4 register
     // array alone costs 8 VGPR per lane; only touched once per 128-input chunk, so the LDS traffic is negligible
     // and the GEMV kernels stay under the 64-VGPR budget with zero spills.
     float facc[kWarpsPerBlock][kMaxVerifyT][2][kWaveLanes];
 };
+
+// Split-K partial-sum workspace. The launcher caches one device buffer and grows it on demand; calls are
+// serialized on the caller's stream (the same buffer is reused by repeated launches in a stream, and a resize
+// synchronizes the device before freeing the old buffer). No caller-visible API change.
+float* g_split_partial = nullptr;
+size_t g_split_partial_floats = 0;
+
+float* split_partial_workspace(size_t floats) {
+    if (g_split_partial != nullptr && floats <= g_split_partial_floats) return g_split_partial;
+    if (g_split_partial != nullptr) {
+        (void) cudaDeviceSynchronize();
+        (void) cudaFree(g_split_partial);
+        g_split_partial = nullptr;
+        g_split_partial_floats = 0;
+    }
+    void* p = nullptr;
+    if (cudaMalloc(&p, floats * sizeof(float)) != cudaSuccess) return nullptr;
+    g_split_partial = static_cast<float*>(p);
+    g_split_partial_floats = floats;
+    return g_split_partial;
+}
 
 __device__ __forceinline__ uint32_t h2u(__half2 h) {
     uint32_t u = 0;
@@ -179,7 +199,7 @@ __device__ __forceinline__ void had128_dev(float (&v)[4], int lane) {
 }
 
 template <int K, int CB>
-__global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) {
+__global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a, float* partial, int splits) {
     __shared__ __align__(16) BlockSmem sm;
     const int lane = (int) (threadIdx.x & 31u);
     const int warp = (int) (threadIdx.x >> 5);
@@ -190,6 +210,10 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
     const int tc = (int) blockIdx.x * kWarpsPerBlock + warp;
     const int t4 = lane & 3;
     const int g = lane >> 2;
+    const int split = (int) blockIdx.y;
+    const int total_chunks = a.m.k / kChunkInputs;
+    const int chunk_begin = (int) ((long long) total_chunks * split / splits);
+    const int chunk_end = (int) ((long long) total_chunks * (split + 1) / splits);
 
     __half2 hacc_a[kMaxVerifyT], hacc_b[kMaxVerifyT];
 #pragma unroll
@@ -200,7 +224,7 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
         sm.facc[warp][tok][1][lane] = 0.0f;
     }
 
-    for (int k0 = 0; k0 < a.m.k; k0 += kChunkInputs) {
+    for (int k0 = chunk_begin * kChunkInputs; k0 < chunk_end * kChunkInputs; k0 += kChunkInputs) {
         // One wave per token rotates that token's 128-input chunk into FP16 in shared memory.
         if (warp < T) {
             if (a.xhat != nullptr) {
@@ -279,7 +303,8 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
         __syncthreads();
     }
 
-    // Sum the four input-row quartets (lanes with the same g = lane >> 2, differing in t4 = lane & 3).
+    // Sum the four input-row quartets (lanes with the same g = lane >> 2, differing in t4 = lane & 3) and
+    // write this split's partial output (one raw sum per output column per token) to global workspace.
 #pragma unroll
     for (int tok = 0; tok < kMaxVerifyT; ++tok) {
         if (tok < T) {
@@ -290,28 +315,48 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
             sb = __fadd_rn(sb, strata::kernels::w32::xor_float(sb, 1));
             sb = __fadd_rn(sb, strata::kernels::w32::xor_float(sb, 2));
             if (t4 == 0) {
-                sm.out[tok * kBand + warp * kTile + g] = sa;
-                sm.out[tok * kBand + warp * kTile + g + 8] = sb;
+                const int c = (int) blockIdx.x * kBand + warp * kTile + g;
+                float* dst = partial + ((size_t) split * T + tok) * (size_t) a.m.n;
+                dst[c] = sa;
+                dst[c + 8] = sb;
             }
         }
     }
-    __syncthreads();
+}
 
-    // Output rotation H(y') * svh, optional alpha/bias, one wave per token.
-    if (warp < T) {
-        float v[4];
+// Merge the split-K partials in deterministic split order, then run the output rotation H(raw) * svh with
+// optional alpha/bias. One wave per (Hadamard-128 band, token); grid = (n/128, T).
+__global__ void __launch_bounds__(kWaveLanes) wave32_gemv_reduce_kernel(Wave32Args a, const float* partial,
+                                                                        int splits) {
+    const int lane = (int) threadIdx.x;
+    const int band = (int) blockIdx.x;
+    const int tok = (int) blockIdx.y;
+    const int base = band * kBand;
+    float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = sm.out[warp * kBand + lane * 4 + i];
-        had128_dev(v, lane);
-        const int base = (int) blockIdx.x * kBand;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int c = base + lane * 4 + i;
-            const float sv = strata::kernels::f32_from_f16(a.m.svh[c]);
-            const float b = a.bias != nullptr ? a.bias[c] : 0.0f;
-            a.y[(size_t) warp * a.y_stride + c] =
-                __fmaf_rn(__fmul_rn(a.alpha, v[i]), sv, b);
+    for (int i = 0; i < 4; ++i) v[i] = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float4 pv = reinterpret_cast<const float4*>(
+            partial + ((size_t) s * a.T + tok) * (size_t) a.m.n + base)[lane];
+        if (s == 0) {
+            v[0] = pv.x;
+            v[1] = pv.y;
+            v[2] = pv.z;
+            v[3] = pv.w;
+        } else {
+            v[0] = __fadd_rn(v[0], pv.x);
+            v[1] = __fadd_rn(v[1], pv.y);
+            v[2] = __fadd_rn(v[2], pv.z);
+            v[3] = __fadd_rn(v[3], pv.w);
         }
+    }
+    had128_dev(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = base + lane * 4 + i;
+        const float sv = strata::kernels::f32_from_f16(a.m.svh[c]);
+        const float b = a.bias != nullptr ? a.bias[c] : 0.0f;
+        a.y[(size_t) tok * a.y_stride + c] = __fmaf_rn(__fmul_rn(a.alpha, v[i]), sv, b);
     }
 }
 
@@ -343,14 +388,67 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_reconstruct_inner_kernel(W
     a.dst[(size_t) (r0 + 9) * ds + c0 + 8] = (uint16_t) (f[3] >> 16);
 }
 
+int sm_count_cached() {
+    static int n = 0;
+    if (n <= 0) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) v = 1;
+        n = v;
+    }
+    return n;
+}
+
+// Choose the split-K factor. The GEMV grid owns one block per (128-output band, K split); with only n/128
+// blocks the T=1 large-matrix launch ran at ~40% occupancy (~0.45x stream). Split at 128-input chunk
+// boundaries so blocks = bands*splits fills the resident block budget (4 blocks/SM from launch_bounds) with
+// minimal wave tail and negligible partial-buffer traffic. Splits depend only on shape, so T=1 and T=4 use
+// the identical arithmetic tree and remain bitwise equal.
+int choose_splits(const Wave32Args& a) {
+    const int bands = a.m.n / kBand;
+    const int chunks = a.m.k / kChunkInputs;
+    const int resident = 4 * sm_count_cached();
+    const int max_splits = chunks < 32 ? chunks : 32;
+    if (max_splits <= 1) return 1;
+    int best = 1;
+    // Normalized time ~ ceil(bands*s / resident) * (chunks / s); minimize batches/s, tie -> smaller s.
+    double best_score = 1e30;
+    for (int s = 1; s <= max_splits; ++s) {
+        const int blocks = bands * s;
+        const int batches = (blocks + resident - 1) / resident;
+        const double score = static_cast<double>(batches) / static_cast<double>(s);
+        if (score < best_score - 1e-12) {
+            best_score = score;
+            best = s;
+        }
+    }
+    return best;
+}
+
 template <int K, int CB>
 bool launch_gemv_k(const Wave32Args& a, cudaStream_t stream) {
-    const dim3 grid((unsigned) (a.m.n / kBand));
+    const int splits = choose_splits(a);
+    const size_t need = (size_t) splits * (size_t) a.T * (size_t) a.m.n;
+    float* partial = split_partial_workspace(need);
+    if (partial == nullptr) {
+        std::fprintf(stderr, "exl3_wave32 gemv: split-K workspace allocation failed\n");
+        return false;
+    }
+    const dim3 grid((unsigned) (a.m.n / kBand), (unsigned) splits);
     const dim3 block(kThreads);
-    wave32_gemv_kernel<K, CB><<<grid, block, 0, stream>>>(a);
-    const cudaError_t e = cudaGetLastError();
+    wave32_gemv_kernel<K, CB><<<grid, block, 0, stream>>>(a, partial, splits);
+    cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "exl3_wave32 gemv K=%d cb=%d launch: %s\n", K, CB,
+                     cudaGetErrorString(e));
+        return false;
+    }
+    const dim3 rgrid((unsigned) (a.m.n / kBand), (unsigned) a.T);
+    wave32_gemv_reduce_kernel<<<rgrid, kWaveLanes, 0, stream>>>(a, partial, splits);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "exl3_wave32 gemv reduce K=%d cb=%d launch: %s\n", K, CB,
                      cudaGetErrorString(e));
         return false;
     }

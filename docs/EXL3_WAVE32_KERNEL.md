@@ -1,14 +1,22 @@
 # EXL3 Wave32 kernel on gfx1151 (card `54aa90`, workstream c)
 
-Status (node3, 2026-12-31): **W2 device gate initially failed fail-closed at G0 VGPR<=64** (15/48
-`wave32_gemv_kernel` variants >64, max 85, no spills). The register-pressure rework on branch
-`feat/w2b-vgpr-rework` (card `1ed7f5`, off main `978177b49`) now passes the node3 ROCm-devkit compile-only
-fatbin/assembly resource gate for all 48 kernels: **max VGPR 62, 0 VGPR/SGPR spills, ScratchSize 0, no dynamic
-stack, wave32=true, 0 spills in fatbin metadata**. Host parity/negctls/ASAN/UBSAN/check_switches/prereg dry-run
-PASS on node3; node2 W2 parity/microbench re-run and cold review are still pending (no node2 GPU work).
+Status (node3, 2026-12-31): **W2b node2 device gate passed G0/G1-G4 but failed fail-closed at G5 perf** —
+large 16384x8192 K4 T=1 was 103.48 GB/s = **0.4523x** the 228.8 GB/s stream baseline (gate >=0.85x), while
+T=4 was 376.27 GB/s (1.643x). Root cause: the GEMV grid had only n/128 = 64 blocks for the large matrix
+(512 waves) against a 160-block resident budget (16 waves/SIMD), so T=1 ran at ~40% occupancy with too little
+memory-level parallelism; T=4's weight-read throughput was the same ~100 GB/s (its 1.64x ratio only reflects the
+benchmark's per-token byte scaling). The split-K rework on branch `feat/w2c-t1-bandwidth` (card `w2c-t1-bandwidth`,
+off `8a780bba6`) partitions the 128-input chunks into `splits` contiguous ranges (shape-only choice, e.g. 5 for
+the large matrix → 320 blocks, two full 160-block waves) and merges partials in a deterministic split-order
+reduction kernel before the output rotation; T=1 and T=4 use the identical arithmetic tree, so the T=4==T=1
+bitwise gate is preserved. Node3 ROCm-devkit compile-only fatbin/assembly gate now covers all 49 kernels:
+**max VGPR 55, 0 VGPR/SGPR spills, ScratchSize 0, no dynamic stack, wave32=true, max LDS 11264 B**. Host
+parity/negctls/ASAN/UBSAN/check_switches/prereg dry-run PASS on node3; node2 W2c parity/bench re-run and cold
+review are still pending (no node2 GPU work).
 
-Historical branch: `feat/54aa90-exl3-wave32` off `main` `dedb03b97`; current rework branch
-`feat/w2b-vgpr-rework` off `main` `978177b49`. Rework worktree
+Historical branches: `feat/54aa90-exl3-wave32` off `main` `dedb03b97`; W2b rework branch `feat/w2b-vgpr-rework`
+off `main` `978177b49` (merged as `8a780bba6`); current split-K branch `feat/w2c-t1-bandwidth` off `8a780bba6`.
+Rework worktree
 `~/work/wt/unbiased-halo/w2b-vgpr-rework`; scratch `~/scratch/unbiased-halo/w2b-vgpr-rework`.
 Bootstrap branch `~/work/wt/unbiased-halo/exl3-bootstrap` (`tools/exl3_ref.py`, `tools/exl3_parity.py`,
 `docs/EXL3_BOOTSTRAP.md`) was used **read-only** for format reference/golden generation; it was not modified.
@@ -64,19 +72,31 @@ modified. Format/geometry inherited from `docs/STQ-TRELLIS-FEASIBILITY.md` §8 a
 - Register-pressure rework (card `1ed7f5`): per-lane FP32 chunk accumulators (`facc`) live in LDS (touched once
   per 128-input chunk), K=5..8 decode state pairs/quads one chunk at a time with a compile fence between chunks
   (prevents all 8 CB decode/mul1-bytesum chains from being interleaved), and K!=4 slice loops run unrolled-by-1.
-  K=4 keeps its unrolled register/shuffle slice path. Arithmetic order and bits are unchanged.
+  K=4 keeps its unrolled register/shuffle slice path.
+- Split-K T=1 bandwidth rework (card `w2c-t1-bandwidth`): the GEMV grid is `(n/128, splits)` blocks, where each
+  block processes a contiguous chunk range `[floor(chunks*s/splits), floor(chunks*(s+1)/splits))` and writes one
+  raw partial value per output column/token to a launcher-cached device workspace (no caller API change). A
+  second `wave32_gemv_reduce_kernel`, one 32-lane wave per (band, token), sums the partials in split order and
+  runs the identical Hadamard-128 output rotation/epilogue. `splits` depends only on `(k, n)` and is chosen to
+  minimize the normalized block-wave cost (`ceil(bands*s / (4*SMs)) / s`, capped at 32): for the large
+  16384x8192 gate matrix that gives `splits=5` → 320 blocks (2 x 160-block full-occupancy waves) instead of 64.
+  Lane decode, FP16x2 per-chunk accumulation, quartet xor1/xor2 reduction, and T=4/T=1 per-token bitwise
+  equality are unchanged; only the FP32 chunk-partial association across splits changes (well inside the 1e-3
+  device-vs-model gate).
 - Odd half-step `k2=3/5/7` is valid in the portable reference (`lane_frag_generic`, `PackedExpertHook`) but is
   **not** in the native Wave32 GPU dispatch; `supported_wave32` requires integer K=1..8 (`k2` even 2..16).
 
-### 2.2 Resource budget (rework measured on node3 devkit; node2 W2 re-run pending)
+### 2.2 Resource budget (split-K rework measured on node3 devkit; node2 W2c re-run pending)
 
-- LDS per block: `xhat[4][128]` FP16 = 1,024 B + `out[4][128]` FP32 = 2,048 B + stage
-  `8 waves × 64 words` = 2,048 B + `facc[8][4][2][32]` FP32 = 8,192 B = **13,312 B (13.0 KB)**. The 8 KB `facc`
-  array is the trade for dropping 8 live VGPRs per lane; it is touched only once per 128-input chunk.
+- LDS per block: `xhat[4][128]` FP16 = 1,024 B + stage `8 waves × 64 words` = 2,048 B +
+  `facc[8][4][2][32]` FP32 = 8,192 B = **11,264 B (11.0 KB)** (`out` was removed when output rotation moved to
+  the split-K reduction kernel). The 8 KB `facc` array is the trade for dropping 8 live VGPRs per lane; it is
+  touched only once per 128-input chunk.
 - Registers: `__launch_bounds__(256, 4)` target. Live state per lane at T=4: 8 FP16×2 `hacc` + 4 decoded fragment
   words + smem `facc` (no register array) + activation/addressing state. Node3 devkit compile-only result (TheRock
-  7.14.1 gfx1151 `-O3`, 48 kernels): **max VGPR 62** (`K5CB2`/`K6CB2`), 0 VGPR/SGPR spills, ScratchSize 0,
-  Dynamic Stack false, wave32=true; worst before rework was 85 (`K7CB2`).
+  7.14.1 gfx1151 `-O3`, 49 kernels incl. `wave32_gemv_reduce_kernel`): **max VGPR 55** (`K5CB2`), 0 VGPR/SGPR
+  spills, ScratchSize 0, Dynamic Stack false, wave32=true; reduce kernel 17 VGPR; worst before rework was 85
+  (`K7CB2`).
   **Gate (fail-closed): all `wave32_*` kernels ≤ 64 VGPR and 0 spills**, measured from gfx1151 device assembly
   metadata (`vgpr_count`, `vgpr_spill_count`) / `-Rpass-analysis=kernel-resource-usage` by the prereg runner.
 - `v_pk_fma_f16` is emitted from `__hfma2`; `wave32_xor.hpp` supplies the gfx11 DPP exchanges for `had128`.
@@ -190,14 +210,16 @@ bench — node2 workhorse RAM headroom is ample.
 
 ## 5. Open items / handoff
 
-- **Not done:** node2/gfx1151 W2 GPU parity/verify/negctls/microbench re-run (needs scheduled exclusive window),
-  which is required before any promotion. The G0 resource gate is now pre-verified on node3 devkit compile-only
-  (max VGPR 62, 0 spills, 48/48 kernels) and must still be reproduced by the node2 W2 runner.
+- **Not done:** node2/gfx1151 W2c GPU parity/verify/negctls/microbench re-run (needs scheduled exclusive
+  window), which is required before any promotion. The G0 resource gate is now pre-verified on node3 devkit
+  compile-only (max VGPR 55, 0 spills, 49/49 kernels incl. the split-K reduction kernel) and must still be
+  reproduced by the node2 W2 runner; the G5 T=1 ratio must clear >=0.85x stream after the split-K launch.
 - Interface (b): `PackedExpertHook` now matches pack v1 §5/§8.1 exactly (per-expert gu/d types, transposed down,
   align64 padding, mixed-rate/half-step representable); half-step `k2` native kernel specialization is a follow-up
   if (b) emits 1.5/2.5/3.5 bpw production packs.
 - Interface (e): prompt path can consume `launch_wave32_reconstruct_inner` FP16 `W'` rows or pre-rotated `xhat`;
   full prompt GEMM wiring belongs to (e).
-- Next step: orchestrator schedules node2 exclusive window and runs the PREREG command above; if G0/G1–G5 pass,
-  report receipts and decide on engine integration into `strata_dsv41_kernels` (still without editing vendor
-  files: add the new translation unit alongside).
+- Next step: cold review of the split-K bandwidth rework, then orchestrator schedules the node2 W2c re-run and
+  runs the same PREREG command (no gate relaxation); if G0/G1–G5 pass, report receipts and decide on engine
+  integration into `strata_dsv41_kernels` (still without editing vendor files: add the new translation unit
+  alongside).
