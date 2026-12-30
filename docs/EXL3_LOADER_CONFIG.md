@@ -1,155 +1,181 @@
-# EXL3 loader & config surface (card `16cab6`, workstream f)
+# EXL3 loader & config surface (cards `16cab6` + `54b412`, workstream f)
 
-Status: **host-side loader/config boundary landed on `feat/16cab6-exl3-loader` off `main` `dedb03b97`;
-CPU-only synthetic tests pass; no engine decode integration, no GPU/device test, no model/weight download.**
+Status: **host-side loader/config boundary reconciled with the canonical full EXL3 pack v1 schema
+(`feat/dd955f-exl3-packfmt` @ `7decf201a`, `docs/EXL3_PACK_FORMAT.md`) on `feat/54b412-exl3-loader-v2`
+off `main` `e0f4abfa4`. CPU-only synthetic + canonical-fixture tests pass; no engine decode integration,
+no GPU/device test, no model/weight download.**
+
+The loader now consumes the canonical single-file `uh-exl3-pack` v1 format **directly and natively**
+(magic `UHX3PACK`, 80-byte header, JSON manifest, v8 per-expert layout tables, half-step bitrates,
+embeddings, n-gram tables, bias and aux sidecars). The earlier `16cab6` directory schema
+(`manifest.json` `"exl3-pack"` v1 + `EXL3PK01` 32-byte container) is retained only as an **explicit
+versioned legacy-directory adapter** (`Exl3PackSchema::LegacyDirectoryV1`); it is never selected by
+accident and all of its fail-closed hardenings (path containment, depth guard, uint64 checks, metadata
+caps) are preserved. Canonical packfmt branch files were read only and are not modified by this card.
 
 Owned files in this workstream:
 
 | File | Role |
 |---|---|
-| `include/strata/exl3_loader.hpp` | public contract: pack manifest/tensor types, binary header constants, family hooks, CLI/env selection API |
-| `src/core/exl3_loader.cpp` | fail-closed parser/validator + selection implementation (strict small JSON reader, no external deps) |
-| `tests/core/exl3_loader_test.cpp` | synthetic-pack positive tests + 40+ negative controls; `--check PACK` CLI mode |
-| `CMakeLists.txt` | registers `exl3_loader_test` under `STRATA_BUILD_TESTS` |
-| `docs/EXL3_LOADER_CONFIG.md` | this contract/design record |
+| `include/strata/exl3_loader.hpp` | public contract: schema tag, canonical header/type constants, canonical descriptors, legacy descriptors, family hooks, CLI/env selection API |
+| `src/core/exl3_loader.cpp` | fail-closed canonical single-file parser/validator + legacy directory adapter + selection implementation (strict small JSON reader, no external deps) |
+| `tests/core/exl3_loader_test.cpp` | synthetic legacy-pack positive tests/negctls + canonical packfmt fixture cross-check + canonical builder negctls; `--check PACK` CLI mode |
+| `tests/data/exl3/synthetic.exl3pack` | canonical packfmt fixture cross-check copy (identical blob from packfmt @ `7decf201a`, sha256 `0b64f132a1332f96fd5ee239e8c48749e602c734771e15da6e86b041c37ba5ce`) |
+| `CMakeLists.txt` | registers `exl3_loader_test` under `STRATA_BUILD_TESTS` (unchanged by 54b412) |
+| `docs/EXL3_LOADER_CONFIG.md` | this contract/design/evidence record |
 
-Read-only references consulted: `include/strata/artifact/*`, `src/artifact/strata_reader.cpp`, `tools/strata_pack.py`,
-`tools/iq_pack.py`, `docs/MODELS.md`, `docs/BACKENDS.md`, `docs/MODEL-FILES.md`, and the bootstrap branch
-`exl3-bootstrap` (`docs/EXL3_BOOTSTRAP.md`, `tools/exl3_bootstrap.py`, `tools/exl3_ref.py`, ruler ids). The bootstrap
-worktree was not modified. **This repo has no `.codegraph/` index; targeted `rg`/reads were used.**
+Read-only references consulted: `docs/EXL3_PACK_FORMAT.md`, `include/strata/exl3_pack.hpp`,
+`src/core/exl3_pack.cpp`, `tests/core/exl3_pack_test.cpp` and `tools/exl3_pack.py` on
+`feat/dd955f-exl3-packfmt`; `include/strata/artifact/*`, `src/artifact/strata_reader.cpp`,
+`tools/strata_pack.py`, `tools/iq_pack.py`, `docs/MODELS.md`, `docs/BACKENDS.md`,
+`docs/MODEL-FILES.md`, and the bootstrap branch (`docs/EXL3_BOOTSTRAP.md`, `tools/exl3_bootstrap.py`,
+`tools/exl3_ref.py`, ruler ids). **No `.codegraph/` index exists in this repo; targeted `rg`/reads
+were used.**
 
-## 1. Contract for workstream b (pack format)
+## 1. Canonical single-file schema (preferred, consumed directly)
 
-An EXL3 pack is a directory (or a path to its `manifest.json`) with this v1 layout:
+A canonical pack is one file (normally `.exl3pack`), detected by content magic `UHX3PACK` (or the
+`.exl3pack` suffix for malformed-magic fail-closed reporting). The loader reads the header, manifest
+and binary layout tables, and `stat`/range-checks payload extents; **weight payload bytes are never
+read**.
 
-```
-<pack_dir>/
-  manifest.json          # "format": "exl3-pack", "version": 1
-  weights.bin            # default data_file (optional per-tensor "file" for shards)
-  config.json            # HF-style config derived from the on-hand GGUF metadata
-  tokenizer/tokenizer.json
-```
+### 1.1 Canonical header (80 bytes, little-endian)
 
-### 1.1 Binary container header (32 bytes, little-endian)
-
-The loader reads only the first 32 bytes and `stat()`s the file; weight payloads are never read.
-
-| Offset | Size | Field | Rule |
+| Offset | Size | Field | Rule enforced fail-closed |
 |---:|---:|---|---|
-| 0 | 8 | magic | exact bytes `EXL3PK01` |
+| 0 | 8 | magic | exact `UHX3PACK` |
 | 8 | 4 | version | `1` |
-| 12 | 4 | header_bytes | `>= 32`; payload starts at this offset |
-| 16 | 4 | flags | must be `0` in v1 (unknown flags refused) |
-| 20 | 4 | reserved | must be `0` |
-| 24 | 8 | payload_bytes | must equal `file_size - header_bytes` exactly |
+| 12 | 4 | header_bytes | exactly `80` |
+| 16 | 4 | flags | exactly `0` |
+| 20 | 4 | reserved0 | exactly `0` |
+| 24 | 8 | manifest_offset | `>= 80`, range inside file |
+| 32 | 8 | manifest_bytes | `<= 64 MiB` loader metadata cap, range inside file |
+| 40 | 8 | tables_offset | `>= 80`, range inside file |
+| 48 | 8 | tables_bytes | range inside file |
+| 56 | 8 | data_offset | `>= 80`, `<= file_bytes`, exact multiple of `alignment` |
+| 64 | 8 | file_bytes | must equal actual file size |
+| 72 | 4 | alignment | power of two in `[16, 1 MiB]` |
+| 76 | 4 | reserved1 | exactly `0` |
 
-Manifest plane offsets are **absolute offsets in the container file**, must be `>= header_bytes`, aligned
-(trellis 4 B, suh/svh 2 B, dense 2 B for bf16/f16 or 4 B for f32), in-bounds, and non-overlapping across every
-plane of every tensor sharing a file (root-cause fail-closed; a shared plane is deliberately not allowed in v1).
+Manifest and tables sections must not overlap (when both non-empty). No range arithmetic may wrap
+uint64. EOF/size is taken from the same open `ifstream` used for the header, manifest, table records
+and embedded sidecar reads (TOCTOU-safe single-handle validation).
 
-### 1.2 `manifest.json` schema
+### 1.2 Canonical manifest (`"format": "uh-exl3-pack"`, `"version": 1`)
 
-```json
-{
-  "format": "exl3-pack",
-  "version": 1,
-  "family": "lfm3",
-  "model_name": "LFM3-Omni-2B-EXL3-K4",
-  "data_file": "weights.bin",
-  "config_path": "config.json",
-  "tokenizer_path": "tokenizer",
-  "tensors": [
-    {
-      "name": "blk.0.ffn_gate.weight",
-      "kind": "exl3",
-      "k": 128, "n": 128, "K": 4, "cb": 2,
-      "trellis": {"offset": 64, "bytes": 8192},
-      "suh": {"offset": 8256, "bytes": 256},
-      "svh": {"offset": 8512, "bytes": 256}
-    },
-    {
-      "name": "blk.0.attn_gate.weight",
-      "kind": "dense", "dtype": "bf16", "shape": [2048, 16],
-      "dense": {"offset": 8768, "bytes": 65536}
-    }
-  ]
-}
-```
+Required top-level: `format`, `version`, `tensors` array. Optional: `model_config` object,
+`files` aux array, `expert_layouts` array, `model_name`, plus self-description fields (`exl3`,
+`types`, `source`) which are accepted as metadata. `family` is supported as an optional explicit
+declaration; otherwise the family is derived from `model_config.model_type` / aux `config.json`
+`model_type` (see §4). JSON is parsed by the strict in-tree reader: no duplicate object keys, no
+control chars, valid UTF-8 escapes, depth capped at 64 (no stack overflow), trailing data rejected.
 
-- Required top-level keys: `format`, `version`, `family`, `data_file`, `config_path`, `tokenizer_path`, `tensors`.
-  `model_name` is optional. `data_file`, `config_path`, `tokenizer_path` are normalized relative paths inside the
-  pack dir; absolute paths, `..`, `.`/empty components and aliases such as `./weights.bin` or `a//b` are refused,
-  and every resolved path (and `manifest.json` itself) is canonicalized so symlinks escaping the pack root are
-  refused fail-closed. A tensor may override `data_file` with its own `"file"` (shards); container/overlap keys use
-  the canonical resolved path, so two spellings or symlink aliases of one file cannot bypass overlap checks.
-- EXL3 tensor (`kind: "exl3"`): `k` inputs, `n` outputs, `K` bits (1..8), `cb` codebook (0 3inst, 1 mcg, 2 mul1).
-  Loader requires `k % 128 == 0`, `n % 128 == 0` (the Hadamard blocks and UH kernels) and exact byte lengths:
-  - `trellis = (k/16)*(n/16)*32*K` (exl3's 16x16 tiles, `include/strata/dsv41/exl3.hpp`)
-  - `suh = 2*k`, `svh = 2*n` (FP16 vectors)
-  Half-integer `k2` (3/5/7 accepted by the CPU kernel) is not representable in manifest v1 and is refused until a
-  versioned extension is agreed; `K` is strictly 1..8.
-- Dense tensor (`kind: "dense"`): `dtype` in `bf16|f16|f32`, `shape` non-empty positive integer array,
-  `dense.bytes == product(shape) * element_bytes`. Anything that is not a 128-aligned EXL3 matrix (e.g. LFM3's
-  `attn_gate.weight` with output axis 16) stays dense.
-- Duplicate tensor names, empty tensor lists, zero-byte planes, unknown kinds/dtypes and malformed JSON are refused
-  with the offending tensor/key named. JSON nesting is capped at depth 64 (fail-closed, no stack overflow), and
-  metadata files (manifest/config/tokenizer JSON) are capped at 64 MiB before being read. Byte totals are checked for
-  uint64 overflow.
+Tensor kinds validated (all offsets/sizes are non-negative int64/uint64, checked in-range and at or
+after `data_offset`):
 
-**Interface note for b:** if pack format work lands a different on-disk container, keep this header/schema or adapt
-at the boundary; the owned validator constants/API in `include/strata/exl3_loader.hpp` are what tests and selection
-use. `exl3_loader_test --check <pack_dir>` is the cheap preflight b/e can run on node3 before any GPU work.
+- `exl3_matrix`: `name,k,n,k2,cb,type_id,blob_offset,blob_bytes,placement,K` required; optional
+  `bias_offset/bias_bytes` default `0/0`. `k,n` positive int32 multiples of 128; `k2` in
+  `{2,4,6,8,10,12,14,16}` (integer K=1..8) or `{3,5,7}` (half-steps K=1.5/2.5/3.5); half-steps
+  require `cb=2` (mul1); `cb` 0..2; `type_id` must equal `0xE300|(cb<<5)|k2`; `K` (int or half
+  double) must equal `k2/2`; `placement` 0..4; `blob_bytes == 2*k + 2*n + (k/16)*(n/16)*(16*k2)`
+  (overflow-checked); optional bias is `bias_bytes == 2*n` fp16 bits and requires non-zero offset,
+  while zero bias bytes requires `bias_offset == 0`.
+- `dense`: `name,kind,dtype,blob_offset,blob_bytes,placement` required; optional `rows/cols`
+  (non-negative int32) and `shape` (non-empty positive int32 dims). `dtype` is any non-empty raw
+  safetensors dtype string; for `F16`/`BF16`/`F32`, `shape*dtype_size` must equal `blob_bytes`.
+- `exl3_token_embedding`: `rows,dim,K,k2,groups,row_words,row_offset,row_bytes,signs_offset,signs_bytes,placement`,
+  optional `swappable` default true. `rows,dim` positive int32, integer `K` 1..8, `k2==2*K`,
+  `groups==ceil(dim/256)`, `row_words==groups*(1+16*K)`, `row_bytes==2*row_words`,
+  `signs_bytes==groups*256*2`; row span `rows*row_bytes` and signs range in bounds.
+- `exl3_ngram_table`: `rows,dim,K,k2,row_words,row_offset,row_bytes,num_heads`,
+  `head_bias_offset/bytes`, `head_offsets_offset/bytes`, `head_vocab_sizes_offset/bytes`,
+  `layer_multipliers_offset/bytes`, `placement`, optional `swappable` default true. `dim*K % 16 == 0`,
+  `row_words==1+dim*K/16`, `row_bytes==2*row_words`, `head_bias_bytes==num_heads*dim*2`,
+  `head_offsets/vocab_sizes_bytes==num_heads*8`, `layer_multipliers_bytes % 8 == 0`; all aux and row
+  ranges in bounds. Optional `hash` must be an object; if its `codebook` field is present it must be
+  `"mul1"` (no silent mcg-as-mul1 decode); raw `hash_json` is preserved.
 
-## 2. Contract for workstream c (decode/prompt kernels)
+Duplicate tensor names across matrices/dense/embeddings are refused.
 
-- c consumes `Exl3Tensor` descriptors (and offsets into validated containers), not manifests: `k`, `n`, `K`, `cb`,
-  plus the three `Exl3Plane` ranges. The layout is exactly the existing EXL3 trellis (16x16 tiles, MSB-first tail-biting
-  K-bit stream), FP16 `suh[k]` / `svh[n]`, codebook id 0..2 — matching `include/strata/dsv41/exl3.hpp` and
-  `include/strata/kernels/cpu/exl3_cpu.hpp`.
-- The loader chooses fail-closed for unsupported combinations (axes not multiples of 128, K outside 1..8, cb outside
-  0..2, bad byte lengths) before any kernel is called; kernels may assume descriptors that passed `load_exl3_pack`.
-- LFM3 bootstrap first: dense tensors (embedding/norms/attn_gate/conv) and EXL3-eligible 128-aligned matrices.
-  QFN/`qwen4exp` hooks are reserved in the family table; until its hook is implemented, loading is refused by name.
+- `files` aux sidecars: each `{name, blob_offset, blob_bytes}`. `name` is a validated safe relative
+  segment path (`[A-Za-z0-9._+-]` per `/`-separated segment, no `.`/`..`, no leading `/`, no `\\`, no
+  `:`), unique, `<= 64 MiB` (metadata cap), and range-checked at/after `data_offset`.
+- `expert_layouts`: each layout is `{name,layer,n_experts,n_embd,n_ff,record_bytes=32,table_offset,table_bytes,placement_default,roles[3]}`.
+  `layer` non-negative int32 unique across layouts; `n_experts/n_embd/n_ff` positive int32;
+  `n_embd,n_ff` multiples of 128; `table_bytes==n_experts*32` (and `<= 64 MiB` loader cap);
+  `placement` 0..4; table range wholly contained inside `[tables_offset,tables_offset+tables_bytes)`.
+  Roles must be exactly `gate[k=n_embd,n=n_ff,gu_type]`, `up[same,gu_type]`,
+  `down[k=n_ff,n=n_embd,d_type]`. Every 32-byte LE record is read and validated: `offset` 64-byte
+  aligned and blob in bounds at/after `data_offset`; `gu_type`/`d_type` valid EXL3 type tags
+  (half-step k2 requires cb=2); `gate_up_bytes == align64(gate)+align64(up)`;
+  `blob_bytes == gate_up_bytes + down_bytes`; `flags == 0`; `reserved == 0`; placement 0..4.
+  Mixed-rate per-expert records (e.g. fixture expert 0 gu K3/down K2, expert 1 gu K4/down K1.5) are
+  preserved as-is.
 
-## 3. Contract for workstream e (tests / negctls) and d (docs/quality)
+### 1.3 Embedded config/tokenizer sidecars
 
-- `tests/core/exl3_loader_test.cpp` is host-only, no GPU/model/numpy dependency. Run:
-  ```bash
-  g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude \
-      tests/core/exl3_loader_test.cpp src/core/exl3_loader.cpp -o /tmp/exl3_loader_test
-  /tmp/exl3_loader_test
-  /tmp/exl3_loader_test --check <pack_dir_or_manifest.json>
-  ```
-  It covers: valid pack load + exact byte totals; manifest/config/tokenizer resolution; CLI/env precedence and
-  auto-detection of GGUF/native/EXL3; family hooks; and negative controls for malformed JSON, wrong format/version,
-  unknown family, explicit `qwen4exp` not-implemented, empty/duplicate/unknown tensors, `K`/`cb`/axis/tile/size
-  mismatches, alignment, overlap, in-header/past-EOF offsets, dense dtype/size, path traversal (manifest + tensor),
-  path aliases (`./weights.bin`), symlink escapes (manifest/config/tokenizer), deep-nesting JSON (depth guard),
-  oversized metadata (64 MiB cap), every container header field, truncation, missing/escaping config/tokenizer,
-  non-`.json` tokenizer garbage/BPE checks, LFM3 config model_type/layer_types/required keys, and tokenizer JSON/BPE
-  checks.
-- `load_exl3_pack` is the single validation entry point; e should not duplicate checks in Python. b/e can run
-  `--check` on any synthetic or future pack without reading payload bytes.
-- d/reference: config/tokenizer are derived from on-hand GGUF metadata (LFM3 bootstrap branch:
-  `docs/EXL3_BOOTSTRAP.md`, ruler ids `data/quant_quality/v1_lfm3/set.ids.json`). No large model/weight download is
-  part of this workstream; ctmar remains sole large acquisition path.
+For canonical packs the loader exposes the manifest's `model_config` object (or aux `config.json`
+fallback) as `config_json` and the aux `tokenizer.json` (exact name preferred, else a safe name
+ending in `tokenizer.json`) as `tokenizer_json`. Both sidecars are required and must be valid JSON
+objects; each read is capped at 64 MiB and comes from the same pack handle. `config_source` and
+`tokenizer_source` record where the resolved bytes came from (`manifest:model_config`,
+`aux:config.json`, `aux:tokenizer.json`, or `override:<path>`).
 
-## 4. Config / tokenizer path handling
+## 2. Legacy directory adapter (explicit schema, retained from `16cab6`)
 
-- Manifest `config_path` must be a safe relative path under the pack dir and name an existing file. Manifest
-  `tokenizer_path` must be a safe relative path under the pack dir and name an existing file or directory; if it is
-  a directory, `tokenizer.json` inside it is validated.
-- CLI/env overrides (`--exl3-config`/`STRATA_EXL3_CONFIG`, `--exl3-tokenizer`/`STRATA_EXL3_TOKENIZER`) are normalized
-  absolute paths and validated; they may point outside the pack dir (e.g. an operator's GGUF-derived directory).
-  Precedence is **CLI > env > manifest**.
-- LFM3 config validation (grounded in `exl3-bootstrap`'s verified ExLlamaV3 v1.7.6 Lfm3 config keys): JSON object,
-  `model_type == "lfm3"`, positive integers `hidden_size`, `intermediate_size`, `num_hidden_layers`,
-  `num_attention_heads`, `vocab_size`, positive finite `norm_eps`, `layer_types` array of `conv`/`full_attention`/
-  `sliding_attention` with length `num_hidden_layers`, and optional boolean `tie_word_embeddings`.
-- LFM3 tokenizer validation: file or dir with `tokenizer.json`, non-empty valid JSON object containing a `model`
-  object whose `type` is `BPE` (GPT-2 byte-level BPE; the GGUF's `lfm2` pre-tokenizer is implemented by
-  `tools/strata_tokenizer.py` on the bootstrap branch). Content/schema is validated regardless of file extension
-  (a garbage non-`.json` tokenizer path is refused, not trusted by suffix).
+Selected only for a directory containing `manifest.json`, a JSON manifest path, or a non-`.exl3pack`
+non-canonical file. A legacy pack is a directory with `manifest.json` format `"exl3-pack"`, version 1,
+`family`, `data_file`, `config_path`, `tokenizer_path`, `tensors`; each referenced binary container
+has an `EXL3PK01` 32-byte header (`version=1`, `header_bytes>=32`, `flags=0`, `reserved=0`,
+`payload_bytes == file_size - header_bytes`) and absolute manifest plane offsets. Legacy supports
+only `exl3` (integer K=1..8, cb 0..2, k/n multiples of 128, trellis/suh/svh planes) and `dense`
+(`bf16/f16/f32` with explicit `shape`); half-step k2, embeddings, ngram, expert layouts and bias
+require the canonical schema. All 16cab6 hardening is preserved: normalized relative paths (no
+`..`/`.`/aliases/absolute/backslash), canonical root containment with symlink-escape refusal for
+manifest/config/tokenizer/tensor files, shared canonical-file overlap detection across planes,
+plane alignment/in-header/past-EOF checks, 64 MiB metadata cap, depth-64 JSON guard, uint64 overflow
+checks, and explicit family refusal before payload validation.
+
+## 3. Public API (`include/strata/exl3_loader.hpp`)
+
+- `Exl3PackSchema { LegacyDirectoryV1, CanonicalSingleFileV1 }`; `Exl3Pack::schema` is always set.
+- Canonical constants: `kExl3CanonicalMagic`, `kExl3CanonicalHeaderBytes=80`, alignment/type/embed
+  constants; inline helpers `exl3_valid_k2`, `exl3_K_of_k2`, `exl3_type_id`, `exl3_parse_type_id`,
+  `exl3_canonical_matrix_bytes`.
+- Canonical descriptors on `Exl3Pack`: `matrices` (`Exl3MatrixDesc`), `dense` (`Exl3DenseDesc`),
+  `embeddings` (`Exl3EmbeddingDesc` with `Exl3EmbeddingKind`), `expert_layouts`
+  (`Exl3ExpertLayoutDesc` with `Exl3ExpertRecord`/`Exl3ExpertRole`), `aux_files`
+  (`Exl3AuxFileDesc`), `raw_manifest_json`, `model_config_json`, `config_json`, `tokenizer_json`,
+  `config_embedded`, `tokenizer_embedded`, `config_source`, `tokenizer_source`, `pack_path`.
+  `exl3_tensors`/`dense_tensors` count matrices/dense respectively; `exl3_bytes` sums canonical
+  matrix blob+bias bytes; `dense_bytes` sums dense blob bytes. For legacy packs those vectors are
+  empty and `manifest`/`tensors`/paths carry the adapter view as before.
+- `load_exl3_pack(path, out, err)` auto-dispatches canonical single-file vs legacy directory.
+- `resolve_exl3_assets(pack, config_override, tokenizer_override, ...)`: CLI/env overrides replace
+  embedded/pack assets for either schema; without overrides canonical returns empty path outputs
+  (content is embedded in `Exl3Pack`/`Exl3Selection` json fields) while legacy returns resolved paths.
+- `Exl3Selection` adds `pack_schema`, `pack_path`, `config_json`, `tokenizer_json`; `model_path` is
+  the canonical pack file for canonical schema and the pack root for legacy.
+
+## 4. Config / tokenizer & family resolution
+
+- Canonical family resolution order: optional manifest `"family"`, else `model_config.model_type`
+  (or aux `config.json` `model_type` when `model_config` is absent). If no family is declared the
+  canonical pack is still structurally validated (needed for the packfmt synthetic fixture, which has
+  no `model_type`) but no family-specific config check runs. If a family is declared it must have a
+  hook: unknown families are refused with `unsupported EXL3 model family (architecture '...')`;
+  `qwen4exp` is recognised but explicitly refused as not implemented; `lfm3` runs full validation.
+- LFM3 config validation (grounded in the bootstrap branch's verified ExLlamaV3 v1.7.6 Lfm3 keys):
+  JSON object, `model_type == "lfm3"`, positive integers `hidden_size`, `intermediate_size`,
+  `num_hidden_layers`, `num_attention_heads`, `vocab_size`, positive finite `norm_eps`, `layer_types`
+  array of `conv`/`full_attention`/`sliding_attention` with length `num_hidden_layers`, optional
+  boolean `tie_word_embeddings`. Works identically on files and embedded canonical JSON.
+- LFM3 tokenizer validation: file, directory with `tokenizer.json`, or embedded `tokenizer.json`;
+  non-empty valid JSON object with a `model` object whose `type == "BPE"`. Content/schema is
+  validated regardless of extension (garbage non-`.json` paths refused, not trusted by suffix).
+- CLI/env overrides (`--exl3-config`/`STRATA_EXL3_CONFIG`, `--exl3-tokenizer`/`STRATA_EXL3_TOKENIZER`)
+  are normalized absolute paths and validated; they may point outside the pack directory (e.g. an
+  operator's GGUF-derived directory). Precedence is **CLI > env > manifest/embedded**.
 
 ## 5. Selection: manifest / config / CLI / env
 
@@ -157,33 +183,36 @@ Flags (exl3-prefixed so they do not collide with `strata`/`strata-poly` flags):
 
 | Flag | Meaning |
 |---|---|
-| `--exl3-pack DIR\|manifest.json` | select an EXL3 pack |
+| `--exl3-pack DIR\|manifest.json\|PACK.exl3pack` | select an EXL3 pack (legacy dir or canonical file) |
 | `--exl3-format exl3\|gguf\|strata` (`native` alias) | force and cross-check format |
 | `--exl3-config FILE` | config override |
 | `--exl3-tokenizer FILE\|DIR` | tokenizer override |
 | `--model PATH` | recorded for selection/auto-detection only (existing engines keep owning it) |
 
-Environment keys (fixed table in `exl3_env_keys()`): `STRATA_EXL3_PACK`, `STRATA_EXL3_FORMAT`, `STRATA_EXL3_CONFIG`,
-`STRATA_EXL3_TOKENIZER`. Precedence **CLI > env > auto-detection**; config/tokenizer additionally fall back to the
-manifest's paths.
+Environment keys (fixed table in `exl3_env_keys()`): `STRATA_EXL3_PACK`, `STRATA_EXL3_FORMAT`,
+`STRATA_EXL3_CONFIG`, `STRATA_EXL3_TOKENIZER`. Precedence **CLI > env > auto-detection**;
+config/tokenizer additionally fall back to the manifest/embedded paths.
 
 Precedence and rules:
 
-1. Format forced by `--exl3-format` / `STRATA_EXL3_FORMAT`: `exl3` requires a pack path; `gguf`/`strata` require
-   `--model` and refuse a pack path; a `--model` whose magic disagrees with the forced format is refused.
-2. Otherwise a pack path (CLI or env) selects `Exl3Pack`; `--exl3-pack` and `--model` together are a conflict error.
-3. Otherwise `--model` is auto-detected by content: `GGUF` magic -> `Gguf`; `STRATA\0\x01` magic -> `NativeStrata`;
-   a directory with `manifest.json` or a `.json` manifest -> `Exl3Pack`; anything else is refused.
+1. Format forced by `--exl3-format` / `STRATA_EXL3_FORMAT`: `exl3` requires a pack path; `gguf`/`strata`
+   require `--model` and refuse a pack path; a `--model` whose magic disagrees with the forced format
+   is refused.
+2. Otherwise a pack path (CLI or env) selects `Exl3Pack`; `--exl3-pack` and `--model` together are a
+   conflict error.
+3. Otherwise `--model` is auto-detected by content: `GGUF` magic -> `Gguf`; `STRATA\0\x01` magic ->
+   `NativeStrata`; `UHX3PACK` canonical magic or a `.exl3pack` file -> `Exl3Pack`; a directory with
+   `manifest.json` or a `.json` manifest -> `Exl3Pack` (legacy adapter); anything else is refused.
 4. No pack/env/model is a hard error listing the accepted selectors.
-5. For `Exl3Pack`, selection loads and validates the pack (family hook included) and resolves config/tokenizer
-   before returning; `Exl3Selection::exl3_validated` is true only after that succeeds. `Gguf` and `NativeStrata`
-   selections are passed through to existing readers (format + path only).
+5. For `Exl3Pack`, selection loads and validates the pack (schema + family hook when declared) and
+   resolves config/tokenizer before returning; `Exl3Selection::exl3_validated` is true only after
+   that succeeds. `Gguf` and `NativeStrata` selections are passed through to existing readers.
 
-The environment lookup is table-driven (`process_env_lookup(const char* name)` called with the four table keys),
-because `include/strata/core/switches.h`'s closed-world registry/ceiling (`tools/switches_ceiling.txt` = 852) is
-frozen for this task and adding literal switches would require pruning unrelated knobs. `tools/check_switches.py`
-passes (852 == 852; dynamic-name read sites 24 -> 25, documented here). If orchestrator prefers registered rows,
-add the four names and prune/lower the ceiling in a dedicated policy card.
+The environment lookup is table-driven (`process_env_lookup(const char* name)` called with the four
+table keys), because `include/strata/core/switches.h`'s closed-world registry/ceiling
+(`tools/switches_ceiling.txt` = 852) is frozen and adding literal switches would require pruning
+unrelated knobs. `tools/check_switches.py` passes (852 == 852; dynamic-name read sites 24 -> 25,
+unchanged by 54b412).
 
 ## 6. Model-family hooks
 
@@ -195,24 +224,43 @@ add the four names and prune/lower the ceiling in a dedicated policy card.
 | `qwen4exp` | Qwen3.8-Flash-Next (QFN) | no | recognised, refused with explicit "recognised but not implemented in the EXL3 loader yet" |
 | anything else | — | — | refused with explicit "unsupported EXL3 model family (architecture '...')" naming known hooks |
 
-Adding a family later means adding a hook (`implemented=true` + validator) and tests; no silent fallback exists.
-Family refusal happens before payload-file validation so a `qwen4exp` pack fails with the explicit not-implemented
-error rather than a config mismatch.
+Adding a family later means adding a hook (`implemented=true` + validator) and tests; no silent
+fallback exists. Family refusal happens before payload-file/payload validation so a `qwen4exp` pack
+fails with the explicit not-implemented error rather than a config mismatch. Canonical packs that
+declare no family/model_type skip family-specific validation only after full structural validation.
 
 ## 7. Verification evidence (node3, host-only)
 
 Executed in this worktree (no GPU, no downloads, no model weights):
 
 - `g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude tests/core/exl3_loader_test.cpp src/core/exl3_loader.cpp -o /tmp/exl3_loader_test && /tmp/exl3_loader_test`
-  -> `ALL PASSED` (75 checks: valid pack + 50+ negctls listed in §3, including the cold-review P1/P2/P3 controls).
+  -> `ALL PASSED` (123 checks).
+- `/tmp/exl3_loader_test --check tests/data/exl3/synthetic.exl3pack`
+  -> `EXL3 pack OK: ... schema=canonical family= exl3_tensors=4 dense_tensors=1 embeddings=2 expert_layouts=1 aux_files=3 exl3_bytes=49152 dense_bytes=512`.
+- Canonical fixture cross-check (`tests/data/exl3/synthetic.exl3pack`, packfmt @ `7decf201a`):
+  loads via direct single-file path, auto-detection and `--check`; asserts 4 matrices
+  (including half-step k2=3 mul1, mcg K3, mul1 K4 with 512-byte bias), 1 dense F16, token embedding
+  (K2, 8x256, signs 512), ngram table (K2, 16x160, 4 heads, mul1 hash codec), v8 expert layout
+  (2 mixed-rate experts: gu K3/down K2 and gu K4/down K1.5), embedded config/tokenizer/raw manifest.
+  Canonical negctls cover bad magic, truncation, version/header_bytes/flags/reserved/alignment/
+  file_bytes/data_offset, manifest/tables overlap, manifest below header, malformed JSON, wrong
+  format/version, invalid k2=9, half-step non-mul1 cb, type_id mismatch, bias_bytes mismatch,
+  dense shape*dtype mismatch, ngram non-mul1 hash codebook, duplicate names, unknown kind, unsafe
+  aux traversal, duplicate aux, expert table outside tables section, invalid expert type tag,
+  non-zero expert flags/reserved, plus canonical LFM3 config/tokenizer positive, aux config
+  fallback, qwen4exp refusal, unknown declared family refusal, and missing config/tokenizer aux.
+- Legacy adapter tests from 16cab6 remain in full (valid pack, asset overrides, CLI/env precedence,
+  auto-detection, family hooks + 40+ manifest/container/path/symlink/JSON-depth/64 MiB-cap negctls).
 - `python3 tools/check_switches.py .` -> `PASS: 852 registered switches == 852 literal env reads, ceiling 852 ... 25 dynamic-name read sites not gated`.
-- No `cmake` full build or GPU/device test was run (card policy: node3 light code/unit tests only; node2 windows
-  are orchestrator-scheduled). The CMake target is registered for a later build/gate.
+- No `cmake` full build or GPU/device test was run (card policy: node3 light code/unit tests only).
 
 ## 8. Explicitly not done / blockers
 
-- No engine main/CLI wiring (`src/poly/main.cpp`, `src/program/generate.cpp`, `src/dsv41/*`) — this card delivers the
-  owned boundary and contract; orchestrator coordinates integration once b/c/e land.
-- No GPU/device validation, no pack writer, no actual LFM3 quantizer run, no large model downloads.
+- No engine main/CLI wiring (`src/poly/main.cpp`, `src/program/generate.cpp`, `src/dsv41/*`) — this
+  card delivers the owned boundary and contract; orchestrator coordinates integration.
+- No GPU/device validation, no pack writer, no weight decode in the loader, no actual LFM3 quantizer
+  run, no large model downloads. The loader validates descriptors/ranges only and never reads weight
+  payload bytes.
 - No `qwen4exp`/QFN EXL3 family implementation (hook present, explicit refusal).
-- Half-integer `k2` EXL3 bitrates not in manifest v1.
+- The legacy `exl3-pack` directory/`EXL3PK01` adapter remains supported explicitly for already
+  exported dirs, but canonical `uh-exl3-pack` single-file packs are the preferred/native path.
