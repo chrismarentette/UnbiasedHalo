@@ -2271,13 +2271,7 @@ __global__ void __launch_bounds__(256) k_moe_gguf_reduce_pairs(const float* __re
 // Each wave loads an entire 816-byte row into wave-private LDS with a single coalesced uint4 pass,
 // synchronizes within the wave only (zero cross-wave __syncthreads()!), then processes 2 lanes/block
 // (16 blocks/iter, reading both lo & hi nibbles from ONE u64 load — half the LDS/ALU traffic!).
-__device__ __forceinline__ void hy4_wave_barrier() {
-#if HY4_CUDA
-    __syncwarp();
-#else
-    __builtin_amdgcn_wave_barrier();
-#endif
-}
+// Reuses skd::hy4_wave_barrier() from skgemm.hip.h.
 
 __device__ __forceinline__ float fp4_dot8_h2(uint32_t u0, uint32_t u1, const uint4& xv, uint32_t mag) {
     const uint32_t w0 = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u0) | (gguf_rocmfp4_nib_biased16(u0 >> 8) << 16), mag);
@@ -2290,15 +2284,44 @@ __device__ __forceinline__ float fp4_dot8_h2(uint32_t u0, uint32_t u1, const uin
     return h2_dot_f32(w3, xv.w, p);
 }
 
+__device__ __forceinline__ void fp4_unpack8_h2(uint32_t u0, uint32_t u1, uint32_t mag, uint32_t (&w)[4]) {
+    w[0] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u0) | (gguf_rocmfp4_nib_biased16(u0 >> 8) << 16), mag);
+    w[1] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u0 >> 16) | (gguf_rocmfp4_nib_biased16(u0 >> 24) << 16), mag);
+    w[2] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u1) | (gguf_rocmfp4_nib_biased16(u1 >> 8) << 16), mag);
+    w[3] = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u1 >> 16) | (gguf_rocmfp4_nib_biased16(u1 >> 24) << 16), mag);
+}
+
 __device__ __forceinline__ float fp4_dot8_f32(uint32_t u0, uint32_t u1, const float4& h0, const float4& h1) {
-    float p = hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)(u0 & 0xFu)), h0.x);
-    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 8) & 0xFu)), h0.y));
-    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 16) & 0xFu)), h0.z));
-    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 24) & 0xFu)), h0.w));
-    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)(u1 & 0xFu)), h1.x));
-    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 8) & 0xFu)), h1.y));
-    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 16) & 0xFu)), h1.z));
-    return hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 24) & 0xFu)), h1.w));
+    float p = (float)rocmfp4_decode_nibble_hy4((uint8_t)(u0 & 0xFu)) * h0.x;
+    p = fmaf((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 8) & 0xFu)), h0.y, p);
+    p = fmaf((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 16) & 0xFu)), h0.z, p);
+    p = fmaf((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 24) & 0xFu)), h0.w, p);
+    p = fmaf((float)rocmfp4_decode_nibble_hy4((uint8_t)(u1 & 0xFu)), h1.x, p);
+    p = fmaf((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 8) & 0xFu)), h1.y, p);
+    p = fmaf((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 16) & 0xFu)), h1.z, p);
+    return fmaf((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 24) & 0xFu)), h1.w, p);
+}
+
+__device__ __forceinline__ void fp4_unpack8_f32(uint32_t u0, uint32_t u1, float (&w)[8]) {
+    w[0] = (float)rocmfp4_decode_nibble_hy4((uint8_t)(u0 & 0xFu));
+    w[1] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 8) & 0xFu));
+    w[2] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 16) & 0xFu));
+    w[3] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 24) & 0xFu));
+    w[4] = (float)rocmfp4_decode_nibble_hy4((uint8_t)(u1 & 0xFu));
+    w[5] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 8) & 0xFu));
+    w[6] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 16) & 0xFu));
+    w[7] = (float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 24) & 0xFu));
+}
+
+__device__ __forceinline__ float fp4_dot8_f32_pre(const float (&w)[8], const float4& h0, const float4& h1) {
+    float p = w[0] * h0.x;
+    p = fmaf(w[1], h0.y, p);
+    p = fmaf(w[2], h0.z, p);
+    p = fmaf(w[3], h0.w, p);
+    p = fmaf(w[4], h1.x, p);
+    p = fmaf(w[5], h1.y, p);
+    p = fmaf(w[6], h1.z, p);
+    return fmaf(w[7], h1.w, p);
 }
 
 __device__ __forceinline__ uint4 fp4_load_h4(const __half* xp, bool aligned) {
@@ -2419,8 +2442,8 @@ k_moe_fp4_gu_1row_grouped(GgufMoeLayerDev layer, const __half* __restrict__ z,
     const float gs = layer.gate_scale ? layer.gate_scale[e] : 1.0f;
     const float us = layer.up_scale ? layer.up_scale[e] : 1.0f;
     const float lim = layer.swiglu_limit;
-    for (int mi = 0; mi < n; ++mi) {
-        const int pid = pairs[base + mi];
+    if (n == 1) {
+        const int pid = pairs[base];
         const __half* zt = z + (size_t)(pid / MOE_TOPK) * MOE_D;
         float ag = 0.f, au = 0.f;
 #pragma unroll
@@ -2449,6 +2472,51 @@ k_moe_fp4_gu_1row_grouped(GgufMoeLayerDev layer, const __half* __restrict__ z,
             const float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
             h_out[(size_t)pid * MOE_D + row] = sil * uc;
         }
+        return;
+    }
+    // n > 1: unpack each FP4 block's weights & UE4M3 scales ONCE per chunk of <= 8 pairs sharing expert e!
+    for (int m0 = 0; m0 < n; m0 += 8) {
+        const int mcnt = (n - m0) < 8 ? (n - m0) : 8;
+        int toks[8];
+        for (int mm = 0; mm < mcnt; ++mm) toks[mm] = pairs[base + m0 + mm] / MOE_TOPK;
+        float ag[8] = {}, au[8] = {};
+#pragma unroll
+        for (int ib = ib_lane; ib < NB; ib += 16) {
+            const uint8_t* bg = reinterpret_cast<const uint8_t*>(sg[wave]) + mg + ib * 17;
+            const uint8_t* bu = reinterpret_cast<const uint8_t*>(su[wave]) + mu + ib * 17;
+            uint32_t g0, g1, u0, u1;
+            memcpy(&g0, bg + sub * 8, 4);
+            memcpy(&g1, bg + sub * 8 + 4, 4);
+            memcpy(&u0, bu + sub * 8, 4);
+            memcpy(&u1, bu + sub * 8 + 4, 4);
+            const float fg = ue4m3_to_f32_rocmfpx(bg[16]);
+            const float fu = ue4m3_to_f32_rocmfpx(bu[16]);
+            uint32_t wg_lo[4], wg_hi[4], wu_lo[4], wu_hi[4];
+            fp4_unpack8_h2(g0, g1, mag, wg_lo);
+            fp4_unpack8_h2(g0 >> 4, g1 >> 4, mag, wg_hi);
+            fp4_unpack8_h2(u0, u1, mag, wu_lo);
+            fp4_unpack8_h2(u0 >> 4, u1 >> 4, mag, wu_hi);
+            const int xoff_lo = (ib << 5) + sub * 8;
+            for (int mm = 0; mm < mcnt; ++mm) {
+                const uint4 xlo = fp4_load_h4(z + (size_t)toks[mm] * MOE_D + xoff_lo, z_aligned);
+                const uint4 xhi = fp4_load_h4(z + (size_t)toks[mm] * MOE_D + xoff_lo + 16, z_aligned);
+                ag[mm] += fg * (gguf_dot8_h2(wg_lo, xlo) + gguf_dot8_h2(wg_hi, xhi));
+                au[mm] += fu * (gguf_dot8_h2(wu_lo, xlo) + gguf_dot8_h2(wu_hi, xhi));
+            }
+        }
+        for (int mm = 0; mm < mcnt; ++mm) {
+            float gv = ag[mm], uv = au[mm];
+#pragma unroll
+            for (int o = 16; o >= 1; o >>= 1) { gv += __shfl_xor(gv, o); uv += __shfl_xor(uv, o); }
+            if (lane == 0) {
+                gv *= gs;
+                uv *= us;
+                float sil = gv / (1.0f + __expf(-gv));
+                if (sil > lim) sil = lim;
+                const float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
+                h_out[(size_t)pairs[base + m0 + mm] * MOE_D + row] = sil * uc;
+            }
+        }
     }
 }
 
@@ -2461,25 +2529,63 @@ k_moe_fp4_dn_1row(GgufMoeLayerDev layer, const float* __restrict__ h_in,
     if (row >= MOE_D) return;
     constexpr int NB = MOE_D >> 5;
     constexpr size_t RB = (size_t)NB * 17u;
-    __shared__ __attribute__((aligned(16))) uint32_t sd[NWAVES][56 * 4];
-    uint4* dd4 = reinterpret_cast<uint4*>(sd[wave]);
+    // Double-buffered wave-private LDS (7 KB total for NWAVES=4): overlaps expert s+1 HBM load with expert s compute.
+    __shared__ __attribute__((aligned(16))) uint32_t sd[NWAVES][2][56 * 4];
     const int ib_lane = lane >> 1, sub = lane & 1;
     const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
+    auto next_valid_slot = [&](int start_s) -> int {
+        for (int k = start_s; k < MOE_TOPK; ++k) {
+            if ((unsigned)topk_idx[k] < (unsigned)MOE_E) return k;
+        }
+        return MOE_TOPK;
+    };
     float acc = 0.0f;
-    for (int s = 0; s < MOE_TOPK; ++s) {
-        const int e = topk_idx[s];
-        if ((unsigned)e >= (unsigned)MOE_E) continue;
-        const uint8_t* dp = layer.down + ((size_t)e * MOE_D + (size_t)row) * RB;
-        const uint32_t md = (uint32_t)((uintptr_t)dp & 15u);
-        const uint4* dp4 = reinterpret_cast<const uint4*>(dp - md);
-        const int nd = ((int)md + (int)RB + 15) >> 4;
-        for (int j = lane; j < nd; j += 32) dd4[j] = dp4[j];
+    int s = next_valid_slot(0);
+    if (s >= MOE_TOPK) {
+        if (lane == 0) z_out[row] = 0.0f;
+        return;
+    }
+    int buf = 0;
+    int e_cur = topk_idx[s];
+    uint32_t md_cur = 0u;
+    {
+        const uint8_t* dp = layer.down + ((size_t)e_cur * MOE_D + (size_t)row) * RB;
+        md_cur = (uint32_t)((uintptr_t)dp & 15u);
+        const uint4* dp4 = reinterpret_cast<const uint4*>(dp - md_cur);
+        uint4* dd4 = reinterpret_cast<uint4*>(sd[wave][0]);
+        const int nd = ((int)md_cur + (int)RB + 15) >> 4;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        if (lane < nd) dd4[lane] = dp4[lane];
+        if (lane + 32 < nd) dd4[lane + 32] = dp4[lane + 32];
+#else
+        if (lane == 0) { for (int j = 0; j < nd; ++j) dd4[j] = dp4[j]; }
+#endif
+    }
+    while (s < MOE_TOPK) {
+        const int s_nxt = next_valid_slot(s + 1);
+        const bool has_nxt = (s_nxt < MOE_TOPK);
+        int e_nxt = 0;
+        uint32_t md_nxt = 0u;
+        int nd_nxt = 0;
+        const uint4* dp4_nxt = nullptr;
+        uint4 nr0 = make_uint4(0u, 0u, 0u, 0u), nr1 = make_uint4(0u, 0u, 0u, 0u);
+        if (has_nxt) {
+            e_nxt = topk_idx[s_nxt];
+            const uint8_t* dp_n = layer.down + ((size_t)e_nxt * MOE_D + (size_t)row) * RB;
+            md_nxt = (uint32_t)((uintptr_t)dp_n & 15u);
+            dp4_nxt = reinterpret_cast<const uint4*>(dp_n - md_nxt);
+            nd_nxt = ((int)md_nxt + (int)RB + 15) >> 4;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+            if (lane < nd_nxt) nr0 = dp4_nxt[lane];
+            if (lane + 32 < nd_nxt) nr1 = dp4_nxt[lane + 32];
+#endif
+        }
         hy4_wave_barrier();
         const float* hp = h_in + (size_t)s * MOE_D;
         float yv = 0.0f;
 #pragma unroll
         for (int ib = ib_lane; ib < NB; ib += 16) {
-            const uint8_t* bd = reinterpret_cast<const uint8_t*>(sd[wave]) + md + ib * 17;
+            const uint8_t* bd = reinterpret_cast<const uint8_t*>(sd[wave][buf]) + md_cur + ib * 17;
             uint32_t u0, u1;
             memcpy(&u0, bd + sub * 8, 4);
             memcpy(&u1, bd + sub * 8 + 4, 4);
@@ -2494,10 +2600,25 @@ k_moe_fp4_dn_1row(GgufMoeLayerDev layer, const float* __restrict__ h_in,
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) yv = hy4_fadd_rn(yv, __shfl_xor(yv, o));
         if (lane == 0) {
-            const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
+            const float ds = layer.dn_scale ? layer.dn_scale[e_cur] : 1.0f;
             acc = hy4_fadd_rn(acc, hy4_fmul_rn(topk_w[s], hy4_fmul_rn(yv, ds)));
         }
-        hy4_wave_barrier();
+        if (has_nxt) {
+            const int nbuf = buf ^ 1;
+            uint4* dd4_n = reinterpret_cast<uint4*>(sd[wave][nbuf]);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+            if (lane < nd_nxt) dd4_n[lane] = nr0;
+            if (lane + 32 < nd_nxt) dd4_n[lane + 32] = nr1;
+#else
+            if (lane == 0) { for (int j = 0; j < nd_nxt; ++j) dd4_n[j] = dp4_nxt[j]; }
+#endif
+            buf = nbuf;
+            s = s_nxt;
+            e_cur = e_nxt;
+            md_cur = md_nxt;
+        } else {
+            break;
+        }
     }
     if (lane == 0) z_out[row] = acc;
 }
@@ -2530,8 +2651,8 @@ k_moe_fp4_dn_1row_grouped(GgufMoeLayerDev layer, const float* __restrict__ h_in,
     const int ib_lane = lane >> 1, sub = lane & 1;
     const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
     const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
-    for (int mi = 0; mi < n; ++mi) {
-        const int pid = pairs[base + mi];
+    if (n == 1) {
+        const int pid = pairs[base];
         const float* hp = h_in + (size_t)pid * MOE_D;
         float yv = 0.0f;
 #pragma unroll
@@ -2551,6 +2672,44 @@ k_moe_fp4_dn_1row_grouped(GgufMoeLayerDev layer, const float* __restrict__ h_in,
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) yv = hy4_fadd_rn(yv, __shfl_xor(yv, o));
         if (lane == 0) pair_out[(size_t)pid * MOE_D + row] = hy4_fmul_rn(topk_w[pid], hy4_fmul_rn(yv, ds));
+        return;
+    }
+    // n > 1: unpack each FP4 block's weights & UE4M3 scale ONCE per chunk of <= 8 pairs sharing expert e!
+    for (int m0 = 0; m0 < n; m0 += 8) {
+        const int mcnt = (n - m0) < 8 ? (n - m0) : 8;
+        int pids[8];
+        for (int mm = 0; mm < mcnt; ++mm) pids[mm] = pairs[base + m0 + mm];
+        float acc[8] = {};
+#pragma unroll
+        for (int ib = ib_lane; ib < NB; ib += 16) {
+            const uint8_t* bd = reinterpret_cast<const uint8_t*>(sd[wave]) + md + ib * 17;
+            uint32_t u0, u1;
+            memcpy(&u0, bd + sub * 8, 4);
+            memcpy(&u1, bd + sub * 8 + 4, 4);
+            const float d = ue4m3_to_f32_rocmfpx(bd[16]);
+            float w_lo[8], w_hi[8];
+            fp4_unpack8_f32(u0, u1, w_lo);
+            fp4_unpack8_f32(u0 >> 4, u1 >> 4, w_hi);
+            const int hoff_lo = (ib << 5) + sub * 8;
+            for (int mm = 0; mm < mcnt; ++mm) {
+                const float* hp = h_in + (size_t)pids[mm] * MOE_D + hoff_lo;
+                float4 h0, h1, h2, h3;
+                fp4_load_f4_pair(hp, h_aligned, h0, h1);
+                fp4_load_f4_pair(hp + 16, h_aligned, h2, h3);
+                const float plo = fp4_dot8_f32_pre(w_lo, h0, h1);
+                const float phi = fp4_dot8_f32_pre(w_hi, h2, h3);
+                acc[mm] = hy4_fadd_rn(acc[mm], hy4_fmul_rn(d, hy4_fadd_rn(plo, phi)));
+            }
+        }
+        for (int mm = 0; mm < mcnt; ++mm) {
+            float yv = acc[mm];
+#pragma unroll
+            for (int o = 16; o >= 1; o >>= 1) yv = hy4_fadd_rn(yv, __shfl_xor(yv, o));
+            if (lane == 0) {
+                const int pid = pids[mm];
+                pair_out[(size_t)pid * MOE_D + row] = hy4_fmul_rn(topk_w[pid], hy4_fmul_rn(yv, ds));
+            }
+        }
     }
 }
 

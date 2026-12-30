@@ -266,6 +266,14 @@ __global__ void k_embed_q8row(const uint8_t* __restrict__ W, int N, int K, const
     for (int k = threadIdx.x; k < K; k += blockDim.x) out[(size_t)t * K + k] = (float)q[k] * scale;
 }
 
+__device__ __forceinline__ void hy4_wave_barrier() {
+#if HY4_CUDA
+    __syncwarp();
+#else
+    __builtin_amdgcn_wave_barrier();
+#endif
+}
+
 // ---- Vectorized 16B-aligned GGUF block streaming & exact packed-fp16 / fp32 decode helpers ----
 // Handles odd block strides (ROCMFP4_FAST=17B, Q4_0=18B, Q8_0_ROCMFPX=33B, Q8_0=34B) with zero
 // unaligned global/LDS accesses: each wave32 cooperatively loads aligned uint4 chunks into its
@@ -274,7 +282,7 @@ __global__ void k_embed_q8row(const uint8_t* __restrict__ W, int N, int K, const
 // converts EXACTLY into IEEE-754 fp16 so h2_dot_f32 (v_dot2_f32_f16 on gfx1151) accumulates in
 // exact fp32 with zero quantization loss.
 
-constexpr int GGUF_RAW_U4_MAX_Q8_NB16 = 34;  // ceil((15 + 16*33)/16) = 34; ceil((15 + 16*34)/16) = 35
+constexpr int GGUF_RAW_U4_MAX_Q8_NB16 = 35;  // ceil((15 + 16*33)/16) = 34; ceil((15 + 16*34)/16) = 35
 constexpr int GGUF_RAW_U4_MAX_Q4_NB16 = 19;  // ceil((15 + 16*18)/16) = 19 -> 304 B/wave (Q4_0 16 blks)
 constexpr int GGUF_RAW_U32_MAX_Q4_NB16 = GGUF_RAW_U4_MAX_Q4_NB16 * 4;
 constexpr int GGUF_RAW_U4_MAX_NB8 = 18;      // ceil((15 + 8*34)/16) = 18 -> 288 B/wave (Q8 8 blks)
@@ -685,6 +693,165 @@ k_linear_gguf_mt_q8(const uint8_t* __restrict__ W, int N, int K, const __half* _
     }
 }
 
+// Fast M=1..8 double-buffered wave32-coalesced GGUF Q8_0 / Q8_0_ROCMFPX GEMV/GEMM.
+// - ZERO cross-wave __syncthreads(): every wave runs independently using wave-private LDS + hy4_wave_barrier().
+// - 100% coalesced 128-bit uint4 global loads (max 2 uint4s/lane per 16-block tile) with register prefetch
+//   overlapping tile ib0+16's DRAM latency behind tile ib0's h2_sub + h2_dot_f32 ALU.
+// - Preserves the exact ib_lane/sub block order, h2_dot_f32 order, and shfl_xor(16..1) reduction order
+//   of k_linear_gguf for strict 0-ULP parity across M=1 and M=2..8.
+template <int FMT, int NWAVES, int MT>
+__global__ void __launch_bounds__(NWAVES * 32)
+k_linear_gguf_u4_q8(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X,
+                    float* __restrict__ Y, int M, float tensor_scale) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NWAVES + wave;
+    if (row >= N) return;
+    constexpr int kBB = (FMT == FMT_Q8_0_ROCMFPX) ? (int)sizeof(block_rocmfp8_hy4) : (int)sizeof(block_q8_0_hy4);
+    constexpr int kTB = 16;
+    constexpr int kRawU4 = (15 + kTB * kBB + 15) >> 4;  // 34 (ROCMFPX) or 35 (Q8_0), <= 64 -> <= 2 uint4/lane
+    constexpr int kRawU32 = kRawU4 * 4;
+    static_assert(kRawU4 <= 64, "k_linear_gguf_u4_q8 assumes <= 2 uint4 per lane");
+    const int nb = K >> 5;
+    const uint8_t* rp = W + (size_t)row * (size_t)nb * (size_t)kBB;
+    const int ib_lane = lane >> 2;
+    const int sub = lane & 3;
+    const bool x_aligned = (((uintptr_t)X & 15u) == 0u) && ((K & 7) == 0);
+
+    __shared__ __attribute__((aligned(16))) uint32_t wraw[NWAVES][2][kRawU32];
+
+    auto calc_tile_span = [&](int ib0, const uint4*& aligned, int& n_u4, uint32_t& mis) {
+        const int nbc = (nb - ib0) < kTB ? (nb - ib0) : kTB;
+        const uint8_t* p0 = rp + (size_t)ib0 * (size_t)kBB;
+        mis = (uint32_t)((uintptr_t)p0 & 15u);
+        n_u4 = ((int)mis + nbc * kBB + 15) >> 4;
+        aligned = reinterpret_cast<const uint4*>(p0 - mis);
+        return nbc;
+    };
+
+    float acc[MT];
+#pragma unroll
+    for (int mm = 0; mm < MT; ++mm) acc[mm] = 0.0f;
+
+    int buf = 0;
+    const uint4* cur_al = nullptr;
+    int cur_nu4 = 0;
+    uint32_t cur_mis = 0u;
+    int cur_nbc = calc_tile_span(0, cur_al, cur_nu4, cur_mis);
+    {
+        uint4* dst = reinterpret_cast<uint4*>(wraw[wave][0]);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+        if (lane < cur_nu4) dst[lane] = cur_al[lane];
+        if (lane + 32 < cur_nu4) dst[lane + 32] = cur_al[lane + 32];
+#else
+        if (lane == 0) {
+            for (int j = 0; j < cur_nu4; ++j) dst[j] = cur_al[j];
+        }
+#endif
+    }
+
+    for (int ib0 = 0; ib0 < nb; ib0 += kTB) {
+        const int next_ib0 = ib0 + kTB;
+        const bool has_next = (next_ib0 < nb);
+        const uint4* nxt_al = nullptr;
+        int nxt_nu4 = 0;
+        uint32_t nxt_mis = 0u;
+        int nxt_nbc = 0;
+        uint4 nr0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 nr1 = make_uint4(0u, 0u, 0u, 0u);
+        if (has_next) {
+            nxt_nbc = calc_tile_span(next_ib0, nxt_al, nxt_nu4, nxt_mis);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+            if (lane < nxt_nu4) nr0 = nxt_al[lane];
+            if (lane + 32 < nxt_nu4) nr1 = nxt_al[lane + 32];
+#endif
+        }
+
+        hy4_wave_barrier();
+        const uint32_t* my_w = wraw[wave][buf];
+
+#pragma unroll
+        for (int ps = 0; ps < 2; ++ps) {
+            const int ib_local = ps * 8 + ib_lane;
+            if (ib_local < cur_nbc) {
+                uint32_t wp[4];
+                float d = 0.0f;
+                gguf_unpack_8_h2<FMT>(my_w, cur_mis + (uint32_t)(ib_local * kBB), sub, wp, d);
+                const int xoff = (ib0 + ib_local) * 32 + sub * 8;
+                if constexpr (MT == 1) {
+                    const __half* xp = X + xoff;
+                    uint4 xv;
+                    if (x_aligned) {
+                        xv = *reinterpret_cast<const uint4*>(xp);
+                    } else {
+                        uint16_t h[8];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                        xv = make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                        (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+                    }
+                    acc[0] += d * gguf_dot8_h2(wp, xv);
+                } else if (M == MT) {
+#pragma unroll
+                    for (int mm = 0; mm < MT; ++mm) {
+                        const __half* xp = X + (size_t)mm * K + xoff;
+                        uint4 xv;
+                        if (x_aligned) {
+                            xv = *reinterpret_cast<const uint4*>(xp);
+                        } else {
+                            uint16_t h[8];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                            xv = make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                            (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+                        }
+                        acc[mm] += d * gguf_dot8_h2(wp, xv);
+                    }
+                } else {
+                    for (int mm = 0; mm < M; ++mm) {
+                        const __half* xp = X + (size_t)mm * K + xoff;
+                        uint4 xv;
+                        if (x_aligned) {
+                            xv = *reinterpret_cast<const uint4*>(xp);
+                        } else {
+                            uint16_t h[8];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+                            xv = make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                                            (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+                        }
+                        acc[mm] += d * gguf_dot8_h2(wp, xv);
+                    }
+                }
+            }
+        }
+
+        if (has_next) {
+            const int nbuf = buf ^ 1;
+            uint4* dst = reinterpret_cast<uint4*>(wraw[wave][nbuf]);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+            if (lane < nxt_nu4) dst[lane] = nr0;
+            if (lane + 32 < nxt_nu4) dst[lane + 32] = nr1;
+#else
+            if (lane == 0) {
+                for (int j = 0; j < nxt_nu4; ++j) dst[j] = nxt_al[j];
+            }
+#endif
+            buf = nbuf;
+            cur_mis = nxt_mis;
+            cur_nbc = nxt_nbc;
+        }
+    }
+
+#pragma unroll
+    for (int mm = 0; mm < MT; ++mm) {
+        float v = acc[mm];
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off);
+        if (lane == 0 && mm < M) Y[(size_t)mm * N + row] = v * tensor_scale;
+    }
+}
+
 template <int FMT>
 __global__ void k_embed_gguf(const uint8_t* __restrict__ W, int K, const int32_t* __restrict__ ids, float* __restrict__ out, float tensor_scale) {
     const int t = blockIdx.x;
@@ -726,9 +893,13 @@ __global__ void k_embed_gguf(const uint8_t* __restrict__ W, int K, const int32_t
         if (M <= 1) HY4_LAUNCH_GGUF_MT(F, 1);                                                                               \
         else if (M <= 2) HY4_LAUNCH_GGUF_MT(F, 2);                                                                          \
         else if (M <= 4) HY4_LAUNCH_GGUF_MT(F, 4);                                                                          \
+        else if (M <= 6) HY4_LAUNCH_GGUF_MT(F, 6);                                                                          \
         else if (M <= 8) HY4_LAUNCH_GGUF_MT(F, 8);                                                                          \
         else HY4_LAUNCH_GGUF_MT(F, 16);                                                                                     \
         break
+
+#define HY4_LAUNCH_GGUF_Q8_U4(F, MT)                                                                                        \
+    hipLaunchKernelGGL((skd::k_linear_gguf_u4_q8<F, 4, MT>), dim3((N + 3) / 4), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale)
 
 // Y[m][n] = sum_k W[n][k] * X[m][k]. W: device pointer to the raw .strata or GGUF bytes of the [N,K] weight.
 // reference (phase 1) kernels; the production dispatcher linear_h() is in skhy4.hip.h
@@ -747,19 +918,31 @@ inline void linear_h_ref(hipStream_t s, int fmt, const void* W, int N, int K, co
         HY4_LAUNCH_GGUF(FMT_BF16);
         HY4_LAUNCH_GGUF(FMT_Q4_0);
         case FMT_Q8_0:
-            if (M == 1 && (K & 31) == 0 && K > 0) hipLaunchKernelGGL((skd::k_linear_gguf_mt_q8<FMT_Q8_0, 4, 1>), dim3((N + 3) / 4), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale);
-            else if (M <= 1) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 1);
+            if ((K & 31) == 0 && K > 0 && M <= 8) {
+                if (M <= 1) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0, 1);
+                else if (M <= 2) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0, 2);
+                else if (M <= 4) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0, 4);
+                else if (M <= 6) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0, 6);
+                else HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0, 8);
+            } else if (M <= 1) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 1);
             else if (M <= 2) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 2);
             else if (M <= 4) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 4);
+            else if (M <= 6) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 6);
             else if (M <= 8) HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 8);
             else HY4_LAUNCH_GGUF_MT(FMT_Q8_0, 16);
             break;
         HY4_LAUNCH_GGUF(FMT_ROCMFP4_FAST);
         case FMT_Q8_0_ROCMFPX:
-            if (M == 1 && (K & 31) == 0 && K > 0) hipLaunchKernelGGL((skd::k_linear_gguf_mt_q8<FMT_Q8_0_ROCMFPX, 4, 1>), dim3((N + 3) / 4), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale);
-            else if (M <= 1) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 1);
+            if ((K & 31) == 0 && K > 0 && M <= 8) {
+                if (M <= 1) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0_ROCMFPX, 1);
+                else if (M <= 2) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0_ROCMFPX, 2);
+                else if (M <= 4) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0_ROCMFPX, 4);
+                else if (M <= 6) HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0_ROCMFPX, 6);
+                else HY4_LAUNCH_GGUF_Q8_U4(FMT_Q8_0_ROCMFPX, 8);
+            } else if (M <= 1) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 1);
             else if (M <= 2) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 2);
             else if (M <= 4) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 4);
+            else if (M <= 6) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 6);
             else if (M <= 8) HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 8);
             else HY4_LAUNCH_GGUF_MT(FMT_Q8_0_ROCMFPX, 16);
             break;

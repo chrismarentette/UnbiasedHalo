@@ -327,32 +327,38 @@ __global__ void __launch_bounds__(256) k_dfly_b6_block_attn_combine(const __half
                                                                     __half* __restrict__ ctx_io) {
     if (j < 0 || j >= DFLY_BMAX) return;
     const int h = blockIdx.x;
-    __shared__ float sq[576], sh_acc[512], rsum[8], sh_m;
+    __shared__ float sq[576], sh_acc[512], rsum[8][DFLY_BMAX + 1], sh_m;
     const __half* qp = qa_ac + (size_t)h * 576;
     for (int i = threadIdx.x; i < 576; i += blockDim.x) sq[i] = __half2float(qp[i]);
     for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] = 0.0f;
     const float qscale = 0.0625f;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     __syncthreads();
+    const int n_blk = j + 1;
+    // Compute all n_blk dot products in a single pass with ONE barrier total (instead of 2*n_blk barriers).
+    for (int k = 0; k < n_blk; ++k) {
+        const int kv_idx = slot_chain ? slot_chain[k] : k;
+        float dot = 0.0f;
+        if (kv_idx >= 0 && kv_idx <= DFLY_BMAX) {
+            const __half* kv = ac_kv + (size_t)kv_idx * 576;
+            for (int i = threadIdx.x; i < 576; i += blockDim.x) dot += sq[i] * __half2float(kv[i]);
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+        }
+        if (lane == 0) rsum[wave][k] = dot;
+    }
+    __syncthreads();
     float scores[DFLY_BMAX + 1];
     float gmax = blk_sink[h];
-    const int n_blk = j + 1;
     for (int k = 0; k < n_blk; ++k) {
         const int kv_idx = slot_chain ? slot_chain[k] : k;
         if (kv_idx < 0 || kv_idx > DFLY_BMAX) { scores[k] = -3.0e38f; continue; }
-        const __half* kv = ac_kv + (size_t)kv_idx * 576;
-        float dot = 0.0f;
-        for (int i = threadIdx.x; i < 576; i += blockDim.x) dot += sq[i] * __half2float(kv[i]);
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        if (lane == 0) rsum[wave] = dot;
-        __syncthreads();
         float td = 0.0f;
-        for (int w = 0; w < 8; ++w) td += rsum[w];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) td += rsum[w][k];
         const int dist = min(j - k, DFLY_B6_BLK_BIAS_W - 1);
         const float sc = td * qscale + blk_rel_bias[h * DFLY_B6_BLK_BIAS_W + dist];
         scores[k] = sc;
         if (sc > gmax) gmax = sc;
-        __syncthreads();
     }
     if (threadIdx.x == 0) sh_m = gmax;
     __syncthreads();
@@ -405,6 +411,310 @@ __global__ void k_dfly_b6_router_topk(const float* __restrict__ logits, const fl
             w[(size_t)blockIdx.x * K + k] = route_norm ? (sp[chosen[k]] / (sum + 1e-20f) * scale) : (sp[chosen[k]] * scale);
         }
     }
+}
+
+// Single-block counting sort for DFly2-B6 3D stacked experts (E=128, P=B*K<=24; zero atomics after count).
+__global__ void __launch_bounds__(128) k_dfly_b6_moe_route(const int32_t* __restrict__ idx, int P,
+                                                            int* __restrict__ cnt, int* __restrict__ off,
+                                                            int* __restrict__ pairs, int* __restrict__ active,
+                                                            int* __restrict__ nact) {
+    __shared__ int c[DFLY_B6_E], sc[DFLY_B6_E], fl[DFLY_B6_E], fill[DFLY_B6_E];
+    const int t = threadIdx.x;
+    c[t] = 0;
+    fill[t] = 0;
+    __syncthreads();
+    for (int i = t; i < P; i += 128) {
+        const int e = idx[i];
+        if ((unsigned)e < (unsigned)DFLY_B6_E) atomicAdd(&c[e], 1);
+    }
+    __syncthreads();
+    const int cv = c[t];
+    const int f = cv > 0;
+    sc[t] = cv;
+    fl[t] = f;
+    __syncthreads();
+    for (int d = 1; d < DFLY_B6_E; d <<= 1) {
+        int a = 0, b = 0;
+        if (t >= d) { a = sc[t - d]; b = fl[t - d]; }
+        __syncthreads();
+        sc[t] += a;
+        fl[t] += b;
+        __syncthreads();
+    }
+    const int incl = sc[t], inclf = fl[t];
+    cnt[t] = cv;
+    off[t] = incl - cv;
+    if (t == DFLY_B6_E - 1) {
+        off[DFLY_B6_E] = incl;
+        *nact = inclf;
+    }
+    if (f) active[inclf - 1] = t;
+    __syncthreads();
+    sc[t] = incl - cv;
+    __syncthreads();
+    for (int i = t; i < P; i += 128) {
+        const int e = idx[i];
+        if ((unsigned)e >= (unsigned)DFLY_B6_E) continue;
+        const int pos = atomicAdd(&fill[e], 1);
+        pairs[sc[e] + pos] = i;
+    }
+}
+
+// Unique-expert grouped DFly2-B6 gate+up (gate_up_proj [E, 2*D, D]) with clamped SwiGLU.
+// Reads each active expert's gate & up row EXACTLY ONCE into wave-private LDS and unpacks each Q8 block
+// ONCE per chunk of <= 8 (token, slot) pairs sharing expert e (0-ULP bit-exact with k_dfly_b6_moe_gu).
+// Grid: dim3(B * K, D / 4) (blocks with blockIdx.x >= *nact exit immediately; zero host sync).
+__global__ void __launch_bounds__(128) k_dfly_b6_moe_gu_grouped(int gu_fmt, const uint8_t* __restrict__ gu_w,
+                                                                const __half* __restrict__ z,
+                                                                const int* __restrict__ cnt, const int* __restrict__ off,
+                                                                const int* __restrict__ pairs, const int* __restrict__ active,
+                                                                const int* __restrict__ nact, float* __restrict__ h_out,
+                                                                int K, float swiglu_limit) {
+    if ((int)blockIdx.x >= *nact) return;
+    const int e = active[blockIdx.x];
+    const int n = cnt[e];
+    if (n <= 0) return;
+    const int base = off[e];
+    const int gu_bb = gguf_block_bytes_for_fmt(gu_fmt), gu_be = gguf_block_elems_for_fmt(gu_fmt);
+    if (gu_bb <= 0) return;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * 4 + wave;
+    if (row >= DFLY_B6_MOE_D) return;
+    const size_t gu_rb = (size_t)(DFLY_B6_MOE_D / gu_be) * (size_t)gu_bb;
+    const size_t gu_eb = gu_rb * (size_t)(2 * DFLY_B6_MOE_D);
+    const uint8_t* gr = gu_w + (size_t)e * gu_eb + (size_t)row * gu_rb;
+    const uint8_t* ur = gr + (size_t)DFLY_B6_MOE_D * gu_rb;
+    const bool z_aligned = (((uintptr_t)z & 15u) == 0u);
+    if (gu_fmt == FMT_Q8_0 || gu_fmt == FMT_Q8_0_ROCMFPX) {
+        // 15 + 48*34 + 15 = 1662 <= 104*16 = 1664 B per row per wave
+        __shared__ __attribute__((aligned(16))) uint32_t sg[4][104 * 4];
+        __shared__ __attribute__((aligned(16))) uint32_t su[4][104 * 4];
+        const uint32_t mg = (uint32_t)((uintptr_t)gr & 15u);
+        const uint32_t mu = (uint32_t)((uintptr_t)ur & 15u);
+        const uint4* gp4 = reinterpret_cast<const uint4*>(gr - mg);
+        const uint4* up4 = reinterpret_cast<const uint4*>(ur - mu);
+        uint4* dg4 = reinterpret_cast<uint4*>(sg[wave]);
+        uint4* du4 = reinterpret_cast<uint4*>(su[wave]);
+        const int ng = ((int)mg + (int)gu_rb + 15) >> 4;
+        const int nu = ((int)mu + (int)gu_rb + 15) >> 4;
+        for (int j = lane; j < ng; j += 32) dg4[j] = gp4[j];
+        for (int j = lane; j < nu; j += 32) du4[j] = up4[j];
+        skd::hy4_wave_barrier();
+        const int ib_lane = lane >> 2;
+        const int sub = lane & 3;
+        const uint32_t* g32 = sg[wave];
+        const uint32_t* u32 = su[wave];
+        if (n == 1) {
+            const int pid = pairs[base];
+            const __half* zm = z + (size_t)(pid / K) * DFLY_B6_MOE_D;
+            float gv = 0.0f, uv = 0.0f;
+            for (int ib = ib_lane; ib < (DFLY_B6_MOE_D >> 5); ib += 8) {
+                uint32_t wgp[4], wup[4];
+                float dg = 0.0f, du = 0.0f;
+                if (gu_fmt == FMT_Q8_0) {
+                    skd::gguf_unpack_8_h2<FMT_Q8_0>(g32, mg + (uint32_t)(ib * 34), sub, wgp, dg);
+                    skd::gguf_unpack_8_h2<FMT_Q8_0>(u32, mu + (uint32_t)(ib * 34), sub, wup, du);
+                } else {
+                    skd::gguf_unpack_8_h2<FMT_Q8_0_ROCMFPX>(g32, mg + (uint32_t)(ib * 33), sub, wgp, dg);
+                    skd::gguf_unpack_8_h2<FMT_Q8_0_ROCMFPX>(u32, mu + (uint32_t)(ib * 33), sub, wup, du);
+                }
+                const uint4 xv = skd::fp4_load_h4(zm + (ib << 5) + sub * 8, z_aligned);
+                gv += dg * skd::gguf_dot8_h2(wgp, xv);
+                uv += du * skd::gguf_dot8_h2(wup, xv);
+            }
+#pragma unroll
+            for (int off_s = 16; off_s > 0; off_s >>= 1) {
+                gv += __shfl_xor(gv, off_s, 32);
+                uv += __shfl_xor(uv, off_s, 32);
+            }
+            if (lane == 0) {
+                float sil = gv / (1.0f + expf(-gv));
+                if (sil > swiglu_limit) sil = swiglu_limit;
+                if (uv > swiglu_limit) uv = swiglu_limit;
+                if (uv < -swiglu_limit) uv = -swiglu_limit;
+                h_out[(size_t)pid * DFLY_B6_MOE_D + row] = sil * uv;
+            }
+            return;
+        }
+        // n > 1: unpack each Q8 block ONCE and reuse across all mcnt pairs sharing expert e!
+        for (int m0 = 0; m0 < n; m0 += 8) {
+            const int mcnt = (n - m0) < 8 ? (n - m0) : 8;
+            int pids[8], toks[8];
+            float ag[8] = {}, au[8] = {};
+            for (int mm = 0; mm < mcnt; ++mm) {
+                pids[mm] = pairs[base + m0 + mm];
+                toks[mm] = pids[mm] / K;
+            }
+            for (int ib = ib_lane; ib < (DFLY_B6_MOE_D >> 5); ib += 8) {
+                uint32_t wgp[4], wup[4];
+                float dg = 0.0f, du = 0.0f;
+                if (gu_fmt == FMT_Q8_0) {
+                    skd::gguf_unpack_8_h2<FMT_Q8_0>(g32, mg + (uint32_t)(ib * 34), sub, wgp, dg);
+                    skd::gguf_unpack_8_h2<FMT_Q8_0>(u32, mu + (uint32_t)(ib * 34), sub, wup, du);
+                } else {
+                    skd::gguf_unpack_8_h2<FMT_Q8_0_ROCMFPX>(g32, mg + (uint32_t)(ib * 33), sub, wgp, dg);
+                    skd::gguf_unpack_8_h2<FMT_Q8_0_ROCMFPX>(u32, mu + (uint32_t)(ib * 33), sub, wup, du);
+                }
+                const int zoff = (ib << 5) + sub * 8;
+                for (int mm = 0; mm < mcnt; ++mm) {
+                    const uint4 xv = skd::fp4_load_h4(z + (size_t)toks[mm] * DFLY_B6_MOE_D + zoff, z_aligned);
+                    ag[mm] += dg * skd::gguf_dot8_h2(wgp, xv);
+                    au[mm] += du * skd::gguf_dot8_h2(wup, xv);
+                }
+            }
+            for (int mm = 0; mm < mcnt; ++mm) {
+                float gv = ag[mm], uv = au[mm];
+#pragma unroll
+                for (int off_s = 16; off_s > 0; off_s >>= 1) {
+                    gv += __shfl_xor(gv, off_s, 32);
+                    uv += __shfl_xor(uv, off_s, 32);
+                }
+                if (lane == 0) {
+                    float sil = gv / (1.0f + expf(-gv));
+                    if (sil > swiglu_limit) sil = swiglu_limit;
+                    if (uv > swiglu_limit) uv = swiglu_limit;
+                    if (uv < -swiglu_limit) uv = -swiglu_limit;
+                    h_out[(size_t)pids[mm] * DFLY_B6_MOE_D + row] = sil * uv;
+                }
+            }
+        }
+        return;
+    }
+    for (int mi = 0; mi < n; ++mi) {
+        const int pid = pairs[base + mi];
+        const __half* zm = z + (size_t)(pid / K) * DFLY_B6_MOE_D;
+        float gv = 0.0f, uv = 0.0f;
+        for (int i = lane; i < DFLY_B6_MOE_D; i += 32) {
+            const float xv = __half2float(zm[i]);
+            gv += gguf_decode_weight_elem(gu_fmt, gr, i, 1.0f) * xv;
+            uv += gguf_decode_weight_elem(gu_fmt, ur, i, 1.0f) * xv;
+        }
+#pragma unroll
+        for (int off_s = 16; off_s > 0; off_s >>= 1) {
+            gv += __shfl_xor(gv, off_s, 32);
+            uv += __shfl_xor(uv, off_s, 32);
+        }
+        if (lane == 0) {
+            float sil = gv / (1.0f + expf(-gv));
+            if (sil > swiglu_limit) sil = swiglu_limit;
+            if (uv > swiglu_limit) uv = swiglu_limit;
+            if (uv < -swiglu_limit) uv = -swiglu_limit;
+            h_out[(size_t)pid * DFLY_B6_MOE_D + row] = sil * uv;
+        }
+    }
+}
+
+// Unique-expert grouped DFly2-B6 down (down_proj [E, D, D]) writing disjoint pair_out[P][D] (zero atomics).
+// Loads each active expert's row ONCE into wave-private LDS and unpacks each Q8 block ONCE per chunk of <= 8 pairs.
+// Grid: dim3(B * K, D / 4).
+__global__ void __launch_bounds__(128) k_dfly_b6_moe_dn_grouped(int dn_fmt, const uint8_t* __restrict__ dn_w,
+                                                                const float* __restrict__ h_in,
+                                                                const float* __restrict__ topk_w,
+                                                                const int* __restrict__ cnt, const int* __restrict__ off,
+                                                                const int* __restrict__ pairs, const int* __restrict__ active,
+                                                                const int* __restrict__ nact, float* __restrict__ pair_out) {
+    if ((int)blockIdx.x >= *nact) return;
+    const int e = active[blockIdx.x];
+    const int n = cnt[e];
+    if (n <= 0) return;
+    const int base = off[e];
+    const int dn_bb = gguf_block_bytes_for_fmt(dn_fmt), dn_be = gguf_block_elems_for_fmt(dn_fmt);
+    if (dn_bb <= 0) return;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * 4 + wave;
+    if (row >= DFLY_B6_MOE_D) return;
+    const size_t dn_rb = (size_t)(DFLY_B6_MOE_D / dn_be) * (size_t)dn_bb;
+    const size_t dn_eb = dn_rb * (size_t)DFLY_B6_MOE_D;
+    const uint8_t* dr = dn_w + (size_t)e * dn_eb + (size_t)row * dn_rb;
+    const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
+    if (dn_fmt == FMT_Q8_0 || dn_fmt == FMT_Q8_0_ROCMFPX) {
+        __shared__ __attribute__((aligned(16))) uint32_t sd[4][104 * 4];
+        const uint32_t md = (uint32_t)((uintptr_t)dr & 15u);
+        const uint4* dp4 = reinterpret_cast<const uint4*>(dr - md);
+        uint4* dd4 = reinterpret_cast<uint4*>(sd[wave]);
+        const int nd = ((int)md + (int)dn_rb + 15) >> 4;
+        for (int j = lane; j < nd; j += 32) dd4[j] = dp4[j];
+        skd::hy4_wave_barrier();
+        const int ib_lane = lane >> 2;
+        const int sub = lane & 3;
+        const uint32_t* d32 = sd[wave];
+        if (n == 1) {
+            const int pid = pairs[base];
+            const float* hp = h_in + (size_t)pid * DFLY_B6_MOE_D;
+            float yv = 0.0f;
+            for (int ib = ib_lane; ib < (DFLY_B6_MOE_D >> 5); ib += 8) {
+                float w[8], d = 0.0f;
+                if (dn_fmt == FMT_Q8_0) skd::gguf_unpack_8_f32<FMT_Q8_0>(d32, md + (uint32_t)(ib * 34), sub, w, d);
+                else skd::gguf_unpack_8_f32<FMT_Q8_0_ROCMFPX>(d32, md + (uint32_t)(ib * 33), sub, w, d);
+                float4 h0, h1;
+                skd::fp4_load_f4_pair(hp + (ib << 5) + sub * 8, h_aligned, h0, h1);
+                const float bsum = w[0] * h0.x + w[1] * h0.y + w[2] * h0.z + w[3] * h0.w
+                                 + w[4] * h1.x + w[5] * h1.y + w[6] * h1.z + w[7] * h1.w;
+                yv += d * bsum;
+            }
+#pragma unroll
+            for (int off_s = 16; off_s > 0; off_s >>= 1) yv += __shfl_xor(yv, off_s, 32);
+            if (lane == 0) pair_out[(size_t)pid * DFLY_B6_MOE_D + row] = skd::hy4_fmul_rn(topk_w[pid], yv);
+            return;
+        }
+        // n > 1: unpack each Q8 block ONCE and reuse across all mcnt pairs sharing expert e!
+        for (int m0 = 0; m0 < n; m0 += 8) {
+            const int mcnt = (n - m0) < 8 ? (n - m0) : 8;
+            int pids[8];
+            float acc[8] = {};
+            for (int mm = 0; mm < mcnt; ++mm) pids[mm] = pairs[base + m0 + mm];
+            for (int ib = ib_lane; ib < (DFLY_B6_MOE_D >> 5); ib += 8) {
+                float w[8], d = 0.0f;
+                if (dn_fmt == FMT_Q8_0) skd::gguf_unpack_8_f32<FMT_Q8_0>(d32, md + (uint32_t)(ib * 34), sub, w, d);
+                else skd::gguf_unpack_8_f32<FMT_Q8_0_ROCMFPX>(d32, md + (uint32_t)(ib * 33), sub, w, d);
+                const int hoff = (ib << 5) + sub * 8;
+                for (int mm = 0; mm < mcnt; ++mm) {
+                    float4 h0, h1;
+                    skd::fp4_load_f4_pair(h_in + (size_t)pids[mm] * DFLY_B6_MOE_D + hoff, h_aligned, h0, h1);
+                    const float bsum = w[0] * h0.x + w[1] * h0.y + w[2] * h0.z + w[3] * h0.w
+                                     + w[4] * h1.x + w[5] * h1.y + w[6] * h1.z + w[7] * h1.w;
+                    acc[mm] += d * bsum;
+                }
+            }
+            for (int mm = 0; mm < mcnt; ++mm) {
+                float yv = acc[mm];
+#pragma unroll
+                for (int off_s = 16; off_s > 0; off_s >>= 1) yv += __shfl_xor(yv, off_s, 32);
+                if (lane == 0) {
+                    const int pid = pids[mm];
+                    pair_out[(size_t)pid * DFLY_B6_MOE_D + row] = skd::hy4_fmul_rn(topk_w[pid], yv);
+                }
+            }
+        }
+        return;
+    }
+    for (int mi = 0; mi < n; ++mi) {
+        const int pid = pairs[base + mi];
+        const float* hp = h_in + (size_t)pid * DFLY_B6_MOE_D;
+        float yv = 0.0f;
+        for (int i = lane; i < DFLY_B6_MOE_D; i += 32) yv += gguf_decode_weight_elem(dn_fmt, dr, i, 1.0f) * hp[i];
+#pragma unroll
+        for (int off_s = 16; off_s > 0; off_s >>= 1) yv += __shfl_xor(yv, off_s, 32);
+        if (lane == 0) pair_out[(size_t)pid * DFLY_B6_MOE_D + row] = skd::hy4_fmul_rn(topk_w[pid], yv);
+    }
+}
+
+// Deterministic fixed slot-order (0..K-1) reduction directly into __half z_out_h[B][D] (eliminates k_f2h launch & round-trip).
+__global__ void __launch_bounds__(256) k_dfly_b6_moe_reduce_pairs_h(const float* __restrict__ pair_out,
+                                                                     const int32_t* __restrict__ topk_idx,
+                                                                     __half* __restrict__ z_out_h, int B, int K) {
+    const int m = blockIdx.x;
+    if (m >= B) return;
+    const int idx = blockIdx.y * 256 + threadIdx.x;
+    if (idx >= DFLY_B6_MOE_D) return;
+    float acc = 0.0f;
+    for (int s = 0; s < K; ++s) {
+        const int p = m * K + s;
+        const int e = topk_idx[p];
+        if ((unsigned)e >= (unsigned)DFLY_B6_E) continue;
+        acc = skd::hy4_fadd_rn(acc, pair_out[(size_t)p * DFLY_B6_MOE_D + idx]);
+    }
+    z_out_h[(size_t)m * DFLY_B6_MOE_D + idx] = __float2half(acc);
 }
 
 // Parallel vectorized DFly2-B6 3D stacked GGUF MoE gate+up (gate_up_proj [E, 2*D, D]) with clamped SwiGLU.
@@ -789,40 +1099,39 @@ __global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(int fmt, const uin
     }
     const __half* h_sh = reinterpret_cast<const __half*>(sh);
     const uint8_t* row = W + (size_t)cand[k] * ((size_t)K / (size_t)be) * (size_t)bb;
+    const uint32_t* row32 = reinterpret_cast<const uint32_t*>(row - ((uintptr_t)row & 3u));
+    const uint32_t row_mis = (uint32_t)((uintptr_t)row & 3u);
     float acc = 0.f;
-    if (be == 32 && (K & 31) == 0) {
+    if (be == 32 && (K & 31) == 0 && n4 <= 384) {
         const int nb = K >> 5;
-        for (int ib = lane; ib < nb; ib += 32) {
-            const uint8_t* blk = row + (size_t)ib * (size_t)bb;
-            const __half* xp = h_sh + (ib << 5);
-            float d = 1.0f;
-            float bsum = 0.f;
-            if (fmt == FMT_Q4_0) {
-                d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t b = blk[2 + j];
-                    bsum += (float)((int)(b & 0x0Fu) - 8) * __half2float(xp[j]);
-                    bsum += (float)((int)(b >> 4) - 8) * __half2float(xp[j + 16]);
-                }
-            } else if (fmt == FMT_Q8_0) {
-                d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
-#pragma unroll
-                for (int j = 0; j < 32; ++j) bsum += (float)(int8_t)blk[2 + j] * __half2float(xp[j]);
-            } else if (fmt == FMT_ROCMFP4_FAST) {
-                d = ue4m3_to_f32_rocmfpx(blk[16]);
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t b = blk[j];
-                    bsum += (float)rocmfp4_decode_nibble_hy4(b & 0x0Fu) * __half2float(xp[j]);
-                    bsum += (float)rocmfp4_decode_nibble_hy4(b >> 4) * __half2float(xp[j + 16]);
-                }
-            } else if (fmt == FMT_Q8_0_ROCMFPX) {
-                d = ue4m3_to_f32_rocmfpx(blk[32]);
-#pragma unroll
-                for (int j = 0; j < 32; ++j) bsum += (float)(int8_t)blk[j] * __half2float(xp[j]);
+        const int ib_lane = lane >> 2;
+        const int sub = lane & 3;
+        if (fmt == FMT_Q8_0) {
+            for (int ib = ib_lane; ib < nb; ib += 8) {
+                uint32_t wp[4]; float d = 0.f;
+                skd::gguf_unpack_8_h2<FMT_Q8_0>(row32, row_mis + (uint32_t)ib * 34u, sub, wp, d);
+                acc += d * skd::gguf_dot8_h2(wp, sh[ib * 4 + sub]);
             }
-            acc += d * bsum;
+        } else if (fmt == FMT_Q8_0_ROCMFPX) {
+            for (int ib = ib_lane; ib < nb; ib += 8) {
+                uint32_t wp[4]; float d = 0.f;
+                skd::gguf_unpack_8_h2<FMT_Q8_0_ROCMFPX>(row32, row_mis + (uint32_t)ib * 33u, sub, wp, d);
+                acc += d * skd::gguf_dot8_h2(wp, sh[ib * 4 + sub]);
+            }
+        } else if (fmt == FMT_Q4_0) {
+            for (int ib = ib_lane; ib < nb; ib += 8) {
+                uint32_t wp[4]; float d = 0.f;
+                skd::gguf_unpack_8_h2<FMT_Q4_0>(row32, row_mis + (uint32_t)ib * 18u, sub, wp, d);
+                acc += d * skd::gguf_dot8_h2(wp, sh[ib * 4 + sub]);
+            }
+        } else if (fmt == FMT_ROCMFP4_FAST) {
+            for (int ib = ib_lane; ib < nb; ib += 8) {
+                uint32_t wp[4]; float d = 0.f;
+                skd::gguf_unpack_8_h2<FMT_ROCMFP4_FAST>(row32, row_mis + (uint32_t)ib * 17u, sub, wp, d);
+                acc += d * skd::gguf_dot8_h2(wp, sh[ib * 4 + sub]);
+            }
+        } else {
+            for (int i = lane; i < K; i += 32) acc += gguf_decode_weight_elem(fmt, row, i, 1.0f) * __half2float(h_sh[i]);
         }
     } else {
         for (int i = lane; i < K; i += 32) acc += gguf_decode_weight_elem(fmt, row, i, 1.0f) * __half2float(h_sh[i]);
@@ -877,11 +1186,16 @@ struct DFly2 {
     float* b6_moe_w = nullptr;
     float* b6_moe_z = nullptr;
     float* b6_moe_h = nullptr;
-    float* b6_moe_zout = nullptr;
+    float* b6_moe_pair_out = nullptr;
     __half* b6_moe_zh = nullptr;
     __half* b6_moe_zouth = nullptr;
     __half* b6_sh_h = nullptr;
     int32_t* b6_moe_idx = nullptr;
+    int* b6_moe_cnt = nullptr;
+    int* b6_moe_off = nullptr;
+    int* b6_moe_pairs = nullptr;
+    int* b6_moe_active = nullptr;
+    int* b6_moe_nact = nullptr;
     float* b6_ac_gate = nullptr;
     float* b6_ac_dn = nullptr;
     __half* b6_ac_qr = nullptr;
@@ -909,7 +1223,7 @@ struct DFly2 {
     long n_draft = 0;
     long n_chain_evals = 0;
     long n_early_exits = 0;
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
     struct DevDraftArgs { int a; int row; };
     DevDraftArgs *h_dargs = nullptr, *d_dargs = nullptr;
     struct DgKey {
@@ -919,11 +1233,11 @@ struct DFly2 {
     };
     struct DgEntry {
         DgKey key;
-        cudaGraphExec_t exec = nullptr;
+        hy4_graph_exec_t exec = nullptr;
     };
     std::vector<DgEntry> dg_cache;
     void dg_clear() {
-        for (auto& e : dg_cache) if (e.exec) (void)cudaGraphExecDestroy(e.exec);
+        for (auto& e : dg_cache) if (e.exec) (void)hy4_graph_exec_destroy(e.exec);
         dg_cache.clear();
     }
     ~DFly2() { dg_clear(); }
@@ -1063,10 +1377,15 @@ struct DFly2 {
         b6_moe_idx = al<int32_t>(B * DFLY_B6_TOPK);
         b6_moe_z = al<float>(B * DFLY_B6_MOE_D);
         b6_moe_h = al<float>(B * DFLY_B6_TOPK * DFLY_B6_MOE_D);
-        b6_moe_zout = al<float>(B * DFLY_B6_MOE_D);
+        b6_moe_pair_out = al<float>(B * DFLY_B6_TOPK * DFLY_B6_MOE_D);
         b6_moe_zh = al<__half>(B * DFLY_B6_MOE_D);
         b6_moe_zouth = al<__half>(B * DFLY_B6_MOE_D);
         b6_sh_h = al<__half>(B * DFLY_B6_MOE_D);
+        b6_moe_cnt = al<int>(DFLY_B6_E);
+        b6_moe_off = al<int>(DFLY_B6_E + 1);
+        b6_moe_pairs = al<int>(B * DFLY_B6_TOPK);
+        b6_moe_active = al<int>(B * DFLY_B6_TOPK);
+        b6_moe_nact = al<int>(1);
         b6_ac_gate = al<float>(64);
         b6_ac_dn = al<float>(HID);
         b6_ac_qr = al<__half>(1024);
@@ -1170,7 +1489,7 @@ struct DFly2 {
         HCK(hipHostMalloc((void**)&h_conf, 64, hipHostMallocDefault));
         HCK(hipHostMalloc((void**)&h_cand, (size_t)B * 1024 * 4, hipHostMallocDefault));
         HCK(hipHostMalloc((void**)&h_cscore, (size_t)1024 * 4, hipHostMallocDefault));
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
         HCK(hipHostMalloc((void**)&h_dargs, sizeof(DevDraftArgs), hipHostMallocDefault));
         d_dargs = al<DevDraftArgs>(1);
 #endif
@@ -1305,13 +1624,19 @@ struct DFly2 {
             hipLaunchKernelGGL(k_f2h, dim3(((size_t)B * DFLY_B6_MOE_D + 255) / 256), dim3(256), 0, st, b6_moe_z, b6_moe_zh, (size_t)B * DFLY_B6_MOE_D);
             const TInfo& tgu = r.ti(pm + ".experts.gate_up_proj");
             const TInfo& tdn = r.ti(pm + ".experts.down_proj");
-            hipLaunchKernelGGL(k_dfly_b6_moe_gu, dim3(B * DFLY_B6_TOPK, DFLY_B6_MOE_D / 4), dim3(128), 0, st,
+            const int b6_P = B * DFLY_B6_TOPK;
+            hipLaunchKernelGGL(k_dfly_b6_moe_route, dim3(1), dim3(128), 0, st, b6_moe_idx, b6_P,
+                               b6_moe_cnt, b6_moe_off, b6_moe_pairs, b6_moe_active, b6_moe_nact);
+            hipLaunchKernelGGL(k_dfly_b6_moe_gu_grouped, dim3(b6_P, DFLY_B6_MOE_D / 4), dim3(128), 0, st,
                                tgu.fmt, (const uint8_t*)r.tw(pm + ".experts.gate_up_proj"),
-                               b6_moe_zh, b6_moe_idx, b6_moe_h, B, DFLY_B6_TOPK, dc.swiglu_limit);
-            hipLaunchKernelGGL(k_dfly_b6_moe_dn_reduce, dim3(DFLY_B6_MOE_D / 4, B), dim3(128), 0, st,
+                               b6_moe_zh, b6_moe_cnt, b6_moe_off, b6_moe_pairs, b6_moe_active, b6_moe_nact,
+                               b6_moe_h, DFLY_B6_TOPK, dc.swiglu_limit);
+            hipLaunchKernelGGL(k_dfly_b6_moe_dn_grouped, dim3(b6_P, DFLY_B6_MOE_D / 4), dim3(128), 0, st,
                                tdn.fmt, (const uint8_t*)r.tw(pm + ".experts.down_proj"),
-                               b6_moe_h, b6_moe_idx, b6_moe_w, b6_moe_zout, B, DFLY_B6_TOPK);
-            hipLaunchKernelGGL(k_f2h, dim3(((size_t)B * DFLY_B6_MOE_D + 255) / 256), dim3(256), 0, st, b6_moe_zout, b6_moe_zouth, (size_t)B * DFLY_B6_MOE_D);
+                               b6_moe_h, b6_moe_w, b6_moe_cnt, b6_moe_off, b6_moe_pairs, b6_moe_active, b6_moe_nact,
+                               b6_moe_pair_out);
+            hipLaunchKernelGGL(k_dfly_b6_moe_reduce_pairs_h, dim3(B, (DFLY_B6_MOE_D + 255) / 256), dim3(256), 0, st,
+                               b6_moe_pair_out, b6_moe_idx, b6_moe_zouth, B, DFLY_B6_TOPK);
             r.lin(pm + ".routed_expert_up_proj.weight", b6_moe_zouth, F1, B);
             r.lin(pm + ".shared_experts.gate_proj.weight", hn, F2, B);
             r.lin(pm + ".shared_experts.up_proj.weight", hn, F3, B);
@@ -1463,7 +1788,7 @@ struct DFly2 {
         for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
         HCK(hipMemcpyAsync(d_chain, h_bids, 4, hipMemcpyHostToDevice, st));
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
         if (r.cuda_graph_on && !isolate && skip == 0 && !r.prof && !r.prof2 && !r.dump) {
             int lmask = 0;
             for (int d = 0; d < 5; ++d) if (r.cap_list[d]) lmask |= (1 << d);
@@ -1472,7 +1797,7 @@ struct DFly2 {
             const int s_causal = (lmask == 31) ? 0 : mla_choose_splits(ma_c);
             const size_t need_ws = mla_workspace_bytes(B, 32, std::max(lstride, a + B));
             r.ensure_mla_ws(need_ws);
-#if HY4_MMA
+#if HY4_CUDA && HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
 #endif
             DgKey key{};
@@ -1480,7 +1805,7 @@ struct DFly2 {
             key.kv_is_host = r.kv_is_host ? 1 : 0;
             key.slots_sparse = r.slots_sparse;
             key.lin_gemv_max = skd::lin_gemv_max_m();
-#if HY4_MMA
+#if HY4_CUDA && HY4_MMA
             key.int8_mma = skd::lin_int8_mma();
             key.dp4a = skd::lin_dp4a();
 #endif
@@ -1488,11 +1813,11 @@ struct DFly2 {
             key.bb_only = 0;
             key.kv_gen = r.kv_gen;
             if (!dg_cache.empty() && dg_cache.front().key.kv_gen != r.kv_gen) dg_clear();
-            cudaGraphExec_t exec = nullptr;
+            hy4_graph_exec_t exec = nullptr;
             for (auto& e : dg_cache) if (e.key == key) { exec = e.exec; break; }
             if (!exec) {
                 if (dg_cache.size() >= 12) {
-                    if (dg_cache.front().exec) (void)cudaGraphExecDestroy(dg_cache.front().exec);
+                    if (dg_cache.front().exec) (void)hy4_graph_exec_destroy(dg_cache.front().exec);
                     dg_cache.erase(dg_cache.begin());
                 }
                 const std::string pf = "model.dfly_layers.";
@@ -1500,8 +1825,8 @@ struct DFly2 {
                 const TInfo& lm = r.ti("lm_head.weight");
                 const void* lmw = r.tw("lm_head.weight");
                 const int N = cand_n_for(lm);
-                cudaGraph_t gr = nullptr;
-                HCK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                hy4_graph_t gr = nullptr;
+                HCK(hy4_stream_begin_capture(st));
                 embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B, emb.tensor_scale);
                 hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
                 hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
@@ -1564,15 +1889,15 @@ struct DFly2 {
                         hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, (const float*)r.logits, V, d_chain + j);
                     }
                 }
-                HCK(cudaStreamEndCapture(st, &gr));
-                HCK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
-                HCK(cudaGraphDestroy(gr));
+                HCK(hy4_stream_end_capture(st, &gr));
+                HCK(hy4_graph_instantiate(&exec, gr));
+                HCK(hy4_graph_destroy(gr));
                 dg_cache.push_back({key, exec});
             }
             h_dargs->a = a;
             h_dargs->row = row;
             HCK(hipMemcpyAsync(d_dargs, h_dargs, sizeof(DevDraftArgs), hipMemcpyHostToDevice, st));
-            HCK(cudaGraphLaunch(exec, st));
+            HCK(hy4_graph_launch(exec, st));
             HCK(hipMemcpyAsync(h_chain, d_chain, B * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, B * 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
@@ -1703,7 +2028,7 @@ struct DFly2 {
         h_bids[0] = xa;
         for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
         if (r.cuda_graph_on && !isolate && skip == 0 && !r.prof && !r.prof2 && !r.dump) {
             int lmask = 0;
             for (int d = 0; d < 5; ++d) if (r.cap_list[d]) lmask |= (1 << d);
@@ -1712,7 +2037,7 @@ struct DFly2 {
             const int s_causal = (lmask == 31) ? 0 : mla_choose_splits(ma_c);
             const size_t need_ws = mla_workspace_bytes(B, 32, std::max(lstride, a + B));
             r.ensure_mla_ws(need_ws);
-#if HY4_MMA
+#if HY4_CUDA && HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
 #endif
             const int N = cand_n_for(r.ti("lm_head.weight"));
@@ -1722,7 +2047,7 @@ struct DFly2 {
             key.kv_is_host = r.kv_is_host ? 1 : 0;
             key.slots_sparse = r.slots_sparse;
             key.lin_gemv_max = skd::lin_gemv_max_m();
-#if HY4_MMA
+#if HY4_CUDA && HY4_MMA
             key.int8_mma = skd::lin_int8_mma();
             key.dp4a = skd::lin_dp4a();
 #endif
@@ -1730,19 +2055,19 @@ struct DFly2 {
             key.bb_only = 1;
             key.kv_gen = r.kv_gen;
             if (!dg_cache.empty() && dg_cache.front().key.kv_gen != r.kv_gen) dg_clear();
-            cudaGraphExec_t exec = nullptr;
+            hy4_graph_exec_t exec = nullptr;
             for (auto& e : dg_cache) if (e.key == key) { exec = e.exec; break; }
             if (!exec) {
                 if (dg_cache.size() >= 16) {
-                    if (dg_cache.front().exec) (void)cudaGraphExecDestroy(dg_cache.front().exec);
+                    if (dg_cache.front().exec) (void)hy4_graph_exec_destroy(dg_cache.front().exec);
                     dg_cache.erase(dg_cache.begin());
                 }
                 const std::string pf = "model.dfly_layers.";
                 const TInfo& emb = r.ti("model.embed_tokens.weight");
                 const TInfo& lm = r.ti("lm_head.weight");
                 const void* lmw = r.tw("lm_head.weight");
-                cudaGraph_t gr = nullptr;
-                HCK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                hy4_graph_t gr = nullptr;
+                HCK(hy4_stream_begin_capture(st));
                 embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B, emb.tensor_scale);
                 hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
                 hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
@@ -1787,15 +2112,15 @@ struct DFly2 {
                     linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K, lm.tensor_scale);
                     hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
                 }
-                HCK(cudaStreamEndCapture(st, &gr));
-                HCK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
-                HCK(cudaGraphDestroy(gr));
+                HCK(hy4_stream_end_capture(st, &gr));
+                HCK(hy4_graph_instantiate(&exec, gr));
+                HCK(hy4_graph_destroy(gr));
                 dg_cache.push_back({key, exec});
             }
             h_dargs->a = a;
             h_dargs->row = row;
             HCK(hipMemcpyAsync(d_dargs, h_dargs, sizeof(DevDraftArgs), hipMemcpyHostToDevice, st));
-            HCK(cudaGraphLaunch(exec, st));
+            HCK(hy4_graph_launch(exec, st));
             if (N > 0) HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
             return true;
         }

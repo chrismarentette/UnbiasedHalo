@@ -238,7 +238,7 @@ public:
         HCK(hipMalloc(&mla_ws, mla_ws_bytes));
         if (getenv("HY4_POISON")) HCK(hipMemset(mla_ws, 0xFF, mla_ws_bytes));
         ++mla_ws_gen;
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
         cg_clear();
 #endif
     }
@@ -1035,23 +1035,23 @@ public:
     bool cuda_graph_on = false;
     bool capturing = false;
     int cap_score_grid = 0;
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
     struct CgKey {
         int T, is_tree, use_list, s_causal, s_swa, score_grid, dfly_cap, route_now, nof, kv_is_host, slots_sparse, engram_ready, hyb, n_peers;
-        int lin_gemv_max, moe_dec_max, int8_mma, dp4a, mla_ws_gen;
+        int lin_gemv_max, moe_dec_max, int8_mma, dp4a, mla_ws_gen, det_mix;
         bool operator==(const CgKey& o) const { return std::memcmp(this, &o, sizeof(CgKey)) == 0; }
     };
     struct CgEntry {
         CgKey key;
-        cudaGraphExec_t g_l0 = nullptr;       // embed + L0 (or all 42 layers when !engram_ready && !hyb && n_peers==0)
-        cudaGraphExec_t g_l1_10 = nullptr;    // L1 .. emeta.layers[1]-1 (when engram_ready && !hyb && n_peers==0)
-        cudaGraphExec_t g_l11_41 = nullptr;   // emeta.layers[1] .. 41 (when engram_ready && !hyb && n_peers==0)
-        cudaGraphExec_t g_pre[41] = {};       // hybrid / multi-GPU: per-MoE-layer pre segment
-        cudaGraphExec_t g_gpuexp[41] = {};    // hybrid / multi-GPU: per-MoE-layer GPU-expert + shared segment
-        cudaGraphExec_t g_tail_last = nullptr; // hybrid / multi-GPU: layer 41 post tail
-        std::vector<std::array<cudaGraphExec_t, 41>> g_peers;  // multi-GPU: per-peer moe_experts graphs
+        hy4_graph_exec_t g_l0 = nullptr;       // embed + L0 (or all 42 layers when !engram_ready && !hyb && n_peers==0)
+        hy4_graph_exec_t g_l1_10 = nullptr;    // L1 .. emeta.layers[1]-1 (when engram_ready && !hyb && n_peers==0)
+        hy4_graph_exec_t g_l11_41 = nullptr;   // emeta.layers[1] .. 41 (when engram_ready && !hyb && n_peers==0)
+        hy4_graph_exec_t g_pre[41] = {};       // hybrid / multi-GPU: per-MoE-layer pre segment
+        hy4_graph_exec_t g_gpuexp[41] = {};    // hybrid / multi-GPU: per-MoE-layer GPU-expert + shared segment
+        hy4_graph_exec_t g_tail_last = nullptr; // hybrid / multi-GPU: layer 41 post tail
+        std::vector<std::array<hy4_graph_exec_t, 41>> g_peers;  // multi-GPU: per-peer moe_experts graphs
         void destroy() {
-            auto d = [](cudaGraphExec_t& e) { if (e) { (void)cudaGraphExecDestroy(e); e = nullptr; } };
+            auto d = [](hy4_graph_exec_t& e) { if (e) { (void)hy4_graph_exec_destroy(e); e = nullptr; } };
             d(g_l0); d(g_l1_10); d(g_l11_41); d(g_tail_last);
             for (int i = 0; i < 41; ++i) { d(g_pre[i]); d(g_gpuexp[i]); }
             for (auto& arr : g_peers) for (int i = 0; i < 41; ++i) d(arr[i]);
@@ -1516,21 +1516,25 @@ public:
         tune_init();
 #if HY4_CUDA
         skd::cublas_pf().ensure(st);
-        cuda_graph_on = getenv("HY4_CUDA_GRAPH") ? atoi(getenv("HY4_CUDA_GRAPH")) != 0 : true;
+#endif
+#if HY4_HAS_GRAPH
+        // Default ON for CUDA; safe opt-in via HY4_CUDA_GRAPH=1 on HIP until verified on gfx1151 (zero new env vars).
+        cuda_graph_on = getenv("HY4_CUDA_GRAPH") ? atoi(getenv("HY4_CUDA_GRAPH")) != 0 : (HY4_CUDA != 0);
         HCK(hipHostMalloc((void**)&h_step, sizeof(DevStepArgs), hipHostMallocDefault));
         d_step = dalloc<DevStepArgs>(1);
         HCK(hipHostMalloc((void**)&h_ids, 64, hipHostMallocDefault));
         if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
+        if (!hcacc) hcacc = dalloc<float>((size_t)Tc * 9);
         {
             const int nh_max = std::max(c.heads_swa, c.heads_sparse);
             const size_t need_dec_ws = std::max(mla_workspace_bytes(8, nh_max, std::max(c.window + 16, index_topk + 16)),
                                                 mla_workspace_bytes(8, c.heads_sparse, max_ctx + 16));
             ensure_mla_ws(need_dec_ws);
         }
-#if HY4_MMA
+#if HY4_CUDA && HY4_MMA
         if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)Tc * 16384, skd::lin_int8_mma() >= 2);
 #endif
-        if (cuda_graph_on) fprintf(stderr, "[runner] CUDA Graph capture/replay enabled (HY4_CUDA_GRAPH=1)\n");
+        if (cuda_graph_on) fprintf(stderr, "[runner] GPU Graph capture/replay enabled (HY4_CUDA_GRAPH=1)\n");
 #endif
         size_t fr = 0, tot = 0;
         HCK(hipMemGetInfo(&fr, &tot));
@@ -2348,7 +2352,7 @@ public:
         slots_sparse = (int)ns;
         kv_is_host = true;
         ++kv_gen;
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
         cg_clear();
 #endif
         fprintf(stderr, "[runner] sparse KV + IndexPool moved to pinned host memory (%d positions, %.2f GB, %.2f s)\n", max_ctx, host_big_bytes / 1e9, now_s() - t0);
@@ -2408,7 +2412,7 @@ public:
         kv_alloc_pos = target;
         slots_sparse = (int)ns;
         ++kv_gen;
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
         cg_clear();
 #endif
         fprintf(stderr, "[runner] sparse KV + IndexPool grew in VRAM: %d -> %d positions (%.2f GB total, %.1f ms)\n",
@@ -2466,16 +2470,16 @@ public:
             cap_rows = cnt;
         }
     }
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
     template <class Fn>
-    cudaGraphExec_t cg_capture_one(Fn&& fn) {
-        cudaGraph_t gr = nullptr;
-        cudaGraphExec_t ex = nullptr;
-        HCK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    hy4_graph_exec_t cg_capture_one(Fn&& fn) {
+        hy4_graph_t gr = nullptr;
+        hy4_graph_exec_t ex = nullptr;
+        HCK(hy4_stream_begin_capture(st));
         fn();
-        HCK(cudaStreamEndCapture(st, &gr));
-        HCK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
-        HCK(cudaGraphDestroy(gr));
+        HCK(hy4_stream_end_capture(st, &gr));
+        HCK(hy4_graph_instantiate(&ex, gr));
+        HCK(hy4_graph_destroy(gr));
         return ex;
     }
     void cg_emit_layer_pre_hyb(int il, int p0, int T, const TreeSpec* tree = nullptr) {
@@ -2590,7 +2594,8 @@ public:
         const size_t need_ws = std::max(mla_workspace_bytes(ma_swa), mla_workspace_bytes(T, c.heads_sparse, std::max(index_topk, p0 + T)));
         ensure_mla_ws(need_ws);
         if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
-#if HY4_MMA
+        if (!hcacc) hcacc = dalloc<float>((size_t)Tc * 9);
+#if HY4_CUDA && HY4_MMA
         if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)T * 16384, skd::lin_int8_mma() >= 2);
 #endif
         CgKey key{};
@@ -2610,11 +2615,12 @@ public:
         key.n_peers = (int)peer_runs.size();
         key.lin_gemv_max = skd::lin_gemv_max_m();
         key.moe_dec_max = skd::moe_dec_max_m();
-#if HY4_MMA
+#if HY4_CUDA && HY4_MMA
         key.int8_mma = skd::lin_int8_mma();
         key.dp4a = skd::lin_dp4a();
 #endif
         key.mla_ws_gen = mla_ws_gen;
+        key.det_mix = det_mix ? 1 : 0;
         CgEntry* ent = nullptr;
         for (auto& e : cg_cache) if (e.key == key) { ent = &e; break; }
         if (!ent) {
@@ -2665,6 +2671,7 @@ public:
                     });
                 }
             } else if (!hyb && !peer_runs.empty()) {
+#if HY4_CUDA
                 // Multi-GPU segmented CUDA Graphs: GPU 0 segments + per-peer moe_experts graphs (zero host sync!)
                 ent->g_l0 = cg_capture_one([&] {
                     const TInfo& emb = ti("model.embed_tokens.weight");
@@ -2698,6 +2705,7 @@ public:
                     lin(pm_last + ".routed_expert_up_proj.weight", z_h, F2, T);
                     hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3_dec, (const float*)tw(pm_last + ".combine_output_norm.weight"), x, post, c.rms_eps);
                 });
+#endif
             } else {
                 // Hybrid segmented graphs: layer 0 + 41 (pre, gpuexp) pairs + final layer tail
                 ent->g_l0 = cg_capture_one([&] {
@@ -2747,23 +2755,24 @@ public:
             t_eng_issue += now_s() - t_pf0;
         }
         if (!hyb && peer_runs.empty()) {
-            HCK(cudaGraphLaunch(ent->g_l0, st));
+            HCK(hy4_graph_launch(ent->g_l0, st));
             if (engram_ready) {
                 double tq = now_s();
                 if (!engram_prep(tok_all, p0, T, err, tree)) return false;
                 t_eng_prep += now_s() - tq; ++n_eng_dec;
-                HCK(cudaGraphLaunch(ent->g_l1_10, st));
+                HCK(hy4_graph_launch(ent->g_l1_10, st));
                 if (!engram_prep_rest(err)) return false;
-                HCK(cudaGraphLaunch(ent->g_l11_41, st));
+                HCK(hy4_graph_launch(ent->g_l11_41, st));
             }
         } else if (!hyb && !peer_runs.empty()) {
+#if HY4_CUDA
             const size_t nz = (size_t)T * 1536;
             const int l_mid = engram_ready ? emeta.layers[1] : -1;
-            HCK(cudaGraphLaunch(ent->g_l0, st));
+            HCK(hy4_graph_launch(ent->g_l0, st));
             for (int il = 1; il < c.n_layers; ++il) {
                 if (engram_ready && il == 1) { double tq = now_s(); if (!engram_prep(tok_all, p0, T, err, tree)) return false; t_eng_prep += now_s() - tq; ++n_eng_dec; }
                 if (engram_ready && il == l_mid && !engram_prep_rest(err)) return false;
-                HCK(cudaGraphLaunch(ent->g_pre[il - 1], st));
+                HCK(hy4_graph_launch(ent->g_pre[il - 1], st));
                 for (size_t p = 0; p < peer_runs.size(); ++p) {
                     PeerRun& pr = peer_runs[p];
                     HCK(cudaEventRecord(pr.ev_in, st));
@@ -2772,25 +2781,29 @@ public:
                     HCK(cudaMemcpyPeerAsync(pr.z_h, pr.dev, z_h, g.primary_gpu, nz * 2, pr.st));
                     HCK(cudaMemcpyPeerAsync(pr.idx, pr.dev, moe_idx, g.primary_gpu, (size_t)T * 16 * 4, pr.st));
                     HCK(cudaMemcpyPeerAsync(pr.w, pr.dev, moe_w, g.primary_gpu, (size_t)T * 16 * 4, pr.st));
-                    HCK(cudaGraphLaunch(ent->g_peers[p][il - 1], pr.st));
+                    HCK(hy4_graph_launch(ent->g_peers[p][il - 1], pr.st));
                     HCK(cudaMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout, pr.dev, nz * 4, pr.st));
                     HCK(cudaEventRecord(pr.ev_out, pr.st));
                 }
                 HCK(cudaSetDevice(g.primary_gpu));
-                HCK(cudaGraphLaunch(ent->g_gpuexp[il - 1], st));
+                HCK(hy4_graph_launch(ent->g_gpuexp[il - 1], st));
                 for (auto& pr : peer_runs) HCK(cudaStreamWaitEvent(st, pr.ev_out, 0));
             }
-            HCK(cudaGraphLaunch(ent->g_tail_last, st));
+            HCK(hy4_graph_launch(ent->g_tail_last, st));
+#else
+            err = "multi-GPU graph replay unsupported on HIP";
+            return false;
+#endif
         } else {
             const size_t nz = (size_t)T * 1536;
             const int l_mid = engram_ready ? emeta.layers[1] : -1;
-            HCK(cudaGraphLaunch(ent->g_l0, st));
+            HCK(hy4_graph_launch(ent->g_l0, st));
             for (int il = 1; il < c.n_layers; ++il) {
                 if (engram_ready && il == 1) { double tq = now_s(); if (!engram_prep(tok_all, p0, T, err, tree)) return false; t_eng_prep += now_s() - tq; ++n_eng_dec; }
                 if (engram_ready && il == l_mid && !engram_prep_rest(err)) return false;
-                HCK(cudaGraphLaunch(ent->g_pre[il - 1], st));
+                HCK(hy4_graph_launch(ent->g_pre[il - 1], st));
                 HCK(hipEventRecord(ev_hyb, st));
-                HCK(cudaGraphLaunch(ent->g_gpuexp[il - 1], st));
+                HCK(hy4_graph_launch(ent->g_gpuexp[il - 1], st));
                 double t0 = now_s();
                 HCK(hipEventSynchronize(ev_hyb));
                 const int ml = il - 1;
@@ -2825,7 +2838,7 @@ public:
                 t_cpu_wait += now_s() - t0;
                 HCK(hipMemcpyAsync(d_zcpu, h_zcpu, nz * 4, hipMemcpyHostToDevice, st));
             }
-            HCK(cudaGraphLaunch(ent->g_tail_last, st));
+            HCK(hy4_graph_launch(ent->g_tail_last, st));
         }
         // Update host-side capture metadata for DFly2
         last_use_list = use_list;
@@ -2845,9 +2858,14 @@ public:
             vcache_poll_commit();
         }
         const bool is_tree = tree != nullptr && tree->M > 0;
+#if HY4_HAS_GRAPH
 #if HY4_CUDA
         if (cuda_graph_on && (peer_runs.empty() || !hyb) && T <= 8 && !dump && !prof && !prof2 && !(!is_tree && vis && vis->needs_fix(p0, T)))
             return forward_chunk_graph(tok_all, p0, T, err, tree);
+#else
+        if (cuda_graph_on && peer_runs.empty() && !hyb && T <= 8 && !dump && !prof && !prof2 && !(!is_tree && vis && vis->needs_fix(p0, T)))
+            return forward_chunk_graph(tok_all, p0, T, err, tree);
+#endif
 #endif
         HCK(hipMemcpyAsync(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4, hipMemcpyHostToDevice, st));
         {

@@ -66,6 +66,15 @@
 #define hipStreamWaitEvent cudaStreamWaitEvent
 #define hipHostGetDevicePointer cudaHostGetDevicePointer
 #define hipDeviceSynchronize cudaDeviceSynchronize
+#define HY4_HAS_GRAPH 1
+using hy4_graph_t = cudaGraph_t;
+using hy4_graph_exec_t = cudaGraphExec_t;
+inline cudaError_t hy4_stream_begin_capture(cudaStream_t s) { return cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal); }
+inline cudaError_t hy4_stream_end_capture(cudaStream_t s, hy4_graph_t* g) { return cudaStreamEndCapture(s, g); }
+inline cudaError_t hy4_graph_instantiate(hy4_graph_exec_t* e, hy4_graph_t g) { return cudaGraphInstantiate(e, g, nullptr, nullptr, 0); }
+inline cudaError_t hy4_graph_launch(hy4_graph_exec_t e, cudaStream_t s) { return cudaGraphLaunch(e, s); }
+inline cudaError_t hy4_graph_destroy(hy4_graph_t g) { return cudaGraphDestroy(g); }
+inline cudaError_t hy4_graph_exec_destroy(hy4_graph_exec_t e) { return cudaGraphExecDestroy(e); }
 
 #include <cstddef>
 #include <cstdint>
@@ -343,6 +352,15 @@ __device__ __forceinline__ const void* shfl_ptr(const void* p, int src) {
 
 #include <cstdint>
 #include <cstring>
+#define HY4_HAS_GRAPH 1
+using hy4_graph_t = hipGraph_t;
+using hy4_graph_exec_t = hipGraphExec_t;
+inline hipError_t hy4_stream_begin_capture(hipStream_t s) { return hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal); }
+inline hipError_t hy4_stream_end_capture(hipStream_t s, hy4_graph_t* g) { return hipStreamEndCapture(s, g); }
+inline hipError_t hy4_graph_instantiate(hy4_graph_exec_t* e, hy4_graph_t g) { return hipGraphInstantiate(e, g, nullptr, nullptr, 0); }
+inline hipError_t hy4_graph_launch(hy4_graph_exec_t e, hipStream_t s) { return hipGraphLaunch(e, s); }
+inline hipError_t hy4_graph_destroy(hy4_graph_t g) { return hipGraphDestroy(g); }
+inline hipError_t hy4_graph_exec_destroy(hy4_graph_exec_t e) { return hipGraphExecDestroy(e); }
 namespace hy4 {
 inline const char* gpu_arch(const hipDeviceProp_t& p) { return p.gcnArchName; }
 __device__ __forceinline__ void hy4_sync_lds() {
