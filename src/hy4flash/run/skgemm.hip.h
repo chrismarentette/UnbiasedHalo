@@ -26,6 +26,11 @@ enum Fmt {
     FMT_Q8_0_ROCMFPX = HY4_FMT_Q8_0_ROCMFPX,
 };
 
+// GGUF formats with a native Wave32 WMMA prefill path (LDS FP16 dequant -> wmma_f16).
+inline bool is_gguf_wmma_fmt(int fmt) {
+    return fmt == FMT_Q4_0 || fmt == FMT_Q8_0 || fmt == FMT_ROCMFP4_FAST || fmt == FMT_Q8_0_ROCMFPX;
+}
+
 constexpr int sk_sb_bytes(int f) {
     return f == FMT_S1_25 ? 48 : f == FMT_S1_5 ? 58 : f == FMT_S2 ? 70 : f == FMT_S3 ? 102 : f == FMT_S4 ? 134 : f == FMT_S5 ? 166 : f == FMT_S6 ? 198
          : f == FMT_S8 ? 262 : 0;

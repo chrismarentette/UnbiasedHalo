@@ -822,6 +822,172 @@ __device__ __forceinline__ void gemm_mainloop_splitk(const uint8_t* wr, int nsb,
     }
 }
 
+#if !HY4_CUDA
+// ---- GGUF weight-tile LDS FP16 dequant loaders for the Wave32 WMMA prefill path ----
+// Dequantizes exact per-block GGUF weights (FMT_ROCMFP4_FAST=241, FMT_Q8_0_ROCMFPX=243, FMT_Q4_0=202,
+// FMT_Q8_0=208) into fp16 in the LDS weight tile, reusing all 128 prefill tokens per weight load.
+// Block scales are folded into the fp16 weight; the caller applies tensor_scale (dense) or the
+// per-expert gate/up/dn scale (MoE) once in the fp32 epilogue.
+template <int FMT>
+constexpr int gguf_stage_words() {
+    return (gguf_block_bytes_ct<FMT>() + 6) / 4;
+}
+
+template <int FMT>
+__device__ __forceinline__ void gguf_stage_block_sh(const uint8_t* p, uint32_t* sw, uint32_t& mis) {
+    constexpr int BB = gguf_block_bytes_ct<FMT>();
+    constexpr int NW = gguf_stage_words<FMT>();
+    mis = (uint32_t)((uintptr_t)p & 3u);
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(p - mis);
+    const int nw = (int)((mis + (uint32_t)BB + 3u) >> 2);
+#pragma unroll
+    for (int i = 0; i < NW; ++i)
+        if (i < nw) sw[i] = q[i];
+}
+
+template <int FMT>
+__device__ __forceinline__ void gguf_dequant_block_h(const uint32_t* sw, uint32_t mis, bool safe_last,
+                                                     const uint8_t* blk, float wscale, half_t* dst) {
+    if (safe_last) {
+        // Exact byte reads for the final block of the final row (no aligned-word over-read past the tensor allocation)
+        if constexpr (FMT == FMT_Q8_0_ROCMFPX) {
+            const float d = ue4m3_to_f32_rocmfpx(blk[32]) * wscale;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) dst[j] = h_from_float((float)(int8_t)blk[j] * d);
+        } else if constexpr (FMT == FMT_ROCMFP4_FAST) {
+            const float d = ue4m3_to_f32_rocmfpx(blk[16]) * wscale;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t b = blk[j];
+                dst[j] = h_from_float((float)rocmfp4_decode_nibble_hy4((uint8_t)(b & 0x0Fu)) * d);
+                dst[j + 16] = h_from_float((float)rocmfp4_decode_nibble_hy4((uint8_t)(b >> 4)) * d);
+            }
+        } else if constexpr (FMT == FMT_Q4_0) {
+            const float d = fp16_to_f32_hy4(ld16(blk)) * wscale;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t b = blk[2 + j];
+                dst[j] = h_from_float((float)((int)(b & 0x0Fu) - 8) * d);
+                dst[j + 16] = h_from_float((float)((int)(b >> 4) - 8) * d);
+            }
+        } else {
+            const float d = fp16_to_f32_hy4(ld16(blk)) * wscale;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) dst[j] = h_from_float((float)(int8_t)blk[2 + j] * d);
+        }
+        return;
+    }
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        uint32_t wp[4];
+        float d = 0.0f;
+        gguf_unpack_8_h2<FMT>(sw, mis, sub, wp, d);
+        const float eff = d * wscale;
+        uint32_t r[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float a, b;
+            h2_unpack(wp[i], a, b);
+            r[i] = h2_pack(a * eff, b * eff);
+        }
+        *reinterpret_cast<uint4*>(dst + sub * 8) = make_uint4(r[0], r[1], r[2], r[3]);
+    }
+}
+
+#if !HY4_GFX12
+__device__ __forceinline__ hv_t ld_hv_f32(const float* p, int /*hi*/) {
+    uint32_t w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = h2_pack(p[2 * i], p[2 * i + 1]);
+    typedef unsigned u32x8 __attribute__((ext_vector_type(8)));
+    u32x8 v = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]};
+    return __builtin_bit_cast(hv_t, v);
+}
+#else
+__device__ __forceinline__ hv_t ld_hv_f32(const float* p, int hi) {
+    const float* q = p + hi * 8;
+    uint32_t w[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[i] = h2_pack(q[2 * i], q[2 * i + 1]);
+    typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
+    u32x4 v = {w[0], w[1], w[2], w[3]};
+    return __builtin_bit_cast(hv_t, v);
+}
+#endif
+
+// Generic GGUF BK-tiled WMMA mainloop (same LDS/accumulator layout as gemm_mainloop_bk).
+// K must be a positive multiple of 256 (all Hy4-Flash trunk/MoE K: 512, 1536, 2048, 4096, 12288), nb = K/32.
+template <int FMT, int MTW, int NTW, int BN_W, int BK, bool A_F32, class XT>
+__device__ __forceinline__ void gemm_mainloop_gguf_bk(const uint8_t* wr, int nb, int nsb,
+                                                     const XT* const (&xrow)[MTW], half_t* ws, uint32_t* sraw,
+                                                     fv8 (&acc)[MTW][NTW], const int (&brow)[NTW],
+                                                     bool active, bool last_row, float wscale) {
+    static_assert(BN_W * BK == 16384, "BN_W * BK must be 16384");
+    constexpr int BB = gguf_block_bytes_ct<FMT>();
+    constexpr int NW = gguf_stage_words<FMT>();
+    constexpr int G = BK / 64;        // 4, 2, or 1
+    constexpr int ST = 4 / G;         // 1, 2, or 4
+    constexpr int KSTEPS = BK / 16;   // 16, 8, or 4
+    constexpr int LDW = BK + 8;
+    const int tid = threadIdx.x, lane = tid & 31, hi = lane >> 4;
+    const int drow = tid / G, sg_t = tid & (G - 1);
+    uint32_t* my_raw = sraw + tid * NW;
+    constexpr int PD = 4;
+    const int total = nsb * 16;
+    hv_t aq[MTW][PD];
+    if (active) {
+#pragma unroll
+        for (int i = 0; i < PD; ++i)
+#pragma unroll
+            for (int m = 0; m < MTW; ++m) {
+                if constexpr (A_F32) aq[m][i] = ld_hv_f32(reinterpret_cast<const float*>(xrow[m]) + i * 16, hi);
+                else aq[m][i] = ld_hv(xrow[m] + i * 16, hi);
+            }
+    }
+    const int niter = nsb * ST;
+    for (int it = 0; it < niter; ++it) {
+        const int sb = it / ST;
+        const int dg = (it % ST) * G + sg_t;
+        const int ib0 = sb * 8 + dg * 2;
+        half_t* dst = &ws[drow * LDW + sg_t * 64];
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const int ib = ib0 + b;
+            const uint8_t* blk = wr + (size_t)ib * (size_t)BB;
+            const bool safe = last_row && (ib == nb - 1);
+            uint32_t mis = 0u;
+            if (!safe) gguf_stage_block_sh<FMT>(blk, my_raw, mis);
+            gguf_dequant_block_h<FMT>(my_raw, mis, safe, blk, wscale, dst + b * 32);
+        }
+        hy4_sync_lds();
+        if (active) {
+#pragma unroll
+            for (int kk = 0; kk < KSTEPS; ++kk) {
+                const int g = it * KSTEPS + kk;
+                hv_t a[MTW];
+#pragma unroll
+                for (int m = 0; m < MTW; ++m) {
+                    a[m] = aq[m][g & (PD - 1)];
+                    if (g + PD < total) {
+                        const int gk = (g + PD) * 16;
+                        if constexpr (A_F32) aq[m][g & (PD - 1)] = ld_hv_f32(reinterpret_cast<const float*>(xrow[m]) + gk, hi);
+                        else aq[m][g & (PD - 1)] = ld_hv(xrow[m] + gk, hi);
+                    }
+                }
+                hv_t b[NTW];
+#pragma unroll
+                for (int j = 0; j < NTW; ++j) b[j] = ld_hv(&ws[(brow[j] + (lane & 15)) * LDW + kk * 16], hi);
+#pragma unroll
+                for (int m = 0; m < MTW; ++m)
+#pragma unroll
+                    for (int j = 0; j < NTW; ++j) acc[m][j] = wmma_f16(a[m], b[j], acc[m][j]);
+            }
+        }
+        hy4_sync_lds();
+    }
+}
+#endif  // !HY4_CUDA
+
 // small-M linear kernel (M <= 16 tokens per block row):
 // On HIP (gfx11/gfx12): 128 weight rows per block, ALL 8 waves active (16 rows each), BK=128.
 // On CUDA: 64 weight rows per block (full SM grid), all 8 warps active via WK=2 split-K (4 N-warps x 2 K-warps).
@@ -1031,6 +1197,49 @@ __global__ void __launch_bounds__(256) k_gemm_f16_rdna4(const __half* __restrict
 }
 #endif
 
+
+#if !HY4_CUDA
+// Dense GGUF WMMA prefill GEMM: 128 tokens x 64 weight rows per block (8 waves, 2x2 wave tile), same
+// geometry as k_gemm<FMT>. Requires K % 256 == 0, M >= 32, N > 0; M < 32 / odd K keep the scalar path.
+template <int FMT>
+__global__ void __launch_bounds__(256) k_gemm_gguf(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X,
+                                                   float* __restrict__ Y, int M, float tensor_scale) {
+    constexpr int BB = gguf_block_bytes_ct<FMT>();
+    constexpr int NW = gguf_stage_words<FMT>();
+    __shared__ __attribute__((aligned(16))) half_t ws[GEMM_BN * GEMM_LDW];
+    __shared__ __attribute__((aligned(16))) uint32_t sraw[256 * NW];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave & 3, wn = wave >> 2;
+    const int bn = blockIdx.x * GEMM_BN, bm = blockIdx.y * GEMM_BM;
+    const int nb = K >> 5, nsb = K >> 8;
+    int wrow = bn + (tid >> 2);
+    wrow = wrow < N ? wrow : N - 1;
+    const bool last_row = (wrow == N - 1);
+    const uint8_t* wr = W + (size_t)wrow * (size_t)nb * (size_t)BB;
+    fv8 acc[2][2];
+    acc_zero(acc);
+    const half_t* xrow[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int row = bm + wm * 32 + i * 16 + (lane & 15);
+        row = row < M ? row : M - 1;
+        xrow[i] = (const half_t*)X + (size_t)row * K;
+    }
+    const int brow[2] = {wn * 32, wn * 32 + 16};
+    gemm_mainloop_gguf_bk<FMT, 2, 2, GEMM_BN, 256, false, half_t>(wr, nb, nsb, xrow, ws, sraw, acc, brow, true, last_row, 1.0f);
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int n = bn + wn * 32 + j * 16 + acc_n(r, lane);
+                const int m = bm + wm * 32 + i * 16 + acc_m(r, lane);
+                if (m < M && n < N) Y[(size_t)m * N + n] = acc[i][j][r] * tensor_scale;
+            }
+}
+#endif
+
 }  // namespace skd
 
 // small-M WMMA entry (M <= 16 per call; larger M loops over 16-token blocks inside the grid): S_K weights, same requirements as linear_h_gemm
@@ -1068,6 +1277,25 @@ inline void linear_h_gemm(hipStream_t s, int fmt, const void* W, int N, int K, c
     }
 #undef HY4_GEMM_CASE
 }
+
+#if !HY4_CUDA
+// Dense GGUF WMMA prefill entry: requires fmt in {Q4_0, Q8_0, ROCMFP4_FAST, Q8_0_ROCMFPX}, K % 256 == 0, K >= 256, N > 0.
+// Caller guarantees M >= 32; returns false for unsupported shapes so the scalar GGUF path stays in charge.
+inline bool linear_h_gemm_gguf(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M, float tensor_scale = 1.0f) {
+    if (!is_gguf_wmma_fmt(fmt) || N <= 0 || M <= 0 || K < 256 || (K & 255) != 0) return false;
+    dim3 grid((N + skd::GEMM_BN - 1) / skd::GEMM_BN, (M + skd::GEMM_BM - 1) / skd::GEMM_BM), block(256);
+#define HY4_GGUF_GEMM_CASE(F) case F: hipLaunchKernelGGL((skd::k_gemm_gguf<F>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M, tensor_scale); break
+    switch (fmt) {
+        HY4_GGUF_GEMM_CASE(FMT_Q4_0);
+        HY4_GGUF_GEMM_CASE(FMT_Q8_0);
+        HY4_GGUF_GEMM_CASE(FMT_ROCMFP4_FAST);
+        HY4_GGUF_GEMM_CASE(FMT_Q8_0_ROCMFPX);
+        default: return false;
+    }
+#undef HY4_GGUF_GEMM_CASE
+    return true;
+}
+#endif
 
 #if !HY4_CUDA
 inline void linear_h_dequant_f16(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M, __half* w16) {
