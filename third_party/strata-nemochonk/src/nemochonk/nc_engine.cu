@@ -172,6 +172,10 @@ struct MoeLayerWeights {
 
     // GPU VRAM resident pool for MXFP4 or K-quant experts (each slot = m.eb.total() bytes)
     bool is_planar_mxfp4 = false;
+    bool w1_q6k_packed = false;
+    bool w2_q6k_packed = false;
+    bool peer_w1_q6k_packed = false;
+    bool peer_w2_q6k_packed = false;
     std::unique_ptr<std::atomic<bool>> has_planar_esc = std::make_unique<std::atomic<bool>>(false);
     uint64_t planar_w1_esc_total = 0;
     uint64_t planar_w2_esc_total = 0;
@@ -2034,6 +2038,25 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // Load-time Q6_K plane repack (Card C1): 210 B/sb -> planar [P1 | P2 | P3] (0 extra bytes).
+    // On allocation/sync failure or K % 256 != 0, leaves `buf` untouched in legacy Q6_K format.
+    bool try_repack_q6k_gpu(GpuCtx& g, uint8_t*& buf, int N, int K) {
+        if (!buf || N <= 0 || K <= 0 || (K & 255) != 0) return false;
+        const int64_t total_elems = (int64_t)N * (int64_t)K;
+        const size_t nbytes = (size_t)(total_elems >> 8) * NC_Q6K_SB_BYTES;
+        std::string rerr;
+        uint8_t* dst = g.dev_alloc<uint8_t>(nbytes, rerr);
+        if (!dst) return false;
+        nc_repack_q6k_to_planes(buf, dst, total_elems, g.stream);
+        if (cudaStreamSynchronize(g.stream) != cudaSuccess) {
+            g.dev_free(dst);
+            return false;
+        }
+        g.dev_free(buf);
+        buf = dst;
+        return true;
+    }
+
     bool gguf_upload_linear(const NcGgufDir& src, GpuCtx& g, const std::string& name, int N, int K, NcLinearWeight& out,
                             std::string& err, bool track_prefill_deq = true) {
         out = NcLinearWeight{};
@@ -2086,6 +2109,9 @@ struct NcEngine::Impl {
         out.raw = g.dev_alloc<uint8_t>(nb, err);
         if (!out.raw) return false;
         NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), nb, cudaMemcpyHostToDevice));
+        if (qt == NcQuantType::Q6_K) {
+            out.q6k_packed = try_repack_q6k_gpu(g, out.raw, N, K);
+        }
         if (nc_qtype_is_kquant(qt)) kquant_linear_count++;
         if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
         return true;
@@ -2138,6 +2164,9 @@ struct NcEngine::Impl {
             out.raw = g.dev_alloc<uint8_t>(total_b, err);
             if (!out.raw) return false;
             NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), total_b, cudaMemcpyHostToDevice));
+            if (qt == NcQuantType::Q6_K) {
+                out.q6k_packed = try_repack_q6k_gpu(g, out.raw, total_N, K);
+            }
             if (nc_qtype_is_kquant(qt)) kquant_linear_count += (int)items.size();
             g.max_deq_elems = std::max(g.max_deq_elems, (size_t)total_N * (size_t)K);
         }
@@ -2576,6 +2605,55 @@ struct NcEngine::Impl {
             return true;
         };
 
+        auto repack_kquant_q6k_slots = [&](auto& ctx, uint8_t* pool_base, int n_slots,
+                                           bool& out_w1_packed, bool& out_w2_packed) -> bool {
+            out_w1_packed = false;
+            out_w2_packed = false;
+            if (!m.is_kquant || n_slots <= 0) return true;
+            const int L = cfg.expert_latent_dim;
+            const int I = cfg.expert_hidden_dim;
+            const bool want_w1 = (m.w1_qtype == NcQuantType::Q6_K) && ((L & 255) == 0) && I > 0 && L > 0;
+            const bool want_w2 = (m.w2_qtype == NcQuantType::Q6_K) && ((I & 255) == 0) && I > 0 && L > 0;
+            if (!want_w1 && !want_w2) return true;
+            cudaSetDevice(ctx.dev_id);
+            const size_t tmp_bytes = std::max(want_w1 ? m.eb.raw_w1 : 0u, want_w2 ? m.eb.raw_w2 : 0u);
+            uint8_t* d_tmp = nullptr;
+            if (cudaMalloc(&d_tmp, tmp_bytes) != cudaSuccess) {
+                // Clean fallback: leave VRAM slots in legacy Q6_K format.
+                return true;
+            }
+            for (int s = 0; s < n_slots; ++s) {
+                uint8_t* slot_base = pool_base + (size_t)s * m.eb.total();
+                if (want_w1) {
+                    uint8_t* w1_dst = slot_base;
+                    if (cudaMemcpyAsync(d_tmp, w1_dst, m.eb.raw_w1, cudaMemcpyDeviceToDevice, ctx.stream) != cudaSuccess) {
+                        cudaFree(d_tmp);
+                        err = "Q6_K MoE W1 repack D2D staging failed";
+                        return false;
+                    }
+                    nc_repack_q6k_to_planes(d_tmp, w1_dst, (int64_t)I * (int64_t)L, ctx.stream);
+                }
+                if (want_w2) {
+                    uint8_t* w2_dst = slot_base + m.eb.w1_packed;
+                    if (cudaMemcpyAsync(d_tmp, w2_dst, m.eb.raw_w2, cudaMemcpyDeviceToDevice, ctx.stream) != cudaSuccess) {
+                        cudaFree(d_tmp);
+                        err = "Q6_K MoE W2 repack D2D staging failed";
+                        return false;
+                    }
+                    nc_repack_q6k_to_planes(d_tmp, w2_dst, (int64_t)L * (int64_t)I, ctx.stream);
+                }
+            }
+            const cudaError_t se = cudaStreamSynchronize(ctx.stream);
+            cudaFree(d_tmp);
+            if (se != cudaSuccess) {
+                err = std::string("Q6_K MoE repack sync failed: ") + cudaGetErrorString(se);
+                return false;
+            }
+            out_w1_packed = want_w1;
+            out_w2_packed = want_w2;
+            return true;
+        };
+
         if (m.vram_slots > 0) {
             cudaSetDevice(g.dev_id);
             if (is_pl) {
@@ -2609,6 +2687,10 @@ struct NcEngine::Impl {
                                              (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice));
                 }
             }
+            if (!is_pl && m.is_kquant) {
+                if (!repack_kquant_q6k_slots(g, m.d_expert_pool, m.vram_slots,
+                                             m.w1_q6k_packed, m.w2_q6k_packed)) return false;
+            }
         }
         if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
             cudaSetDevice(peer_p->dev_id);
@@ -2637,6 +2719,10 @@ struct NcEngine::Impl {
                     NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(s0, m.eb), stage.data(),
                                              (size_t)cnt * m.eb.total(), cudaMemcpyHostToDevice));
                 }
+            }
+            if (!is_pl && m.is_kquant) {
+                if (!repack_kquant_q6k_slots(*peer_p, m.d_peer_expert_pool, m.peer_vram_slots,
+                                             m.peer_w1_q6k_packed, m.peer_w2_q6k_packed)) return false;
             }
             cudaSetDevice(g.dev_id);
         }
@@ -3541,14 +3627,16 @@ struct NcEngine::Impl {
                                 m.w1_qtype, m.w2_qtype, (i == 0) ? peer.d_latent_in : nullptr, T,
                                 pp_w1 + i, pp_w2 + i, pp_tk + i, pp_wt + i,
                                 peer.d_moe_inter, peer.d_moe_lat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                                1, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                                1, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                                nullptr, m.peer_w1_q6k_packed, m.peer_w2_q6k_packed);
                         },
                         [&](int n) {
                             nc_kquant_experts_gpu_batched(
                                 m.w1_qtype, m.w2_qtype, peer.d_latent_in, T,
                                 pp_w1, pp_w2, pp_tk, pp_wt,
                                 peer.d_moe_inter, peer.d_moe_lat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                                n, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                                n, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                                nullptr, m.peer_w1_q6k_packed, m.peer_w2_q6k_packed);
                         });
                 } else {
                     nc_dispatch_moe_ordered(plan.n_peer_tasks, det_moe,
@@ -3591,7 +3679,8 @@ struct NcEngine::Impl {
                                 p_grps + i, 1, plan.n_peer_tasks,
                                 p_toks, p_wts, peer.d_moe_inter,
                                 peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                                m.peer_w1_q6k_packed, m.peer_w2_q6k_packed);
                         },
                         [&](int n) {
                             nc_kquant_experts_gpu_grouped(
@@ -3599,7 +3688,8 @@ struct NcEngine::Impl {
                                 p_grps, n, plan.n_peer_tasks,
                                 p_toks, p_wts, peer.d_moe_inter,
                                 peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                                L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                                m.peer_w1_q6k_packed, m.peer_w2_q6k_packed);
                         });
                 } else if (m.is_planar_mxfp4) {
                     if (plan.has_planar_esc && !plan.p_esc_ok) {
@@ -3713,14 +3803,16 @@ struct NcEngine::Impl {
                                 m.w1_qtype, m.w2_qtype, (i == 0) ? g.d_latent_in : nullptr, T,
                                 dp_w1 + i, dp_w2 + i, dp_tk + i, dp_wt + i,
                                 g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                                1, L, I, cfg.clamp_scale, g.stream, lat_pre);
+                                1, L, I, cfg.clamp_scale, g.stream, lat_pre,
+                                m.w1_q6k_packed, m.w2_q6k_packed);
                         },
                         [&](int n) {
                             nc_kquant_experts_gpu_batched(
                                 m.w1_qtype, m.w2_qtype, g.d_latent_in, T,
                                 dp_w1, dp_w2, dp_tk, dp_wt,
                                 g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                                n, L, I, cfg.clamp_scale, g.stream, lat_pre);
+                                n, L, I, cfg.clamp_scale, g.stream, lat_pre,
+                                m.w1_q6k_packed, m.w2_q6k_packed);
                         });
                 } else {
                     const __nv_bfloat16* g_lat = (T <= 6) ? nullptr : g.d_latent_in;
@@ -3731,7 +3823,8 @@ struct NcEngine::Impl {
                                 dg_grps + i, 1, plan.n_gpu_tasks,
                                 dg_toks, dg_wts, g.d_moe_inter,
                                 g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                                L, I, cfg.clamp_scale, g.stream);
+                                L, I, cfg.clamp_scale, g.stream,
+                                m.w1_q6k_packed, m.w2_q6k_packed);
                         },
                         [&](int n) {
                             nc_kquant_experts_gpu_grouped(
@@ -3739,7 +3832,8 @@ struct NcEngine::Impl {
                                 dg_grps, n, plan.n_gpu_tasks,
                                 dg_toks, dg_wts, g.d_moe_inter,
                                 g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                                L, I, cfg.clamp_scale, g.stream);
+                                L, I, cfg.clamp_scale, g.stream,
+                                m.w1_q6k_packed, m.w2_q6k_packed);
                         });
                 }
             } else if (!plan.use_grouped_gpu) {
@@ -4038,6 +4132,43 @@ struct NcEngine::Impl {
                         m.promo_is_planar = true;
                         m.promo_max_esc = max_esc;
                         g_shared.planar_promo_active = true;
+                    } else if (m.is_kquant && (m.w1_q6k_packed || m.w2_q6k_packed)) {
+                        const size_t kq_bytes = m.eb.total();
+                        if (!g_shared.d_promo_ocp || kq_bytes > g_shared.promo_ocp_cap) {
+                            std::string aerr;
+                            const size_t new_cap = std::max(kq_bytes, g_shared.promo_ocp_cap);
+                            uint8_t* n_ocp = g_shared.dev_alloc<uint8_t>(new_cap, aerr);
+                            if (!n_ocp) break;
+                            g_shared.defer_dev_free(g_shared.d_promo_ocp, true, false);
+                            g_shared.d_promo_ocp = n_ocp;
+                            g_shared.promo_ocp_cap = new_cap;
+                        }
+                        if (!fenced_active_streams) {
+                            if (!g_shared.fence_copy_stream_against_active()) break;
+                            fenced_active_streams = true;
+                        }
+                        std::memcpy(g_shared.h_promo_ring[ri], m.host_w1_p(cand), kq_bytes);
+                        if (cudaMemcpyAsync(g_shared.d_promo_ocp, g_shared.h_promo_ring[ri], kq_bytes,
+                                            cudaMemcpyHostToDevice, g_shared.copy_stream) != cudaSuccess) {
+                            break;
+                        }
+                        int old_e = m.slot_to_expert[(size_t)victim_slot];
+                        if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
+                        m.slot_to_expert[(size_t)victim_slot] = -1;
+                        uint8_t* dst_slot = m.gpu_slot_base(victim_slot, m.eb);
+                        if (m.w1_q6k_packed) {
+                            nc_repack_q6k_to_planes(g_shared.d_promo_ocp, dst_slot, (int64_t)I * (int64_t)L, g_shared.copy_stream);
+                        } else {
+                            cudaMemcpyAsync(dst_slot, g_shared.d_promo_ocp, m.eb.raw_w1,
+                                            cudaMemcpyDeviceToDevice, g_shared.copy_stream);
+                        }
+                        if (m.w2_q6k_packed) {
+                            nc_repack_q6k_to_planes(g_shared.d_promo_ocp + m.eb.w1_packed, dst_slot + m.eb.w1_packed,
+                                                    (int64_t)L * (int64_t)I, g_shared.copy_stream);
+                        } else {
+                            cudaMemcpyAsync(dst_slot + m.eb.w1_packed, g_shared.d_promo_ocp + m.eb.w1_packed,
+                                            m.eb.raw_w2, cudaMemcpyDeviceToDevice, g_shared.copy_stream);
+                        }
                     } else {
                         if (!fenced_active_streams) {
                             if (!g_shared.fence_copy_stream_against_active()) break;
@@ -4445,7 +4576,21 @@ static bool gather_linear_tier(const NcLinearWeight& src, const int32_t* d_ids, 
     if (rb == 0) { err = "shortlist: unsupported source quant row_bytes=0"; return false; }
     dst.raw = static_cast<uint8_t*>(alloc_owned((size_t)n_rows * rb, "raw"));
     if (!dst.raw) return false;
-    nc_gather_rows_bytes(src.raw, d_ids, row_offset, dst.raw, n_rows, rb, stream);
+    if (src.qtype == NcQuantType::Q6_K && src.q6k_packed && (K & 255) == 0) {
+        const int nsb_row = K >> 8;
+        const NcQ6kPlaneLayout src_lay = nc_q6k_plane_layout((int64_t)src.N * (int64_t)nsb_row);
+        const NcQ6kPlaneLayout dst_lay = nc_q6k_plane_layout((int64_t)n_rows * (int64_t)nsb_row);
+        nc_gather_rows_bytes(src.raw + src_lay.p1_off, d_ids, row_offset,
+                             dst.raw + dst_lay.p1_off, n_rows, (size_t)nsb_row * NC_Q6K_P1_BYTES, stream);
+        nc_gather_rows_bytes(src.raw + src_lay.p2_off, d_ids, row_offset,
+                             dst.raw + dst_lay.p2_off, n_rows, (size_t)nsb_row * NC_Q6K_P2_BYTES, stream);
+        nc_gather_rows_bytes(src.raw + src_lay.p3_off, d_ids, row_offset,
+                             dst.raw + dst_lay.p3_off, n_rows, (size_t)nsb_row * NC_Q6K_P3_BYTES, stream);
+        dst.q6k_packed = true;
+    } else {
+        nc_gather_rows_bytes(src.raw, d_ids, row_offset, dst.raw, n_rows, rb, stream);
+        dst.q6k_packed = false;
+    }
     return true;
 }
 
@@ -5910,6 +6055,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     g.dev_free(w.raw);
                     w.raw = dst;
                     w.qtype = tgt;
+                    w.q6k_packed = (tgt == NcQuantType::Q6_K) ? impl_->try_repack_q6k_gpu(g, w.raw, w.N, w.K) : false;
                     b_before += old_b;
                     b_after  += new_b;
                     rep_cnt++;
@@ -6007,6 +6153,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         g.output_w_tail.N     = tail_n;
                         g.output_w_tail.K     = K;
                         g.output_w_tail.qtype = qt_lm_tail;
+                        g.output_w_tail.q6k_packed = (qt_lm_tail == NcQuantType::Q6_K)
+                            ? impl_->try_repack_q6k_gpu(g, g.output_w_tail.raw, tail_n, K) : false;
                         g.output_w_head_n     = head_n;
                         b_before += old_b;
                         b_after  += head_b + tail_b;

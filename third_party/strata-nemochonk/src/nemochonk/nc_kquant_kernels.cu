@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_kquant_kernels.cu - Roofline CUDA DP4A K-quant (Q4_K/Q6_K/Q5_K/Q3_K/Q8_0/F16/F32)
 // dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_75..sm_120, 0 register spills).
 #include "nc_kernels.cuh"
+#include "nc_q6k_planar.cuh"
 #include "strata/kernels/dp4a.hpp"
 
 #include <algorithm>
@@ -285,7 +286,6 @@ __device__ __forceinline__ void warp_dot_q6k(const uint8_t* const (&wr)[R], int 
     const int u   = lane & 15;
     const int n   = u >> 3;
     const int up  = u & 7;
-    const int sub = up >> 2;
     #pragma unroll 1
     for (int sb0 = 0; sb0 < nsb; sb0 += 2) {
         const int sb = sb0 + h;
@@ -294,19 +294,10 @@ __device__ __forceinline__ void warp_dot_q6k(const uint8_t* const (&wr)[R], int 
             float d[R];
             #pragma unroll
             for (int r = 0; r < R; ++r) {
-                const uint8_t* p = wr[r] + (size_t)210 * sb;
-                const uint32_t qla = ld_u32_a2(p + 64 * n + 4 * up);
-                const uint32_t qlb = ld_u32_a2(p + 64 * n + 32 + 4 * up);
-                const uint32_t qh  = ld_u32_a2(p + 128 + 32 * n + 4 * up);
-                d[r] = ld_f16_f32(p + 208);
-                qv[r][0] = bias32_bytes((qla & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4));
-                qv[r][1] = bias32_bytes((qlb & 0x0F0F0F0Fu) | (((qh >> 2) & 0x03030303u) << 4));
-                qv[r][2] = bias32_bytes(((qla >> 4) & 0x0F0F0F0Fu) | (((qh >> 4) & 0x03030303u) << 4));
-                qv[r][3] = bias32_bytes(((qlb >> 4) & 0x0F0F0F0Fu) | (((qh >> 6) & 0x03030303u) << 4));
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    sc[r][k] = (int)(int8_t)__ldg(p + 192 + 8 * n + 2 * k + sub);
-                }
+                const uint8_t* p = wr[r] + (size_t)NC_Q6K_SB_BYTES * sb;
+                uint16_t d_bits = 0;
+                nc_q6k_decode_legacy_lane(p, u, qv[r], sc[r], d_bits);
+                d[r] = __half2float(__ushort_as_half(d_bits));
             }
             const size_t blk = (size_t)8 * sb + 4 * n;
             #pragma unroll
@@ -344,12 +335,10 @@ __device__ __forceinline__ void warp_dot_q6k_packed(const uint8_t* const (&p1r)[
                                                     int nsb, const uint8_t* xb, size_t cs,
                                                     int K, int nc, int lane,
                                                     float (&acc)[R][NC]) {
-    const int h      = lane >> 4;
-    const int u      = lane & 15;
-    const int n      = u >> 3;
-    const int up     = u & 7;
-    const int sub    = up >> 2;
-    const int sc_idx = (n << 1) | sub;
+    const int h  = lane >> 4;
+    const int u  = lane & 15;
+    const int n  = u >> 3;
+    const int up = u & 7;
     #pragma unroll 1
     for (int sb0 = 0; sb0 < nsb; sb0 += 2) {
         const int sb = sb0 + h;
@@ -358,20 +347,9 @@ __device__ __forceinline__ void warp_dot_q6k_packed(const uint8_t* const (&p1r)[
             float d[R];
             #pragma unroll
             for (int r = 0; r < R; ++r) {
-                const uint32_t* p1 = reinterpret_cast<const uint32_t*>(p1r[r] + (size_t)192 * sb + (size_t)12 * u);
-                const uint32_t qla = __ldg(p1 + 0);
-                const uint32_t qlb = __ldg(p1 + 1);
-                const uint32_t qh  = __ldg(p1 + 2);
-                const uint32_t sw  = __ldg(reinterpret_cast<const uint32_t*>(p2r[r] + (size_t)16 * sb + (size_t)4 * sc_idx));
-                d[r] = ld_f16_f32(p3r[r] + (size_t)2 * sb);
-                qv[r][0] = bias32_bytes((qla & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4));
-                qv[r][1] = bias32_bytes((qlb & 0x0F0F0F0Fu) | (((qh >> 2) & 0x03030303u) << 4));
-                qv[r][2] = bias32_bytes(((qla >> 4) & 0x0F0F0F0Fu) | (((qh >> 4) & 0x03030303u) << 4));
-                qv[r][3] = bias32_bytes(((qlb >> 4) & 0x0F0F0F0Fu) | (((qh >> 6) & 0x03030303u) << 4));
-                sc[r][0] = (int)(int8_t)(sw & 0xFFu);
-                sc[r][1] = (int)(int8_t)((sw >> 8) & 0xFFu);
-                sc[r][2] = (int)(int8_t)((sw >> 16) & 0xFFu);
-                sc[r][3] = (int)(int8_t)((sw >> 24) & 0xFFu);
+                uint16_t d_bits = 0;
+                nc_q6k_decode_packed_lane(p1r[r], p2r[r], p3r[r], (size_t)sb, u, qv[r], sc[r], d_bits);
+                d[r] = __half2float(__ushort_as_half(d_bits));
             }
             const size_t blk = (size_t)8 * sb + 4 * n;
             #pragma unroll
@@ -396,6 +374,30 @@ __device__ __forceinline__ void warp_dot_q6k_packed(const uint8_t* const (&p1r)[
             }
         }
     }
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_q6k_from_planes(const uint8_t* base,
+                                                         size_t nsb_total,
+                                                         const size_t (&row_sb0)[R],
+                                                         int nsb,
+                                                         const uint8_t* xb,
+                                                         size_t cs,
+                                                         int K,
+                                                         int nc,
+                                                         int lane,
+                                                         float (&acc)[R][NC]) {
+    const NcQ6kPlaneLayout lay = nc_q6k_plane_layout((int64_t)nsb_total);
+    const uint8_t* p1r[R];
+    const uint8_t* p2r[R];
+    const uint8_t* p3r[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        p1r[r] = base + lay.p1_off + row_sb0[r] * NC_Q6K_P1_BYTES;
+        p2r[r] = base + lay.p2_off + row_sb0[r] * NC_Q6K_P2_BYTES;
+        p3r[r] = base + lay.p3_off + row_sb0[r] * NC_Q6K_P3_BYTES;
+    }
+    warp_dot_q6k_packed<NC, R, Smem>(p1r, p2r, p3r, nsb, xb, cs, K, nc, lane, acc);
 }
 
 // Q3_K (110 B / 256w, 2-byte aligned): 2 superblocks/warp-iter, branchless 3-bit signed decode!
@@ -794,7 +796,7 @@ __host__ __device__ constexpr size_t kq_row_bytes_ct(int K) {
 // ============================================================================
 // 3. Dense K-Quant GEMV Kernels (M=1 specialized & M=2..4, BF16 or FP32 out)
 // ============================================================================
-template <NcQuantType QT, int NC, int R, typename OutT, int WPB = 4>
+template <NcQuantType QT, int NC, int R, typename OutT, int WPB = 4, bool Q6kPacked = false>
 __global__ void __launch_bounds__(WPB * 32, 4)
 k_kquant_gemv(const uint8_t* __restrict__ W,
               const uint8_t* __restrict__ act_img,
@@ -805,21 +807,32 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     const int row0    = (blockIdx.x * WPB + warp_id) * R;
     if (row0 >= N) return;
 
-    const size_t rb = kq_row_bytes_ct<QT>(K);
-    const uint8_t* wr[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
-        wr[r] = W + (size_t)rr * rb;
-    }
-
     float acc[R][NC];
     #pragma unroll
     for (int r = 0; r < R; ++r)
         #pragma unroll
         for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
 
-    warp_dot_dispatch<QT, NC, R>(wr, K, dsz, act_img, col_bytes, M, lane, acc);
+    if constexpr (QT == NcQuantType::Q6_K && Q6kPacked) {
+        const int nsb_row = K >> 8;
+        const size_t nsb_total = (size_t)N * (size_t)nsb_row;
+        size_t row_sb0[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+            row_sb0[r] = (size_t)rr * (size_t)nsb_row;
+        }
+        warp_dot_q6k_from_planes<NC, R>(W, nsb_total, row_sb0, nsb_row, act_img, col_bytes, K, M, lane, acc);
+    } else {
+        const size_t rb = kq_row_bytes_ct<QT>(K);
+        const uint8_t* wr[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+            wr[r] = W + (size_t)rr * rb;
+        }
+        warp_dot_dispatch<QT, NC, R>(wr, K, dsz, act_img, col_bytes, M, lane, acc);
+    }
 
     #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -1002,6 +1015,34 @@ k_dequant_q5k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
 
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
+k_dequant_q6k_packed(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 4);
+    const int u = threadIdx.x & 15;
+    if (sb >= nsb) return;
+    const NcQ6kPlaneLayout lay = nc_q6k_plane_layout(nsb);
+    int qv[4], sc[4];
+    uint16_t d_bits = 0;
+    nc_q6k_decode_packed_lane(src + lay.p1_off, src + lay.p2_off, src + lay.p3_off,
+                              (size_t)sb, u, qv, sc, d_bits);
+    const float d = __half2float(__ushort_as_half(d_bits));
+    int n = 0, up = 0, sub = 0, sc_idx = 0;
+    nc_q6k_lane_coords(u, n, up, sub, sc_idx);
+    (void)sub; (void)sc_idx;
+    DstT* y = dst + sb * NC_Q6K_ELEMS_PER_SB + 128 * n + 4 * up;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float ds = d * (float)sc[k];
+        const uint32_t word = (uint32_t)qv[k];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int q = (int)(int8_t)((word >> (8 * b)) & 0xFFu);
+            y[32 * k + b] = cvt_f32_dst<DstT>(ds * (float)q);
+        }
+    }
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
 k_dequant_q6k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
     const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -1120,7 +1161,7 @@ __device__ __forceinline__ void kq_store_q8_block_32(
     }
 }
 
-template <NcQuantType QT, int R>
+template <NcQuantType QT, int R, bool Q6kPacked = false>
 __global__ void __launch_bounds__(128, 4)
 k_kquant_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
                         const uint8_t* const* __restrict__ w1_ptrs,
@@ -1137,20 +1178,31 @@ k_kquant_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
     const int tok = tok_idx[task];
     const uint8_t* xc = latent_act_img + (size_t)tok * col_bytes;
     const uint8_t* base = w1_ptrs[task];
-    const size_t rb = kq_row_bytes_ct<QT>(L);
-
-    const uint8_t* wr[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
-        wr[r] = base + (size_t)rr * rb;
-    }
 
     float acc[R][1];
     #pragma unroll
     for (int r = 0; r < R; ++r) acc[r][0] = 0.0f;
 
-    warp_dot_dispatch<QT, 1, R>(wr, L, dsz, xc, col_bytes, 1, lane, acc);
+    if constexpr (QT == NcQuantType::Q6_K && Q6kPacked) {
+        const int nsb_row = L >> 8;
+        const size_t nsb_total = (size_t)I * (size_t)nsb_row;
+        size_t row_sb0[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
+            row_sb0[r] = (size_t)rr * (size_t)nsb_row;
+        }
+        warp_dot_q6k_from_planes<1, R>(base, nsb_total, row_sb0, nsb_row, xc, col_bytes, L, 1, lane, acc);
+    } else {
+        const size_t rb = kq_row_bytes_ct<QT>(L);
+        const uint8_t* wr[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
+            wr[r] = base + (size_t)rr * rb;
+        }
+        warp_dot_dispatch<QT, 1, R>(wr, L, dsz, xc, col_bytes, 1, lane, acc);
+    }
 
     #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -1162,7 +1214,7 @@ k_kquant_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
 }
 
 // Fused W1 + clamped ReLU^2 + Q8_1 quantization (8 warps x 4 rows = 32 rows = 1 Q8_1 block, zero BF16 round-trip)
-template <NcQuantType QT>
+template <NcQuantType QT, bool Q6kPacked = false>
 __global__ void __launch_bounds__(256, 2)
 k_kquant_moe_w1_batched_q8(const uint8_t* __restrict__ latent_act_img,
                            const uint8_t* const* __restrict__ w1_ptrs,
@@ -1182,17 +1234,28 @@ k_kquant_moe_w1_batched_q8(const uint8_t* __restrict__ latent_act_img,
     const int tok = tok_idx[task];
     const uint8_t* xc = latent_act_img + (size_t)tok * l_cs;
     const uint8_t* base = w1_ptrs[task];
-    const size_t rb = kq_row_bytes_ct<QT>(L);
-
-    const uint8_t* wr[4];
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
-        wr[r] = base + (size_t)rr * rb;
-    }
 
     float acc[4][1] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};
-    warp_dot_dispatch<QT, 1, 4>(wr, L, l_dsz, xc, l_cs, 1, lane, acc);
+    if constexpr (QT == NcQuantType::Q6_K && Q6kPacked) {
+        const int nsb_row = L >> 8;
+        const size_t nsb_total = (size_t)I * (size_t)nsb_row;
+        size_t row_sb0[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
+            row_sb0[r] = (size_t)rr * (size_t)nsb_row;
+        }
+        warp_dot_q6k_from_planes<1, 4>(base, nsb_total, row_sb0, nsb_row, xc, l_cs, L, 1, lane, acc);
+    } else {
+        const size_t rb = kq_row_bytes_ct<QT>(L);
+        const uint8_t* wr[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
+            wr[r] = base + (size_t)rr * rb;
+        }
+        warp_dot_dispatch<QT, 1, 4>(wr, L, l_dsz, xc, l_cs, 1, lane, acc);
+    }
 
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
@@ -1207,7 +1270,7 @@ k_kquant_moe_w1_batched_q8(const uint8_t* __restrict__ latent_act_img,
     }
 }
 
-template <NcQuantType QT, int R>
+template <NcQuantType QT, int R, bool Q6kPacked = false>
 __global__ void __launch_bounds__(128, 4)
 k_kquant_moe_w2_batched(const uint8_t* __restrict__ inter_act_img,
                         const uint8_t* const* __restrict__ w2_ptrs,
@@ -1226,20 +1289,31 @@ k_kquant_moe_w2_batched(const uint8_t* __restrict__ inter_act_img,
     const float wt = weights[task];
     const uint8_t* xc = inter_act_img + (size_t)task * col_bytes;
     const uint8_t* base = w2_ptrs[task];
-    const size_t rb = kq_row_bytes_ct<QT>(I);
-
-    const uint8_t* wr[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int rr = (row0 + r < L) ? (row0 + r) : (L - 1);
-        wr[r] = base + (size_t)rr * rb;
-    }
 
     float acc[R][1];
     #pragma unroll
     for (int r = 0; r < R; ++r) acc[r][0] = 0.0f;
 
-    warp_dot_dispatch<QT, 1, R>(wr, I, dsz, xc, col_bytes, 1, lane, acc);
+    if constexpr (QT == NcQuantType::Q6_K && Q6kPacked) {
+        const int nsb_row = I >> 8;
+        const size_t nsb_total = (size_t)L * (size_t)nsb_row;
+        size_t row_sb0[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = (row0 + r < L) ? (row0 + r) : (L - 1);
+            row_sb0[r] = (size_t)rr * (size_t)nsb_row;
+        }
+        warp_dot_q6k_from_planes<1, R>(base, nsb_total, row_sb0, nsb_row, xc, col_bytes, I, 1, lane, acc);
+    } else {
+        const size_t rb = kq_row_bytes_ct<QT>(I);
+        const uint8_t* wr[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int rr = (row0 + r < L) ? (row0 + r) : (L - 1);
+            wr[r] = base + (size_t)rr * rb;
+        }
+        warp_dot_dispatch<QT, 1, R>(wr, I, dsz, xc, col_bytes, 1, lane, acc);
+    }
 
     #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -1267,7 +1341,7 @@ k_gather_act_img(const uint8_t* __restrict__ src_img,
     }
 }
 
-template <NcQuantType QT>
+template <NcQuantType QT, bool Q6kPacked = false>
 __global__ void __launch_bounds__(256, 2)
 k_kquant_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
                         const GpuExpertGroup* __restrict__ groups,
@@ -1285,6 +1359,7 @@ k_kquant_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
 
     const GpuExpertGroup grp = groups[g];
     const size_t rb = kq_row_bytes_ct<QT>(L);
+    (void)rb;
     const bool fuse_q8 = (inter_act_img != nullptr) && ((I & 31) == 0);
 
     // 8 KiB shared activation cache: holds 8*960B (Nano L=768) or 4*1920B (Flash L=1536) in ONE cooperative load!
@@ -1326,12 +1401,23 @@ k_kquant_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
         for (int ri = 0; ri < 4; ++ri) {
             const int row = row_base + ri * 8 + warp_id;
             if (row < I) {
-                const uint8_t* wr[1] = { grp.w1_packed + (size_t)row * rb };
                 float acc[1][8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                if (use_smem) {
-                    warp_dot_dispatch<QT, 8, 1, true>(wr, L, dsz, s_xb, col_bytes, nc, lane, acc);
+                if constexpr (QT == NcQuantType::Q6_K && Q6kPacked) {
+                    const int nsb_row = L >> 8;
+                    const size_t nsb_total = (size_t)I * (size_t)nsb_row;
+                    const size_t row_sb0[1] = { (size_t)row * (size_t)nsb_row };
+                    if (use_smem) {
+                        warp_dot_q6k_from_planes<8, 1, true>(grp.w1_packed, nsb_total, row_sb0, nsb_row, s_xb, col_bytes, L, nc, lane, acc);
+                    } else {
+                        warp_dot_q6k_from_planes<8, 1, false>(grp.w1_packed, nsb_total, row_sb0, nsb_row, xb_g, col_bytes, L, nc, lane, acc);
+                    }
                 } else {
-                    warp_dot_dispatch<QT, 8, 1, false>(wr, L, dsz, xb_g, col_bytes, nc, lane, acc);
+                    const uint8_t* wr[1] = { grp.w1_packed + (size_t)row * rb };
+                    if (use_smem) {
+                        warp_dot_dispatch<QT, 8, 1, true>(wr, L, dsz, s_xb, col_bytes, nc, lane, acc);
+                    } else {
+                        warp_dot_dispatch<QT, 8, 1, false>(wr, L, dsz, xb_g, col_bytes, nc, lane, acc);
+                    }
                 }
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -1363,7 +1449,7 @@ k_kquant_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
     }
 }
 
-template <NcQuantType QT>
+template <NcQuantType QT, bool Q6kPacked = false>
 __global__ void __launch_bounds__(256, 2)
 k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
                         const GpuExpertGroup* __restrict__ groups,
@@ -1381,6 +1467,7 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     const GpuExpertGroup grp = groups[g];
     const size_t rb = kq_row_bytes_ct<QT>(I);
     const uint8_t* row_base_ptr = (row < L) ? (grp.w2_packed + (size_t)row * rb) : nullptr;
+    (void)row_base_ptr;
 
     // 10 KiB tiled shared memory: 8 tokens x 1024 weights (4 superblocks: 1024B q + 128B d + 128B s = 1280B/tok)
     __shared__ uint4 s_tile_u4[640];
@@ -1419,8 +1506,15 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
             __syncthreads();
 
             if (row < L) {
-                const uint8_t* wr[1] = { row_base_ptr + kq_row_bytes_ct<QT>(k0) };
-                warp_dot_dispatch<QT, 8, 1, true>(wr, k_tile, tile_dsz, s_tile, tile_cs, nc, lane, acc);
+                if constexpr (QT == NcQuantType::Q6_K && Q6kPacked) {
+                    const int nsb_row = I >> 8;
+                    const size_t nsb_total = (size_t)L * (size_t)nsb_row;
+                    const size_t row_sb0[1] = { (size_t)row * (size_t)nsb_row + (size_t)(k0 >> 8) };
+                    warp_dot_q6k_from_planes<8, 1, true>(grp.w2_packed, nsb_total, row_sb0, k_tile >> 8, s_tile, tile_cs, k_tile, nc, lane, acc);
+                } else {
+                    const uint8_t* wr[1] = { row_base_ptr + kq_row_bytes_ct<QT>(k0) };
+                    warp_dot_dispatch<QT, 8, 1, true>(wr, k_tile, tile_dsz, s_tile, tile_cs, nc, lane, acc);
+                }
             }
             __syncthreads();
         }
@@ -1440,7 +1534,7 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     }
 }
 
-template <NcQuantType QT, typename OutT>
+template <NcQuantType QT, typename OutT, bool Q6kPacked = false>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream, int out_stride = 0) {
     const size_t dsz = nc_act_img_dsz(K);
@@ -1448,22 +1542,23 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     if (M == 1) {
         if (N >= 1024) {
             const int blocks = (N + 7) / 8;
-            k_kquant_gemv<QT, 1, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz, out_stride);
+            k_kquant_gemv<QT, 1, 2, OutT, 4, Q6kPacked><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz, out_stride);
         } else {
             const int blocks = (N + 1) / 2;
-            k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz, out_stride);
+            k_kquant_gemv<QT, 1, 1, OutT, 2, Q6kPacked><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz, out_stride);
         }
     } else if (M <= 4) {
         const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz, out_stride);
+        k_kquant_gemv<QT, 4, 1, OutT, 4, Q6kPacked><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz, out_stride);
     } else {
         const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz, out_stride);
+        k_kquant_gemv<QT, 6, 1, OutT, 4, Q6kPacked><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz, out_stride);
     }
 }
 
 template <typename DstT>
-void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream) {
+void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream,
+                      bool q6k_packed = false) {
     if (qt == NcQuantType::Q8_0) {
         int64_t nb = total_elems / 32;
         k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);
@@ -1471,7 +1566,10 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
         int64_t nsb = total_elems / 256;
         int blocks = (int)((nsb + 3) / 4);
         if (qt == NcQuantType::Q4_K)      k_dequant_q4k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
-        else if (qt == NcQuantType::Q6_K) k_dequant_q6k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::Q6_K) {
+            if (q6k_packed) k_dequant_q6k_packed<DstT><<<(int)((nsb + 7) / 8), 128, 0, stream>>>(src, dst, nsb);
+            else            k_dequant_q6k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        }
         else if (qt == NcQuantType::Q5_K) k_dequant_q5k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
         else if (qt == NcQuantType::Q3_K) k_dequant_q3k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
     }
@@ -1494,18 +1592,18 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
 }
 
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
-                        int64_t total_elems, cudaStream_t stream) {
-    launch_dequant_t<__nv_bfloat16>(qt, src, dst, total_elems, stream);
+                        int64_t total_elems, cudaStream_t stream, bool q6k_packed) {
+    launch_dequant_t<__nv_bfloat16>(qt, src, dst, total_elems, stream, q6k_packed);
 }
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
-                       int64_t total_elems, cudaStream_t stream) {
-    launch_dequant_t<__half>(qt, src, dst, total_elems, stream);
+                       int64_t total_elems, cudaStream_t stream, bool q6k_packed) {
+    launch_dequant_t<__half>(qt, src, dst, total_elems, stream, q6k_packed);
 }
 
 void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
-                       int64_t total_elems, cudaStream_t stream) {
-    launch_dequant_t<float>(qt, src, dst, total_elems, stream);
+                       int64_t total_elems, cudaStream_t stream, bool q6k_packed) {
+    launch_dequant_t<float>(qt, src, dst, total_elems, stream, q6k_packed);
 }
 
 void nc_kquant_linear(cublasHandle_t handle,
@@ -1582,7 +1680,10 @@ void nc_kquant_linear(cublasHandle_t handle,
         }
         switch (W.qtype) {
             case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
-            case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::Q6_K:
+                if (W.q6k_packed) launch_kquant_gemv_t<NcQuantType::Q6_K, __nv_bfloat16, true>(W.raw, img, C, M, N, K, stream);
+                else              launch_kquant_gemv_t<NcQuantType::Q6_K, __nv_bfloat16, false>(W.raw, img, C, M, N, K, stream);
+                break;
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
@@ -1618,7 +1719,7 @@ void nc_kquant_linear(cublasHandle_t handle,
     float alpha = 1.0f, beta = 0.0f;
     cublasSetStream(handle, stream);
     if (has_bf16_tc) {
-        nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+        nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream, W.q6k_packed);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -1626,7 +1727,7 @@ void nc_kquant_linear(cublasHandle_t handle,
         float* w_f32 = reinterpret_cast<float*>(deq_scratch);
         float* a_f32 = w_f32 + (int64_t)N * K;
         float* c_f32 = a_f32 + (int64_t)M * K;
-        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream);
+        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream, W.q6k_packed);
         k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
         nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
@@ -1636,7 +1737,7 @@ void nc_kquant_linear(cublasHandle_t handle,
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
         __half* c_f16 = a_f16 + (int64_t)M * K;
-        nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+        nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream, W.q6k_packed);
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
@@ -1713,7 +1814,10 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         }
         switch (W.qtype) {
             case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
-            case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
+            case NcQuantType::Q6_K:
+                if (W.q6k_packed) launch_kquant_gemv_t<NcQuantType::Q6_K, float, true>(W.raw, img, C, M, N, K, stream, out_stride);
+                else              launch_kquant_gemv_t<NcQuantType::Q6_K, float, false>(W.raw, img, C, M, N, K, stream, out_stride);
+                break;
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
             case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream, out_stride); break;
@@ -1749,14 +1853,14 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     float alpha = 1.0f, beta = 0.0f;
     cublasSetStream(handle, stream);
     if (has_bf16_tc) {
-        nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+        nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream, W.q6k_packed);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     } else if (fp32_pf) {
         float* w_f32 = reinterpret_cast<float*>(deq_scratch);
         float* a_f32 = w_f32 + (int64_t)N * K;
-        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream);
+        nc_dequant_to_f32(W.qtype, W.raw, w_f32, (int64_t)N * K, stream, W.q6k_packed);
         k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
         nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      w_f32, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
@@ -1764,7 +1868,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
-        nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+        nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream, W.q6k_packed);
         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
@@ -1785,7 +1889,9 @@ void nc_kquant_experts_gpu_batched(
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream,
-    const uint8_t* latent_act_pre) {
+    const uint8_t* latent_act_pre,
+    bool w1_q6k_packed,
+    bool w2_q6k_packed) {
     if (n_tasks <= 0) return;
 
     const uint8_t* lat_img = latent_act_pre;
@@ -1804,7 +1910,10 @@ void nc_kquant_experts_gpu_batched(
         dim3 g1((inter_dim + 31) / 32, n_tasks);
         switch (w1_qt) {
             case NcQuantType::Q4_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q4_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-            case NcQuantType::Q6_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q6_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::Q6_K:
+                if (w1_q6k_packed) k_kquant_moe_w1_batched_q8<NcQuantType::Q6_K, true><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale);
+                else               k_kquant_moe_w1_batched_q8<NcQuantType::Q6_K, false><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale);
+                break;
             case NcQuantType::Q5_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q5_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
             case NcQuantType::Q3_K: k_kquant_moe_w1_batched_q8<NcQuantType::Q3_K><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
             case NcQuantType::Q8_0: k_kquant_moe_w1_batched_q8<NcQuantType::Q8_0><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
@@ -1819,7 +1928,10 @@ void nc_kquant_experts_gpu_batched(
         dim3 g1((inter_dim + 7) / 8, n_tasks);
         switch (w1_qt) {
             case NcQuantType::Q4_K: k_kquant_moe_w1_batched<NcQuantType::Q4_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
-            case NcQuantType::Q6_K: k_kquant_moe_w1_batched<NcQuantType::Q6_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::Q6_K:
+                if (w1_q6k_packed) k_kquant_moe_w1_batched<NcQuantType::Q6_K, 2, true><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale);
+                else               k_kquant_moe_w1_batched<NcQuantType::Q6_K, 2, false><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale);
+                break;
             case NcQuantType::Q5_K: k_kquant_moe_w1_batched<NcQuantType::Q5_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
             case NcQuantType::Q3_K: k_kquant_moe_w1_batched<NcQuantType::Q3_K, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
             case NcQuantType::Q8_0: k_kquant_moe_w1_batched<NcQuantType::Q8_0, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
@@ -1836,7 +1948,10 @@ void nc_kquant_experts_gpu_batched(
     dim3 g2((latent_dim + 7) / 8, n_tasks);
     switch (w2_qt) {
         case NcQuantType::Q4_K: k_kquant_moe_w2_batched<NcQuantType::Q4_K, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
-        case NcQuantType::Q6_K: k_kquant_moe_w2_batched<NcQuantType::Q6_K, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q6_K:
+            if (w2_q6k_packed) k_kquant_moe_w2_batched<NcQuantType::Q6_K, 2, true><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz);
+            else               k_kquant_moe_w2_batched<NcQuantType::Q6_K, 2, false><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz);
+            break;
         case NcQuantType::Q5_K: k_kquant_moe_w2_batched<NcQuantType::Q5_K, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q3_K: k_kquant_moe_w2_batched<NcQuantType::Q3_K, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q8_0: k_kquant_moe_w2_batched<NcQuantType::Q8_0, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
@@ -1861,7 +1976,9 @@ void nc_kquant_experts_gpu_grouped(
     uint8_t* inter_act_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool w1_q6k_packed,
+    bool w2_q6k_packed) {
     if (n_groups <= 0 || total_tasks <= 0) return;
 
     if (latent_in != nullptr) {
@@ -1885,7 +2002,10 @@ void nc_kquant_experts_gpu_grouped(
     dim3 g1((inter_dim + 31) / 32, n_groups);
     switch (w1_qt) {
         case NcQuantType::Q4_K: k_kquant_moe_w1_grouped<NcQuantType::Q4_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
-        case NcQuantType::Q6_K: k_kquant_moe_w1_grouped<NcQuantType::Q6_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::Q6_K:
+            if (w1_q6k_packed) k_kquant_moe_w1_grouped<NcQuantType::Q6_K, true><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale);
+            else               k_kquant_moe_w1_grouped<NcQuantType::Q6_K, false><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale);
+            break;
         case NcQuantType::Q5_K: k_kquant_moe_w1_grouped<NcQuantType::Q5_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         case NcQuantType::Q3_K: k_kquant_moe_w1_grouped<NcQuantType::Q3_K><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         case NcQuantType::Q8_0: k_kquant_moe_w1_grouped<NcQuantType::Q8_0><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
@@ -1904,7 +2024,10 @@ void nc_kquant_experts_gpu_grouped(
     dim3 g2((latent_dim + 7) / 8, n_groups);
     switch (w2_qt) {
         case NcQuantType::Q4_K: k_kquant_moe_w2_grouped<NcQuantType::Q4_K><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
-        case NcQuantType::Q6_K: k_kquant_moe_w2_grouped<NcQuantType::Q6_K><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::Q6_K:
+            if (w2_q6k_packed) k_kquant_moe_w2_grouped<NcQuantType::Q6_K, true><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz);
+            else               k_kquant_moe_w2_grouped<NcQuantType::Q6_K, false><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz);
+            break;
         case NcQuantType::Q5_K: k_kquant_moe_w2_grouped<NcQuantType::Q5_K><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q3_K: k_kquant_moe_w2_grouped<NcQuantType::Q3_K><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q8_0: k_kquant_moe_w2_grouped<NcQuantType::Q8_0><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
@@ -1919,7 +2042,7 @@ void nc_kquant_experts_gpu_grouped(
 
 
 // Load-time Q6_K plane repack kernel (Card C1): 16 threads/superblock, 16 superblocks/block.
-// Emits verbatim byte-equal planes P1 (192B/sb), P2 (16B/sb), P3 (2B/sb).
+// Emits verbatim byte-equal planes P1 (192B/sb), P2 (16B/sb), P3 (2B/sb) via shared nc_q6k_planar.cuh.
 __global__ void __launch_bounds__(256) k_repack_q6k_to_planes(
     const uint8_t* __restrict__ src_q6k,
     uint8_t* __restrict__ dst_p1,
@@ -1931,29 +2054,26 @@ __global__ void __launch_bounds__(256) k_repack_q6k_to_planes(
     const int64_t sb = (int64_t)blockIdx.x * 16 + (tid >> 4);
     if (sb >= n_sb) return;
 
-    const uint8_t* p = src_q6k + (size_t)210 * (size_t)sb;
-    const int n   = u >> 3;
-    const int up  = u & 7;
-    const int sub = up >> 2;
+    const uint8_t* p = src_q6k + (size_t)NC_Q6K_SB_BYTES * (size_t)sb;
+    nc_q6k_repack_sb_lane(p,
+                          dst_p1 + (size_t)NC_Q6K_P1_BYTES * (size_t)sb,
+                          dst_p2 + (size_t)NC_Q6K_P2_BYTES * (size_t)sb,
+                          dst_p3 + (size_t)NC_Q6K_P3_BYTES * (size_t)sb,
+                          u);
+}
 
-    uint32_t* p1 = reinterpret_cast<uint32_t*>(dst_p1 + (size_t)192 * (size_t)sb + (size_t)12 * u);
-    p1[0] = ld_u32_a2(p + 64 * n + 4 * up);
-    p1[1] = ld_u32_a2(p + 64 * n + 32 + 4 * up);
-    p1[2] = ld_u32_a2(p + 128 + 32 * n + 4 * up);
-
-    if ((up & 3) == 0) {
-        const int sc_idx = (n << 1) | sub;
-        const uint8_t* sp = p + 192 + 8 * n + sub;
-        const uint32_t sw = (uint32_t)sp[0]
-                          | ((uint32_t)sp[2] << 8)
-                          | ((uint32_t)sp[4] << 16)
-                          | ((uint32_t)sp[6] << 24);
-        reinterpret_cast<uint32_t*>(dst_p2 + (size_t)16 * (size_t)sb)[sc_idx] = sw;
-    }
-
-    if (u == 0) {
-        reinterpret_cast<uint16_t*>(dst_p3)[sb] = ld_u16(p + 208);
-    }
+void nc_repack_q6k_to_planes(const uint8_t* src_q6k, uint8_t* dst_planes,
+                             int64_t total_elems, cudaStream_t stream) {
+    if (!src_q6k || !dst_planes || total_elems <= 0 || (total_elems & 255) != 0) return;
+    const int64_t n_sb = total_elems >> 8;
+    const NcQ6kPlaneLayout lay = nc_q6k_plane_layout(n_sb);
+    const int blocks = (int)((n_sb + 15) / 16);
+    k_repack_q6k_to_planes<<<blocks, 256, 0, stream>>>(
+        src_q6k,
+        dst_planes + lay.p1_off,
+        dst_planes + lay.p2_off,
+        dst_planes + lay.p3_off,
+        n_sb);
 }
 
 // ============================================================================
@@ -2352,6 +2472,44 @@ __global__ void __launch_bounds__(128) k_tail_max_norm_q5k(
     warp_update_max_norm(acc, lane, d_max_norm_bits);
 }
 
+__global__ void __launch_bounds__(128) k_tail_max_norm_q6k_packed(
+    const uint8_t* __restrict__ W, int N, int K, int row_offset,
+    const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
+    const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N || row_excluded(row, row_offset, d_in_shortlist, full_vocab)) return;
+    const int nsb_row = K >> 8;
+    const NcQ6kPlaneLayout lay = nc_q6k_plane_layout((int64_t)N * (int64_t)nsb_row);
+    const size_t sb0 = (size_t)row * (size_t)nsb_row;
+    const uint8_t* p1_base = W + lay.p1_off + sb0 * NC_Q6K_P1_BYTES;
+    const uint8_t* p2_base = W + lay.p2_off + sb0 * NC_Q6K_P2_BYTES;
+    const uint8_t* p3_base = W + lay.p3_off + sb0 * NC_Q6K_P3_BYTES;
+    const int h = lane >> 4;
+    const int u = lane & 15;
+    float acc = 0.0f;
+    for (int sb_pair = 0; sb_pair < nsb_row; sb_pair += 2) {
+        const int sb = sb_pair + h;
+        if (sb < nsb_row) {
+            int qv[4], sc[4];
+            uint16_t d_bits = 0;
+            nc_q6k_decode_packed_lane(p1_base, p2_base, p3_base, (size_t)sb, u, qv, sc, d_bits);
+            const float d = __half2float(__ushort_as_half(d_bits));
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float ds = d * (float)sc[k];
+                const uint32_t word = (uint32_t)qv[k];
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int q = (int)(int8_t)((word >> (8 * b)) & 0xFFu);
+                    const float y = ds * (float)q;
+                    acc = fmaf(y, y, acc);
+                }
+            }
+        }
+    }
+    warp_update_max_norm(acc, lane, d_max_norm_bits);
+}
+
 __global__ void __launch_bounds__(128) k_tail_max_norm_q6k(
     const uint8_t* __restrict__ W, int N, int K, int row_offset,
     const uint8_t* __restrict__ d_in_shortlist, int full_vocab, uint32_t* __restrict__ d_max_norm_bits) {
@@ -2579,7 +2737,10 @@ void nc_weight_tail_max_l2_norm(const NcLinearWeight& W, int row_offset,
             else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
             break;
         case NcQuantType::Q6_K:
-            if (W.raw) k_tail_max_norm_q6k<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            if (W.raw) {
+                if (W.q6k_packed) k_tail_max_norm_q6k_packed<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+                else              k_tail_max_norm_q6k<<<blocks, 128, 0, stream>>>(W.raw, W.N, W.K, row_offset, d_in_shortlist, full_vocab, d_max_norm_bits);
+            }
             else k_tail_max_norm_set_inf<<<1, 1, 0, stream>>>(d_max_norm_bits);
             break;
         case NcQuantType::Q3_K:
