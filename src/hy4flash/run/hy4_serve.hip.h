@@ -414,6 +414,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const bool greedy_fast = q.s.greedy() && !q.s.penalties();
         bool first = true;
         const bool spec_path = use_spec && limit > 0;
+        // Per-request speculative deltas: Spec::S accumulates across the whole serve session, so snapshot the
+        // counters at every GEN and report only this request's increment on the DONE line (0 0 0 when --draft off
+        // or when no verify step ran; a prefill cancel emits its own 4-field DONE without draft fields).
+        const long spec_acc0 = use_spec ? spec->S.accepted : 0;
+        const long spec_off0 = use_spec ? spec->S.drafted : 0;
+        const long spec_vrf0 = use_spec ? spec->S.spec_iters : 0;
         if (spec_path) {
             // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted
             std::string fin, e2;
@@ -472,7 +478,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (!o.session_reuse || has_images) fwd = 0;
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
-        proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
+        // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused> <verify_steps>
+        // The draft counters are the exact per-request deltas of Spec::S (snapshotted above); verify_steps rides
+        // AFTER reused so the reused field keeps its wire position (frontend/engine.hpp parses field 9).
+        const long long d_acc = use_spec ? (long long) (spec->S.accepted - spec_acc0) : 0;
+        const long long d_off = use_spec ? (long long) (spec->S.drafted - spec_off0) : 0;
+        const long long v_stp = use_spec ? (long long) (spec->S.spec_iters - spec_vrf0) : 0;
+        proto("DONE %d %d %.1f %.1f %s %lld %lld %d %lld", made, T0, prompt_ms, decode_ms, finish, d_acc, d_off, start, v_stp);
     }
     HCK(hipDeviceSynchronize());
     return 0;

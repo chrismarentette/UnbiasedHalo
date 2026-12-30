@@ -2912,6 +2912,18 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   if(STRATA_BUILD_TESTS)
     add_test(NAME frontend_multislot_test COMMAND frontend_multislot_test)
   endif()
+  # strata-hy4's DONE speculative-telemetry wire (card c78201): the hy4 DONE line format (kept byte-identical to
+  # src/hy4flash/run/hy4_serve.hip.h, checked from the source tree) + the front end's solo-DONE parse of the
+  # verify_steps field 9. Planted negative controls (both MUST fail RED rc=1):
+  #   -DHY4_DONE_NEGCTL_SWAP, -DHY4_DONE_NEGCTL_SHIFT
+  add_executable(hy4_done_spec_test frontend/tests/hy4_done_spec_test.cpp)
+  target_include_directories(hy4_done_spec_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+  target_compile_definitions(hy4_done_spec_test PRIVATE STRATA_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(hy4_done_spec_test PRIVATE cxx_std_20)
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME hy4_done_spec_test COMMAND hy4_done_spec_test)
+    set_tests_properties(hy4_done_spec_test PROPERTIES TIMEOUT 60)
+  endif()
   add_executable(reasoning_budget_test EXCLUDE_FROM_ALL tests/core/reasoning_budget_test.cpp)
   target_include_directories(reasoning_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_features(reasoning_budget_test PRIVATE cxx_std_17)
