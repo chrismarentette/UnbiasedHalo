@@ -36,7 +36,7 @@ static_assert(sizeof(ExpertDev) == 16, "ExpertDev");
 inline size_t moe_align(size_t x) { return (x + 255) & ~(size_t)255; }
 inline int moe_max128(int P) { return (P >> 7) + (P / 65 < MOE_E ? P / 65 : MOE_E) + 1; }
 // workspace layout: ints [cnt 512 | off 513 | fill 512 | active 512 | nact 1 | wcnt 4 | wl16 512 | wl32 512 | wl64 512] | pairs[P] | wl128_e[M128] | wl128_ty[M128] | h2[P][1536] (half) | y[P][1536] (float),  P = M*16
-// Note: GGUF M > 1 reuses h2 as chunked pair_out (chunk_m <= min(M/2, 256)) so moe_ws_bytes(M) stays zero-growth and .strata pays 0 extra bytes.
+// Note: GGUF M > 1 reuses h2 as chunked pair_out (chunk_m <= min(ws_max_m/2, 256)) so moe_ws_bytes(M) stays zero-growth and .strata pays 0 extra bytes.
 inline size_t moe_ws_bytes(int M) {
     const size_t P = (size_t)M * MOE_TOPK;
     const size_t m128 = (size_t)moe_max128((int)P);
@@ -2267,22 +2267,319 @@ __global__ void __launch_bounds__(256) k_moe_gguf_reduce_pairs(const float* __re
     z_out[(size_t)tok * MOE_D + idx] = acc;
 }
 
+// ---- Ultra-fast wave32-coalesced 1-row-per-wave ROCmFP4_FAST (17 B/blk, 816 B/row) MoE kernels (gfx1151: 241.8 GB/s!) ----
+// Each wave loads an entire 816-byte row into wave-private LDS with a single coalesced uint4 pass,
+// synchronizes within the wave only (zero cross-wave __syncthreads()!), then processes 2 lanes/block
+// (16 blocks/iter, reading both lo & hi nibbles from ONE u64 load — half the LDS/ALU traffic!).
+__device__ __forceinline__ void hy4_wave_barrier() {
+#if HY4_CUDA
+    __syncwarp();
+#else
+    __builtin_amdgcn_wave_barrier();
+#endif
+}
+
+__device__ __forceinline__ float fp4_dot8_h2(uint32_t u0, uint32_t u1, const uint4& xv, uint32_t mag) {
+    const uint32_t w0 = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u0) | (gguf_rocmfp4_nib_biased16(u0 >> 8) << 16), mag);
+    const uint32_t w1 = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u0 >> 16) | (gguf_rocmfp4_nib_biased16(u0 >> 24) << 16), mag);
+    const uint32_t w2 = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u1) | (gguf_rocmfp4_nib_biased16(u1 >> 8) << 16), mag);
+    const uint32_t w3 = h2_sub(0x64006400u | gguf_rocmfp4_nib_biased16(u1 >> 16) | (gguf_rocmfp4_nib_biased16(u1 >> 24) << 16), mag);
+    float p = h2_dot_f32(w0, xv.x, 0.f);
+    p = h2_dot_f32(w1, xv.y, p);
+    p = h2_dot_f32(w2, xv.z, p);
+    return h2_dot_f32(w3, xv.w, p);
+}
+
+__device__ __forceinline__ float fp4_dot8_f32(uint32_t u0, uint32_t u1, const float4& h0, const float4& h1) {
+    float p = hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)(u0 & 0xFu)), h0.x);
+    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 8) & 0xFu)), h0.y));
+    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 16) & 0xFu)), h0.z));
+    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u0 >> 24) & 0xFu)), h0.w));
+    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)(u1 & 0xFu)), h1.x));
+    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 8) & 0xFu)), h1.y));
+    p = hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 16) & 0xFu)), h1.z));
+    return hy4_fadd_rn(p, hy4_fmul_rn((float)rocmfp4_decode_nibble_hy4((uint8_t)((u1 >> 24) & 0xFu)), h1.w));
+}
+
+__device__ __forceinline__ uint4 fp4_load_h4(const __half* xp, bool aligned) {
+    if (aligned) return *reinterpret_cast<const uint4*>(xp);
+    uint16_t h[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) h[j] = __half_as_ushort(xp[j]);
+    return make_uint4((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+                      (uint32_t)h[4] | ((uint32_t)h[5] << 16), (uint32_t)h[6] | ((uint32_t)h[7] << 16));
+}
+
+__device__ __forceinline__ void fp4_load_f4_pair(const float* fp, bool aligned, float4& h0, float4& h1) {
+    if (aligned) {
+        h0 = *reinterpret_cast<const float4*>(fp);
+        h1 = *reinterpret_cast<const float4*>(fp + 4);
+    } else {
+        h0 = make_float4(fp[0], fp[1], fp[2], fp[3]);
+        h1 = make_float4(fp[4], fp[5], fp[6], fp[7]);
+    }
+}
+
+template <int NWAVES>
+__global__ void __launch_bounds__(NWAVES * 32)
+k_moe_fp4_gu_1row(GgufMoeLayerDev layer, const __half* __restrict__ z, const int32_t* __restrict__ topk_idx, float* __restrict__ h_out) {
+    const int p = blockIdx.x;
+    const int e = topk_idx[p];
+    if ((unsigned)e >= (unsigned)MOE_E) return;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * NWAVES + wave;
+    if (row >= MOE_D) return;
+    constexpr int NB = MOE_D >> 5;            // 48
+    constexpr size_t RB = (size_t)NB * 17u;   // 816 B
+    const uint8_t* gp = layer.gate + ((size_t)e * MOE_D + (size_t)row) * RB;
+    const uint8_t* up = layer.up + ((size_t)e * MOE_D + (size_t)row) * RB;
+    __shared__ __attribute__((aligned(16))) uint32_t sg[NWAVES][56 * 4];
+    __shared__ __attribute__((aligned(16))) uint32_t su[NWAVES][56 * 4];
+    const uint32_t mg = (uint32_t)((uintptr_t)gp & 15u);
+    const uint32_t mu = (uint32_t)((uintptr_t)up & 15u);
+    const uint4* gp4 = reinterpret_cast<const uint4*>(gp - mg);
+    const uint4* up4 = reinterpret_cast<const uint4*>(up - mu);
+    uint4* dg4 = reinterpret_cast<uint4*>(sg[wave]);
+    uint4* du4 = reinterpret_cast<uint4*>(su[wave]);
+    const int ng = ((int)mg + (int)RB + 15) >> 4;
+    const int nu = ((int)mu + (int)RB + 15) >> 4;
+    for (int j = lane; j < ng; j += 32) dg4[j] = gp4[j];
+    for (int j = lane; j < nu; j += 32) du4[j] = up4[j];
+    hy4_wave_barrier();
+    const uint32_t mag = h2_splat(1040.0f);
+    const int ib_lane = lane >> 1, sub = lane & 1;
+    const bool z_aligned = (((uintptr_t)z & 15u) == 0u);
+    const __half* zt = z;
+    float ag = 0.f, au = 0.f;
+#pragma unroll
+    for (int ib = ib_lane; ib < NB; ib += 16) {
+        const uint8_t* bg = reinterpret_cast<const uint8_t*>(sg[wave]) + mg + ib * 17;
+        const uint8_t* bu = reinterpret_cast<const uint8_t*>(su[wave]) + mu + ib * 17;
+        uint32_t g0, g1, u0, u1;
+        memcpy(&g0, bg + sub * 8, 4);
+        memcpy(&g1, bg + sub * 8 + 4, 4);
+        memcpy(&u0, bu + sub * 8, 4);
+        memcpy(&u1, bu + sub * 8 + 4, 4);
+        const float fg = ue4m3_to_f32_rocmfpx(bg[16]);
+        const float fu = ue4m3_to_f32_rocmfpx(bu[16]);
+        const uint4 xlo = fp4_load_h4(zt + (ib << 5) + sub * 8, z_aligned);
+        const uint4 xhi = fp4_load_h4(zt + (ib << 5) + 16 + sub * 8, z_aligned);
+        ag += fg * (fp4_dot8_h2(g0, g1, xlo, mag) + fp4_dot8_h2(g0 >> 4, g1 >> 4, xhi, mag));
+        au += fu * (fp4_dot8_h2(u0, u1, xlo, mag) + fp4_dot8_h2(u0 >> 4, u1 >> 4, xhi, mag));
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) { ag += __shfl_xor(ag, o); au += __shfl_xor(au, o); }
+    if (lane == 0) {
+        const float gs = layer.gate_scale ? layer.gate_scale[e] : 1.0f;
+        const float us = layer.up_scale ? layer.up_scale[e] : 1.0f;
+        const float gv = ag * gs;
+        const float uv = au * us;
+        const float lim = layer.swiglu_limit;
+        float sil = gv / (1.0f + __expf(-gv));
+        if (sil > lim) sil = lim;
+        const float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
+        h_out[(size_t)p * MOE_D + row] = sil * uc;
+    }
+}
+
+template <int NWAVES>
+__global__ void __launch_bounds__(NWAVES * 32)
+k_moe_fp4_gu_1row_grouped(GgufMoeLayerDev layer, const __half* __restrict__ z,
+                          const int* __restrict__ cnt, const int* __restrict__ off,
+                          const int* __restrict__ pairs, const int* __restrict__ active,
+                          const int* __restrict__ nact, float* __restrict__ h_out) {
+    if ((int)blockIdx.x >= *nact) return;
+    const int e = active[blockIdx.x];
+    const int n = cnt[e];
+    if (n <= 0) return;
+    const int base = off[e];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * NWAVES + wave;
+    if (row >= MOE_D) return;
+    constexpr int NB = MOE_D >> 5;
+    constexpr size_t RB = (size_t)NB * 17u;
+    const uint8_t* gp = layer.gate + ((size_t)e * MOE_D + (size_t)row) * RB;
+    const uint8_t* up = layer.up + ((size_t)e * MOE_D + (size_t)row) * RB;
+    __shared__ __attribute__((aligned(16))) uint32_t sg[NWAVES][56 * 4];
+    __shared__ __attribute__((aligned(16))) uint32_t su[NWAVES][56 * 4];
+    const uint32_t mg = (uint32_t)((uintptr_t)gp & 15u);
+    const uint32_t mu = (uint32_t)((uintptr_t)up & 15u);
+    const uint4* gp4 = reinterpret_cast<const uint4*>(gp - mg);
+    const uint4* up4 = reinterpret_cast<const uint4*>(up - mu);
+    uint4* dg4 = reinterpret_cast<uint4*>(sg[wave]);
+    uint4* du4 = reinterpret_cast<uint4*>(su[wave]);
+    const int ng = ((int)mg + (int)RB + 15) >> 4;
+    const int nu = ((int)mu + (int)RB + 15) >> 4;
+    for (int j = lane; j < ng; j += 32) dg4[j] = gp4[j];
+    for (int j = lane; j < nu; j += 32) du4[j] = up4[j];
+    hy4_wave_barrier();
+    const uint32_t mag = h2_splat(1040.0f);
+    const int ib_lane = lane >> 1, sub = lane & 1;
+    const bool z_aligned = (((uintptr_t)z & 15u) == 0u);
+    const float gs = layer.gate_scale ? layer.gate_scale[e] : 1.0f;
+    const float us = layer.up_scale ? layer.up_scale[e] : 1.0f;
+    const float lim = layer.swiglu_limit;
+    for (int mi = 0; mi < n; ++mi) {
+        const int pid = pairs[base + mi];
+        const __half* zt = z + (size_t)(pid / MOE_TOPK) * MOE_D;
+        float ag = 0.f, au = 0.f;
+#pragma unroll
+        for (int ib = ib_lane; ib < NB; ib += 16) {
+            const uint8_t* bg = reinterpret_cast<const uint8_t*>(sg[wave]) + mg + ib * 17;
+            const uint8_t* bu = reinterpret_cast<const uint8_t*>(su[wave]) + mu + ib * 17;
+            uint32_t g0, g1, u0, u1;
+            memcpy(&g0, bg + sub * 8, 4);
+            memcpy(&g1, bg + sub * 8 + 4, 4);
+            memcpy(&u0, bu + sub * 8, 4);
+            memcpy(&u1, bu + sub * 8 + 4, 4);
+            const float fg = ue4m3_to_f32_rocmfpx(bg[16]);
+            const float fu = ue4m3_to_f32_rocmfpx(bu[16]);
+            const uint4 xlo = fp4_load_h4(zt + (ib << 5) + sub * 8, z_aligned);
+            const uint4 xhi = fp4_load_h4(zt + (ib << 5) + 16 + sub * 8, z_aligned);
+            ag += fg * (fp4_dot8_h2(g0, g1, xlo, mag) + fp4_dot8_h2(g0 >> 4, g1 >> 4, xhi, mag));
+            au += fu * (fp4_dot8_h2(u0, u1, xlo, mag) + fp4_dot8_h2(u0 >> 4, u1 >> 4, xhi, mag));
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) { ag += __shfl_xor(ag, o); au += __shfl_xor(au, o); }
+        if (lane == 0) {
+            const float gv = ag * gs;
+            const float uv = au * us;
+            float sil = gv / (1.0f + __expf(-gv));
+            if (sil > lim) sil = lim;
+            const float uc = uv > lim ? lim : (uv < -lim ? -lim : uv);
+            h_out[(size_t)pid * MOE_D + row] = sil * uc;
+        }
+    }
+}
+
+template <int NWAVES>
+__global__ void __launch_bounds__(NWAVES * 32)
+k_moe_fp4_dn_1row(GgufMoeLayerDev layer, const float* __restrict__ h_in,
+                  const int32_t* __restrict__ topk_idx, const float* __restrict__ topk_w, float* __restrict__ z_out) {
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NWAVES + wave;
+    if (row >= MOE_D) return;
+    constexpr int NB = MOE_D >> 5;
+    constexpr size_t RB = (size_t)NB * 17u;
+    __shared__ __attribute__((aligned(16))) uint32_t sd[NWAVES][56 * 4];
+    uint4* dd4 = reinterpret_cast<uint4*>(sd[wave]);
+    const int ib_lane = lane >> 1, sub = lane & 1;
+    const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
+    float acc = 0.0f;
+    for (int s = 0; s < MOE_TOPK; ++s) {
+        const int e = topk_idx[s];
+        if ((unsigned)e >= (unsigned)MOE_E) continue;
+        const uint8_t* dp = layer.down + ((size_t)e * MOE_D + (size_t)row) * RB;
+        const uint32_t md = (uint32_t)((uintptr_t)dp & 15u);
+        const uint4* dp4 = reinterpret_cast<const uint4*>(dp - md);
+        const int nd = ((int)md + (int)RB + 15) >> 4;
+        for (int j = lane; j < nd; j += 32) dd4[j] = dp4[j];
+        hy4_wave_barrier();
+        const float* hp = h_in + (size_t)s * MOE_D;
+        float yv = 0.0f;
+#pragma unroll
+        for (int ib = ib_lane; ib < NB; ib += 16) {
+            const uint8_t* bd = reinterpret_cast<const uint8_t*>(sd[wave]) + md + ib * 17;
+            uint32_t u0, u1;
+            memcpy(&u0, bd + sub * 8, 4);
+            memcpy(&u1, bd + sub * 8 + 4, 4);
+            const float d = ue4m3_to_f32_rocmfpx(bd[16]);
+            float4 h0, h1, h2, h3;
+            fp4_load_f4_pair(hp + (ib << 5) + sub * 8, h_aligned, h0, h1);
+            fp4_load_f4_pair(hp + (ib << 5) + 16 + sub * 8, h_aligned, h2, h3);
+            const float plo = fp4_dot8_f32(u0, u1, h0, h1);
+            const float phi = fp4_dot8_f32(u0 >> 4, u1 >> 4, h2, h3);
+            yv = hy4_fadd_rn(yv, hy4_fmul_rn(d, hy4_fadd_rn(plo, phi)));
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) yv = hy4_fadd_rn(yv, __shfl_xor(yv, o));
+        if (lane == 0) {
+            const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
+            acc = hy4_fadd_rn(acc, hy4_fmul_rn(topk_w[s], hy4_fmul_rn(yv, ds)));
+        }
+        hy4_wave_barrier();
+    }
+    if (lane == 0) z_out[row] = acc;
+}
+
+template <int NWAVES>
+__global__ void __launch_bounds__(NWAVES * 32)
+k_moe_fp4_dn_1row_grouped(GgufMoeLayerDev layer, const float* __restrict__ h_in,
+                          const float* __restrict__ topk_w,
+                          const int* __restrict__ cnt, const int* __restrict__ off,
+                          const int* __restrict__ pairs, const int* __restrict__ active,
+                          const int* __restrict__ nact, float* __restrict__ pair_out) {
+    if ((int)blockIdx.x >= *nact) return;
+    const int e = active[blockIdx.x];
+    const int n = cnt[e];
+    if (n <= 0) return;
+    const int base = off[e];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * NWAVES + wave;
+    if (row >= MOE_D) return;
+    constexpr int NB = MOE_D >> 5;
+    constexpr size_t RB = (size_t)NB * 17u;
+    const uint8_t* dp = layer.down + ((size_t)e * MOE_D + (size_t)row) * RB;
+    __shared__ __attribute__((aligned(16))) uint32_t sd[NWAVES][56 * 4];
+    const uint32_t md = (uint32_t)((uintptr_t)dp & 15u);
+    const uint4* dp4 = reinterpret_cast<const uint4*>(dp - md);
+    uint4* dd4 = reinterpret_cast<uint4*>(sd[wave]);
+    const int nd = ((int)md + (int)RB + 15) >> 4;
+    for (int j = lane; j < nd; j += 32) dd4[j] = dp4[j];
+    hy4_wave_barrier();
+    const int ib_lane = lane >> 1, sub = lane & 1;
+    const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
+    const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
+    for (int mi = 0; mi < n; ++mi) {
+        const int pid = pairs[base + mi];
+        const float* hp = h_in + (size_t)pid * MOE_D;
+        float yv = 0.0f;
+#pragma unroll
+        for (int ib = ib_lane; ib < NB; ib += 16) {
+            const uint8_t* bd = reinterpret_cast<const uint8_t*>(sd[wave]) + md + ib * 17;
+            uint32_t u0, u1;
+            memcpy(&u0, bd + sub * 8, 4);
+            memcpy(&u1, bd + sub * 8 + 4, 4);
+            const float d = ue4m3_to_f32_rocmfpx(bd[16]);
+            float4 h0, h1, h2, h3;
+            fp4_load_f4_pair(hp + (ib << 5) + sub * 8, h_aligned, h0, h1);
+            fp4_load_f4_pair(hp + (ib << 5) + 16 + sub * 8, h_aligned, h2, h3);
+            const float plo = fp4_dot8_f32(u0, u1, h0, h1);
+            const float phi = fp4_dot8_f32(u0 >> 4, u1 >> 4, h2, h3);
+            yv = hy4_fadd_rn(yv, hy4_fmul_rn(d, hy4_fadd_rn(plo, phi)));
+        }
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) yv = hy4_fadd_rn(yv, __shfl_xor(yv, o));
+        if (lane == 0) pair_out[(size_t)pid * MOE_D + row] = hy4_fmul_rn(topk_w[pid], hy4_fmul_rn(yv, ds));
+    }
+}
+
 }  // namespace skd
 
 inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const __half* z,
-                             const int32_t* topk_idx, const float* topk_w, float* z_out, int M, void* ws) {
+                             const int32_t* topk_idx, const float* topk_w, float* z_out, int M, void* ws, int ws_max_m = 0) {
     if (!layer.gate || !layer.up || !layer.down || !ws || M <= 0) return;
-    const int P = M * MOE_TOPK;
-    const skd::MoeWs w = skd::moe_ws_split(ws, P);
+    const int alloc_m = ws_max_m > 0 ? ws_max_m : M;
+    const int alloc_p = (alloc_m >= M ? alloc_m : M) * MOE_TOPK;
+    const skd::MoeWs w = skd::moe_ws_split(ws, alloc_p);
+    const bool all_fp4 = (layer.fmt_gate == FMT_ROCMFP4_FAST && layer.fmt_up == FMT_ROCMFP4_FAST && layer.fmt_down == FMT_ROCMFP4_FAST && (MOE_D & 31) == 0);
     if (M == 1) {
-        // R3-safe: gridDim.x = P, gridDim.y = MOE_D / 8 (192 <= 65535)
-        hipLaunchKernelGGL(skd::k_moe_gguf_gu, dim3(P, MOE_D / 8), dim3(256), 0, s, layer, z, topk_idx, w.y, M);
-        hipLaunchKernelGGL(skd::k_moe_gguf_dn_reduce, dim3(MOE_D / 8, M), dim3(256), 0, s, layer, w.y, topk_idx, topk_w, z_out, M);
+        // R3-safe: gridDim.x = P, gridDim.y = MOE_D / 4 (384 <= 65535)
+        const int P = M * MOE_TOPK;
+        if (all_fp4) {
+            hipLaunchKernelGGL((skd::k_moe_fp4_gu_1row<4>), dim3(P, MOE_D / 4), dim3(128), 0, s, layer, z, topk_idx, w.y);
+            hipLaunchKernelGGL((skd::k_moe_fp4_dn_1row<4>), dim3(MOE_D / 4), dim3(128), 0, s, layer, w.y, topk_idx, topk_w, z_out);
+        } else {
+            hipLaunchKernelGGL(skd::k_moe_gguf_gu, dim3(P, MOE_D / 8), dim3(256), 0, s, layer, z, topk_idx, w.y, M);
+            hipLaunchKernelGGL(skd::k_moe_gguf_dn_reduce, dim3(MOE_D / 8, M), dim3(256), 0, s, layer, w.y, topk_idx, topk_w, z_out, M);
+        }
         return;
     }
-    // M > 1 (DFly2 verify & prefill): loop in M-chunks <= min(M/2, 256) so pair_out aliases h2 with zero moe_ws_bytes(M) growth.
-    // eb <= MOE_E (512), MOE_D / 8 == 192, and (MOE_D + 255) / 256 <= 12 (R3-safe for any M).
-    const int chunk_cap = (M / 2) < 256 ? (M / 2) : 256;
+    // M > 1 (DFly2 verify & prefill): size chunk_cap from allocated ws_max_m capacity so M <= 8 on moe_ws_dec(16)
+    // (and M <= 256 on prefill) runs in ONE chunk with zero extra workspace growth (pair_out aliases h2: half -> float = 2:1).
+    // eb <= MOE_E (512), MOE_D / 4 == 384, and (MOE_D + 255) / 256 <= 12 (R3-safe for any M).
+    const int half_cap = alloc_m / 2;
+    const int chunk_cap = (half_cap < 1 ? 1 : (half_cap < 256 ? half_cap : 256));
     for (int m0 = 0; m0 < M; m0 += chunk_cap) {
         const int cm = (M - m0) < chunk_cap ? (M - m0) : chunk_cap;
         const int cP = cm * MOE_TOPK;
@@ -2292,8 +2589,13 @@ inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const 
         const float* w_c = topk_w + (size_t)m0 * MOE_TOPK;
         float* out_c = z_out + (size_t)m0 * MOE_D;
         hipLaunchKernelGGL(skd::k_moe_gguf_route, dim3(1), dim3(512), 0, s, idx_c, cP, w.cnt, w.off, w.pairs, w.active, w.nact);
-        hipLaunchKernelGGL(skd::k_moe_gguf_gu_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
-        hipLaunchKernelGGL(skd::k_moe_gguf_dn_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out);
+        if (all_fp4) {
+            hipLaunchKernelGGL((skd::k_moe_fp4_gu_1row_grouped<4>), dim3(eb, MOE_D / 4), dim3(128), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
+            hipLaunchKernelGGL((skd::k_moe_fp4_dn_1row_grouped<4>), dim3(eb, MOE_D / 4), dim3(128), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out);
+        } else {
+            hipLaunchKernelGGL(skd::k_moe_gguf_gu_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
+            hipLaunchKernelGGL(skd::k_moe_gguf_dn_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out);
+        }
         hipLaunchKernelGGL(skd::k_moe_gguf_reduce_pairs, dim3(cm, (MOE_D + 255) / 256), dim3(256), 0, s, w.pair_out, idx_c, out_c, cm);
     }
 }

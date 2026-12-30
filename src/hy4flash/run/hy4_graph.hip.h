@@ -1201,7 +1201,7 @@ public:
         tune = e ? atoi(e) : TUNE_DEFAULT;
         if (tune == 0) return;
         slot_rec = dalloc<ExpertDev>(16);
-        HCK(hipMemset(moe_ws_dec, 0, moe_ws_bytes(8)));  // the one-token expert kernels keep their column tickets in the (otherwise unused) `fill` table of the workspace
+        HCK(hipMemset(moe_ws_dec, 0, moe_ws_bytes(16)));  // the one-token expert kernels keep their column tickets in the (otherwise unused) `fill` table of the workspace
         if (engram_ready && !g.is_gguf && emeta.layers.size() >= 4) {
             for (int mo = 0; mo < 4; ++mo) {
                 const std::string p = L(emeta.layers[mo]) + ".engram_layer";
@@ -1275,7 +1275,7 @@ public:
         sub = dalloc<float>((size_t)T * HID);
         size_t big = (size_t)T * 16384;
         ldS = (size_t)(max_ctx / 4 + 8);
-        moe_ws_dec = dalloc<uint8_t>(moe_ws_bytes(8));
+        moe_ws_dec = dalloc<uint8_t>(moe_ws_bytes(16));  // max_m=16 allows GGUF verify M<=8 to run in ONE chunk (pair_out aliases h2)
         F3_dec = dalloc<float>((size_t)8 * 16384);  // 512 KiB dedicated decode/verify scratch for fused lm_attn/lm_sh/CUDA Graphs (zero aliasing with work_arena/score)
         if (!dump) {
             const size_t arena_bytes = std::max({(size_t)2 * big * sizeof(float), (size_t)T * ldS * sizeof(float), moe_ws_bytes(T)});
@@ -2270,10 +2270,11 @@ public:
             lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1536]
             if (g.is_gguf) {
                 void* mws = T <= 8 ? moe_ws_dec : moe_ws;
+                const int mws_cap_m = T <= 8 ? 16 : Tc;
                 { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
                 const GgufExpertLayer& le = g.gguf_moe[(size_t)(il - 1)];
                 GgufMoeLayerDev ld{le.gate, le.up, le.down, le.gate_scale, le.up_scale, le.dn_scale, le.fmt_gate, le.fmt_up, le.fmt_down, c.swiglu_limit};
-                { PS _q(this, "moe_experts_gguf"); moe_experts_gguf(st, ld, z_h, moe_idx, moe_w, zout_f, T, mws); }
+                { PS _q(this, "moe_experts_gguf"); moe_experts_gguf(st, ld, z_h, moe_idx, moe_w, zout_f, T, mws, mws_cap_m); }
                 { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz); }
                 lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, w16_ok ? (__half*)F1 : nullptr);
                 float* F3m = dump ? F3 : (F1 + (size_t)T * 1536);

@@ -67,7 +67,36 @@ __global__ void k_dfly_b6_write_kv_scratch(const float* __restrict__ kva, const 
     }
 }
 
+// Fast Q8_0 helper: unpack 8 signed int8 quants + fp16 scale into 4 packed half2 words (exact for v_dot2_f32_f16).
+__device__ __forceinline__ void dfly_b6_q8_unpack8_h2(const uint8_t* blk, int sub, uint32_t (&wp)[4], float& d) {
+    d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+    uint32_t u0, u1;
+    memcpy(&u0, blk + 2 + sub * 8, 4);
+    memcpy(&u1, blk + 2 + sub * 8 + 4, 4);
+    const uint32_t x0 = u0 ^ 0x80808080u;
+    const uint32_t x1 = u1 ^ 0x80808080u;
+    const uint32_t mag = h2_splat(1152.0f);
+    wp[0] = h2_sub(0x64006400u | (x0 & 0xFFu) | ((x0 & 0xFF00u) << 8), mag);
+    wp[1] = h2_sub(0x64006400u | ((x0 >> 16) & 0xFFu) | ((x0 >> 8) & 0xFF0000u), mag);
+    wp[2] = h2_sub(0x64006400u | (x1 & 0xFFu) | ((x1 & 0xFF00u) << 8), mag);
+    wp[3] = h2_sub(0x64006400u | ((x1 >> 16) & 0xFFu) | ((x1 >> 8) & 0xFF0000u), mag);
+}
+
+// Fast Q8_0 helper: unpack 8 signed int8 quants + fp16 scale into float[8].
+__device__ __forceinline__ void dfly_b6_q8_unpack8_f32(const uint8_t* blk, int sub, float (&w)[8], float& d) {
+    d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+    uint32_t u0, u1;
+    memcpy(&u0, blk + 2 + sub * 8, 4);
+    memcpy(&u1, blk + 2 + sub * 8 + 4, 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        w[i] = (float)(int8_t)((u0 >> (8 * i)) & 0xFFu);
+        w[4 + i] = (float)(int8_t)((u1 >> (8 * i)) & 0xFFu);
+    }
+}
+
 // Prepare absorbed queries qa[M][NH][576] directly from fused GGUF kv_b_proj [NH*(192+256)][512] (rows 0..191 per head = K_b).
+// Reads each K_b weight ONCE and reuses across all m = 0..M-1 in registers; vectorized uint32 Q8_0 decode.
 __global__ void __launch_bounds__(256) k_dfly_b6_prep_q_fused(int fmt, const uint8_t* __restrict__ kv_b, float scale,
                                                               const float* __restrict__ q_b, __half* __restrict__ qa,
                                                               int M, int NH, int p0, float theta) {
@@ -78,12 +107,29 @@ __global__ void __launch_bounds__(256) k_dfly_b6_prep_q_fused(int fmt, const uin
     if (c < 512 && bb > 0) {
         const size_t rb = (size_t)(512 / be) * (size_t)bb;
         const uint8_t* kb_h = kv_b + (size_t)h * 448 * rb;
-        for (int m = 0; m < M; ++m) {
-            const float* qp = q_b + ((size_t)m * NH + h) * 256;
-            float sum = 0.0f;
+        const int ib_c = c >> 5;
+        const int sub_c = c & 31;
+        const int max_m = M < DFLY_BMAX ? M : DFLY_BMAX;
+        float acc[DFLY_BMAX];
+        for (int m = 0; m < max_m; ++m) acc[m] = 0.0f;
+        if (fmt == FMT_Q8_0) {
             for (int i = lane; i < 192; i += 32) {
-                sum += qp[i] * gguf_decode_weight_elem(fmt, kb_h + (size_t)i * rb, c, 1.0f);
+                const uint8_t* blk = kb_h + (size_t)i * rb + (size_t)ib_c * 34u;
+                const float w = (float)(int8_t)blk[2 + sub_c] * fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+                for (int m = 0; m < max_m; ++m) {
+                    acc[m] += q_b[((size_t)m * NH + h) * 256 + i] * w;
+                }
             }
+        } else {
+            for (int i = lane; i < 192; i += 32) {
+                const float w = gguf_decode_weight_elem(fmt, kb_h + (size_t)i * rb, c, 1.0f);
+                for (int m = 0; m < max_m; ++m) {
+                    acc[m] += q_b[((size_t)m * NH + h) * 256 + i] * w;
+                }
+            }
+        }
+        for (int m = 0; m < max_m; ++m) {
+            float sum = acc[m];
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
             if (lane == 0) qa[((size_t)m * NH + h) * 576 + c] = __float2half(sum * scale);
@@ -101,6 +147,7 @@ __global__ void __launch_bounds__(256) k_dfly_b6_prep_q_fused(int fmt, const uin
 }
 
 // Up-project ctx[M][NH][512] -> o[M][NH][256] directly from fused GGUF kv_b_proj [NH*(192+256)][512] (rows 192..447 per head = V_b).
+// Vectorized Q8_0 4-lanes/block + h2_dot_f32 (v_dot2_f32_f16) + single weight load reused across all m = 0..M-1!
 __global__ void __launch_bounds__(256) k_dfly_b6_vup_fused(int fmt, const uint8_t* __restrict__ kv_b, float scale,
                                                            const __half* __restrict__ ctx, const float* __restrict__ gate,
                                                            __half* __restrict__ o, int M, int NH) {
@@ -112,23 +159,59 @@ __global__ void __launch_bounds__(256) k_dfly_b6_vup_fused(int fmt, const uint8_
     if (bb <= 0) return;
     const size_t rb = (size_t)(512 / be) * (size_t)bb;
     const uint8_t* row = kv_b + ((size_t)h * 448 + 192 + (size_t)j) * rb;
-    for (int m = 0; m < M; ++m) {
-        const __half* cp = ctx + ((size_t)m * NH + h) * 512;
-        float sum = 0.0f;
-        if (be == 32) {
-            const int nb = 512 >> 5;
-            for (int ib = lane; ib < nb; ib += 32) {
-                float w[32];
-                gguf_dequant_block32(fmt, row + (size_t)ib * (size_t)bb, w);
-                const __half* cblk = cp + (ib << 5);
+    const int max_m = M < DFLY_BMAX ? M : DFLY_BMAX;
+    float acc[DFLY_BMAX];
+    for (int m = 0; m < max_m; ++m) acc[m] = 0.0f;
+    if (fmt == FMT_Q8_0) {
+        const int ib_lane = lane >> 2;
+        const int sub = lane & 3;
+        const bool c_aligned = (((uintptr_t)ctx & 15u) == 0u);
+#pragma unroll
+        for (int ib = ib_lane; ib < 16; ib += 8) {
+            uint32_t wp[4];
+            float d = 0.0f;
+            dfly_b6_q8_unpack8_h2(row + (size_t)ib * 34u, sub, wp, d);
+            const int coff = ib * 32 + sub * 8;
+            for (int m = 0; m < max_m; ++m) {
+                const __half* cp = ctx + ((size_t)m * NH + h) * 512 + coff;
+                uint4 xv;
+                if (c_aligned) {
+                    xv = *reinterpret_cast<const uint4*>(cp);
+                } else {
+                    uint16_t h8[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) h8[k] = __half_as_ushort(cp[k]);
+                    xv = make_uint4((uint32_t)h8[0] | ((uint32_t)h8[1] << 16), (uint32_t)h8[2] | ((uint32_t)h8[3] << 16),
+                                    (uint32_t)h8[4] | ((uint32_t)h8[5] << 16), (uint32_t)h8[6] | ((uint32_t)h8[7] << 16));
+                }
+                float p = h2_dot_f32(wp[0], xv.x, 0.f);
+                p = h2_dot_f32(wp[1], xv.y, p);
+                p = h2_dot_f32(wp[2], xv.z, p);
+                p = h2_dot_f32(wp[3], xv.w, p);
+                acc[m] += d * p;
+            }
+        }
+    } else if (be == 32) {
+        const int nb = 512 >> 5;
+        for (int ib = lane; ib < nb; ib += 32) {
+            float w[32];
+            gguf_dequant_block32(fmt, row + (size_t)ib * (size_t)bb, w);
+            for (int m = 0; m < max_m; ++m) {
+                const __half* cblk = ctx + ((size_t)m * NH + h) * 512 + (ib << 5);
                 float bsum = 0.0f;
 #pragma unroll
                 for (int k = 0; k < 32; ++k) bsum += w[k] * __half2float(cblk[k]);
-                sum += bsum;
+                acc[m] += bsum;
             }
-        } else {
-            for (int c = lane; c < 512; c += 32) sum += gguf_decode_weight_elem(fmt, row, c, 1.0f) * __half2float(cp[c]);
         }
+    } else {
+        for (int c = lane; c < 512; c += 32) {
+            const float wv = gguf_decode_weight_elem(fmt, row, c, 1.0f);
+            for (int m = 0; m < max_m; ++m) acc[m] += wv * __half2float(ctx[((size_t)m * NH + h) * 512 + c]);
+        }
+    }
+    for (int m = 0; m < max_m; ++m) {
+        float sum = acc[m];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
         if (lane == 0) {
@@ -140,7 +223,8 @@ __global__ void __launch_bounds__(256) k_dfly_b6_vup_fused(int fmt, const uint8_
     }
 }
 
-// 0-draft-KV MLA attention: reads target KV cache READ-ONLY (via top-k list or causal [0, a)) + optional ephemeral intra-block scratch blk_kv[0..n_blk_self-1].
+// 0-draft-KV MLA attention (1-pass online softmax, 8 waves parallel over KV rows, ZERO barriers per KV row!).
+// Reads target KV cache READ-ONLY (via top-k list or causal [0, a)) + optional ephemeral intra-block scratch blk_kv[0..n_blk_self-1].
 // One block (256 threads = 8 waves) per (m, h). Pass blk_kv=nullptr (or n_blk_self=0) for context-only attention (e.g., attentive_correction).
 __global__ void __launch_bounds__(256) k_dfly_b6_attend_zero_kv(const __half* __restrict__ qa,
                                                                 const __half* __restrict__ target_kv, int target_slots,
@@ -151,22 +235,28 @@ __global__ void __launch_bounds__(256) k_dfly_b6_attend_zero_kv(const __half* __
     const int NH = gridDim.y;
     if (m >= B) return;
     __shared__ float sq[576];
-    __shared__ float sh_acc[512];
-    __shared__ float rmax[8];
-    __shared__ float sh_m, sh_l;
+    __shared__ float wm[8], wl[8];
+    __shared__ float wacc[8][512];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const __half* qp = qa + ((size_t)m * NH + h) * 576;
-    for (int i = threadIdx.x; i < 576; i += blockDim.x) sq[i] = __half2float(qp[i]);
-    for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] = 0.0f;
+    for (int i = tid; i < 576; i += 256) sq[i] = __half2float(qp[i]);
     __syncthreads();
     const float qscale = 0.0625f;  // 1 / sqrt(256)
     const int n_ctx = cnk ? cnk[0] : a;
     const int n_self = blk_kv ? (n_blk_self < 0 ? (m + 1) : n_blk_self) : 0;
     const int total = n_ctx + n_self;
-    const int lane = threadIdx.x & 31;
-    const int wave = threadIdx.x >> 5;
-    // Pass 1: exact max across target KV (read-only) + ephemeral blk_kv[0..n_self-1] + optional sink
-    float m_loc = sinks ? sinks[h] : -3.0e38f;
-    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+
+    // Each lane owns 16 output dims: lane + 32*k (k=0..15) for V (0..511), plus rope dims lane + 32*16..17 (512..575).
+    float q_reg[18];
+#pragma unroll
+    for (int k = 0; k < 18; ++k) q_reg[k] = sq[lane + (k << 5)];
+    float acc[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) acc[k] = 0.0f;
+    float m_w = -3.0e38f;
+    float l_w = 0.0f;
+
+    for (int idx = wave; idx < total; idx += 8) {
         const __half* kv = nullptr;
         if (idx < n_ctx) {
             const int slot = ckeys ? ckeys[idx] : idx;
@@ -175,49 +265,54 @@ __global__ void __launch_bounds__(256) k_dfly_b6_attend_zero_kv(const __half* __
         } else {
             kv = blk_kv + (size_t)(idx - n_ctx) * 576;
         }
+        float v_reg[16];
         float dot = 0.0f;
-        for (int i = 0; i < 576; ++i) dot += sq[i] * __half2float(kv[i]);
-        const float sc = dot * qscale;
-        if (sc > m_loc) m_loc = sc;
-    }
-    for (int off = 16; off > 0; off >>= 1) m_loc = fmaxf(m_loc, __shfl_xor(m_loc, off, 32));
-    if (lane == 0) rmax[wave] = m_loc;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float gmax = sinks ? sinks[h] : -3.0e38f;
-        for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, rmax[w]);
-        sh_m = gmax;
-    }
-    __syncthreads();
-    const float gmax = sh_m;
-    // Pass 2: deterministic race-free weighted accumulation
-    float l_loc = 0.0f;
-    for (int idx = 0; idx < total; ++idx) {
-        const __half* kv = nullptr;
-        if (idx < n_ctx) {
-            const int slot = ckeys ? ckeys[idx] : idx;
-            if (slot < 0 || slot >= target_slots) continue;
-            kv = target_kv + (size_t)slot * 576;
-        } else {
-            kv = blk_kv + (size_t)(idx - n_ctx) * 576;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float v = __half2float(kv[lane + (k << 5)]);
+            v_reg[k] = v;
+            dot += q_reg[k] * v;
         }
-        float dot = 0.0f;
-        for (int i = threadIdx.x; i < 576; i += blockDim.x) dot += sq[i] * __half2float(kv[i]);
+        dot += q_reg[16] * __half2float(kv[512 + lane]);
+        dot += q_reg[17] * __half2float(kv[544 + lane]);
+#pragma unroll
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        if (lane == 0) rmax[wave] = dot;
-        __syncthreads();
-        float total_dot = 0.0f;
-        for (int w = 0; w < 8; ++w) total_dot += rmax[w];
-        const float w_att = expf(total_dot * qscale - gmax);
-        if (threadIdx.x == 0) l_loc += w_att;
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) sh_acc[i] += w_att * __half2float(kv[i]);
-        __syncthreads();
+        const float sc = dot * qscale;
+        const float m_new = fmaxf(m_w, sc);
+        const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        const float w_att = expf(sc - m_new);
+        l_w = l_w * alpha + w_att;
+        m_w = m_new;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) acc[k] = acc[k] * alpha + w_att * v_reg[k];
     }
-    if (threadIdx.x == 0) sh_l = l_loc + (sinks ? expf(sinks[h] - gmax) : 0.0f);
+
+    if (lane == 0) {
+        wm[wave] = m_w;
+        wl[wave] = l_w;
+    }
+#pragma unroll
+    for (int k = 0; k < 16; ++k) wacc[wave][lane + (k << 5)] = acc[k];
     __syncthreads();
-    const float inv_l = sh_l > 0.0f ? (1.0f / sh_l) : 0.0f;
+
+    float gmax = sinks ? sinks[h] : -3.0e38f;
+    for (int w = 0; w < 8; ++w) {
+        if (wl[w] > 0.0f) gmax = fmaxf(gmax, wm[w]);
+    }
+    float w_scale[8];
+    float gden = sinks ? expf(sinks[h] - gmax) : 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        w_scale[w] = (wl[w] > 0.0f) ? expf(wm[w] - gmax) : 0.0f;
+        gden += wl[w] * w_scale[w];
+    }
+    const float inv_l = gden > 0.0f ? (1.0f / gden) : 0.0f;
     __half* dst = ctx_out + ((size_t)m * NH + h) * 512;
-    for (int i = threadIdx.x; i < 512; i += blockDim.x) dst[i] = __float2half(sh_acc[i] * inv_l);
+    for (int i = tid; i < 512; i += 256) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s += wacc[w][i] * w_scale[w];
+        dst[i] = __float2half(s * inv_l);
+    }
 }
 
 // Attentive correction block-prefix gated attention (block_mode="gated", block_kv_in="hidden_embed").
@@ -312,60 +407,144 @@ __global__ void k_dfly_b6_router_topk(const float* __restrict__ logits, const fl
     }
 }
 
-// DFly2-B6 3D stacked GGUF MoE experts (gate_up_proj [E, 2*D, D], down_proj [E, D, D]) with clamped SwiGLU.
-__global__ void __launch_bounds__(256) k_dfly_b6_moe_gu_down(int gu_fmt, const uint8_t* __restrict__ gu_w,
-                                                             int dn_fmt, const uint8_t* __restrict__ dn_w,
-                                                             const __half* __restrict__ z,
-                                                             const int32_t* __restrict__ topk_idx,
-                                                             const float* __restrict__ topk_w,
-                                                             float* __restrict__ h_scratch,
-                                                             float* __restrict__ z_out,
-                                                             int B, int K, float swiglu_limit) {
-    const int m = blockIdx.x;
-    if (m >= B) return;
+// Parallel vectorized DFly2-B6 3D stacked GGUF MoE gate+up (gate_up_proj [E, 2*D, D]) with clamped SwiGLU.
+// For Q8_0 (34 B/blk, 1632 B/row): wave32-coalesced uint4 load of the full row into wave-private LDS + wave_barrier!
+// Grid: dim3(B * K, D / 4) -> 18 * 384 = 6912 workgroups at B=6, K=3.
+__global__ void __launch_bounds__(128) k_dfly_b6_moe_gu(int gu_fmt, const uint8_t* __restrict__ gu_w,
+                                                        const __half* __restrict__ z,
+                                                        const int32_t* __restrict__ topk_idx,
+                                                        float* __restrict__ h_out,
+                                                        int B, int K, float swiglu_limit) {
+    const int p = blockIdx.x;
+    if (p >= B * K) return;
+    const int m = p / K;
+    const int e = topk_idx[p];
+    if ((unsigned)e >= (unsigned)DFLY_B6_E) return;
     const int gu_bb = gguf_block_bytes_for_fmt(gu_fmt), gu_be = gguf_block_elems_for_fmt(gu_fmt);
-    const int dn_bb = gguf_block_bytes_for_fmt(dn_fmt), dn_be = gguf_block_elems_for_fmt(dn_fmt);
-    if (gu_bb <= 0 || dn_bb <= 0) return;
+    if (gu_bb <= 0) return;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.y * 4 + wave;
+    if (row >= DFLY_B6_MOE_D) return;
     const size_t gu_rb = (size_t)(DFLY_B6_MOE_D / gu_be) * (size_t)gu_bb;
-    const size_t dn_rb = (size_t)(DFLY_B6_MOE_D / dn_be) * (size_t)dn_bb;
     const size_t gu_eb = gu_rb * (size_t)(2 * DFLY_B6_MOE_D);
-    const size_t dn_eb = dn_rb * (size_t)DFLY_B6_MOE_D;
+    const uint8_t* gr = gu_w + (size_t)e * gu_eb + (size_t)row * gu_rb;
+    const uint8_t* ur = gr + (size_t)DFLY_B6_MOE_D * gu_rb;
     const __half* zm = z + (size_t)m * DFLY_B6_MOE_D;
-    float* hm = h_scratch + (size_t)m * DFLY_B6_MOE_D;
-    float* om = z_out + (size_t)m * DFLY_B6_MOE_D;
-    for (int r = threadIdx.x; r < DFLY_B6_MOE_D; r += blockDim.x) om[r] = 0.0f;
-    __syncthreads();
-    for (int s = 0; s < K; ++s) {
-        const int e = topk_idx[(size_t)m * K + s];
-        const float wt = topk_w[(size_t)m * K + s];
-        if (e < 0 || e >= DFLY_B6_E) continue;
-        const uint8_t* gp = gu_w + (size_t)e * gu_eb;
-        const uint8_t* up = gp + (size_t)DFLY_B6_MOE_D * gu_rb;
-        const uint8_t* dp = dn_w + (size_t)e * dn_eb;
-        for (int r = threadIdx.x; r < DFLY_B6_MOE_D; r += blockDim.x) {
-            float gv = 0.0f, uv = 0.0f;
-            const uint8_t* gr = gp + (size_t)r * gu_rb;
-            const uint8_t* ur = up + (size_t)r * gu_rb;
-            for (int i = 0; i < DFLY_B6_MOE_D; ++i) {
-                const float xv = __half2float(zm[i]);
-                gv += gguf_decode_weight_elem(gu_fmt, gr, i, 1.0f) * xv;
-                uv += gguf_decode_weight_elem(gu_fmt, ur, i, 1.0f) * xv;
-            }
-            float sil = gv / (1.0f + expf(-gv));
-            if (sil > swiglu_limit) sil = swiglu_limit;
-            if (uv > swiglu_limit) uv = swiglu_limit;
-            if (uv < -swiglu_limit) uv = -swiglu_limit;
-            hm[r] = sil * uv;
+    float gv = 0.0f, uv = 0.0f;
+    if (gu_fmt == FMT_Q8_0) {
+        __shared__ __attribute__((aligned(16))) uint32_t sg[4][106 * 4];
+        __shared__ __attribute__((aligned(16))) uint32_t su[4][106 * 4];
+        const uint32_t mg = (uint32_t)((uintptr_t)gr & 15u);
+        const uint32_t mu = (uint32_t)((uintptr_t)ur & 15u);
+        const uint4* gp4 = reinterpret_cast<const uint4*>(gr - mg);
+        const uint4* up4 = reinterpret_cast<const uint4*>(ur - mu);
+        uint4* dg4 = reinterpret_cast<uint4*>(sg[wave]);
+        uint4* du4 = reinterpret_cast<uint4*>(su[wave]);
+        const int ng = ((int)mg + (int)gu_rb + 15) >> 4;
+        const int nu = ((int)mu + (int)gu_rb + 15) >> 4;
+        for (int j = lane; j < ng; j += 32) dg4[j] = gp4[j];
+        for (int j = lane; j < nu; j += 32) du4[j] = up4[j];
+        skd::hy4_wave_barrier();
+        const int ib_lane = lane >> 2;
+        const int sub = lane & 3;
+        const bool z_aligned = (((uintptr_t)zm & 15u) == 0u);
+        const uint8_t* gb = reinterpret_cast<const uint8_t*>(sg[wave]) + mg;
+        const uint8_t* ub = reinterpret_cast<const uint8_t*>(su[wave]) + mu;
+        for (int ib = ib_lane; ib < (DFLY_B6_MOE_D >> 5); ib += 8) {
+            uint32_t wgp[4], wup[4];
+            float dg = 0.0f, du = 0.0f;
+            dfly_b6_q8_unpack8_h2(gb + (size_t)ib * 34u, sub, wgp, dg);
+            dfly_b6_q8_unpack8_h2(ub + (size_t)ib * 34u, sub, wup, du);
+            const uint4 xv = skd::fp4_load_h4(zm + (ib << 5) + sub * 8, z_aligned);
+            float pg = h2_dot_f32(wgp[0], xv.x, 0.f);
+            pg = h2_dot_f32(wgp[1], xv.y, pg);
+            pg = h2_dot_f32(wgp[2], xv.z, pg);
+            pg = h2_dot_f32(wgp[3], xv.w, pg);
+            float pu = h2_dot_f32(wup[0], xv.x, 0.f);
+            pu = h2_dot_f32(wup[1], xv.y, pu);
+            pu = h2_dot_f32(wup[2], xv.z, pu);
+            pu = h2_dot_f32(wup[3], xv.w, pu);
+            gv += dg * pg;
+            uv += du * pu;
         }
-        __syncthreads();
-        for (int r = threadIdx.x; r < DFLY_B6_MOE_D; r += blockDim.x) {
-            float yv = 0.0f;
-            const uint8_t* dr = dp + (size_t)r * dn_rb;
-            for (int i = 0; i < DFLY_B6_MOE_D; ++i) yv += gguf_decode_weight_elem(dn_fmt, dr, i, 1.0f) * hm[i];
-            om[r] += wt * yv;
+    } else {
+        for (int i = lane; i < DFLY_B6_MOE_D; i += 32) {
+            const float xv = __half2float(zm[i]);
+            gv += gguf_decode_weight_elem(gu_fmt, gr, i, 1.0f) * xv;
+            uv += gguf_decode_weight_elem(gu_fmt, ur, i, 1.0f) * xv;
         }
-        __syncthreads();
     }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        gv += __shfl_xor(gv, off, 32);
+        uv += __shfl_xor(uv, off, 32);
+    }
+    if (lane == 0) {
+        float sil = gv / (1.0f + expf(-gv));
+        if (sil > swiglu_limit) sil = swiglu_limit;
+        if (uv > swiglu_limit) uv = swiglu_limit;
+        if (uv < -swiglu_limit) uv = -swiglu_limit;
+        h_out[(size_t)p * DFLY_B6_MOE_D + row] = sil * uv;
+    }
+}
+
+// Parallel vectorized DFly2-B6 3D stacked GGUF MoE down+reduce (down_proj [E, D, D]).
+// For Q8_0 (34 B/blk, 1632 B/row): wave32-coalesced uint4 load of the full row into wave-private LDS + wave_barrier!
+// Grid: dim3(D / 4, B) -> 384 * 6 = 2304 workgroups at B=6 (deterministic slot order 0..K-1).
+__global__ void __launch_bounds__(128) k_dfly_b6_moe_dn_reduce(int dn_fmt, const uint8_t* __restrict__ dn_w,
+                                                               const float* __restrict__ h_in,
+                                                               const int32_t* __restrict__ topk_idx,
+                                                               const float* __restrict__ topk_w,
+                                                               float* __restrict__ z_out,
+                                                               int B, int K) {
+    const int m = blockIdx.y;
+    if (m >= B) return;
+    const int dn_bb = gguf_block_bytes_for_fmt(dn_fmt), dn_be = gguf_block_elems_for_fmt(dn_fmt);
+    if (dn_bb <= 0) return;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wave;
+    if (row >= DFLY_B6_MOE_D) return;
+    const size_t dn_rb = (size_t)(DFLY_B6_MOE_D / dn_be) * (size_t)dn_bb;
+    const size_t dn_eb = dn_rb * (size_t)DFLY_B6_MOE_D;
+    const bool h_aligned = (((uintptr_t)h_in & 15u) == 0u);
+    __shared__ __attribute__((aligned(16))) uint32_t sd[4][106 * 4];
+    float acc = 0.0f;
+    for (int s = 0; s < K; ++s) {
+        const int p = m * K + s;
+        const int e = topk_idx[p];
+        if ((unsigned)e >= (unsigned)DFLY_B6_E) continue;
+        const float wt = topk_w[p];
+        const uint8_t* dr = dn_w + (size_t)e * dn_eb + (size_t)row * dn_rb;
+        const float* hp = h_in + (size_t)p * DFLY_B6_MOE_D;
+        float yv = 0.0f;
+        if (dn_fmt == FMT_Q8_0) {
+            const uint32_t md = (uint32_t)((uintptr_t)dr & 15u);
+            const uint4* dp4 = reinterpret_cast<const uint4*>(dr - md);
+            uint4* dd4 = reinterpret_cast<uint4*>(sd[wave]);
+            const int nd = ((int)md + (int)dn_rb + 15) >> 4;
+            for (int j = lane; j < nd; j += 32) dd4[j] = dp4[j];
+            skd::hy4_wave_barrier();
+            const uint8_t* db = reinterpret_cast<const uint8_t*>(sd[wave]) + md;
+            const int ib_lane = lane >> 2;
+            const int sub = lane & 3;
+            for (int ib = ib_lane; ib < (DFLY_B6_MOE_D >> 5); ib += 8) {
+                float w[8], d = 0.0f;
+                dfly_b6_q8_unpack8_f32(db + (size_t)ib * 34u, sub, w, d);
+                float4 h0, h1;
+                skd::fp4_load_f4_pair(hp + (ib << 5) + sub * 8, h_aligned, h0, h1);
+                const float bsum = w[0] * h0.x + w[1] * h0.y + w[2] * h0.z + w[3] * h0.w
+                                 + w[4] * h1.x + w[5] * h1.y + w[6] * h1.z + w[7] * h1.w;
+                yv += d * bsum;
+            }
+            skd::hy4_wave_barrier();
+        } else {
+            for (int i = lane; i < DFLY_B6_MOE_D; i += 32) yv += gguf_decode_weight_elem(dn_fmt, dr, i, 1.0f) * hp[i];
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) yv += __shfl_xor(yv, off, 32);
+        if (lane == 0) acc += wt * yv;
+    }
+    if (lane == 0) z_out[(size_t)m * DFLY_B6_MOE_D + row] = acc;
 }
 
 // h = Hf + D_mlp + D_attn ; hc_h = half(h) ; *conf = default_conf (hy4_angelspec_draft has no trained confidence_head).
@@ -883,7 +1062,7 @@ struct DFly2 {
         b6_moe_w = al<float>(B * DFLY_B6_TOPK);
         b6_moe_idx = al<int32_t>(B * DFLY_B6_TOPK);
         b6_moe_z = al<float>(B * DFLY_B6_MOE_D);
-        b6_moe_h = al<float>(B * DFLY_B6_MOE_D);
+        b6_moe_h = al<float>(B * DFLY_B6_TOPK * DFLY_B6_MOE_D);
         b6_moe_zout = al<float>(B * DFLY_B6_MOE_D);
         b6_moe_zh = al<__half>(B * DFLY_B6_MOE_D);
         b6_moe_zouth = al<__half>(B * DFLY_B6_MOE_D);
@@ -1126,10 +1305,12 @@ struct DFly2 {
             hipLaunchKernelGGL(k_f2h, dim3(((size_t)B * DFLY_B6_MOE_D + 255) / 256), dim3(256), 0, st, b6_moe_z, b6_moe_zh, (size_t)B * DFLY_B6_MOE_D);
             const TInfo& tgu = r.ti(pm + ".experts.gate_up_proj");
             const TInfo& tdn = r.ti(pm + ".experts.down_proj");
-            hipLaunchKernelGGL(k_dfly_b6_moe_gu_down, dim3(B), dim3(256), 0, st,
+            hipLaunchKernelGGL(k_dfly_b6_moe_gu, dim3(B * DFLY_B6_TOPK, DFLY_B6_MOE_D / 4), dim3(128), 0, st,
                                tgu.fmt, (const uint8_t*)r.tw(pm + ".experts.gate_up_proj"),
+                               b6_moe_zh, b6_moe_idx, b6_moe_h, B, DFLY_B6_TOPK, dc.swiglu_limit);
+            hipLaunchKernelGGL(k_dfly_b6_moe_dn_reduce, dim3(DFLY_B6_MOE_D / 4, B), dim3(128), 0, st,
                                tdn.fmt, (const uint8_t*)r.tw(pm + ".experts.down_proj"),
-                               b6_moe_zh, b6_moe_idx, b6_moe_w, b6_moe_h, b6_moe_zout, B, DFLY_B6_TOPK, dc.swiglu_limit);
+                               b6_moe_h, b6_moe_idx, b6_moe_w, b6_moe_zout, B, DFLY_B6_TOPK);
             hipLaunchKernelGGL(k_f2h, dim3(((size_t)B * DFLY_B6_MOE_D + 255) / 256), dim3(256), 0, st, b6_moe_zout, b6_moe_zouth, (size_t)B * DFLY_B6_MOE_D);
             r.lin(pm + ".routed_expert_up_proj.weight", b6_moe_zouth, F1, B);
             r.lin(pm + ".shared_experts.gate_proj.weight", hn, F2, B);

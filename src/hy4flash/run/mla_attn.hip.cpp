@@ -2144,11 +2144,41 @@ void mla_vup_dec(hipStream_t s, int fmt, const void* kv_b, const __half* ctx, co
 
 namespace {
 
+// Helper: load 8 int8 quants + UE4M3/FP16 scale from a 32-elem Q8 block using 4 lanes/block (coalesced uint32 reads).
+__device__ __forceinline__ void mla_q8_unpack8(int fmt, const uint8_t* blk, int sub, float (&w)[8], float& d) {
+    uint32_t u0, u1;
+    if (fmt == HY4_FMT_Q8_0_ROCMFPX) {
+        d = ue4m3_to_f32_rocmfpx(blk[32]);
+        memcpy(&u0, blk + sub * 8, 4);
+        memcpy(&u1, blk + sub * 8 + 4, 4);
+    } else {
+        d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+        memcpy(&u0, blk + 2 + sub * 8, 4);
+        memcpy(&u1, blk + 2 + sub * 8 + 4, 4);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        w[i] = (float)(int8_t)((u0 >> (8 * i)) & 0xFFu);
+        w[4 + i] = (float)(int8_t)((u1 >> (8 * i)) & 0xFFu);
+    }
+}
+
+// Coalesced wave32 load of an aligned row byte range into wave-private LDS (zero cross-wave sync!).
+__device__ __forceinline__ void mla_wave_barrier() {
+#if HY4_CUDA
+    __syncwarp();
+#else
+    __builtin_amdgcn_wave_barrier();
+#endif
+}
+
 // Split GGUF k_b [NH][512][192] (already transposed): qa[m][h][c] = sum_{i<192} q_nope[m][h][i] * k_b[h][c][i] * k_scale
-__global__ void __launch_bounds__(256) k_prep_q_dec_gguf(int fmt, const uint8_t* __restrict__ k_b, float k_scale,
-                                                           const float* __restrict__ q_b, __half* __restrict__ qa,
-                                                           int M, int NH, int p0, float theta, TreePos tp,
-                                                           const int* __restrict__ p0_dev, const TreePos* __restrict__ tp_dev) {
+// Loads & dequants each weight block ONCE (4 lanes/block, coalesced wave32 load) and reuses across up to MT=8 tokens.
+template <int MT>
+__global__ void __launch_bounds__(256) k_prep_q_dec_gguf_mt(int fmt, const uint8_t* __restrict__ k_b, float k_scale,
+                                                              const float* __restrict__ q_b, __half* __restrict__ qa,
+                                                              int M, int NH, int p0, float theta, TreePos tp,
+                                                              const int* __restrict__ p0_dev, const TreePos* __restrict__ tp_dev) {
     const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int c = blockIdx.y * 8 + wave;
     const int bb = gguf_block_bytes_for_fmt(fmt);
@@ -2156,26 +2186,62 @@ __global__ void __launch_bounds__(256) k_prep_q_dec_gguf(int fmt, const uint8_t*
     if (c < MLA_KV_LORA && bb > 0) {
         const size_t rb = (size_t)(MLA_NOPE / be) * (size_t)bb;
         const uint8_t* row = k_b + ((size_t)h * MLA_KV_LORA + (size_t)c) * rb;
-        for (int m = 0; m < M; ++m) {
-            const float* qp = q_b + ((size_t)m * NH + h) * MLA_QHEAD;
-            float sum = 0.0f;
-            if (be == 32) {
-                const int nb = MLA_NOPE >> 5;  // 6 blocks of 32
+        const bool is_q8 = (fmt == HY4_FMT_Q8_0_ROCMFPX || fmt == HY4_FMT_Q8_0);
+        const int ib_lane = lane >> 2;
+        const int sub = lane & 3;
+        for (int m0 = 0; m0 < M; m0 += MT) {
+            const int mcnt = (M - m0) < MT ? (M - m0) : MT;
+            float sum[MT];
+#pragma unroll
+            for (int mm = 0; mm < MT; ++mm) sum[mm] = 0.0f;
+            if (is_q8) {
+                __shared__ __attribute__((aligned(16))) uint32_t sk[8][15 * 4];
+                const uint32_t mis = (uint32_t)((uintptr_t)row & 15u);
+                const uint4* r4 = reinterpret_cast<const uint4*>(row - mis);
+                uint4* d4 = reinterpret_cast<uint4*>(sk[wave]);
+                const int n4 = ((int)mis + (int)rb + 15) >> 4;
+                if (lane < n4) d4[lane] = r4[lane];
+                mla_wave_barrier();
+                if (ib_lane < (MLA_NOPE >> 5)) {
+                    const uint8_t* blk = reinterpret_cast<const uint8_t*>(sk[wave]) + mis + (size_t)ib_lane * (size_t)bb;
+                    float w[8], d = 0.0f;
+                    mla_q8_unpack8(fmt, blk, sub, w, d);
+                    const int base_i = (ib_lane << 5) + sub * 8;
+                    for (int mm = 0; mm < mcnt; ++mm) {
+                        const float* qblk = q_b + ((size_t)(m0 + mm) * NH + h) * MLA_QHEAD + base_i;
+                        float bsum = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) bsum += w[j] * qblk[j];
+                        sum[mm] += d * bsum;
+                    }
+                }
+                mla_wave_barrier();
+            } else if (be == 32) {
+                const int nb = MLA_NOPE >> 5;
                 for (int ib = lane; ib < nb; ib += 32) {
                     float w[32];
                     gguf_dequant_block32(fmt, row + (size_t)ib * (size_t)bb, w);
-                    const float* qblk = qp + (ib << 5);
-                    float bsum = 0.0f;
+                    const int base_i = ib << 5;
+                    for (int mm = 0; mm < mcnt; ++mm) {
+                        const float* qblk = q_b + ((size_t)(m0 + mm) * NH + h) * MLA_QHEAD + base_i;
+                        float bsum = 0.0f;
 #pragma unroll
-                    for (int j = 0; j < 32; ++j) bsum += w[j] * qblk[j];
-                    sum += bsum;
+                        for (int j = 0; j < 32; ++j) bsum += w[j] * qblk[j];
+                        sum[mm] += bsum;
+                    }
                 }
             } else {
-                for (int i = lane; i < MLA_NOPE; i += 32) sum += gguf_decode_weight_elem(fmt, row, i, 1.0f) * qp[i];
+                for (int i = lane; i < MLA_NOPE; i += 32) {
+                    const float wv = gguf_decode_weight_elem(fmt, row, i, 1.0f);
+                    for (int mm = 0; mm < mcnt; ++mm) sum[mm] += wv * q_b[((size_t)(m0 + mm) * NH + h) * MLA_QHEAD + i];
+                }
             }
+            for (int mm = 0; mm < mcnt; ++mm) {
+                float s = sum[mm];
 #pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off, 32);
-            if (lane == 0) qa[((size_t)m * NH + h) * MLA_ROW + c] = __float2half(sum * k_scale);
+                for (int off = 16; off >= 1; off >>= 1) s += __shfl_xor(s, off, 32);
+                if (lane == 0) qa[((size_t)(m0 + mm) * NH + h) * MLA_ROW + c] = __float2half(s * k_scale);
+            }
         }
     }
     if (blockIdx.y != 0) return;
@@ -2192,7 +2258,9 @@ __global__ void __launch_bounds__(256) k_prep_q_dec_gguf(int fmt, const uint8_t*
 }
 
 // Split GGUF v_b [NH][256][512]: o[m][h][j] = sigmoid(gate) * sum_{c<512} v_b[h][j][c] * ctx[m][h][c] * v_scale
-__global__ void __launch_bounds__(256) k_vup_dec_gguf(int fmt, const uint8_t* __restrict__ v_b, float v_scale,
+// Loads & dequants each weight block ONCE (4 lanes/block, coalesced wave32 load) and reuses across up to MT=8 tokens.
+template <int MT>
+__global__ void __launch_bounds__(256) k_vup_dec_gguf_mt(int fmt, const uint8_t* __restrict__ v_b, float v_scale,
                                                         const __half* __restrict__ ctx, const float* __restrict__ gate,
                                                         __half* __restrict__ o, int M, int NH) {
     const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -2203,30 +2271,66 @@ __global__ void __launch_bounds__(256) k_vup_dec_gguf(int fmt, const uint8_t* __
     if (bb <= 0) return;
     const size_t rb = (size_t)(MLA_KV_LORA / be) * (size_t)bb;
     const uint8_t* row = v_b + ((size_t)h * MLA_VHEAD + (size_t)j) * rb;
-    for (int m = 0; m < M; ++m) {
-        const __half* cp = ctx + ((size_t)m * NH + h) * MLA_KV_LORA;
-        float sum = 0.0f;
-        if (be == 32) {
-            const int nb = MLA_KV_LORA >> 5;  // 16 blocks of 32
+    const bool is_q8 = (fmt == HY4_FMT_Q8_0_ROCMFPX || fmt == HY4_FMT_Q8_0);
+    const int ib_lane = lane >> 2;
+    const int sub = lane & 3;
+    for (int m0 = 0; m0 < M; m0 += MT) {
+        const int mcnt = (M - m0) < MT ? (M - m0) : MT;
+        float sum[MT];
+#pragma unroll
+        for (int mm = 0; mm < MT; ++mm) sum[mm] = 0.0f;
+        if (is_q8) {
+            __shared__ __attribute__((aligned(16))) uint32_t sv[8][36 * 4];
+            const uint32_t mis = (uint32_t)((uintptr_t)row & 15u);
+            const uint4* r4 = reinterpret_cast<const uint4*>(row - mis);
+            uint4* d4 = reinterpret_cast<uint4*>(sv[wave]);
+            const int n4 = ((int)mis + (int)rb + 15) >> 4;
+            for (int q = lane; q < n4; q += 32) d4[q] = r4[q];
+            mla_wave_barrier();
+            const uint8_t* rbase = reinterpret_cast<const uint8_t*>(sv[wave]) + mis;
+            for (int ib = ib_lane; ib < (MLA_KV_LORA >> 5); ib += 8) {
+                float w[8], d = 0.0f;
+                mla_q8_unpack8(fmt, rbase + (size_t)ib * (size_t)bb, sub, w, d);
+                const int base_c = (ib << 5) + sub * 8;
+                for (int mm = 0; mm < mcnt; ++mm) {
+                    const __half* cblk = ctx + ((size_t)(m0 + mm) * NH + h) * MLA_KV_LORA + base_c;
+                    float bsum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) bsum += w[k] * __half2float(cblk[k]);
+                    sum[mm] += d * bsum;
+                }
+            }
+            mla_wave_barrier();
+        } else if (be == 32) {
+            const int nb = MLA_KV_LORA >> 5;
             for (int ib = lane; ib < nb; ib += 32) {
                 float w[32];
                 gguf_dequant_block32(fmt, row + (size_t)ib * (size_t)bb, w);
-                const __half* cblk = cp + (ib << 5);
-                float bsum = 0.0f;
+                const int base_c = ib << 5;
+                for (int mm = 0; mm < mcnt; ++mm) {
+                    const __half* cblk = ctx + ((size_t)(m0 + mm) * NH + h) * MLA_KV_LORA + base_c;
+                    float bsum = 0.0f;
 #pragma unroll
-                for (int k = 0; k < 32; ++k) bsum += w[k] * __half2float(cblk[k]);
-                sum += bsum;
+                    for (int k = 0; k < 32; ++k) bsum += w[k] * __half2float(cblk[k]);
+                    sum[mm] += bsum;
+                }
             }
         } else {
-            for (int c = lane; c < MLA_KV_LORA; c += 32) sum += gguf_decode_weight_elem(fmt, row, c, 1.0f) * __half2float(cp[c]);
+            for (int c = lane; c < MLA_KV_LORA; c += 32) {
+                const float wv = gguf_decode_weight_elem(fmt, row, c, 1.0f);
+                for (int mm = 0; mm < mcnt; ++mm) sum[mm] += wv * __half2float(ctx[((size_t)(m0 + mm) * NH + h) * MLA_KV_LORA + c]);
+            }
         }
+        for (int mm = 0; mm < mcnt; ++mm) {
+            float s = sum[mm];
 #pragma unroll
-        for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off, 32);
-        if (lane == 0) {
-            float v = sum * v_scale;
-            const size_t gi = (size_t)m * NH * MLA_VHEAD + (size_t)h * MLA_VHEAD + j;
-            if (gate) v *= 1.0f / (1.0f + expf(-gate[gi]));
-            o[gi] = __float2half(v);
+            for (int off = 16; off >= 1; off >>= 1) s += __shfl_xor(s, off, 32);
+            if (lane == 0) {
+                float v = s * v_scale;
+                const size_t gi = (size_t)(m0 + mm) * NH * MLA_VHEAD + (size_t)h * MLA_VHEAD + j;
+                if (gate) v *= 1.0f / (1.0f + expf(-gate[gi]));
+                o[gi] = __float2half(v);
+            }
         }
     }
 }
@@ -2234,11 +2338,15 @@ __global__ void __launch_bounds__(256) k_vup_dec_gguf(int fmt, const uint8_t* __
 }  // namespace
 
 void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* k_b, float k_scale, const float* q_b, __half* qa, int M, int NH, int p0, float theta, TreePos tp, const int* p0_dev, const TreePos* tp_dev) {
-    hipLaunchKernelGGL(k_prep_q_dec_gguf, dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
+    if (M <= 1) hipLaunchKernelGGL((k_prep_q_dec_gguf_mt<1>), dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
+    else if (M <= 4) hipLaunchKernelGGL((k_prep_q_dec_gguf_mt<4>), dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
+    else hipLaunchKernelGGL((k_prep_q_dec_gguf_mt<8>), dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
 }
 
 void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* v_b, float v_scale, const __half* ctx, const float* gate, __half* o, int M, int NH) {
-    hipLaunchKernelGGL(k_vup_dec_gguf, dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
+    if (M <= 1) hipLaunchKernelGGL((k_vup_dec_gguf_mt<1>), dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
+    else if (M <= 4) hipLaunchKernelGGL((k_vup_dec_gguf_mt<4>), dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
+    else hipLaunchKernelGGL((k_vup_dec_gguf_mt<8>), dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
 }
 
 void mla_attention(hipStream_t s, const __half* qa, const __half* cache, const float* sinks, const __half* wv_b, const float* gate, __half* o, float* ctx_ws,
