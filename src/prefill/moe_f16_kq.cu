@@ -5,6 +5,9 @@
 //   - gate/up (Q4_K, Q5_K): the weight codes stay packed in LDS (one 32-byte nibble group per row and stage) and
 //     each wave turns its own 16 rows into F16 right after the LDS read: w = q * (d sc) - dmin m as one packed FMA;
 //   - down (Q5_1): a K block's 16 code bytes and its high-bit word in LDS, w = q d + m per wave.
+//   - down (Q5_K, Q6_K): UD-Q4_K_XL's Q5_K / Q6_K downs (q4_lite geometry, K = n_ff a multiple of 256): Q5_K
+//     shares the gate/up header/qh/qs decode (same 6-bit scale/min, 5th bit plane); Q6_K's two ql halves, qh 2-bit
+//     fields and two int8 scales per 32-value sub-block are decoded per stage (moe_f16_kq_decode.hpp's helpers).
 // The output differs from native_w11_kernel's (F16 weights instead of int8 sub-blocks), like STRATA_PF_FUSED_KQ's
 // does from the MMQ path.
 //
@@ -30,6 +33,7 @@
 #include "moe_f16_kq.hpp"
 
 #include "moe_f16_common.cuh"
+#include "moe_f16_kq_decode.hpp"
 
 #include "ggml.h"
 
@@ -40,19 +44,21 @@ namespace {
 
 using namespace f16;
 
-constexpr int T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K;
+constexpr int T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1,
+              T_Q6_K = GGML_TYPE_Q6_K;
 constexpr int GU_NS = kF16N / 64, D_NS = kF16FF / 64;   // stages of 64 values
 constexpr int FEAT = 64;                             // features (gate rows = up rows) per gate/up item
 
-// Byte i of the 16-byte K-quant block header (d, dmin, scales[12]).
-__device__ __forceinline__ uint32_t header_byte(const uint4& h, uint32_t i) {
-    const uint32_t word = i < 4 ? h.x : i < 8 ? h.y : i < 12 ? h.z : h.w;
-    return (word >> (8U * (i & 3U))) & 0xFFU;
-}
 // Bit s of each of the four bytes of w, packed into bits 0-3.
-__device__ __forceinline__ uint32_t gather_bit(uint32_t w, int s) { return (((w >> s) & 0x01010101U) * 0x01020408U) >> 24U; }
+__device__ __forceinline__ uint32_t gather_bit(uint32_t w, int s) { return decode::gather_bit(w, s); }
 // Bits 0-3 of `bits` to bit 4 of each byte.
-__device__ __forceinline__ uint32_t spread_high_bits(uint32_t bits) { return (__umul24(bits, 0x00204081U) & 0x01010101U) << 4U; }
+__device__ __forceinline__ uint32_t spread_high_bits(uint32_t bits) {
+#if STRATA_F16_DEVICE
+    return ((__umul24(bits, 0x00204081U) & 0x01010101U) << 4U);
+#else
+    return decode::spread_high_bits(bits);
+#endif
+}
 
 constexpr uint32_t HALF_MAGIC = 0x64646464U;   // the high bytes of 1024.0 as F16
 // Four code bytes (< 32) to four halves: 1024 + q exactly, minus 1024, then q * scale + bias.
@@ -156,13 +162,7 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
         if constexpr (Q5K) s_high[f_c * ROWS + row] = f_high;
         const int sb32 = f_sb32;
         uint32_t sc, mn;
-        if (sb32 < 4) {
-            sc = header_byte(f_header, 4 + sb32) & 0x3FU;
-            mn = header_byte(f_header, 8 + sb32) & 0x3FU;
-        } else {
-            sc = (header_byte(f_header, 8 + sb32) & 0x0FU) | ((header_byte(f_header, sb32) >> 6U) << 4U);
-            mn = (header_byte(f_header, 8 + sb32) >> 4U) | ((header_byte(f_header, 4 + sb32) >> 6U) << 4U);
-        }
+        decode::q5k_scale_min(sb32, f_header.x, f_header.y, f_header.z, f_header.w, sc, mn);
         const __half2 dm = __builtin_bit_cast(__half2, f_header.x);
         const float scale = __low2float(dm) * (float) sc, offset = __high2float(dm) * (float) mn;
         s_scale[f_c * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
@@ -303,11 +303,254 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
 #endif
 }
 
+// Q5_K down: the same header/qh/qs decode as the Q5_K gate/up kernel (BLOCK_CHUNKS 11, qh chunks 1-2, qs from
+// chunk 3), 128 output rows per item, stages of 64 values (two 32-value sub-blocks).  n_ff must be a multiple of
+// 256 (checked by covers_down); q4_lite's 512 is two blocks, eight stages.
+template <int BN>
+__global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
+                                                           const int2* __restrict__ tiles, const int32_t* __restrict__ off,
+                                                           const uint8_t* __restrict__ h, float* __restrict__ dm) {
+#if STRATA_F16_DEVICE
+    constexpr int BLOCK_CHUNKS = 11, CODE_CHUNK = 3;
+    constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4, SCALE_BYTES = 2 * ROWS * 4;
+    constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
+    static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
+    __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
+    __shared__ int srow[BN];
+    auto* s_codes = reinterpret_cast<uint4*>(lds);
+    auto* s_high = reinterpret_cast<uint32_t*>(lds + CODE_BYTES);
+    auto* s_scale = reinterpret_cast<uint32_t*>(lds + CODE_BYTES + HIGH_BYTES);
+    auto* s_act = reinterpret_cast<uint4*>(lds + CODE_BYTES + HIGH_BYTES + SCALE_BYTES);
+
+    const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
+    const int f_c = tid & 1;
+    const auto swizzle = [](int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); };
+    const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+
+    int fb, e, row0, nrows;
+    if (!work_item<BN, D_NFB>(b, ts, tiles, off, blockIdx.x, fb, e, row0, nrows)) return;
+    const int live_tiles = (nrows + 15) / 16;
+    if (tid < BN) srow[tid] = tid < nrows ? row0 + tid : -1;   // H is indexed by the routed row
+    __syncthreads();
+
+    const uint8_t* f_ptr = b.blob[e - b.e0] + geo.down_off + (size_t) (fb * ROWS + (tid >> 1)) * geo.d_row;
+    uint4 f_header = make_uint4(0u, 0u, 0u, 0u), f_codes, f_qh[2] = {};
+    uint4 code_cache[4];
+    uint32_t f_high = 0;
+    int f_sb32 = 0;
+    ActStage<BN> as;
+    as.init(h, H_LD, srow, tid);
+    const auto fetch_stage = [&](int s) {
+        const int kb0 = 2 * s;
+        const uint4* blk = reinterpret_cast<const uint4*>(f_ptr) + (kb0 / 8) * BLOCK_CHUNKS;
+        if (kb0 % 8 == 0) {
+            f_header = blk[0];
+#pragma unroll
+            for (int group = 0; group < 4; ++group) code_cache[group] = blk[CODE_CHUNK + group * 2 + f_c];
+            f_qh[0] = blk[1];
+            f_qh[1] = blk[2];
+        }
+        const int sb32 = (kb0 % 8) + f_c;
+        {
+            const int group = sb32 / 2;
+            const uint32_t low = 0u - (group & 1u), high = 0u - ((group >> 1u) & 1u);
+            const auto select = [](uint32_t a, uint32_t bb, uint32_t mask) {
+                uint32_t value;
+                asm("v_cndmask_b32_e64 %0, %1, %2, %3" : "=v"(value) : "v"(a), "v"(bb), "s"(mask));
+                return value;
+            };
+            const uint4 &c0 = code_cache[0], &c1 = code_cache[1], &c2 = code_cache[2], &c3 = code_cache[3];
+            f_codes = make_uint4(select(select(c0.x, c1.x, low), select(c2.x, c3.x, low), high),
+                                 select(select(c0.y, c1.y, low), select(c2.y, c3.y, low), high),
+                                 select(select(c0.z, c1.z, low), select(c2.z, c3.z, low), high),
+                                 select(select(c0.w, c1.w, low), select(c2.w, c3.w, low), high));
+        }
+        f_sb32 = sb32;
+        const uint32_t qh[8] = {f_qh[0].x, f_qh[0].y, f_qh[0].z, f_qh[0].w, f_qh[1].x, f_qh[1].y, f_qh[1].z, f_qh[1].w};
+        uint32_t hb = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hb |= gather_bit(qh[i], sb32) << (4 * i);
+        f_high = hb;
+        as.fetch(s);
+    };
+    const auto commit_stage = [&]() {
+        const int row = tid >> 1;
+        s_codes[swizzle(row, f_c)] = f_codes;
+        s_high[f_c * ROWS + row] = f_high;
+        uint32_t sc, mn;
+        decode::q5k_scale_min(f_sb32, f_header.x, f_header.y, f_header.z, f_header.w, sc, mn);
+        const __half2 dm = __builtin_bit_cast(__half2, f_header.x);
+        const float scale = __low2float(dm) * (float) sc, offset = __high2float(dm) * (float) mn;
+        s_scale[f_c * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
+        as.commit(s_act);
+    };
+    v8f acc[BN / 16];
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) acc[j] = v8f{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const auto compute_stage = [&]() {
+        const int row = wave * 16 + sub_lane;
+        const uint4 raw0 = s_codes[swizzle(row, 0)], raw1 = s_codes[swizzle(row, 1)];
+#pragma unroll
+        for (int kb = 0; kb < 2; ++kb) {
+            const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
+            const __half2 scale2 = __low2half2(sb), bias2 = __high2half2(sb);
+            const unsigned shift = 4U * (unsigned) kb;
+            const uint32_t words[8] = {raw0.x, raw0.y, raw0.z, raw0.w, raw1.x, raw1.y, raw1.z, raw1.w};
+            const uint32_t hb = s_high[kb * ROWS + row];
+            __half2 hh[16];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint32_t nib = (words[i] >> shift) & 0x0F0F0F0FU;
+                nib |= spread_high_bits((hb >> (4 * i)) & 0xFU);
+                codes_to_halves(nib, magic, scale2, bias2, hh[2 * i], hh[2 * i + 1]);
+            }
+            v16h a_lo, a_hi;
+            __builtin_memcpy(&a_lo, &hh[0], 32);
+            __builtin_memcpy(&a_hi, &hh[8], 32);
+            mma_tiles<BN>(acc, a_lo, a_hi, s_act, kb, sub_lane, live_tiles);
+        }
+    };
+    fetch_stage(0);
+    for (int s = 0; s < D_NS; ++s) {
+        commit_stage();
+        __syncthreads();
+        if (s + 1 < D_NS) fetch_stage(s + 1);
+        compute_stage();
+        __syncthreads();
+    }
+    down_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, dm);
+#else
+    (void) b; (void) geo; (void) ts; (void) tiles; (void) off; (void) h; (void) dm;
+    __builtin_trap();
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld16u(const uint8_t* p) {
+    uint16_t v;
+    __builtin_memcpy(&v, p, 2);
+    return v;
+}
+__device__ __forceinline__ uint32_t ld32u(const uint8_t* p) { return ld16u(p) | (ld16u(p + 2) << 16); }
+
+// Q6_K down: 210-byte / 256-value blocks (ql[128], qh[64], scales[16] int8, fp16 d last); four 64-value stages
+// per block.  Each kb thread loads its 32 ql bytes (two uint4) and half the half's qh (16 bytes); stages t and t+1
+// share the ql/qh half and differ only in nibble/2-bit field selection, so they reload only on even t.  Each 32-value
+// sub-block has two int8 scales (first and second 16 values) folded into half2 (d*sc, -32*d*sc) for the code
+// conversion; q6k_down_* helpers are shared with the host decode test.
+template <int BN>
+__global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
+                                                           const int2* __restrict__ tiles, const int32_t* __restrict__ off,
+                                                           const uint8_t* __restrict__ h, float* __restrict__ dm) {
+#if STRATA_F16_DEVICE
+    constexpr int CODE_BYTES = ROWS * 4 * 16, QH_BYTES = ROWS * 2 * 16, SCALE_BYTES = 2 * ROWS * 2 * 4;
+    constexpr int STAGE_BYTES = CODE_BYTES + QH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
+    static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
+    __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
+    __shared__ int srow[BN];
+    auto* s_codes = reinterpret_cast<uint4*>(lds);
+    auto* s_qh = reinterpret_cast<uint4*>(lds + CODE_BYTES);
+    auto* s_scale = reinterpret_cast<uint32_t*>(lds + CODE_BYTES + QH_BYTES);
+    auto* s_act = reinterpret_cast<uint4*>(lds + CODE_BYTES + QH_BYTES + SCALE_BYTES);
+
+    const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
+    const int f_c = tid & 1;
+    const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+
+    int fb, e, row0, nrows;
+    if (!work_item<BN, D_NFB>(b, ts, tiles, off, blockIdx.x, fb, e, row0, nrows)) return;
+    const int live_tiles = (nrows + 15) / 16;
+    if (tid < BN) srow[tid] = tid < nrows ? row0 + tid : -1;   // H is indexed by the routed row
+    __syncthreads();
+
+    const uint8_t* f_ptr = b.blob[e - b.e0] + geo.down_off + (size_t) (fb * ROWS + (tid >> 1)) * geo.d_row;
+    uint4 f_ql0 = make_uint4(0u, 0u, 0u, 0u), f_ql1 = make_uint4(0u, 0u, 0u, 0u), f_qh_chunk = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t f_sc[2] = {0u, 0u};
+    ActStage<BN> as;
+    as.init(h, H_LD, srow, tid);
+    const auto fetch_stage = [&](int s) {
+        const int blk = s / 4, t = s % 4;
+        const uint8_t* bp = f_ptr + (size_t) blk * 210;
+        if ((t & 1) == 0) {
+            const uint8_t* qlp = bp + decode::q6k_down_ql_offset(t, f_c);
+            f_ql0 = make_uint4(ld32u(qlp), ld32u(qlp + 4), ld32u(qlp + 8), ld32u(qlp + 12));
+            f_ql1 = make_uint4(ld32u(qlp + 16), ld32u(qlp + 20), ld32u(qlp + 24), ld32u(qlp + 28));
+            const uint8_t* qhp = bp + decode::q6k_down_qh_offset(t, f_c);
+            f_qh_chunk = make_uint4(ld32u(qhp), ld32u(qhp + 4), ld32u(qhp + 8), ld32u(qhp + 12));
+        }
+        const float d = __half2float(__ushort_as_half((unsigned short) ld16u(bp + 208)));
+        const int8_t sc0 = (int8_t) bp[192 + decode::q6k_down_scale_index(t, f_c, 0)];
+        const int8_t sc1 = (int8_t) bp[192 + decode::q6k_down_scale_index(t, f_c, 1)];
+        const float s0 = d * (float) sc0, s1 = d * (float) sc1;
+        f_sc[0] = __builtin_bit_cast(uint32_t, __floats2half2_rn(s0, -32.0f * s0));
+        f_sc[1] = __builtin_bit_cast(uint32_t, __floats2half2_rn(s1, -32.0f * s1));
+        as.fetch(s);
+    };
+    const auto commit_stage = [&]() {
+        const int row = tid >> 1;
+        s_codes[row * 4 + f_c * 2 + 0] = f_ql0;
+        s_codes[row * 4 + f_c * 2 + 1] = f_ql1;
+        s_qh[row * 2 + f_c] = f_qh_chunk;
+        s_scale[(f_c * ROWS + row) * 2 + 0] = f_sc[0];
+        s_scale[(f_c * ROWS + row) * 2 + 1] = f_sc[1];
+        as.commit(s_act);
+    };
+    v8f acc[BN / 16];
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) acc[j] = v8f{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const auto compute_stage = [&](int s) {
+        const int row = wave * 16 + sub_lane;
+        const int t = s % 4;
+        const uint4 qh0 = s_qh[row * 2 + 0], qh1 = s_qh[row * 2 + 1];
+        const uint32_t qhw[8] = {qh0.x, qh0.y, qh0.z, qh0.w, qh1.x, qh1.y, qh1.z, qh1.w};
+        const int nib_shift = decode::q6k_down_nibble_shift(t);
+#pragma unroll
+        for (int kb = 0; kb < 2; ++kb) {
+            const uint4 r0 = s_codes[row * 4 + kb * 2 + 0], r1 = s_codes[row * 4 + kb * 2 + 1];
+            const uint32_t qlw[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
+            const __half2 sb0 = __builtin_bit_cast(__half2, s_scale[(kb * ROWS + row) * 2 + 0]);
+            const __half2 sb1 = __builtin_bit_cast(__half2, s_scale[(kb * ROWS + row) * 2 + 1]);
+            const __half2 scale0 = __low2half2(sb0), bias0 = __high2half2(sb0);
+            const __half2 scale1 = __low2half2(sb1), bias1 = __high2half2(sb1);
+            const int field_shift = decode::q6k_down_field_shift(t, kb);
+            __half2 hh[16];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t nib = (qlw[i] >> nib_shift) & 0x0F0F0F0FU;
+                const uint32_t high = ((qhw[i] >> field_shift) & 0x03030303U) << 4U;
+                const uint32_t codes = nib | high;
+                codes_to_halves(codes, magic, i < 4 ? scale0 : scale1, i < 4 ? bias0 : bias1, hh[2 * i], hh[2 * i + 1]);
+            }
+            v16h a_lo, a_hi;
+            __builtin_memcpy(&a_lo, &hh[0], 32);
+            __builtin_memcpy(&a_hi, &hh[8], 32);
+            mma_tiles<BN>(acc, a_lo, a_hi, s_act, kb, sub_lane, live_tiles);
+        }
+    };
+    fetch_stage(0);
+    for (int s = 0; s < D_NS; ++s) {
+        commit_stage();
+        __syncthreads();
+        if (s + 1 < D_NS) fetch_stage(s + 1);
+        compute_stage(s);
+        __syncthreads();
+    }
+    down_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, dm);
+#else
+    (void) b; (void) geo; (void) ts; (void) tiles; (void) off; (void) h; (void) dm;
+    __builtin_trap();
+#endif
+}
+
 }  // namespace
 
 bool covers(int gu_type) { return gu_type == T_Q4_K || gu_type == T_Q5_K; }
 
-bool covers_down(int d_type) { return d_type == GGML_TYPE_Q5_1; }
+bool covers_down(int d_type) {
+    // Q5_1 is 32-value blocks (any n_ff % 32); Q5_K/Q6_K are 256-value blocks, so they are only valid when n_ff
+    // is a multiple of 256 (q4_lite's 512; the flash_next geometry's 640 has no such layers).
+    if (d_type == T_Q5_1) return true;
+    return (d_type == T_Q5_K || d_type == T_Q6_K) && (kF16FF % 256 == 0);
+}
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
              int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s) {
@@ -327,8 +570,17 @@ void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2*
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
           int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s) {
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * D_NFB);
-    if (pick_bn(n, n_expert) == 2 * kTileRows) down_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-    else down_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+    const bool wide = pick_bn(n, n_expert) == 2 * kTileRows;
+    if (g.d_type == T_Q5_1) {
+        if (wide) down_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+        else down_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+    } else if (g.d_type == T_Q5_K) {
+        if (wide) down_q5k_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+        else down_q5k_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+    } else {
+        if (wide) down_q6k_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+        else down_q6k_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+    }
 }
 
 }  // namespace strata::prefill::fused::f16kq
