@@ -719,7 +719,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(hc_upmix_order_test tests/prefill/hc_upmix_order_test.cpp)
   target_include_directories(hc_upmix_order_test PRIVATE include)
   add_test(NAME hc_upmix_order_test COMMAND hc_upmix_order_test
-           ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/kernels.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+           ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/kernels.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/gemm.cu)
   set_tests_properties(hc_upmix_order_test PROPERTIES TIMEOUT 60)
 
   # id:ccd4df: per-granule hipMemSetAccess for Linux ROCm 7.x VMM (Strata@eea30acc)

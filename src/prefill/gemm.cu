@@ -859,6 +859,7 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
 }
 
 bool Gemm::bf16_upmix_exact(int64_t T, int64_t N, int64_t K) const {
+    if (f16_io_) return false;   // STRATA_HIP_PROMPT_F16: the activation image is FP16, not BF16 (fail closed)
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     // STRATA_HC_UPMIX's fused gfx11 kernel follows hipBLASLt solution 1177's K order.  Only take it when the
     // loaded tuning table would actually make the default bf16 product pick that solution; otherwise the
@@ -869,6 +870,9 @@ bool Gemm::bf16_upmix_exact(int64_t T, int64_t N, int64_t K) const {
     }();
     if (wmma_on || !hipblaslt_state_ || T <= 0 || N <= 0 || K <= 0) return false;
     return hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f) == 1177;
+#elif defined(__HIPCC__)
+    (void) T; (void) N; (void) K;
+    return false;   // HIP without hipBLASLt: fail closed (no tuning table/solution-1177 contract to match)
 #else
     (void) T; (void) N; (void) K;
     return true;   // CUDA's fused kernel has its own cuBLAS-order contract (gr_upmix_parity)

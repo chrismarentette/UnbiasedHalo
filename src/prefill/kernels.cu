@@ -2134,10 +2134,11 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 // S23 (opt-in STRATA_HC_UPMIX=1, gfx11): the hyper-connection read's up projection with gr_mix_r as its epilogue.  The
 // up GEMM's FP32 output `gated` (T x 10240: 671 MB per 16K chunk) is never written or read back: a block computes a
-// tile of 64 tokens x 64 columns for all 4 streams on the matrix cores (BF16 in, FP32 accumulate over K = 320; the
-// lo16 and w_up tiles staged in LDS), and each lane already holds the 4 streams' values of its (token, column) - the
-// mix (x_c = R * rs * w, sum of x_c * sigmoid(gated_c), / 4) runs in registers, in gr_mix_r_kernel's order.  The
-// GEMM sums K in another order than hipBLASLt: rounding-level, hence opt-in and quality-gated.
+// tile of 96 tokens (solution 1177's M tile) x 16 columns for all 4 streams on the matrix cores (BF16 in, FP32
+// accumulate over K = LR; the lo16 and w_up tiles staged in LDS), and each lane already holds the 4 streams' values
+// of its (token, column) - the mix (x_c = R * rs * w, sum of x_c * sigmoid(gated_c), / 4) runs in registers, in
+// gr_mix_r_kernel's order.  The GEMM sums K in hipBLASLt solution 1177's staggered order (hc_upmix_rot_k), bit-exact
+// against the default pair when the loaded tuning table picks 1177; prefill.cpp gates it on bf16_upmix_exact().
 #if defined(__HIPCC__)
 typedef __bf16 um_b16 __attribute__((ext_vector_type(16)));
 typedef float um_f8 __attribute__((ext_vector_type(8)));

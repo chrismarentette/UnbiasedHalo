@@ -116,7 +116,8 @@ intermediate), so they are opt-in and the maintainers gate them with KL against 
 the short prompts on the default numerics, since these pay on long ones). `STRATA_HC_UPMIX` on gfx11 now follows hipBLASLt
 solution 1177's K-order (`include/strata/prefill/hc_upmix_order.hpp`) and `prefill.cpp` only takes it when the tuning table
 makes the default bf16 projection pick 1177 (`Gemm::bf16_upmix_exact`), so a different table falls back instead of changing
-bits. The maintainers' fast configuration sets all of them:
+bits. On HIP it also fails closed when compiled without hipBLASLt or when `STRATA_HIP_PROMPT_F16=1` is active (the fused
+kernel expects a BF16 activation image), falling back to the default pair. The maintainers' fast configuration sets all of them:
 
 ```sh
 export STRATA_PF_FUSED=1        # the prompt experts on the matrix cores (IQ2 / IQ3 / IQ4_XS gate/up, Q2_0 / IQ4_NL / Q8_0 down)

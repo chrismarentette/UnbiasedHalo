@@ -58,10 +58,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Source wiring: kernels.cu uses the shared helper and 96-row token tile; prefill.cpp gates on exact solution.
+    // 3. Source wiring: kernels.cu uses the shared helper and 96-row token tile; prefill.cpp gates on exact solution
+    //    and a non-F16 activation image; gemm.cu fails closed on HIP without hipBLASLt and on f16_io.
     const std::string kernels = read_text(argc > 1 ? argv[1] : "src/prefill/kernels.cu");
     const std::string prefill = read_text(argc > 2 ? argv[2] : "src/prefill/prefill.cpp");
-    check(!kernels.empty() && !prefill.empty(), "must be able to read kernels.cu and prefill.cpp");
+    const std::string gemm = read_text(argc > 3 ? argv[3] : "src/prefill/gemm.cu");
+    check(!kernels.empty() && !prefill.empty() && !gemm.empty(),
+          "must be able to read kernels.cu, prefill.cpp and gemm.cu");
     if (!kernels.empty()) {
         check(kernels.find("hc_upmix_order.hpp") != std::string::npos, "kernels.cu includes hc_upmix_order.hpp");
         check(kernels.find("UM_T = 96") != std::string::npos, "gr_upmix uses the 96-row solution tile");
@@ -72,6 +75,22 @@ int main(int argc, char** argv) {
     if (!prefill.empty()) {
         check(prefill.find("m.gemm.bf16_upmix_exact(T, D, LR)") != std::string::npos,
               "prefill gates STRATA_HC_UPMIX on the exact hipBLASLt solution");
+        check(prefill.find("hc_upmix() && !m.f16_io") != std::string::npos,
+              "prefill HC_UPMIX gate requires a non-F16 activation image (!m.f16_io)");
+    }
+    if (!gemm.empty()) {
+        const size_t up = gemm.find("Gemm::bf16_upmix_exact");
+        check(up != std::string::npos, "gemm.cu defines Gemm::bf16_upmix_exact");
+        if (up != std::string::npos) {
+            const std::string body = gemm.substr(up, 1400);
+            check(body.find("if (f16_io_) return false") != std::string::npos,
+                  "bf16_upmix_exact fails closed on FP16 activation image (f16_io_)");
+            check(body.find("#elif defined(__HIPCC__)") != std::string::npos &&
+                      body.find("return false;   // HIP without hipBLASLt") != std::string::npos,
+                  "bf16_upmix_exact fails closed on HIP builds without hipBLASLt");
+            check(body.find("return true;   // CUDA's fused") != std::string::npos,
+                  "bf16_upmix_exact preserves the CUDA true contract");
+        }
     }
 
     std::printf("hc_upmix_order_test: %d checks, %d failed\n", g_checks, g_fails);
