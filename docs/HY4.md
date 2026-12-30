@@ -120,3 +120,26 @@ The M3 Ultra passed the upstream attention and routing test and all 24 matrix ch
 The Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS comparison used the same front end and the branch’s QFN engine on an RTX 4090, with a 131,072-token context, Q4 KV and MTP. Two 5,573-token inventory requests ran at 956 and 1,013 prompt tokens/s and 50.9 and 55.1 generated tokens/s. Both answers included the requested inventory count and over 1,100 visible answer tokens. A tool-call round trip returned the expected lookup result. The four Regina pilot tasks all earned full credit. The first two scored BBW tasks earned 3/3 and 6/6 on file-ring and file-ring-traverse.
 
 Hy4 supports full-vocabulary sampling with `top_k=0` on both backends. Direct native requests that omit top-k keep Strata’s default of 64. The same sampling distribution applies to plain generation and DFly2 target verification.
+
+## Serving GGUF checkpoints (default P2a, optional P2b, ROCmFPX fallback)
+
+When serving Hy4-Flash from a GGUF checkpoint (instead of a `.strata` pack), `unbiased-strata` loads the vocabulary and chat template from the GGUF KV metadata only, skipping the tensor info table completely. This allows out-of-the-box vocab-only loading even when the GGUF uses custom `ggml_type` IDs (such as ROCmFPX `101`/`103`) that upstream `llama.cpp` does not recognize, and registers `<｜hy_EOT｜>` (id `120008`) as EOT when `tokenizer.ggml.eot_token_id` is absent.
+
+The 3-shard main model (`Hy4-flash-Q4_0_STRIXFAST-00001-of-00003.gguf`, `split.count=3`) is always passed via `-m`; the drafter overlay is selected after `--` with `--dfly-override` (there is no `--dfly` flag in `strata-hy4`):
+
+| Variant | Main model (`-m`) | Drafter (`--dfly-override`) / Draft flag | Notes |
+| --- | --- | --- | --- |
+| Default (`P2a`) | `Hy4-flash-Q4_0_STRIXFAST-00001-of-00003.gguf` | `--draft dfly2 --dfly-override hy4-flash_dfly_Q8_0.gguf` | Fastest verified default GGUF serving configuration |
+| Optional (`P2b`) | `Hy4-flash-Q4_0_STRIXFAST-00001-of-00003.gguf` | `--draft dfly2 --dfly-override hy4-flash_dfly2_b6_Q8_0.gguf` | Optional DFly2 b6 drafter overlay |
+| Fallback (`ROCmFPX`) | `Hy4-flash-Q4_0_STRIXFAST-00001-of-00003.gguf` | `--draft off` (no `--dfly-override`) | Standalone custom-quant `101`/`103` GGUF; vocab loads via 0-tensor KV-only path |
+
+Example command (every flag matches `frontend/main.cpp` and `src/hy4flash/run/hy4_main.hip.cpp`; `--model` is forwarded automatically from `-m` when omitted after `--`, and inline GGUF Engram does not take `--engram`):
+
+```sh
+build-frontend/bin/unbiased-strata --engine build-hy4/bin/strata-hy4 \
+    -m /models/hy4/Hy4-flash-Q4_0_STRIXFAST-00001-of-00003.gguf \
+    --jinja --alias hy4 --port 8080 \
+    -- --ctx 4096 --draft dfly2 --dfly-override /models/hy4/hy4-flash_dfly_Q8_0.gguf
+```
+
+No extra `llama-swap` aliases are required.
