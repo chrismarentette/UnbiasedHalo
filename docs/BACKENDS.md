@@ -103,16 +103,32 @@ installs it there.
 Each install is a model of its own: `--list-models`, `/model` and the web page's list show all of them, and
 `./setup.sh --check` has a line for each with what this PC's card and RAM make of it.
 
-The five new models read pictures. Say yes to setup's question about images, or pass `--vision yes`:
+Picture support is not uniform across the engines; the paths that exist are:
 
-```bash
-./setup.sh --family gemma4 --vision yes
-```
+- `strata` / `strata-q4` (`Qwen3.8-Flash-Next` and the `qwen4exp` families): the front end loads `--mmproj` with
+  llama.cpp's `mtmd` in-process (`frontend/strata_context.cpp`), on the CPU unless `--mmproj-gpu`, and sends
+  `GENI ... image_pad=` with the rows; the engine takes `--vision` and places them with Qwen M-RoPE.
+- `strata-poly`: only `Qwen35` (`qwen35`, `qwen35moe`: Qwen3.6, Ornith, Tiel Coder, Qwen3.8-27B, MiniCPM-V) and
+  `Gemma4` override `sees()` (`src/poly/engine.hpp`). Qwen3.6 uses interleaved M-RoPE; Gemma 4 wraps each
+  picture's rows and gives a picture a call of its own (`whole()`). GLM 5.3 Flash, DeepSeek V4 Flash and
+  LFM2.5-24B-A2B read no pictures (`src/poly/main.cpp` refuses them). PolyStrata takes the same front-end
+  `--mmproj`/`GENI` rows; Qwen3.6 has an A6000 VM picture receipt in [MODEL-FILES.md](MODEL-FILES.md), while
+  real-mmproj GPU parity on the PolyStrata path for Qwen3.6/Gemma 4 is not recorded yet.
+- `strata-ik2` (Inkling 2): front-end `--mmproj` (`inkling2v`), `GENI` rows with `<|unused_200054|>` placeholders.
+- `strata-nemochonk` (Mistral-5-Nano): its own HTTP server takes `--mmproj` and encodes with the native Pixtral
+  implementation in `third_party/strata-nemochonk/src/nemochonk/nc_mmproj.hpp`, not front-end `mtmd`.
+- `strata-dsv41` (DeepSeek-V4.1): front-end `--mmproj` runs `mtmd` with projector `deepseek41v` (backport of
+  upstream llama.cpp PR #31086) and sends `SVE1` F32 rows; it needs the 1214 checkpoint and its
+  `mmproj-BF16.gguf` (the 1017 sets ship no projector). See [DEEPSEEK41.md](DEEPSEEK41.md).
+- `strata-hy4` (Hy4-Flash): the front end refuses `--mmproj` for Hy4; the engine takes `--vision` with a
+  profile-3 `Hy4-Flash-Vision.strata` shard converted from `mmproj-Hy4-flash-bf16.gguf` by
+  `tools/vision/hy4_vision_pack.py`, and the front end sends protocol 1.6b `GEN ... image=<path>`. See
+  [HY4.md](HY4.md).
+- Vulkan `llama-server` entries (Qwen4 variants) use llama.cpp's own `--mmproj`/`mtmd`.
 
-Setup then downloads the model's image encoder too (0.9 GB, Gemma 4's 1.2 GB), compiles `strata-vision` beside
-the engine and writes both into the run config. On the GPU the encoder holds 1.6 GB of VRAM (Gemma 4's 2.4 GB),
-which a small card needs for the model, so on a card with less than 16 GB it runs on the CPU and a picture takes
-a few seconds. `--vision gpu` and `--vision cpu` choose the place. GLM 5.3 Flash reads no pictures.
+On the front-end paths the encoder is loaded from the projector file on the CPU by default (on the GPU with
+`--mmproj-gpu`, where the build supports it) and a picture takes a few seconds on the CPU. GLM 5.3 Flash reads no
+pictures.
 
 The RAM column is the experts an 8 GB card does not hold, plus 10 GB for the rest. It is setup's estimate. The
 nine sizes ran on the [laptop](#on-a-laptop-with-8-gb-of-vram), which has 32 GB. The machine's RAM in use, 9 GiB
@@ -131,11 +147,13 @@ lines is a backend to the server. Changing the model stops the child and starts 
 memory and its file mappings are given back by the operating system when the process ends, not by cleanup code
 that could miss something.
 
-A picture goes through a second child, `strata-vision`: llama.cpp's image code with the model's encoder file. It
-turns the picture into rows as wide as a token's embedding. The server puts one placeholder token a row into the
-prompt and sends `GENI` with the rows' file and `image_pad=`, the placeholder's id; the engine reads a row where
-a placeholder stands. The template says where a picture goes: Qwen's writes the tokens around it, Gemma 4's
-writes one token and the server adds the two that llama.cpp puts around the rows.
+For the front-end paths a picture is encoded in-process by llama.cpp's `mtmd` with the model's projector file
+(no second `strata-vision` child is started; `tools/vision/strata_vision.cpp` remains only as a legacy helper).
+It turns the picture into rows as wide as a token's embedding. The front end puts one placeholder token a row into
+the prompt and sends `GENI` with the rows' file and `image_pad=`, the placeholder's id; the engine reads a row
+where a placeholder stands (DeepSeek-V4.1 uses `SVE1` rows instead; Hy4 sends `GEN ... image=<path>` and expands
+the pad inside the engine). The template says where a picture goes: Qwen's writes the tokens around it,
+Gemma 4's writes one token and the server adds the two that llama.cpp puts around the rows.
 
 **The engine.** Inside `strata-poly`, `Engine` (src/poly/engine.hpp) is what every architecture shares:
 
