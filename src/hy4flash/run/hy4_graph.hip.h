@@ -238,7 +238,7 @@ public:
         HCK(hipMalloc(&mla_ws, mla_ws_bytes));
         if (getenv("HY4_POISON")) HCK(hipMemset(mla_ws, 0xFF, mla_ws_bytes));
         ++mla_ws_gen;
-#if HY4_CUDA
+#if HY4_HAS_GRAPH
         cg_clear();
 #endif
     }
@@ -1038,7 +1038,7 @@ public:
 #if HY4_HAS_GRAPH
     struct CgKey {
         int T, is_tree, use_list, s_causal, s_swa, score_grid, dfly_cap, route_now, nof, kv_is_host, slots_sparse, engram_ready, hyb, n_peers;
-        int lin_gemv_max, moe_dec_max, int8_mma, dp4a, mla_ws_gen;
+        int lin_gemv_max, moe_dec_max, int8_mma, dp4a, mla_ws_gen, det_mix;
         bool operator==(const CgKey& o) const { return std::memcmp(this, &o, sizeof(CgKey)) == 0; }
     };
     struct CgEntry {
@@ -1524,6 +1524,7 @@ public:
         d_step = dalloc<DevStepArgs>(1);
         HCK(hipHostMalloc((void**)&h_ids, 64, hipHostMallocDefault));
         if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
+        if (!hcacc) hcacc = dalloc<float>((size_t)Tc * 9);
         {
             const int nh_max = std::max(c.heads_swa, c.heads_sparse);
             const size_t need_dec_ws = std::max(mla_workspace_bytes(8, nh_max, std::max(c.window + 16, index_topk + 16)),
@@ -2593,6 +2594,7 @@ public:
         const size_t need_ws = std::max(mla_workspace_bytes(ma_swa), mla_workspace_bytes(T, c.heads_sparse, std::max(index_topk, p0 + T)));
         ensure_mla_ws(need_ws);
         if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
+        if (!hcacc) hcacc = dalloc<float>((size_t)Tc * 9);
 #if HY4_CUDA && HY4_MMA
         if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)T * 16384, skd::lin_int8_mma() >= 2);
 #endif
@@ -2618,6 +2620,7 @@ public:
         key.dp4a = skd::lin_dp4a();
 #endif
         key.mla_ws_gen = mla_ws_gen;
+        key.det_mix = det_mix ? 1 : 0;
         CgEntry* ent = nullptr;
         for (auto& e : cg_cache) if (e.key == key) { ent = &e; break; }
         if (!ent) {

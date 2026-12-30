@@ -11,6 +11,7 @@
 //   -DSTRATA_NEGCTL_HY4_R2_BAD_DFLY_REDUCE_ORDER (reverses slot reduction order in k_dfly_b6_moe_reduce_pairs_h)
 //   -DSTRATA_NEGCTL_HY4_R2_BAD_FP4_PREFETCH      (forgets to advance e_cur on double-buffered k_moe_fp4_dn_1row)
 //   -DSTRATA_NEGCTL_HY4_R2_BAD_Q8_U4_TAIL        (drops final partial tile in k_linear_gguf_u4_q8)
+//   -DSTRATA_NEGCTL_HY4_R2_BAD_VUP_DOT           (drops last h2 pair in mla_vup_dec_gguf h2_dot_f32 test)
 //   -DSTRATA_NEGCTL_HY4_GGUF_BAD_SCALE           (corrupts UE4M3 scale exponent bias in hy4_gguf_quants.h)
 
 #include <atomic>
@@ -224,12 +225,35 @@ static void test_branchless_scale_decoders() {
         const float got = hy4::ue4m3_to_f32_rocmfpx((uint8_t)e);
         CHECK(f32_bits(got) == f32_bits(ref));
     }
-    CHECK(hy4::fp16_to_f32_hy4(0x0000u) == 0.0f);
-    CHECK(f32_bits(hy4::fp16_to_f32_hy4(0x8000u)) == 0x80000000u);
-    CHECK(hy4::fp16_to_f32_hy4(0x3C00u) == 1.0f);
-    CHECK(hy4::fp16_to_f32_hy4(0x0001u) == std::ldexp(1.0f, -24));
-    CHECK(std::isinf(hy4::fp16_to_f32_hy4(0x7C00u)));
-    CHECK(std::isnan(hy4::fp16_to_f32_hy4(0x7E00u)));
+    int non_nan = 0, nans = 0;
+    for (uint32_t u = 0; u < 65536u; ++u) {
+        const float got = hy4::fp16_to_f32_hy4((uint16_t)u);
+        const uint32_t sign = (u & 0x8000u) << 16;
+        uint32_t exp = (u >> 10) & 0x1Fu;
+        uint32_t man = u & 0x03FFu;
+        if (exp == 31u && man != 0u) {
+            CHECK(std::isnan(got));
+            ++nans;
+        } else {
+            uint32_t ref_bits = 0u;
+            if (exp == 0u && man == 0u) {
+                ref_bits = sign;
+            } else if (exp == 0u) {
+                int e = 0;
+                while (!(man & 0x0400u)) { man <<= 1; --e; }
+                man &= 0x03FFu;
+                ref_bits = sign | ((uint32_t)(e + 113) << 23) | (man << 13);
+            } else if (exp == 31u) {
+                ref_bits = sign | 0x7F800000u;
+            } else {
+                ref_bits = sign | ((exp + 112u) << 23) | (man << 13);
+            }
+            CHECK(f32_bits(got) == ref_bits);
+            ++non_nan;
+        }
+    }
+    CHECK(non_nan == 63490);
+    CHECK(nans == 2046);
 }
 
 // 2. Double-buffered wave32-coalesced k_linear_gguf_u4_q8 (0-ULP M=1 vs M=6 vs M=8, odd tail tiles).
@@ -578,12 +602,77 @@ static void test_cand_score_gguf_vec_parity() {
     }
 }
 
+// 6. Vectorized mla_vup_dec_gguf h2_dot_f32 (MT=1 vs MT=6 0-ULP).
+static void test_mla_vup_dec_gguf_0ulp() {
+    std::mt19937 rng(0xab650f05u);
+    std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+    const int fmts[2] = {hy4::HY4_FMT_Q8_0, hy4::HY4_FMT_Q8_0_ROCMFPX};
+    const int NH = 4, K = 512, VDIM = 8, M = 6;
+    for (int fmt : fmts) {
+        const int bb = hy4::gguf_block_bytes_for_fmt(fmt), nb = K / 32;
+        const size_t rb = (size_t)nb * (size_t)bb;
+        const auto W = make_weights(fmt, NH * VDIM, K, rng);
+        const uint32_t ggml_t = hy4::hy4_fmt_to_ggml_type(fmt);
+        std::vector<uint16_t> Xh((size_t)M * NH * K);
+        std::vector<float> Xf((size_t)M * NH * K);
+        for (size_t i = 0; i < Xh.size(); ++i) {
+            Xh[i] = f32_to_f16_rn(xd(rng));
+            Xf[i] = hy4::fp16_to_f32_hy4(Xh[i]);
+        }
+        auto run_vup = [&](int m_run, bool bad_dot) {
+            std::vector<float> Y((size_t)m_run * NH * VDIM, 0.0f);
+            for (int h = 0; h < NH; ++h) {
+                for (int r = 0; r < VDIM; ++r) {
+                    const uint8_t* rp = W.data() + (size_t)(h * VDIM + r) * rb;
+                    const uint32_t mis = (uint32_t)((uintptr_t)rp & 3u);
+                    std::vector<uint32_t> rbuf; stage_u4(rp - mis, (int)mis + (int)rb, 0u, rbuf);
+                    float acc[M] = {};
+                    for (int ib = 0; ib < nb; ++ib) {
+                        for (int sub = 0; sub < 4; ++sub) {
+                            uint32_t wp[4]; float d = 0.0f;
+                            unpack8_h2(fmt, rbuf.data(), mis + (uint32_t)(ib * bb), sub, wp, d);
+                            for (int m = 0; m < m_run; ++m) {
+                                const uint16_t* xp = Xh.data() + ((size_t)m * NH + h) * K + (ib << 5) + sub * 8;
+                                if (bad_dot && ib == nb - 1 && sub == 3) {
+                                    uint32_t wbad[4] = {wp[0], wp[1], wp[2], 0u};
+                                    acc[m] += d * dot8_h2_x(wbad, xp);
+                                } else {
+                                    acc[m] += d * dot8_h2_x(wp, xp);
+                                }
+                            }
+                        }
+                    }
+                    for (int m = 0; m < m_run; ++m) Y[((size_t)m * NH + h) * VDIM + r] = acc[m];
+                }
+            }
+            return Y;
+        };
+        const auto Y1 = run_vup(1, false);
+#ifdef STRATA_NEGCTL_HY4_R2_BAD_VUP_DOT
+        const auto Y6 = run_vup(M, true);
+#else
+        const auto Y6 = run_vup(M, false);
+#endif
+        for (int h = 0; h < NH; ++h) {
+            for (int r = 0; r < VDIM; ++r) {
+                const size_t idx = (size_t)h * VDIM + r;
+                CHECK(f32_bits(Y1[idx]) == f32_bits(Y6[idx]));
+                float ref = 0.0f;
+                const uint8_t* rp = W.data() + idx * rb;
+                CHECK(hy4::vec_dot_gguf_f32(ggml_t, rp, Xf.data() + (size_t)h * K, K, ref, 1.0f));
+                CHECK(std::fabs(Y6[idx] - ref) <= 1e-4f);
+            }
+        }
+    }
+}
+
 int main() {
     test_branchless_scale_decoders();
     test_linear_gguf_u4_q8_0ulp();
     test_fp4_moe_prefetch_and_grouped_0ulp();
     test_dfly_b6_moe_grouped_tsan_0ulp();
     test_cand_score_gguf_vec_parity();
+    test_mla_vup_dec_gguf_0ulp();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_hy4_r2_perf_parity: FAIL (%d failures)\n", g_failures);
         return 1;

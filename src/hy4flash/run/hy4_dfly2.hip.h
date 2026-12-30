@@ -1187,7 +1187,6 @@ struct DFly2 {
     float* b6_moe_z = nullptr;
     float* b6_moe_h = nullptr;
     float* b6_moe_pair_out = nullptr;
-    float* b6_moe_zout = nullptr;
     __half* b6_moe_zh = nullptr;
     __half* b6_moe_zouth = nullptr;
     __half* b6_sh_h = nullptr;
@@ -1379,7 +1378,6 @@ struct DFly2 {
         b6_moe_z = al<float>(B * DFLY_B6_MOE_D);
         b6_moe_h = al<float>(B * DFLY_B6_TOPK * DFLY_B6_MOE_D);
         b6_moe_pair_out = al<float>(B * DFLY_B6_TOPK * DFLY_B6_MOE_D);
-        b6_moe_zout = al<float>(B * DFLY_B6_MOE_D);
         b6_moe_zh = al<__half>(B * DFLY_B6_MOE_D);
         b6_moe_zouth = al<__half>(B * DFLY_B6_MOE_D);
         b6_sh_h = al<__half>(B * DFLY_B6_MOE_D);
