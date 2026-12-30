@@ -49,6 +49,10 @@ python3 tools/test_exl3_quant_pipeline.py -v
   `head_bits=6`/`embed_bits=16` are the ExLlamaV3 v1.7.6 defaults, matching the bootstrap probe footprint and the
   bootstrap workstream's `tools/exl3_quantize.py`. ExLlamaV3 writes a separate 6-bit `lm_head` next to the
   unquantized BF16 embedding table and unties `tie_word_embeddings` in the output config.
+- **Output validation**: checks per-module K (decoder at `--bits`, `lm_head` at `--head_bits`, embedding at
+  `--embed_bits`), both `quantization_config.json` and the stored `.mul1`/`.mcg` marker tensor values
+  (`0x83DCD12D`/`0xCBAC1FED`), and finite `suh`/`svh`. `embed_bits != 16` is supported as an EXL3 qembed module at
+  that K (validated with `--embed-bits`); the primary run keeps `embed_bits=16`.
 - **Optional ladder**: `3.0 bpw` (K=3) with the same flags, from the same BF16 HF dir. Descriptive only (no pass/fail).
 - **Determinism**: fixed flags/calibration rows, output manifest (`sha256` of every output file) in the quantize
   receipt, and an `exl3_4_reload` second load/scoring pass on a 100-position/segment probe subset (P0 requires

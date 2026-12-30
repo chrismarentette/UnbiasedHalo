@@ -58,6 +58,7 @@ EXLLAMAV3_TAG = "v1.7.6"
 EXLLAMAV3_COMMIT = "ae654789ee8e6d836c6f9ff9f9fec0200454c850"
 EXLLAMAV3_VERSION = "1.7.6"
 MUL1_MULTIPLIER = 0x83DCD12D
+MCG_MULTIPLIER = 0xCBAC1FED
 
 SEGMENTS = ["code", "docs", "english", "multilingual", "agent"]
 TOPK = 64
@@ -561,8 +562,8 @@ def validate_output_dir(out_dir: pathlib.Path, expected_bits: float, expected_he
         if expected_codebook == "mul1" and v.get("mul1_multiplier") != MUL1_MULTIPLIER:
             issues.append(f"{key}: mul1_multiplier={v.get('mul1_multiplier')!r} != {MUL1_MULTIPLIER}")
             break
-        if expected_codebook == "mcg" and not v.get("mcg_multiplier"):
-            issues.append(f"{key}: missing mcg_multiplier")
+        if expected_codebook == "mcg" and v.get("mcg_multiplier") != MCG_MULTIPLIER:
+            issues.append(f"{key}: mcg_multiplier={v.get('mcg_multiplier')!r} != {MCG_MULTIPLIER}")
             break
 
     entries: dict[str, dict] = {}
@@ -581,20 +582,22 @@ def validate_output_dir(out_dir: pathlib.Path, expected_bits: float, expected_he
         te = entries.get(f"{key}.trellis")
         suh = entries.get(f"{key}.suh")
         svh = entries.get(f"{key}.svh")
-        mul1 = entries.get(f"{key}.mul1")
         if te is None or suh is None or svh is None:
             issues.append(f"{key}: missing trellis/suh/svh")
             break
-        if expected_codebook == "mul1" and mul1 is None:
-            issues.append(f"{key}: missing mul1 marker")
-            break
-        if mul1 is not None:
-            if mul1["dtype"] != "I32" or mul1["nbytes"] != 4:
-                issues.append(f"{key}.mul1 dtype/size {mul1['dtype']}/{mul1['nbytes']} != I32/4")
+        if expected_codebook in ("mul1", "mcg"):
+            marker = expected_codebook
+            want_mult = MUL1_MULTIPLIER if marker == "mul1" else MCG_MULTIPLIER
+            mk = entries.get(f"{key}.{marker}")
+            if mk is None:
+                issues.append(f"{key}: missing {marker} marker")
                 break
-            got_mult = struct.unpack("<I", read_tensor_bytes(mul1))[0]
-            if expected_codebook == "mul1" and got_mult != MUL1_MULTIPLIER:
-                issues.append(f"{key}.mul1 value={got_mult:#x} != {MUL1_MULTIPLIER:#x}")
+            if mk["dtype"] != "I32" or mk["nbytes"] != 4:
+                issues.append(f"{key}.{marker} dtype/size {mk['dtype']}/{mk['nbytes']} != I32/4")
+                break
+            got_mult = struct.unpack("<I", read_tensor_bytes(mk))[0]
+            if got_mult != want_mult:
+                issues.append(f"{key}.{marker} value={got_mult:#x} != {want_mult:#x}")
                 break
         if te["dtype"] != "I16":
             issues.append(f"{key}.trellis dtype={te['dtype']} != I16")
@@ -1137,7 +1140,12 @@ def validate_exllamav3_dir(path: pathlib.Path, expected_commit: str = EXLLAMAV3_
     stats: dict[str, Any] = {"path": str(path)}
     if not path.exists():
         stats["missing"] = True
-        return {"ok": True, "issues": [], "stats": stats}
+        issues.append(f"exllamav3 dir missing: {path}")
+        return {"ok": False, "issues": issues, "stats": stats}
+    if not path.is_dir():
+        stats["not_dir"] = True
+        issues.append(f"exllamav3 path is not a directory: {path}")
+        return {"ok": False, "issues": issues, "stats": stats}
     if (path / ".git").exists():
         res = run_cmd(["git", "-C", str(path), "rev-parse", "HEAD"], timeout=30)
         head = res["stdout"].strip()

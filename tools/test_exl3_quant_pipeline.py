@@ -43,17 +43,24 @@ def _fp16(vals: list[float]) -> bytes:
 
 
 def _add_exl3_module(tensors: dict, storage: dict, key: str, K: int, *,
-                     mul1_value: int = P.MUL1_MULTIPLIER, include_trellis: bool = True,
-                     suh_vals: list[float] | None = None) -> None:
+                     codebook: str = "mul1", json_marker=None, tensor_marker=None,
+                     include_trellis: bool = True, suh_vals: list[float] | None = None) -> None:
     k_tiles = n_tiles = 2
+    marker_name = codebook if codebook in ("mul1", "mcg") else None
+    default_mult = P.MUL1_MULTIPLIER if codebook == "mul1" else (
+        P.MCG_MULTIPLIER if codebook == "mcg" else None)
+    jv = default_mult if json_marker is None else json_marker
+    tv = default_mult if tensor_marker is None else tensor_marker
     storage[key] = {
         "quant_format": "exl3", "bits_per_weight": K,
-        "mul1_multiplier": mul1_value,
     }
+    if marker_name is not None:
+        storage[key][f"{marker_name}_multiplier"] = jv
     tensors[f"{key}.suh"] = ("F16", [k_tiles * 16],
                              _fp16(suh_vals if suh_vals is not None else [1.0] * (k_tiles * 16)))
     tensors[f"{key}.svh"] = ("F16", [n_tiles * 16], _fp16([1.0] * (n_tiles * 16)))
-    tensors[f"{key}.mul1"] = ("I32", [], struct.pack("<I", mul1_value))
+    if marker_name is not None:
+        tensors[f"{key}.{marker_name}"] = ("I32", [], struct.pack("<I", tv))
     if include_trellis:
         tensors[f"{key}.trellis"] = (
             "I16", [k_tiles, n_tiles, 16 * K], b"\0" * (k_tiles * n_tiles * 16 * K * 2))
@@ -62,7 +69,8 @@ def _add_exl3_module(tensors: dict, storage: dict, key: str, K: int, *,
 def _make_output_dir(d: pathlib.Path, bits: float = 4.0, codebook: str = "mul1",
                      suh_vals: list[float] | None = None, include_trellis: bool = True,
                      head_bits: int = 6, include_head: bool = True,
-                     mul1_value: int = P.MUL1_MULTIPLIER,
+                     json_mul1_value=None, tensor_mul1_value=None,
+                     json_mcg_value=None, tensor_mcg_value=None,
                      embed_bits: int = 16) -> pathlib.Path:
     d.mkdir(parents=True, exist_ok=True)
     cfg = {
@@ -75,14 +83,22 @@ def _make_output_dir(d: pathlib.Path, bits: float = 4.0, codebook: str = "mul1",
     (d / "config.json").write_text(json.dumps(cfg))
     storage: dict = {}
     tensors: dict = {}
+    jm = json_mul1_value if codebook == "mul1" else json_mcg_value
+    tm = tensor_mul1_value if codebook == "mul1" else tensor_mcg_value
     # realistic decoder module at the requested body bitrate
     _add_exl3_module(tensors, storage, "model.layers.0.feed_forward.w1", int(bits),
-                     mul1_value=mul1_value, include_trellis=include_trellis, suh_vals=suh_vals)
-    # dense embedding entry (embed_bits=16 default)
-    storage["model.embed_tokens"] = {"quant_format": "fp16", "bits_per_weight": embed_bits}
+                     codebook=codebook, json_marker=jm, tensor_marker=tm,
+                     include_trellis=include_trellis, suh_vals=suh_vals)
+    # embedding: dense entry when embed_bits=16, else an EXL3 qembed module at embed_bits
+    if embed_bits == 16:
+        storage["model.embed_tokens"] = {"quant_format": "fp16", "bits_per_weight": embed_bits}
+    else:
+        _add_exl3_module(tensors, storage, "model.embed_tokens", int(embed_bits),
+                         codebook=codebook, json_marker=jm, tensor_marker=tm)
     # ExLlamaV3 writes a separate lm_head at head_bits (default 6) next to the dense embedding
     if include_head and head_bits != 16:
-        _add_exl3_module(tensors, storage, "lm_head", int(head_bits), mul1_value=mul1_value)
+        _add_exl3_module(tensors, storage, "lm_head", int(head_bits),
+                         codebook=codebook, json_marker=jm, tensor_marker=tm)
     (d / "quantization_config.json").write_text(json.dumps({"tensor_storage": storage}))
     _write_safetensors(d / "model.safetensors", tensors)
     return d
@@ -265,13 +281,29 @@ class PipelineTest(unittest.TestCase):
             # missing trellis
             no_trellis = _make_output_dir(tmp / "no_trellis", include_trellis=False)
             self.assertFalse(P.validate_output_dir(no_trellis, 4.0)["ok"])
-            # wrong .mul1 tensor value (even if JSON multiplier says the right thing)
-            bad_mul1 = _make_output_dir(tmp / "bad_mul1", mul1_value=0x12345678)
-            self.assertFalse(P.validate_output_dir(bad_mul1, 4.0)["ok"])
+            # wrong .mul1 JSON multiplier with correct tensor value
+            bad_mul1_json = _make_output_dir(tmp / "bad_mul1_json", json_mul1_value=0x12345678)
+            self.assertFalse(P.validate_output_dir(bad_mul1_json, 4.0)["ok"])
+            # correct .mul1 JSON multiplier but wrong stored tensor value (isolated)
+            bad_mul1_tensor = _make_output_dir(tmp / "bad_mul1_tensor", tensor_mul1_value=0x12345678)
+            self.assertFalse(P.validate_output_dir(bad_mul1_tensor, 4.0)["ok"])
+            # mcg codebook: correct JSON + tensor passes; either side wrong fails
+            mcg_ok = _make_output_dir(tmp / "mcg_ok", codebook="mcg")
+            self.assertTrue(P.validate_output_dir(mcg_ok, 4.0, expected_codebook="mcg")["ok"])
+            mcg_bad_t = _make_output_dir(tmp / "mcg_bad_t", codebook="mcg",
+                                         tensor_mcg_value=0x12345678)
+            self.assertFalse(P.validate_output_dir(mcg_bad_t, 4.0, expected_codebook="mcg")["ok"])
+            mcg_bad_j = _make_output_dir(tmp / "mcg_bad_j", codebook="mcg",
+                                         json_mcg_value=0x12345678)
+            self.assertFalse(P.validate_output_dir(mcg_bad_j, 4.0, expected_codebook="mcg")["ok"])
             # head_bits=16 dense head: no lm_head exl3 module; accepted only with expected_head_bits=16
             dense_head = _make_output_dir(tmp / "dense_head", head_bits=16, include_head=False)
             self.assertFalse(P.validate_output_dir(dense_head, 4.0)["ok"])
             self.assertTrue(P.validate_output_dir(dense_head, 4.0, expected_head_bits=16)["ok"])
+            # embed_bits != 16: qembed EXL3 module at embed_bits, validated with expected_embed_bits
+            qembed = _make_output_dir(tmp / "qembed", embed_bits=4)
+            self.assertFalse(P.validate_output_dir(qembed, 4.0)["ok"])
+            self.assertTrue(P.validate_output_dir(qembed, 4.0, expected_embed_bits=4)["ok"])
 
     def test_hf_dir_validation_and_hash_receipt_negctl(self):
         with tempfile.TemporaryDirectory() as d:
@@ -441,6 +473,11 @@ class PipelineTest(unittest.TestCase):
             (ed / "exllamav3" / "version.py").write_text('__version__ = "1.7.6"\n')
             (ed / "exllamav3" / "conversion" / "convert_model.py").write_text("")
             self.assertTrue(P.validate_exllamav3_dir(ed)["ok"])
+            # explicit missing path must fail closed (typo/missing staged dir)
+            self.assertFalse(P.validate_exllamav3_dir(tmp / "does_not_exist")["ok"])
+            f = tmp / "not_a_dir"
+            f.write_text("x")
+            self.assertFalse(P.validate_exllamav3_dir(f)["ok"])
             (ed / "exllamav3" / "version.py").write_text('__version__ = "1.7.5"\n')
             self.assertFalse(P.validate_exllamav3_dir(ed)["ok"])
             (ed / "exllamav3" / "version.py").write_text('__version__ = "1.7.6"\n')
