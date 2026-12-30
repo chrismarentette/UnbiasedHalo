@@ -1202,7 +1202,8 @@ The tokenizers give llama.cpp's ids on the same prompts (27 to 8001 tokens) for 
 Pictures were checked the same way, greedy and up to 64 tokens, on three prompts: one picture; two pictures of
 different shapes with text between and after them; a picture, an answer and a second question. PolyStrata's
 server code rendered each prompt. llama.cpp's server got it as text with its media marker where a picture goes
-and encoded the pictures itself; the engine got the ids and `strata-vision`'s rows. Both read the same number of
+and encoded the pictures itself; the engine got the ids and the `strata-vision` helper's rows (the then-separate
+encoder child of that measurement; the current front end runs `mtmd` in-process). Both read the same number of
 prompt tokens.
 
 | Model | Picture rows in the prompt | Same tokens as llama.cpp | Largest probability difference |
@@ -2049,14 +2050,20 @@ Setup knows the files in the table above. Another file of one of these architect
   a script. The CUDA Toolkit and Visual Studio were on the laptop before setup ran, so its install of the
   two was not run for this engine.
 - Setup's RAM figures for them are estimates.
-- Pictures were read with the encoder on the GPU of the first machine. Setup puts it on the CPU of a card with
-  less than 16 GB: that was run through the server with Qwen3.6 on the first machine (a new picture took 3 to
-  5 s with 12 threads), and on the laptop with the nine sizes, a picture each (3.8 to 7.4 s).
-- Setup's install with images ran on the test machine for the three models, with the encoder files already
-  beside the models' files: it compiled the encoder and wrote the run configs, and the server read pictures
-  with them. The files had been fetched before with setup's download and checked against the pinned SHA-256.
+- Historically (setup-era and the then-separate `strata-vision` helper), pictures were read with the encoder on
+  the GPU of the first machine. Setup put it on the CPU of a card with less than 16 GB: that was run through the
+  server with Qwen3.6 on the first machine (a new picture took 3 to 5 s with 12 threads), and on the laptop with
+  the nine sizes, a picture each (3.8 to 7.4 s). The current front-end paths instead run `mtmd` in-process on
+  the CPU by default (no `strata-vision` child; see "How a backend works"); `--mmproj-gpu` opts into the GPU
+  encoder where the build supports it.
+- Setup-era installs with images ran on the test machine for the three models, with encoder files already
+  beside the models' files: setup compiled the `strata-vision` child and wrote the run configs, and the server
+  read pictures through it at that time. That measured history is superseded by the current in-process
+  `mtmd` front-end paths above; the pinned SHA-256 of the projector files still applies. The files had been
+  fetched before with setup's download and checked against the pinned SHA-256.
 - A picture of Gemma 4's goes into the model in one prompt batch, 1,024 rows unless `--prompt-batch` says more;
-  one with more rows is refused. Setup holds pictures to 1,024 rows (`--vision-tokens` changes it).
+  one with more rows is refused. Setup held pictures to 1,024 rows (`--vision-tokens` changed it); the current
+  front end bounds image rows with `--image-max-tokens` (CPU default 300, GPU default 1024).
 - Video and audio are not read.
 - With everything in VRAM, llama.cpp reads prompts faster on the same card, 6,000 to 9,000 tokens/s against
   4,100 to 5,800. It writes 165 to 180 tokens/s; this engine writes 150 to 205 a token at a
