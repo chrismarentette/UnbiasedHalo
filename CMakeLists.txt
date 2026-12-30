@@ -709,6 +709,12 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME loop_sh_stream_test COMMAND loop_sh_stream_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/loop_adapter.cu)
   set_tests_properties(loop_sh_stream_test PROPERTIES TIMEOUT 60)
 
+  # 0405f2: EXL3 prompt/fp16-dequant path, graph capture zone/node guard, v8 placement/peer-refusal policy
+  add_executable(exl3_prompt_graph_test tests/prefill/exl3_prompt_graph_test.cpp src/prefill/exl3_prompt.cpp)
+  target_include_directories(exl3_prompt_graph_test PRIVATE include)
+  add_test(NAME exl3_prompt_graph_test COMMAND exl3_prompt_graph_test)
+  set_tests_properties(exl3_prompt_graph_test PROPERTIES TIMEOUT 60)
+
   # id:ccd4df: BF16 hc_pad guard against STRATA_HIP_PROMPT_F16 (m.f16_io)
   add_executable(hc_pad_policy_test tests/prefill/hc_pad_policy_test.cpp)
   target_include_directories(hc_pad_policy_test PRIVATE include)
