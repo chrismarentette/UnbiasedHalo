@@ -97,7 +97,7 @@ frontend:
 
 # Front-end tests against a fake engine (frontend/tests/fake-engine.py): no GPU and no model needed.
 test: frontend
-	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target engine_test literals_test frontend_hardening_test frontend_multislot_test picture_cache_test vision_markers_test vision_markers_vocab_test hy4_images_test hy4_sampling_test reasoning_budget_test ik2_logpos_test cache_floor_test host_gap_test
+	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target engine_test literals_test frontend_hardening_test frontend_multislot_test picture_cache_test vision_markers_test vision_markers_vocab_test sve1_records_test hy4_images_test hy4_sampling_test reasoning_budget_test ik2_logpos_test cache_floor_test host_gap_test
 	$(BUILD_DIR)-frontend/bin/engine_test frontend/tests/fake-engine.py
 	$(BUILD_DIR)-frontend/bin/cache_floor_test
 	$(BUILD_DIR)-frontend/bin/reasoning_budget_test
@@ -110,6 +110,7 @@ test: frontend
 	$(BUILD_DIR)-frontend/bin/picture_cache_test
 	$(BUILD_DIR)-frontend/bin/vision_markers_test
 	$(BUILD_DIR)-frontend/bin/vision_markers_vocab_test
+	$(BUILD_DIR)-frontend/bin/sve1_records_test
 	$(BUILD_DIR)-frontend/bin/hy4_images_test
 	frontend/tests/e2e.sh $(BUILD_DIR)-frontend/bin/unbiased-strata
 	frontend/tests/bgen_multislot_e2e.sh $(BUILD_DIR)-frontend/bin/unbiased-strata

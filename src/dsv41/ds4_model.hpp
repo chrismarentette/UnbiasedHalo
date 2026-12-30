@@ -57,6 +57,7 @@ struct Options {
     int prefill_chunk = -1;
     bool vision = true;               // the vision tower (the checkpoint's vision.* / aligner.*), when it has one
     bool vision_only = false;         // (tests) load the vision tower alone: encode_image() and nothing else
+    bool vision_eager = false;        // load the built-in tower at startup (offline --images/--encode-image); else lazy
     std::string head_vocab;           // --head-vocab FILE: headerless sorted LE int32 subset of output head rows
     bool head_vocab_fallback = false; // --head-vocab-fallback: keep full head resident beside compact subset
     int active_slots = 1;             // --batch / --slots N: concurrent decode slots (1 or 2; 0 new env switches)

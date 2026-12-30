@@ -22,6 +22,7 @@ drafter is Unsloth's.
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-0000{1..4}-of-00004.gguf` | 155.2 GB | the model at 2.25 bpw |
 | `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` | 110.6 GB | the 4-bit Engram table, one file for all three sets; a few rows are read from it for every token, so it lives on NVMe |
 | `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` `DSpark/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` | 8.0 GB | the DSpark drafter |
+| `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` `mmproj-BF16.gguf` | 0.97 GB | the DeepSeek-V4.1 vision tower (`clip.projector_type deepseek41v`; 32 blocks, patch 14, merge 3, output 5120); shipped with the **1214** repo, not the 1017 sets |
 | `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` `UD-Q8_K_XL/...-00001-of-00009.gguf` | 5.8 MB | metadata only: `pack_gguf.py --engram-meta` reads the Engram tensor shapes from it (its first shard is the header and nothing else) |
 
 2.00 bpw: 138 + 111 + 8 = 257 GB on the disk the engine reads from. Upstream's quality numbers for the sets, from
@@ -51,6 +52,11 @@ build/bin/strata-dsv41 --pack /mnt/ds4/dsv41/IQ2_XXS/maya-ds4 --pack-info       
 python3 tools/dsv41/smoke.py --exe build/bin/strata-dsv41 --pack /mnt/ds4/dsv41/IQ2_XXS/maya-ds4   # 16 tokens; must name Paris
 ```
 
+The 1017 sets ship **no mmproj** of their own; do not pass `--mmproj` when packing them. The vision tower above belongs to
+the 1214 checkpoint and its tensors are packed into the 1214 checkpoint's vision fields (`--mmproj` maps the clip/aligner
+tensors into the checkpoint; a `maya-ds4-vision` pack is the 1214 UD-IQ1_S pack built with that flag). The front end's
+width check (5120) cannot tell 1017 from 1214 apart on its own, so pair the 1214 mmproj with the 1214 weights.
+
 The hot-expert profile upstream ships (`data/dsv41/profile-2.00.bin`, sha256 beside it) decides which experts are loaded
 into VRAM first; the engine updates it as it runs.
 
@@ -62,6 +68,20 @@ build/bin/unbiased-strata --engine build/bin/strata-dsv41 \
   --host 0.0.0.0 --port 11434 --alias deepseek-v4.1-flash-1017-ista-iq2_xxs --sse-ping-interval 10 \
   --chat-template-file data/dsv41/chat_template-ista-1017.jinja --temp 1.0 --top-p 1.0 --min-p 0.0 --top-k 64 \
   -- --pack /mnt/ds4/dsv41/IQ2_XXS/maya-ds4 --max-context 131072 --dspark auto --gpus 0
+```
+
+For **pictures**, run the live 1214 checkpoint and its vision pack (`maya-ds4-vision`, built with the 1214
+`mmproj-BF16.gguf`) using the 1214 GGUF's embedded template (`--jinja`, no `--chat-template-file`):
+
+```
+build/bin/unbiased-strata --engine build/bin/strata-dsv41 \
+  -m /home/ctmar/models/deepseek-v4.1-flash-1214-UD-IQ1_S/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf \
+  --mmproj /home/ctmar/models/deepseek-v4.1-flash-1214-UD-IQ1_S/mmproj-BF16.gguf \
+  --jinja --reasoning-format deepseek --temp 1.0 --top-p 0.95 --min-p 0.0 \
+  --host 0.0.0.0 --port 11434 --alias DeepSeek-V4.1 --threads 16 \
+  -- --pack /home/ctmar/models/deepseek-v4.1-flash-1214-UD-IQ1_S/maya-ds4-vision \
+     --serve --max-context 262144 --vram-experts 0.92 --reserve-mib 9216 \
+     --ssd-cache 32 --ssd-policy lfulru --cpu-threads 16 --dspark auto
 ```
 
 (`DS4_STORE_ZC=1 DS4_STORE_ZC_FRAC=100 DS4_READERS=16` in the environment on a slow CPU; see the measurements.)
@@ -79,8 +99,14 @@ build/bin/unbiased-strata --engine build/bin/strata-dsv41 \
   (`<｜DSML｜ calls>` ... `<｜DSML｜ invoke name="...">`); the front end parses them with llama.cpp's
   `common/parsers/deepseek.cpp`, which carries PR 30817's V4.1 hunks ([UPSTREAM.md](../UPSTREAM.md)), and emits OpenAI
   `tool_calls`. The front end caps `top_k` at 64 (USTRAT-5); DeepSeek's recommended `top_k 0` is not reachable.
-- Not in this engine version: several requests at once and pictures (both ignored with a warning). The engine's `STAT` and
-  `NOTE` lines are ignored by the front end.
+- Pictures: the front end (`--mmproj mmproj-BF16.gguf`) encodes each picture on the CPU with llama.cpp's mtmd
+  (`deepseek41v`, a backport of upstream PR #31086 in the pinned llama.cpp fork) and sends `SVE1` F32 rows with the
+  prompt's `<｜deepseek_image｜>` runs (`image_pad=129264`). The engine converts those rows to BF16 directly and
+  applies the `bias_vl` routing at the image-token positions; the built-in CUDA/HIP tower is loaded lazily only for
+  the offline `DSI1`/`--images`/`--encode-image` path, so text-only startup allocates no tower VRAM. The chat
+  template emits the request's media marker once per image (the `deepseek41_chat_template_rewrite` hook).
+- Not in this engine version: several requests at once (ignored with a warning). The engine's `STAT` and `NOTE`
+  lines are ignored by the front end.
 
 ## Where it goes
 
@@ -165,9 +191,14 @@ The ISTA GGUF carries an older DeepSeek template: it spells the tool tags `<｜D
 for the literal `｜DSML｜ calls>` in the template source) and a tool call came back as text in the content. DeepSeek's
 official template and Unsloth's port (upstream Strata's fixture) both use Jinja's `dict()`, which the pinned llama.cpp's
 minja does not have ("Callee is not a function: got Undefined (hint: 'dict')", the server exits). So
-`data/dsv41/chat_template-ista-1017.jinja` is the GGUF's own template with the five tag spellings written out as literals,
-nothing else changed; pass it with `--chat-template-file` before the `--`. With it: `finish_reason: tool_calls`, arguments
-`{"city":"Paris","unit":"c"}`, reasoning split into `reasoning_content`, thinking on by default.
+`data/dsv41/chat_template-ista-1017.jinja` is the 1017 GGUF's own template with the five tag spellings written out as
+literals, nothing else changed; pass it with `--chat-template-file` before the `--` for 1017 text-only runs. With it:
+`finish_reason: tool_calls`, arguments `{"city":"Paris","unit":"c"}`, reasoning split into `reasoning_content`, thinking on
+by default. That 1017 template has **no image branch**; the `deepseek41_chat_template_rewrite` hook only rewrites image
+branches that are present (to let the request's `media_marker` pass through), so on the 1017 template it is a harmless
+no-op. The live 1214 GGUF's embedded template does have the image branch; use `--jinja` without
+`--chat-template-file` for pictures (passing the 1017 template to a vision request silently leaves images unexpanded — a
+footgun, not a crash).
 
 
 

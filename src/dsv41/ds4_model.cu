@@ -2245,15 +2245,23 @@ struct Model::Impl {
                          kWin, o.prefill_chunk == 0 ? "--prefill-chunk 0" : "--tp 1 with --threads off", kVlRows,
                          o.prefill_chunk == 0 ? "leave --prefill-chunk out for chunks"
                                               : "leave --tp 1 out, or pass --threads on, for chunks");
-        // the vision tower on the first GPU, before the split: the layers get what it leaves
-        if (o.vision && !load_vision(err)) {   // (a tower that cannot load leaves the model reading text: said loudly,
-            if (o.vision_only) return false;   // and the server is told pictures are off - info_lines)
-            std::fprintf(stderr, "ds4: WARNING: the vision tower did not load (%s): pictures are OFF, the model reads "
-                                 "text only\n", err.c_str());
-            vision_err = err.empty() ? "unknown reason" : err;
-            err.clear();
-            vt.release();
-            img_tok = -1;
+        // the vision tower: eager only for offline encode (--images/--encode-image), where it must be in the split's
+        // memory budget; otherwise the geometry is read and no tower VRAM or GPU work happens at startup (served SVE1
+        // rows are projected by the front end, and DSI1 loads the tower lazily on the first encode)
+        if (o.vision) {
+            if (o.vision_only || o.vision_eager) {
+                if (!load_vision(err)) {   // (a tower that cannot load leaves the model reading text: said loudly,
+                    if (o.vision_only) return false;   // and the server is told pictures are off - info_lines)
+                    std::fprintf(stderr, "ds4: WARNING: the vision tower did not load (%s): pictures are OFF, the model reads "
+                                         "text only\n", err.c_str());
+                    vision_err = err.empty() ? "unknown reason" : err;
+                    err.clear();
+                    vt.release();
+                    img_tok = -1;
+                }
+            } else {
+                vision_geometry();
+            }
         }
         if (!hv::validate_cli_flags(o.head_vocab, o.head_vocab_fallback, false, err)) return false;
         if (!o.head_vocab.empty()) {
@@ -5828,21 +5836,31 @@ struct Model::Impl {
         }
         return true;
     }
-    bool load_vision(std::string& err) {
+    // read the vision geometry (no GPU work): img_tok is known so GENI can route precomputed SVE1 rows even when the
+    // built-in tower is not loaded at all
+    bool vision_geometry() {
         vg.layers = (int) pk.num("vision.num_hidden_layers", 0);
         const int tok = (int) pk.num("image_token_id", -1);
-        if (vg.layers <= 0 || tok < 0 || pk.get("vision.patch_embed.proj.weight") == nullptr) return true;   // none
+        if (vg.layers <= 0 || tok < 0 || pk.get("vision.patch_embed.proj.weight") == nullptr) return false;
         vg.dim = (int) pk.num("vision.hidden_size", 1024), vg.heads = (int) pk.num("vision.num_attention_heads", 16);
         vg.inter = (int) pk.num("vision.intermediate_size", 2816), vg.patch = (int) pk.num("vision.patch_size", 14);
         vg.merge = (int) pk.num("vision.downsample_ratio", 3), vg.theta = (float) pk.num("vision.rope_theta", 1e4);
         vg.max_tokens = (int) pk.num("vision.max_image_tokens", 1024), vg.out = g.dim;
-        const char* mark[3] = {"image_start", "image_newline", "image_end"};
-        for (int i = 0; i < 3; ++i) {
-            const Tensor* t = pk.get(mark[i]);
-            img_mark[i].resize((size_t) g.dim);
-            if (t == nullptr || !read_bf16(*t, (size_t) g.dim, img_mark[i].data())) {
-                err = std::string(mark[i]) + ": not a BF16 (or F32) row of the model's width";
-                return false;
+        img_tok = tok;
+        return true;
+    }
+    bool load_vision(std::string& err) {
+        if (!vision_geometry()) return true;   // none
+        if (vt.loaded()) return true;          // already loaded (lazy path)
+        if (img_mark[0].empty()) {
+            const char* mark[3] = {"image_start", "image_newline", "image_end"};
+            for (int i = 0; i < 3; ++i) {
+                const Tensor* t = pk.get(mark[i]);
+                img_mark[i].resize((size_t) g.dim);
+                if (t == nullptr || !read_bf16(*t, (size_t) g.dim, img_mark[i].data())) {
+                    err = std::string(mark[i]) + ": not a BF16 (or F32) row of the model's width";
+                    return false;
+                }
             }
         }
         const double t0 = now_ms();
@@ -5867,9 +5885,8 @@ struct Model::Impl {
             return dst == nullptr || read_bf16(*t, n_el, dst);
         };
         if (!vt.load(vg, d.id, read, err)) return false;
-        img_tok = tok;
         CK(cudaSetDevice(d.id));
-        CK(cudaMemGetInfo(&d.free0, &d.total));   // (the split sees what the tower left)
+        if (o.vision_eager || o.vision_only) CK(cudaMemGetInfo(&d.free0, &d.total));   // (the split sees what the tower left)
         if (o.verbose)
             std::fprintf(stderr, "ds4: vision tower (%d blocks) on CUDA%d: %.0f MiB, up to %d patches, %.1f s\n",
                          vg.layers, d.id, (double) vt.device_bytes() / (1 << 20), vt.max_patches(),
@@ -5880,6 +5897,17 @@ struct Model::Impl {
         if (img_tok < 0) {
             err = "this model has no vision tower (or it is off)";
             return false;
+        }
+        if (!vt.loaded()) {
+            std::string e;
+            if (!load_vision(e)) {
+                err = e.empty() ? "the vision tower did not load" : e;
+                return false;
+            }
+            if (!vt.loaded()) {
+                err = "this model has no vision tower";
+                return false;
+            }
         }
         std::vector<uint16_t> rows;
         int nh = 0, nw = 0;

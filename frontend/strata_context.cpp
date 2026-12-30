@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cinttypes>
 #include <cstdio>
 #include <filesystem>
@@ -262,6 +263,7 @@ struct strata_context_impl {
 
     bool                         inkling_chat = false;
     bool                         gemma4_chat = false;
+    bool                  deepseek41_chat = false; // DeepSeek-V4.1: media_marker passthrough in the template
     bool                         qwen4_chat = false;
     server_chat_params           chat_params;
     std::map<std::string, bool>  chat_caps;
@@ -1036,7 +1038,9 @@ struct strata_context_impl {
             if (k >= 0) {
                 proj_width = (int32_t) gguf_get_val_u32(gg, k);
             }
-            const int64_t type_key = gguf_find_key(gg, "clip.vision.projector_type");
+            // llama.cpp's converter writes clip.projector_type; some mmproj files carry clip.vision.projector_type
+            int64_t type_key = gguf_find_key(gg, "clip.vision.projector_type");
+            if (type_key < 0) type_key = gguf_find_key(gg, "clip.projector_type");
             if (type_key >= 0 && gguf_get_kv_type(gg, type_key) == GGUF_TYPE_STRING) {
                 projector_type = gguf_get_val_str(gg, type_key);
             }
@@ -1054,6 +1058,22 @@ struct strata_context_impl {
             want = std::atoi(val);
         }
         if (want <= 0) {
+            gguf_init_params gp{ /* no_alloc */ true, /* ctx */ nullptr };
+            gguf_context * mg = gguf_init_from_file(p.model.path.c_str(), gp);
+            if (mg != nullptr) {
+                const std::string key = model_arch + ".embedding_length";
+                const int64_t mk = gguf_find_key(mg, key.c_str());
+                if (mk >= 0) {
+                    const gguf_type mt = gguf_get_kv_type(mg, mk);
+                    if (mt == GGUF_TYPE_UINT32) want = (int32_t) gguf_get_val_u32(mg, mk);
+                    else if (mt == GGUF_TYPE_INT32) want = (int32_t) gguf_get_val_i32(mg, mk);
+                    else if (mt == GGUF_TYPE_UINT64) want = (int32_t) gguf_get_val_u64(mg, mk);
+                    else if (mt == GGUF_TYPE_INT64) want = (int32_t) gguf_get_val_i64(mg, mk);
+                }
+                gguf_free(mg);
+            }
+        }
+        if (want <= 0) {
             err = "cannot read the model's embedding width from " + p.model.path;
             return false;
         }
@@ -1065,6 +1085,11 @@ struct strata_context_impl {
         const std::string_view arch_view = model_arch;
         const bool inkling = arch_view == "inkling2" || arch_view == "inkling2_loop";
         if (inkling != (projector_type == "inkling2v")) {
+            err = "the vision projector type " + projector_type + " does not match the model architecture " + model_arch;
+            return false;
+        }
+        const bool deepseek41 = arch_view == "deepseek41";
+        if (deepseek41 != (projector_type == "deepseek41v")) {
             err = "the vision projector type " + projector_type + " does not match the model architecture " + model_arch;
             return false;
         }
@@ -2688,6 +2713,25 @@ bool strata_context::load(common_params & params, std::string & err) {
         if (llama_model_meta_val_str(I.model, "general.architecture", arch, sizeof arch) > 0) {
             I.model_arch = arch;
         }
+        // An architecture llama.cpp does not know (deepseek41) was loaded through the vocabulary-only path, which
+        // renames general.architecture to "llama"; read the real one from the GGUF header for the vision/chat hooks.
+        const std::string & model_path = params.model.path;
+        bool ends_gguf = model_path.size() > 5;
+        for (size_t i = 0; ends_gguf && i < 5; ++i) {
+            const char c = model_path[model_path.size() - 5 + i];
+            ends_gguf = std::tolower((unsigned char) c) == ".gguf"[i];
+        }
+        if (ends_gguf) {
+            gguf_init_params gp{ /* no_alloc */ true, /* ctx */ nullptr };
+            gguf_context * gg = gguf_init_from_file(model_path.c_str(), gp);
+            if (gg != nullptr) {
+                const int64_t k = gguf_find_key(gg, "general.architecture");
+                if (k >= 0 && gguf_get_kv_type(gg, k) == GGUF_TYPE_STRING) {
+                    I.model_arch = gguf_get_val_str(gg, k);
+                }
+                gguf_free(gg);
+            }
+        }
     }
     I.init_literals();
     I.model_path = params.model.path;
@@ -2711,6 +2755,7 @@ bool strata_context::load(common_params & params, std::string & err) {
             I.inkling_chat = params.use_jinja && source.find("<|content_invoke_tool_json|>") != source.npos &&
                              source.find("<|content_thinking|>") != source.npos;
             I.gemma4_chat = params.use_jinja && I.model_arch == "gemma4";
+            I.deepseek41_chat = params.use_jinja && I.model_arch == "deepseek41";
             I.qwen4_chat = params.use_jinja && source.find("('xhigh', 'high', 'low', 'off')") != source.npos;
             if (I.qwen4_chat) {
                 auto & defaults = params.default_template_kwargs;
@@ -2738,6 +2783,11 @@ bool strata_context::load(common_params & params, std::string & err) {
                 if (chat_template.empty() && embedded) chat_template = embedded;
                 // Keep the media marker in the template's image branch: mtmd wraps its rows in <|image>/<image|>.
                 strata_frontend::gemma4_chat_template_rewrite(chat_template);
+            }
+            if (I.deepseek41_chat) {
+                if (chat_template.empty() && embedded) chat_template = embedded;
+                // Hand the media marker through to mtmd (image parts arrive as media_marker).
+                strata_frontend::deepseek41_chat_template_rewrite(chat_template);
             }
             chat_templates = common_chat_templates_init(I.model, chat_template);
             LOG_INF("chat template, example_format: '%s'\n",
