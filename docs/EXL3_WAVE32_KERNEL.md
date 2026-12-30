@@ -72,16 +72,20 @@ modified. Format/geometry inherited from `docs/STQ-TRELLIS-FEASIBILITY.md` §8 a
 
 ### 2.3 Interface hooks
 
-- **Pack format (b), exact pack v1 contract:** `PackedExpertHook` matches `docs/EXL3_PACK_FORMAT.md` §3.2/§5/§8.1
-  (pack workstream b, branch `dd955f-exl3-packfmt`): blob = gate (n_embd→n_ff, `gu_type`), pad-to-64, up (same
-  shape/type), pad-to-64, down (transposed n_ff→n_embd, independent `d_type`). Each matrix blob is suh fp16[k] at
-  0, svh fp16[n] at 2k, trellis uint32[k/16][n/16][4*k2] at 2(k+n). Type tags are `0xE300|(cb<<5)|k2`
-  (`pack_exl3_type_id`/`parse_pack_exl3_type`; half steps require cb=2). `packed_expert_mats` resolves zero-copy
+- **Pack format (b), exact pack v1 contract:** `PackedExpertHook` matches the canonical pack v1 contract on the
+  **unmerged pack workstream branch** `feat/dd955f-exl3-packfmt` @ `17a5f2805` — canonical reference paths
+  `docs/EXL3_PACK_FORMAT.md` §3.2/§5/§8.1 and `src/core/exl3_pack.cpp::parse_exl3_type_id` (not present in this
+  branch; reconcile when dd955f merges). Blob = gate (n_embd→n_ff, `gu_type`), pad-to-64, up (same shape/type),
+  pad-to-64, down (transposed n_ff→n_embd, independent `d_type`). Each matrix blob is suh fp16[k] at 0, svh fp16[n]
+  at 2k, trellis uint32[k/16][n/16][4*k2] at 2(k+n). Type tags are `0xE300|(cb<<5)|k2`
+  (`pack_exl3_type_id`/`parse_pack_exl3_type`; canonical mask `0xE37F` + high-byte `0xE3` check rejects stray
+  noncanonical tags `0xE388`/`0xE3A8`/`0xE3C8` and all bits in `0x1C80`; half steps require cb=2).
+  `packed_expert_mats` resolves zero-copy
   gate/up/down views and validates exact blob bytes/offsets/shapes; `layout_ok` covers real v8 mixed-rate blobs
   (half-step representable) while `native_ok` additionally requires integer K=1..8 `supported_wave32` on all three.
   Host parity tests a realistic mixed blob: gate/up 256×512 K4 cb2 + transposed down 512×256 K3 cb1, every part
   decoded vs the float64 reference, plus half-step down K1.5 layout and negative controls (truncation/type
-  tag/half-step-cb1/misaligned dims). Native GPU dispatch still covers integer K=1..8 only; half-step remains a
+  tag/stray `0x1C80` tags `0xE388`/`0xE3A8`/`0xE3C8`/half-step-cb1/misaligned dims). Native GPU dispatch still covers integer K=1..8 only; half-step remains a
   follow-up template if (b) emits 1.5/2.5/3.5 bpw production packs.
 - **Prompt path (e):** `Wave32ReconstructArgs` + `launch_wave32_reconstruct_inner` decode the inner `W'` values
   (no rotations/scales) to FP16 bits `[k][n]` row-major for a prompt-path FP16 GEMM; `Wave32Args.xhat`/
@@ -109,7 +113,7 @@ Gates and observed results (full run, 43 shape rows, log in scratch `host_parity
 | Negctl corrupted trellis word | rel diff > 1e-3 | 1.4e-2 |
 | Negctl wrong codebook (cb2 model vs cb2 ref, decode with cb0) | rel > 5e-2 | 1.39 |
 | Negctl `supported_wave32` rejects k/n not ×128, k2 0/3/18, cb 3, null ptr, `ld` too small | all rejected | PASS |
-| Pack hook (b) expert seam: gate/up 256×512 K4 cb2 + down 512×256 K3 cb1 (transposed) + half-step K1.5 layout + truncation/type-tag/half-step-cb1/dim negctls | layout/offsets exact; each part model vs ref ≤5e-3 | layout PASS; gate/up/down rel 7.5e-4/6.7e-4/7.9e-4; negctls PASS |
+| Pack hook (b) expert seam: gate/up 256×512 K4 cb2 + down 512×256 K3 cb1 (transposed) + half-step K1.5 layout + truncation/type-tag/stray-`0x1C80`-tags/half-step-cb1/dim negctls | layout/offsets exact; each part model vs ref ≤5e-3 | layout PASS; gate/up/down rel 7.5e-4/6.7e-4/7.9e-4; negctls PASS |
 
 Tolerance rationale: FP16 weight codebook, FP16 xhat, and FP16×2 accumulation per 128-input chunk are the
 documented kernel arithmetic; the float64 reference ignores those roundings, so 5e-3 relative is the declared
@@ -159,10 +163,14 @@ Phases/gates (fail-closed; unparseable resource metadata fails, never silently p
    (descriptive). PREREG JSON written to `<gate-out>/54aa90--prereg-report.json`.
 
 Host-side PREREG tooling evidence (node3, no GPU): `python3 -m unittest tools/test_exl3_wave32_node2_prereg.py`
-→ 9 tests PASS (metadata/comment/Rpass assembly samples incl dirty VGPR spill, SGPR spill, ScratchSize, VGPR>64,
-dynamic stack, wave32 false; fatbin receipt gates; unparsed fail-closed; wrapper plan) and
-`python3 -m unittest discover -s tools/amd_audit -p test_fatbin_triage.py` → 9 tests PASS (shared
-fatbin_triage parser). `--dry-run` prints the exact node2-run+gpu_gate plan without compiling.
+→ 11 tests PASS (metadata/comment/Rpass assembly samples incl dirty VGPR spill, SGPR spill, ScratchSize, VGPR>64,
+dynamic stack, wave32 missing/false; fatbin receipt gates incl missing/None wave32/dynamic_stack fail-closed; unparsed
+fail-closed; internal-phase no-bypass; timeout SIGTERM→SIGKILL escalation; wrapper plan). Also
+`tools/amd_audit/fatbin_triage.py` and its `test_fatbin_triage.py` are **pre-existing** repo tools/tests (not added
+by this commit); running `python3 -m unittest discover -s tools/amd_audit -p test_fatbin_triage.py` gives 9 PASS.
+The runner's `--internal-phase` path is restricted to node2 inside the wrapper (`EXL3_W32_WRAPPED=1`) and requires
+the propagated `--window-ack`; there is no bypass in the outer runner. `--dry-run` prints the exact
+node2-run+gpu_gate plan without compiling.
 
 Window safety: only after orchestrator GO with `:8086` unloaded (`node2-run.py` default require-unloaded and
 min-avail-gib checks); PSI/memory abort monitor + `/tmp` teardown as above; do not co-schedule with other heavy work.

@@ -446,8 +446,20 @@ bool check_pack_expert_hook(Rng& rng) {
         neg &= !packed_expert_mats(bad).layout_ok;
         int pcb = 0, pk2 = 0;
         neg &= pack_exl3_type_id(1, 3) == 0 && !parse_pack_exl3_type(0xE303u, pcb, pk2);
+        // Canonical packfmt rejects stray noncanonical bits (bit7 / 0x1C80); these must not parse or yield layout_ok.
+        for (uint16_t stray : {static_cast<uint16_t>(0xE388u), static_cast<uint16_t>(0xE3A8u),
+                               static_cast<uint16_t>(0xE3C8u), static_cast<uint16_t>(0xE327u)}) {
+            neg &= !parse_pack_exl3_type(stray, pcb, pk2);
+            PackedExpertHook bh = hook;
+            bh.gu_type = stray;
+            neg &= !packed_expert_mats(bh).layout_ok;
+            bh = hook;
+            bh.d_type = stray;
+            neg &= !packed_expert_mats(bh).layout_ok;
+        }
     }
-    std::printf("  pack hook (b) negctls truncated/type-tag/half-step-cb1/dims: %s\n", neg ? "PASS" : "FAIL");
+    std::printf("  pack hook (b) negctls truncated/type-tag/stray-0x1C80-tags/half-step-cb1/dims: %s\n",
+                neg ? "PASS" : "FAIL");
     ok &= neg;
     return ok;
 }

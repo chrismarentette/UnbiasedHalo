@@ -171,6 +171,10 @@ def _parse_asm_block(name: str, block: str) -> dict:
         missing.append("vgpr_spill")
     if sspill is None and scratch is None:
         missing.append("sgpr_spill")
+    if wave32 is None:
+        missing.append("wave32")
+    if dynamic_stack is None:
+        missing.append("dynamic_stack")
     return {
         "name": name,
         "vgpr": vgpr,
@@ -277,8 +281,8 @@ def evaluate_asm_resources(res: dict, max_vgpr: int = 64) -> dict:
         "vgpr_spills_zero": res["max_vgpr_spills"] == 0,
         "sgpr_spills_zero": res["max_sgpr_spills"] == 0,
         "scratch_zero": res["max_scratch_bytes"] == 0,
-        "no_dynamic_stack": not res["any_dynamic_stack"],
-        "wave32_not_false": res["all_wave32"] is not False,
+        "no_dynamic_stack": res["any_dynamic_stack"] is False,
+        "wave32": res["all_wave32"] is True,
     }
     return {"ok": all(checks.values()), "checks": checks, "details": res}
 
@@ -294,7 +298,7 @@ def evaluate_fatbin_receipt(obj: dict, max_vgpr: int = 64) -> dict:
     missing = []
     for k in kernels:
         for f in ("vgpr", "vgpr_spill", "sgpr_spill", "wave32", "dynamic_stack"):
-            if f not in k:
+            if f not in k or k.get(f) is None:
                 missing.append(f"{k.get('name')}:{f}")
     if missing:
         return {"ok": False, "reason": "missing_fields", "missing": missing}
@@ -356,16 +360,17 @@ def build_cmds(root: pathlib.Path, work: pathlib.Path, hipcc: str, rocm: str) ->
 
 
 def wrapper_command(root: pathlib.Path, work: pathlib.Path, rocm: str, hipcc: str, gate: str,
-                    gate_out: pathlib.Path, phase: str, timeout: int) -> list[str]:
+                    gate_out: pathlib.Path, phase: str, timeout: int, window_ack: str) -> list[str]:
     """The mandatory node2-run.py + gpu_gate.py wrapper around one internal phase."""
     jigs = pathlib.Path(os.path.expanduser("~/house/jigs"))
     node2_run = jigs / "node2-run.py"
     gpu_gate = jigs / "gpu_gate.py"
     mode = "build" if phase == "kernel-build" else "bench"
     inner_timeout = max(60, timeout - 30)
-    inner = [sys.executable, str(pathlib.Path(__file__).resolve()),
+    inner = ["env", "EXL3_W32_WRAPPED=1", sys.executable, str(pathlib.Path(__file__).resolve()),
              "--internal-phase", phase, "--root", str(root), "--work", str(work),
              "--rocm", rocm, "--hipcc", hipcc, "--timeout", str(inner_timeout),
+             "--window-ack", window_ack,
              "--phase-json", str(work / f"phase_{phase}.json")]
     gate_cmd = [sys.executable, str(gpu_gate), "--gate", gate, "--phase", phase,
                 "--out", str(gate_out), "--"] + inner
@@ -468,6 +473,22 @@ def internal_microbench(a, root: pathlib.Path, work: pathlib.Path) -> int:
 
 
 # ---------------------------------------------------------------- outer orchestration
+def _terminate_process_group(p: subprocess.Popen, grace_s: float = 2.0) -> None:
+    """SIGTERM the phase process group, wait bounded grace, then SIGKILL if still alive (no blocking wait)."""
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace_s
+    while p.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def _monitor_phase(cmd: list[str], log_path: pathlib.Path, timeout: int, psi_abort: float,
                    mem_abort_gib: float) -> dict:
     """Run one wrapped phase with a PSI/memory monitor; return rc/log/receipt/abort details."""
@@ -489,23 +510,21 @@ def _monitor_phase(cmd: list[str], log_path: pathlib.Path, timeout: int, psi_abo
             elif mem is not None and mem < mem_abort_gib:
                 abort_reason = f"MEM_AVAILABLE_{mem:.2f}<{mem_abort_gib}"
             if abort_reason:
-                try:
-                    os.killpg(p.pid, signal.SIGTERM)
-                    time.sleep(2)
-                    if p.poll() is None:
-                        os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _terminate_process_group(p)
                 break
             if time.monotonic() - t0 > timeout:
                 abort_reason = f"PHASE_TIMEOUT_{timeout}s"
-                try:
-                    os.killpg(p.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                _terminate_process_group(p)
                 break
             time.sleep(0.5)
-        rc = p.wait()
+        try:
+            rc = p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(p, grace_s=0.5)
+            try:
+                rc = p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                rc = -9
     return {"rc": rc, "wall_s": round(time.monotonic() - t0, 2), "abort_reason": abort_reason,
             "psi_mem_avg10_peak": psi_peak, "mem_available_min_gib": None if mem_min is None else round(mem_min, 2),
             "log_path": str(log_path), "log_tail": log_path.read_text(errors="replace")[-3000:]}
@@ -541,6 +560,18 @@ def main() -> int:
     a.hipcc = hipcc
 
     if a.internal_phase:
+        # No silent bypass: the internal phase may run only on node2 inside the gpu_gate wrapper (env marker)
+        # with the orchestrator window ack propagated by the outer runner.
+        if not host_is_node2():
+            print(f"PREREG SETUP ERROR: internal phase requires node2 (hostname={socket.gethostname()})", file=sys.stderr)
+            return 3
+        if os.environ.get("EXL3_W32_WRAPPED") != "1":
+            print("PREREG SETUP ERROR: --internal-phase is reserved for the gpu_gate.py wrapper "
+                  "(EXL3_W32_WRAPPED=1 required; use the outer runner)", file=sys.stderr)
+            return 3
+        if not a.window_ack:
+            print("PREREG SETUP ERROR: --internal-phase requires --window-ack from the outer runner", file=sys.stderr)
+            return 3
         work.mkdir(parents=True, exist_ok=True)
         if not a.phase_json:
             a.phase_json = str(work / f"phase_{a.internal_phase}.json")
@@ -564,7 +595,7 @@ def main() -> int:
         print("DRY RUN - no compile, no GPU work; exact node2-run + gpu_gate wrapper plan:")
         print(json.dumps(PREREG, indent=2))
         for ph in phases:
-            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout)
+            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout, a.window_ack or "<GO-id>")
             print(f"\n# phase {ph}\n{' '.join(cmd)}")
         print(f"\nreport: {gate_out}/{a.gate}--prereg-report.json")
         print(f"teardown: {'keep ' + str(work) if a.keep_work else 'remove ' + str(work) + ' (if under /tmp)'}")
@@ -601,7 +632,7 @@ def main() -> int:
     abort = False
     try:
         for ph in phases:
-            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout)
+            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout, a.window_ack)
             log_path = work / f"wrap_{ph}.log"
             print(f"PHASE {ph}: launching node2-run+gpu_gate wrapper")
             m = _monitor_phase(cmd, log_path, a.timeout + 30, a.psi_abort, a.mem_abort_gib)

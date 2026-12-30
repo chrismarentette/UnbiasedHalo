@@ -95,13 +95,15 @@ inline Wave32Mat make_wave32_mat(const uint32_t* trellis, const uint16_t* suh, c
 }
 
 // ---------------------------------------------------------------- interface hook (b): pack v1 expert blob layout
-// Matches docs/EXL3_PACK_FORMAT.md §3.2, §5 and §8.1 (pack workstream b): one expert blob holds gate, up and
-// down matrix blobs; gate/up share n_embd -> n_ff geometry and `gu_type`; down is transposed
-// (n_ff -> n_embd) with its own `d_type` (independent k2 and cb, mixed-rate v8). Matrix blob layout is
-// suh fp16[k] at 0, svh fp16[n] at 2k, trellis uint32[k/16][n/16][4*k2] at 2*(k+n).
+// Canonical contract reference (unmerged workstream b branch feat/dd955f-exl3-packfmt @17a5f2805):
+// docs/EXL3_PACK_FORMAT.md §3.2, §5, §8.1 and src/core/exl3_pack.cpp parse_exl3_type_id (canonical mask 0xE37F;
+// high byte must equal 0xE3 and bits 7/10/11/12 are rejected). Reconcile when dd955f merges.
+// One expert blob holds gate, up and down matrix blobs; gate/up share n_embd -> n_ff geometry and `gu_type`;
+// down is transposed (n_ff -> n_embd) with its own `d_type` (independent k2 and cb, mixed-rate v8). Matrix blob
+// layout is suh fp16[k] at 0, svh fp16[n] at 2k, trellis uint32[k/16][n/16][4*k2] at 2*(k+n).
 // Type tag: 0xE300 | (cb << 5) | k2. Padding between gate/up is zero bytes to 64-byte alignment.
 constexpr uint16_t kPackTypeBase = 0xE300;
-constexpr uint16_t kPackTypeMask = 0xE3FF;
+constexpr uint16_t kPackTypeMask = 0xE37F;   // base | (cb<<5) | k2 bits; rejects 0x1C80 noncanonical bits
 
 inline uint16_t pack_exl3_type_id(int cb, int k2) {
     if (!cb_k2_valid(cb, k2)) return 0;
@@ -109,7 +111,8 @@ inline uint16_t pack_exl3_type_id(int cb, int k2) {
 }
 
 inline bool parse_pack_exl3_type(uint16_t type_id, int& cb, int& k2) {
-    if ((type_id & ~kPackTypeMask) != 0) return false;
+    if ((type_id & 0xFF00u) != kPackTypeBase) return false;       // canonical packfmt: high byte == 0xE3
+    if ((type_id & ~kPackTypeMask) != 0) return false;            // rejects bit7 / bits10-12 (0x1C80)
     if ((type_id & kPackTypeBase) != kPackTypeBase) return false;
     const int c = (type_id >> 5) & 3;
     const int k = type_id & 0x1F;

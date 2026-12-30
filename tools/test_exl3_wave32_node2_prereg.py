@@ -51,12 +51,14 @@ _ZN6strata7kernels8exl3_w3218wave32_gemv_kernelILi4ELi2EEEvNS0_10Wave32ArgsE:
 ; Num SGPRs: 24
 ; ScratchSize: 0
 ; MemoryBound: 1
+; workgroup_processor_mode: 1
+; uses_dynamic_stack: false
 v_mov_b32_e32 v0, 0
 .size _ZN6strata7kernels8exl3_w3218wave32_gemv_kernelILi4ELi2EEEvNS0_10Wave32ArgsE, .-_
 """
 
 RPASS_DIAG = """\
-foo.cu:12:1: remark: Function _Z21wave32_gemv_kernelILi4ELi2EEvN6strata7kernels8exl3_w32N11Wave32ArgsE uses 64 VGPRs, 32 SGPRs, 0 VGPR spills, 0 SGPR spills, ScratchSize 0 [-Rpass-analysis=kernel-resource-usage]
+foo.cu:12:1: remark: Function _Z21wave32_gemv_kernelILi4ELi2EEvN6strata7kernels8exl3_w32N11Wave32ArgsE uses 64 VGPRs, 32 SGPRs, 0 VGPR spills, 0 SGPR spills, ScratchSize 0, workgroup_processor_mode=1, uses_dynamic_stack=false [-Rpass-analysis=kernel-resource-usage]
 """
 
 DIRTY_S = METADATA_S.replace(".vgpr_spill_count: 0", ".vgpr_spill_count: 2", 1)
@@ -72,6 +74,8 @@ INCOMPLETE_S = """\
     .vgpr_count: 40
 .end_amdgpu_metadata
 """
+MISSING_DYN_S = METADATA_S.replace("    .uses_dynamic_stack: false\n", "")
+MISSING_WAVE32_S = METADATA_S.replace("    .workgroup_processor_mode: 1\n", "")
 
 
 def fatbin_receipt(vgpr=56, vspill=0, sspill=0, dyn=False, wave32=True, sgpr=30, lds=5120):
@@ -123,7 +127,7 @@ class ResourceParserTests(unittest.TestCase):
         self.assertTrue(P.evaluate_asm_resources(r)["ok"], r)
 
     def test_unparsed_fails_closed(self):
-        for text in ("", "no kernels here", INCOMPLETE_S):
+        for text in ("", "no kernels here", INCOMPLETE_S, MISSING_DYN_S, MISSING_WAVE32_S):
             r = P.parse_resources(text)
             ev = P.evaluate_asm_resources(r)
             self.assertFalse(ev["ok"], f"expected fail-closed for {text!r}: {ev}")
@@ -151,7 +155,7 @@ class WrapperPlanTests(unittest.TestCase):
         work = pathlib.Path("/tmp/w")
         for phase, mode in (("kernel-build", "build"), ("parity", "bench"), ("microbench", "bench")):
             cmd = P.wrapper_command(root, work, "/rocm", "hipcc", "exl3-w2",
-                                    pathlib.Path("/scratch/gates"), phase, 900)
+                                    pathlib.Path("/scratch/gates"), phase, 900, "GO-test")
             s = " ".join(cmd)
             self.assertIn("node2-run.py", s)
             self.assertIn("gpu_gate.py", s)
@@ -160,6 +164,8 @@ class WrapperPlanTests(unittest.TestCase):
             self.assertIn(f"--mode {mode}", s)
             self.assertIn(f"--internal-phase {phase}", s)
             self.assertIn("--out /scratch/gates", s)
+            self.assertIn("EXL3_W32_WRAPPED=1", s)
+            self.assertIn("--window-ack GO-test", s)
 
     def test_prereg_mentions_instrumentation_teardown_abort(self):
         txt = str(P.PREREG)
@@ -170,6 +176,33 @@ class WrapperPlanTests(unittest.TestCase):
         self.assertIn("teardown", txt)
         self.assertIn("PSI", txt)
         self.assertIn("ScratchSize", P.PREREG["gates"]["G0_build"])
+
+    def test_internal_phase_no_bypass(self):
+        import contextlib
+        import io
+        out, err = io.StringIO(), io.StringIO()
+        old = sys.argv
+        try:
+            sys.argv = ["exl3_wave32_node2_prereg.py", "--internal-phase", "parity",
+                        "--work", "/tmp/exl3_w32_bypass_test"]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = P.main()
+        finally:
+            sys.argv = old
+        self.assertNotEqual(rc, 0, "internal phase must not run without wrapper + window ack")
+        self.assertIn("SETUP ERROR", err.getvalue())
+
+    def test_timeout_escalates_and_does_not_block(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "phase.log"
+            cmd = [sys.executable, "-c",
+                   "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                   "print('ready',flush=True); time.sleep(30)"]
+            m = P._monitor_phase(cmd, log, timeout=1, psi_abort=1e9, mem_abort_gib=0.0)
+            self.assertTrue(str(m["abort_reason"]).startswith("PHASE_TIMEOUT"), m)
+            self.assertLess(m["wall_s"], 8.0, m)
+            self.assertNotEqual(m["rc"], 0, m)
 
     def test_dry_run_wrapper_plan(self):
         import io
