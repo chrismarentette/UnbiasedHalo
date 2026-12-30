@@ -66,6 +66,8 @@ constexpr uint32_t kExpertRecordBytes = 32;
 // EXL3 geometry helpers
 /// Valid k2 = 2*K: even 2..16 (K=1..8) plus 3, 5, 7 (K=1.5, 2.5, 3.5).  Odd k2 >= 9 is invalid.
 bool valid_k2(int k2);
+/// Pack v1 codebook/bitrate rule: cb 0..2, valid k2; odd half-step k2 requires mul1 (cb=2).
+bool cb_k2_valid(int cb, int k2);
 /// K as a double for a valid k2 (k2 / 2.0).
 double K_of_k2(int k2);
 /// type_id for an EXL3 codebook (0..2) and k2; 0 when invalid.

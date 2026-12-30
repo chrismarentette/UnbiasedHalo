@@ -98,6 +98,8 @@ type_id = 0xE300 | (cb << 5) | k2          cb = 0 (3inst), 1 (mcg), 2 (mul1)
 Dense non-EXL3 type tags are reserved: `0x0001` BF16, `0x0002` F16, `0x0003` F32. Type ids
 used in the pack also appear in the manifest `"types"` array for self-description.
 `parse_exl3_type_id` rejects any other value, invalid cb/k2, or stray high bits.
+Pack v1 additionally rejects odd half-step k2 (`3,5,7`) with `cb != 2` in the type-id
+helpers, matrix codecs, reader/writer manifest validation, expert records and converter.
 
 ### 3.2 Matrix blob byte layout
 

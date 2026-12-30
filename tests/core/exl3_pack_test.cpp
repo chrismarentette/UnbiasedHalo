@@ -87,8 +87,22 @@ std::string manifest_of(const std::vector<uint8_t>& good) {
 void test_geometry() {
     CHECK(xp::valid_k2(2) && xp::valid_k2(16) && xp::valid_k2(3) && xp::valid_k2(5) && xp::valid_k2(7));
     CHECK(!xp::valid_k2(1) && !xp::valid_k2(9) && !xp::valid_k2(11) && !xp::valid_k2(17));
+    // pack v1: odd half-step k2 requires mul1 (cb=2)
+    CHECK(xp::cb_k2_valid(2, 3) && xp::cb_k2_valid(2, 5) && xp::cb_k2_valid(2, 7));
+    CHECK(xp::cb_k2_valid(0, 2) && xp::cb_k2_valid(1, 8));
+    CHECK(!xp::cb_k2_valid(0, 3) && !xp::cb_k2_valid(1, 3) &&
+          !xp::cb_k2_valid(0, 5) && !xp::cb_k2_valid(1, 7));
+    CHECK(!xp::cb_k2_valid(3, 8) && !xp::cb_k2_valid(2, 9));
     for (int cb = 0; cb < 3; ++cb) {
         for (int k2 : {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) {
+            if ((k2 & 1) != 0 && cb != 2) {
+                CHECK(xp::exl3_type_id(cb, k2) == 0);
+                const uint16_t bad = (uint16_t) (xp::kTypeBase | (cb << 5) | k2);
+                int bc = -1, bk = -1;
+                CHECK(!xp::parse_exl3_type_id(bad, bc, bk));
+                CHECK(!xp::is_exl3_type(bad));
+                continue;
+            }
             const uint16_t tid = xp::exl3_type_id(cb, k2);
             int c = -1, k = -1;
             CHECK(xp::parse_exl3_type_id(tid, c, k));
@@ -257,6 +271,10 @@ void test_matrix_codec() {
             for (auto& v : tr) v = rnd16(s);
             std::vector<uint8_t> blob;
             std::string err;
+            if ((k2 & 1) != 0 && cb != 2) {
+                CHECK(!xp::encode_matrix_blob(k, n, k2, cb, suh.data(), svh.data(), tr.data(), blob, err));
+                continue;
+            }
             CHECK(xp::encode_matrix_blob(k, n, k2, cb, suh.data(), svh.data(), tr.data(), blob, err));
             CHECK(blob.size() == xp::matrix_blob_bytes(k, n, k2));
             std::vector<uint16_t> inner((size_t) k * n), inner2((size_t) k * n);
@@ -285,6 +303,21 @@ void test_matrix_codec() {
             CHECK(!xp::encode_matrix_blob(64, n, k2, cb, suh.data(), svh.data(), tr.data(), blob, err));
             CHECK(!xp::encode_matrix_blob(k, n, 9, cb, suh.data(), svh.data(), tr.data(), blob, err));
         }
+    }
+    // negctl: half-step blob decoders reject cb0/1 even with a valid mul1 blob
+    {
+        const int k = 128, n = 128, k2 = 3;
+        std::vector<uint16_t> suh((size_t) k, 0x3c00u), svh((size_t) n, 0x3c00u);
+        std::vector<uint16_t> tr((size_t) (k / 16) * (size_t) (n / 16) * xp::trellis_words16(k2), 0);
+        std::vector<uint8_t> blob;
+        std::string err;
+        CHECK(xp::encode_matrix_blob(k, n, k2, 2, suh.data(), svh.data(), tr.data(), blob, err));
+        std::vector<uint16_t> inner((size_t) k * n);
+        std::vector<float> w((size_t) k * n);
+        CHECK(!xp::decode_matrix_inner_f16(k, n, k2, 0, blob.data(), blob.size(), inner.data(), err));
+        CHECK(!xp::decode_matrix_inner_f16(k, n, k2, 1, blob.data(), blob.size(), inner.data(), err));
+        CHECK(!xp::decode_matrix_weight_f32(k, n, k2, 0, blob.data(), blob.size(), w.data(), err));
+        CHECK(!xp::decode_matrix_weight_f32(k, n, k2, 1, blob.data(), blob.size(), w.data(), err));
     }
 }
 
@@ -366,7 +399,7 @@ Built build_inputs() {
         const int gu_k2 = e == 0 ? 8 : 6;
         const int gu_cb = 2;
         const int d_k2 = e == 0 ? 8 : 3;
-        const int d_cb = e == 0 ? 2 : 1;
+        const int d_cb = 2;   // half-step k2=3 requires mul1 (pack v1)
         fill_exp(ex.gate, 128, 128, gu_k2, gu_cb);
         fill_exp(ex.up, 128, 128, gu_k2, gu_cb);
         fill_exp(ex.down, 128, 128, d_k2, d_cb);
@@ -645,6 +678,27 @@ void test_container() {
         bad2[(size_t) toff + 16] = 0;
         bad2[(size_t) toff + 17] = 0;
         expect_open_fail(bad2, "bad expert type tag");
+        // expert1 down d_type: half-step k2=3 with cb=1 (0xE323) rejected
+        bad2 = good;
+        bad2[(size_t) toff + 32 + 18] = 0x23;
+        bad2[(size_t) toff + 32 + 19] = 0xE3;
+        expect_open_fail(bad2, "expert half-step non-mul1 type tag");
+    }
+    {
+        // manifest matrix k2=3 with cb=1 / type_id 0xE323 rejected
+        std::string man = manifest_of(good);
+        const std::string old_tid = "\"type_id\":58179";   // k_proj: cb=2 k2=3
+        const std::string new_tid = "\"type_id\":58147";   // cb=1 k2=3
+        size_t at = man.find(old_tid);
+        CHECK(at != std::string::npos);
+        man.replace(at, old_tid.size(), new_tid);
+        const std::string old_cb = "\"cb\":2";
+        const std::string new_cb = "\"cb\":1";
+        at = man.find(old_cb);
+        CHECK(at != std::string::npos);
+        man.replace(at, old_cb.size(), new_cb);
+        auto bad = rewrite_manifest(good, man);
+        expect_open_fail(bad, "manifest half-step non-mul1 matrix");
     }
     // dense extraction
     {
@@ -760,6 +814,27 @@ void test_container() {
         wd.add_dense(dd);
         std::string werr;
         CHECK(!wd.write(dir + "/dup_mixed.exl3pack", werr));
+    }
+    {
+        // half-step matrix requires mul1: cb0/1 rejected by PackWriter
+        for (int bad_cb : {0, 1}) {
+            xp::PackWriter wd;
+            xp::MatrixInput hm = build_inputs().mat2;
+            hm.name = "bad_halfstep_matrix_" + std::to_string(bad_cb);
+            hm.cb = bad_cb;
+            wd.add_matrix(hm);
+            std::string werr;
+            CHECK(!wd.write(dir + "/bad_halfstep_matrix.exl3pack", werr));
+            CHECK(!std::filesystem::exists(dir + "/bad_halfstep_matrix.exl3pack"));
+        }
+        // half-step expert down cb1 rejected by PackWriter
+        xp::PackWriter wd;
+        Built b = build_inputs();
+        b.experts.experts[1].down.cb = 1;
+        wd.add_expert_layer(b.experts);
+        std::string werr;
+        CHECK(!wd.write(dir + "/bad_halfstep_expert.exl3pack", werr));
+        CHECK(!std::filesystem::exists(dir + "/bad_halfstep_expert.exl3pack"));
     }
     {
         xp::PackWriter wd;

@@ -152,12 +152,26 @@ class CodecTests(unittest.TestCase):
     def test_matrix_decode_shape_and_sensitivity(self):
         rng = np.random.default_rng(4)
         k, n = 128, 128
+        # pack v1: odd half-step k2 requires mul1 (cb=2)
+        self.assertTrue(X.cb_k2_valid(X.CB_MUL1, 3) and X.cb_k2_valid(X.CB_MCG, 8))
+        self.assertFalse(X.cb_k2_valid(X.CB_3INST, 3) or X.cb_k2_valid(X.CB_MCG, 3))
+        for bad_cb in (0, 1):
+            with self.assertRaises(X.PackError):
+                X.exl3_type_id(bad_cb, 3)
+            with self.assertRaises(X.PackError):
+                X.parse_exl3_type_id(X.TYPE_BASE | (bad_cb << 5) | 3)
         for cb in range(3):
             for k2 in (2, 3, 8):
                 suh = rng.integers(0x2000, 0x2FFF, k, dtype=np.uint16)
                 svh = rng.integers(0x3C00, 0x3FFF, n, dtype=np.uint16)
                 tr = rng.integers(0, 65536, size=(k // 16, n // 16, 8 * k2), dtype=np.uint16)
                 blob = suh.tobytes() + svh.tobytes() + tr.tobytes()
+                if k2 % 2 != 0 and cb != X.CB_MUL1:
+                    with self.assertRaises(X.PackError):
+                        X.decode_matrix_inner_f32(k, n, k2, cb, blob)
+                    with self.assertRaises(X.PackError):
+                        X.decode_matrix_weight_f32(k, n, k2, cb, blob)
+                    continue
                 inner = X.decode_matrix_inner_f32(k, n, k2, cb, blob)
                 w = X.decode_matrix_weight_f32(k, n, k2, cb, blob)
                 self.assertEqual(inner.shape, (k, n))
@@ -223,7 +237,7 @@ class CppCrossTests(unittest.TestCase):
         g = pf.expert_matrix_desc(lay, 0, 0)
         d = pf.expert_matrix_desc(lay, 1, 2)
         self.assertEqual((g["k2"], g["cb"]), (8, 2))
-        self.assertEqual((d["k2"], d["cb"]), (3, 1))
+        self.assertEqual((d["k2"], d["cb"]), (3, 2))   # half-step requires mul1
         self.assertEqual(pf.decode_embedding_rows("model.embed_tokens", [0, 1]).shape, (2, 256))
         self.assertEqual(pf.decode_embedding_rows(
             "model.layers.1.ple.ple_embedding.ngram_embedding", [0, 3]).shape, (2, 160))
@@ -741,6 +755,13 @@ class ConverterTests(unittest.TestCase):
         ng["row_bytes"] = 536870912
         ng["rows"] = 1
         expect_fail(m, "ngram int32-max dim")
+        # pack v1: odd half-step k2 requires mul1 (cb=2) in manifest matrices
+        for bad_cb in (0, 1):
+            m = clone()
+            hm = next(t for t in m["tensors"] if t["kind"] == "exl3_matrix" and t["k2"] == 3)
+            hm["cb"] = bad_cb
+            hm["type_id"] = X.TYPE_BASE | (bad_cb << 5) | 3
+            expect_fail(m, f"half-step matrix cb={bad_cb}")
         # P3-1 parity: model_config must be object or null like C++ PackReader
         for bad_cfg in ("not-an-object", [1, 2], 123, True, False):
             m = clone()
@@ -750,11 +771,16 @@ class ConverterTests(unittest.TestCase):
     def test_writer_negctls_python(self):
         rng = np.random.default_rng(33)
 
-        def mat_input(name: str, k2: int = 8):
-            return (name, 128, 128, k2, X.CB_MUL1,
+        def mat_input(name: str, k2: int = 8, cb: int = X.CB_MUL1):
+            return (name, 128, 128, k2, cb,
                     rng.integers(0x2000, 0x2FFF, 128, dtype=np.uint16),
                     rng.integers(0x3C00, 0x3FFF, 128, dtype=np.uint16),
                     rng.integers(0, 65536, size=(8, 8, 8 * k2), dtype=np.uint16))
+        # half-step matrix requires mul1: cb0/1 rejected by PackBuilder
+        for bad_cb in (0, 1):
+            b = X.PackBuilder()
+            with self.assertRaises(X.PackError):
+                b.add_matrix(*mat_input(f"bad_half_{bad_cb}", 3, bad_cb))
         # duplicate matrix names
         b = X.PackBuilder()
         args = mat_input("dup")
@@ -786,6 +812,13 @@ class ConverterTests(unittest.TestCase):
         b.add_expert_layer_blob(0, "layers.0.experts", 128, 128, [ex])
         with self.assertRaises(X.PackError):
             b.add_expert_layer_blob(0, "layers.0.experts", 128, 128, [ex])
+        # half-step expert down with non-mul1 cb rejected by PackBuilder
+        b = X.PackBuilder()
+        bad_ex = dict(ex)
+        bad_ex["d_type"] = (1, 3)
+        bad_ex["down_trellis_segments"] = [("bytes", b"\0" * 3072)]
+        with self.assertRaises(X.PackError):
+            b.add_expert_layer_blob(0, "bad_half_expert", 128, 128, [bad_ex])
         # ngram hash codebook not mul1
         b = X.PackBuilder()
         with self.assertRaises(X.PackError):
@@ -851,6 +884,19 @@ class ConverterTests(unittest.TestCase):
             [("m.trellis", "I16", [8, 8, 72], b"\0" * (8 * 8 * 72 * 2)),
              ("m.suh", "F16", [k], b"\0" * 256), ("m.svh", "F16", [n], b"\0" * 256)])
         self._expect_convert_fail(base4, self.tmp / "o.exl3pack", "invalid K=4.5")
+        # half-step K=1.5 (k2=3) with mcg / 3inst codebook rejected (mul1-only)
+        half_tr = rng.integers(0, 65536, size=(8, 8, 24), dtype=np.uint16).view("<i2").tobytes()
+        base4m = self.tmp / "bad4m"
+        self._write_bad_matrix_ckpt(base4m,
+            [("m.trellis", "I16", [8, 8, 24], half_tr),
+             ("m.suh", "F16", [k], b"\0" * 256), ("m.svh", "F16", [n], b"\0" * 256),
+             ("m.mcg", "I32", [], struct.pack("<I", X.MCG_MULT))])
+        self._expect_convert_fail(base4m, self.tmp / "o.exl3pack", "half-step mcg")
+        base4i = self.tmp / "bad4i"
+        self._write_bad_matrix_ckpt(base4i,
+            [("m.trellis", "I16", [8, 8, 24], half_tr),
+             ("m.suh", "F16", [k], b"\0" * 256), ("m.svh", "F16", [n], b"\0" * 256)])
+        self._expect_convert_fail(base4i, self.tmp / "o.exl3pack", "half-step 3inst")
         # expert gap / missing role
         base5 = self.tmp / "bad5"
         tr = lambda: rng.integers(0, 65536, size=(8, 8, 32), dtype=np.uint16).view("<i2").tobytes()
@@ -930,6 +976,11 @@ class ConverterTests(unittest.TestCase):
         b[lay["table_offset"] + 16] = 0
         b[lay["table_offset"] + 17] = 0
         fail(bytes(b), "bad expert type")
+        # expert1 down half-step k2=3 with cb=1 (0xE323) rejected
+        b = bytearray(good)
+        b[lay["table_offset"] + 32 + 18] = 0x23
+        b[lay["table_offset"] + 32 + 19] = 0xE3
+        fail(bytes(b), "expert half-step non-mul1")
         # corrupt token embedding row_bytes: replace "row_bytes":66 -> "row_bytes":68 same length
         idx = good.find(b'"row_bytes":66', pf.manifest_offset, pf.manifest_offset + pf.manifest_bytes)
         self.assertGreaterEqual(idx, 0)

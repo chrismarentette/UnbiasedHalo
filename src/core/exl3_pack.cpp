@@ -543,17 +543,22 @@ bool valid_k2(int k2) {
     if (k2 == 3 || k2 == 5 || k2 == 7) return true;
     return k2 >= 2 && k2 <= 16 && (k2 % 2 == 0);
 }
+bool cb_k2_valid(int cb, int k2) {
+    if (cb < 0 || cb > 2 || !valid_k2(k2)) return false;
+    if ((k2 & 1) != 0 && cb != 2) return false;
+    return true;
+}
 double K_of_k2(int k2) { return k2 / 2.0; }
 
 uint16_t exl3_type_id(int cb, int k2) {
-    if (cb < 0 || cb > 2 || !valid_k2(k2)) return 0;
+    if (!cb_k2_valid(cb, k2)) return 0;
     return (uint16_t) (kTypeBase | ((uint16_t) cb << 5) | (uint16_t) k2);
 }
 bool parse_exl3_type_id(uint16_t type_id, int& cb, int& k2) {
     if ((type_id & 0xff00u) != kTypeBase) return false;
     int c = (type_id >> 5) & 3;
     int k = type_id & 31;
-    if (c > 2 || !valid_k2(k)) return false;
+    if (!cb_k2_valid(c, k)) return false;
     if ((type_id & ~(uint16_t) (kTypeBase | (3 << 5) | 31)) != 0) return false;
     cb = c;
     k2 = k;
@@ -678,8 +683,8 @@ bool encode_matrix_blob(int k, int n, int k2, int cb, const uint16_t* suh_bits, 
         err = "EXL3 matrix: invalid k2";
         return false;
     }
-    if (cb < 0 || cb > 2) {
-        err = "EXL3 matrix: invalid codebook";
+    if (!cb_k2_valid(cb, k2)) {
+        err = "EXL3 matrix: invalid codebook (half steps require mul1)";
         return false;
     }
     if (!suh_bits || !svh_bits || !trellis_words) {
@@ -702,8 +707,8 @@ bool decode_matrix_inner_f16(int k, int n, int k2, int cb, const uint8_t* blob, 
         err = "EXL3 decode: k and n must be positive multiples of 128";
         return false;
     }
-    if (!valid_k2(k2) || cb < 0 || cb > 2) {
-        err = "EXL3 decode: invalid k2 or codebook";
+    if (!cb_k2_valid(cb, k2)) {
+        err = "EXL3 decode: invalid k2 or codebook (half steps require mul1)";
         return false;
     }
     const MatrixOffsets mo = matrix_offsets(k, n, k2);
@@ -755,8 +760,8 @@ bool decode_matrix_weight_f32(int k, int n, int k2, int cb, const uint8_t* blob,
         err = "EXL3 weight decode: k and n must be positive multiples of 128";
         return false;
     }
-    if (!valid_k2(k2) || cb < 0 || cb > 2) {
-        err = "EXL3 weight decode: invalid k2 or codebook";
+    if (!cb_k2_valid(cb, k2)) {
+        err = "EXL3 weight decode: invalid k2 or codebook (half steps require mul1)";
         return false;
     }
     const MatrixOffsets mo = matrix_offsets(k, n, k2);
@@ -1138,7 +1143,8 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + "k/n must be positive multiples of 128 (int32-sized)";
                 return false;
             }
-            if (!i32_nonneg(k2) || k2 > 32 || !i32_nonneg(cb) || cb > 2 || !valid_k2((int) k2)) {
+            if (!i32_nonneg(k2) || k2 > 32 || !i32_nonneg(cb) || cb > 2 ||
+                !cb_k2_valid((int) cb, (int) k2)) {
                 err = pfx + "bad k2/cb";
                 return false;
             }
@@ -1933,7 +1939,7 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
             err = "writer: matrix '" + m.name + "' bad dims";
             return false;
         }
-        if (!valid_k2(m.k2) || m.cb < 0 || m.cb > 2) {
+        if (!cb_k2_valid(m.cb, m.k2)) {
             err = "writer: matrix '" + m.name + "' bad k2/cb";
             return false;
         }
@@ -2280,8 +2286,8 @@ bool PackWriter::write(const std::string& path, std::string& err) const {
                 err = "writer: gate/up type mismatch in '" + lay.name + "'";
                 return false;
             }
-            if (!valid_k2(ex.gate.k2) || !valid_k2(ex.down.k2) || ex.gate.cb < 0 || ex.gate.cb > 2 ||
-                ex.down.cb < 0 || ex.down.cb > 2) {
+            if (!cb_k2_valid(ex.gate.cb, ex.gate.k2) || !cb_k2_valid(ex.up.cb, ex.up.k2) ||
+                !cb_k2_valid(ex.down.cb, ex.down.k2)) {
                 err = "writer: expert invalid type in '" + lay.name + "'";
                 return false;
             }

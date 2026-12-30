@@ -144,8 +144,16 @@ def valid_k2(k2: int) -> bool:
     return k2 in VALID_K2
 
 
+def cb_k2_valid(cb: int, k2: int) -> bool:
+    if not (0 <= cb <= 2 and valid_k2(k2)):
+        return False
+    if k2 % 2 != 0 and cb != CB_MUL1:
+        return False
+    return True
+
+
 def exl3_type_id(cb: int, k2: int) -> int:
-    _require(0 <= cb <= 2 and valid_k2(k2), f"bad cb/k2 ({cb}, {k2})")
+    _require(cb_k2_valid(cb, k2), f"bad cb/k2 ({cb}, {k2}); half steps require mul1 (cb=2)")
     return TYPE_BASE | (cb << 5) | k2
 
 
@@ -153,7 +161,7 @@ def parse_exl3_type_id(tid: int) -> tuple[int, int]:
     _require((tid & 0xFF00) == TYPE_BASE, f"not an EXL3 type id: {tid:#x}")
     cb = (tid >> 5) & 3
     k2 = tid & 31
-    _require(cb <= 2 and valid_k2(k2), f"bad EXL3 type id: {tid:#x}")
+    _require(cb_k2_valid(cb, k2), f"bad EXL3 type id: {tid:#x} (half steps require mul1)")
     _require((tid & ~(TYPE_BASE | (3 << 5) | 31)) == 0, f"bad EXL3 type id bits: {tid:#x}")
     return cb, k2
 
@@ -371,7 +379,7 @@ def hadamard_rotate(x: np.ndarray) -> np.ndarray:
 def decode_matrix_inner_f16(k: int, n: int, k2: int, cb: int, blob: bytes | np.ndarray) -> np.ndarray:
     """Decodes an EXL3 matrix blob to uint16 fp16 bits [k, n] (rotated inner basis)."""
     _require(k > 0 and n > 0 and k % HADAMARD == 0 and n % HADAMARD == 0, "bad matrix dims")
-    _require(valid_k2(k2) and 0 <= cb <= 2, "bad matrix type")
+    _require(cb_k2_valid(cb, k2), "bad matrix type (half steps require mul1)")
     b = np.frombuffer(blob, dtype=np.uint8) if not isinstance(blob, np.ndarray) else blob
     _require(b.size == matrix_blob_bytes(k, n, k2), "matrix blob size mismatch")
     tr_off = matrix_offsets(k, n, k2)[2]
@@ -549,7 +557,7 @@ class PackBuilder:
                         bias_bytes: bytes | None = None) -> None:
         self._claim_name(name, "matrix")
         _require(k > 0 and n > 0 and k % HADAMARD == 0 and n % HADAMARD == 0, f"{name}: bad dims {k}x{n}")
-        _require(valid_k2(k2) and 0 <= cb <= 2, f"{name}: bad k2/cb")
+        _require(cb_k2_valid(cb, k2), f"{name}: bad k2/cb (half steps require mul1)")
         total = matrix_blob_bytes(k, n, k2)
         _require(len(suh_bytes) == 2 * k and len(svh_bytes) == 2 * n, f"{name}: suh/svh size mismatch")
         trellis_bytes = total - 2 * (k + n)
@@ -690,8 +698,8 @@ class PackBuilder:
             pfx = f"{name}.{ei}"
             gcb, gk2 = ex["gu_type"]
             dcb, dk2 = ex["d_type"]
-            _require(valid_k2(gk2) and valid_k2(dk2) and 0 <= gcb <= 2 and 0 <= dcb <= 2,
-                     f"{pfx}: bad types")
+            _require(cb_k2_valid(gcb, gk2) and cb_k2_valid(dcb, dk2),
+                     f"{pfx}: bad types (half steps require mul1)")
             _require(ex.get("placement", 0) in PLACE_NAMES, f"{pfx}: bad placement")
             gate_bytes = matrix_blob_bytes(n_embd, n_ff, gk2)
             up_bytes = gate_bytes
@@ -952,7 +960,7 @@ class PackFile:
                 tid = _need_int(t["type_id"], 0, 65535, f"{name}.type_id")
                 _require(k % HADAMARD == 0 and n % HADAMARD == 0,
                          f"{name}: k/n must be positive multiples of 128")
-                _require(valid_k2(k2), f"{name}: bad k2")
+                _require(cb_k2_valid(cb, k2), f"{name}: bad k2/cb (half steps require mul1)")
                 _require(tid == exl3_type_id(cb, k2), f"{name}: type_id mismatch")
                 _require(t["placement"] in PLACE_NAMES, f"{name}: bad placement")
                 _require(_is_int(t["blob_offset"]) and t["blob_offset"] >= 0 and
@@ -1313,6 +1321,8 @@ def _read_exl3_matrix(st: SafeTensors, base: str, all_tensors: dict[str, tuple[S
     have_mcg, have_mul1 = has(".mcg"), has(".mul1")
     _require(not (have_mcg and have_mul1), f"{base}: both .mcg and .mul1 markers present")
     cb = CB_MUL1 if have_mul1 else CB_MCG if have_mcg else CB_3INST
+    _require(cb_k2_valid(cb, k2),
+             f"{base}: half-step k2={k2} requires mul1 codebook (cb=2), got cb={cb}")
     for marker, want, name in ((".mcg", MCG_MULT, "mcg"), (".mul1", MUL1_MULT, "mul1")):
         if has(marker):
             msrc, mkey = all_tensors[base + marker]
@@ -1902,7 +1912,7 @@ def make_fixture(out_dir: pathlib.Path, seed: int = 1234) -> dict:
 
     def mk_matrix(base: str, k: int, n: int, K, cb: int, tensors: list) -> None:
         k2 = int(round(2 * K))
-        _require(valid_k2(k2), f"fixture: bad K={K}")
+        _require(cb_k2_valid(cb, k2), f"fixture: bad K/cb ({K}, {cb}); half steps require mul1")
         suh = rnd_bits(k, 0x2000).view("<f2")
         svh = rnd_bits(n, 0x3C00, 0x03FF).view("<f2")
         tr = trellis(k // 16, n // 16, k2)
@@ -2104,6 +2114,14 @@ def selftest(tmp: pathlib.Path) -> None:
             w = decode_matrix_weight_f32(k, n, k2, cb, blob).astype(np.float32)
             _require(inner.shape == (k, n) and w.shape == (k, n) and np.isfinite(w).all(),
                      f"matrix decode cb={cb} K={K}")
+    # negctl: half-step non-mul1 type ids rejected
+    for bad_cb in (CB_3INST, CB_MCG):
+        try:
+            exl3_type_id(bad_cb, 3)
+        except PackError:
+            pass
+        else:
+            raise PackError("negctl: half-step non-mul1 type id accepted")
     # pack write/read roundtrip
     b = PackBuilder()
     b.model_config = {"hidden_size": 128, "model_type": "synthetic"}
@@ -2112,7 +2130,7 @@ def selftest(tmp: pathlib.Path) -> None:
                  rng.integers(0x2000, 0x2FFF, 128, dtype=np.uint16),
                  rng.integers(0x3C00, 0x3FFF, 128, dtype=np.uint16),
                  rng.integers(0, 65536, size=(8, 8, 64), dtype=np.uint16))
-    b.add_matrix("m.k", 128, 128, 3, CB_MCG,
+    b.add_matrix("m.k", 128, 128, 3, CB_MUL1,
                  rng.integers(0x2000, 0x2FFF, 128, dtype=np.uint16),
                  rng.integers(0x3C00, 0x3FFF, 128, dtype=np.uint16),
                  rng.integers(0, 65536, size=(8, 8, 24), dtype=np.uint16))
