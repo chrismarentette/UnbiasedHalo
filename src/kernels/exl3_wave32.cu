@@ -33,6 +33,10 @@ struct BlockSmem {
     __half xhat[kMaxVerifyT * kChunkInputs];   // [T][128] rotated FP16 activations (2 KB)
     float out[kMaxVerifyT * kBand];            // [T][128] raw tile sums before output rotation (2 KB)
     uint32_t stage[kWarpsPerBlock * kStageWordsPerWarp];   // per-wave tile staging for K != 4 (2 KB)
+    // Per-lane FP32 chunk accumulators (columns g, g+8 per token, 8 KB). Kept in LDS because the T=4 register
+    // array alone costs 8 VGPR per lane; only touched once per 128-input chunk, so the LDS traffic is negligible
+    // and the GEMV kernels stay under the 64-VGPR budget with zero spills.
+    float facc[kWarpsPerBlock][kMaxVerifyT][2][kWaveLanes];
 };
 
 __device__ __forceinline__ uint32_t h2u(__half2 h) {
@@ -88,11 +92,45 @@ __device__ __forceinline__ void decode_states_dev(const uint32_t (&s)[8], uint32
         f[i] = h2u(decode2h_dev<CB>(s[2 * i] & 0xffffu, s[2 * i + 1] & 0xffffu));
 }
 
+// K >= 5: decode one state pair/quad at a time and fence between chunks. The fence pins the decoded f words
+// and orders the next LDS state loads, preventing the scheduler from interleaving all 8 CB decode/mul1-bytesum
+// chains at once (that schedule used up to 85 VGPR); arithmetic order and bits are unchanged. K=1..4 stay on
+// the compact lane_states_full path.
 template <int K, int CB>
 __device__ __forceinline__ void frag8_dev(const uint32_t* w, int lane, uint32_t (&f)[4]) {
-    uint32_t s[8];
-    lane_states_full<K>(w, lane, s);
-    decode_states_dev<CB>(s, f);
+    if constexpr (K < 5) {
+        uint32_t s[8];
+        lane_states_full<K>(w, lane, s);
+        decode_states_dev<CB>(s, f);
+    } else {
+        const int p = lane * 8;
+        auto fence = [&](int n) {
+#if defined(__HIPCC__)
+            if (n == 1) asm volatile("" : "+v"(f[0]) :: "memory");
+            if (n == 2) asm volatile("" : "+v"(f[0]), "+v"(f[1]) :: "memory");
+            if (n == 3) asm volatile("" : "+v"(f[0]), "+v"(f[1]), "+v"(f[2]) :: "memory");
+            if (n == 4) asm volatile("" : "+v"(f[0]), "+v"(f[1]), "+v"(f[2]), "+v"(f[3]) :: "memory");
+#endif
+        };
+        if constexpr (K == 7) {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint32_t s2[2];
+                states_group<7, 2>(w, p + 2 * g, s2);
+                f[g] = h2u(decode2h_dev<CB>(s2[0] & 0xffffu, s2[1] & 0xffffu));
+                fence(g + 1);
+            }
+        } else {   // K == 5, 6, 8
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t s4[4];
+                states_group<K, 4>(w, p + 4 * h, s4);
+                f[2 * h] = h2u(decode2h_dev<CB>(s4[0] & 0xffffu, s4[1] & 0xffffu));
+                f[2 * h + 1] = h2u(decode2h_dev<CB>(s4[2] & 0xffffu, s4[3] & 0xffffu));
+                fence(2 * h + 2);
+            }
+        }
+    }
 }
 
 // Decode one slice's 16x16 tile for this wave. K=4 keeps its single word per lane in registers and gets the
@@ -154,13 +192,12 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
     const int g = lane >> 2;
 
     __half2 hacc_a[kMaxVerifyT], hacc_b[kMaxVerifyT];
-    float facc_a[kMaxVerifyT], facc_b[kMaxVerifyT];
 #pragma unroll
     for (int tok = 0; tok < kMaxVerifyT; ++tok) {
         hacc_a[tok] = __float2half2_rn(0.0f);
         hacc_b[tok] = __float2half2_rn(0.0f);
-        facc_a[tok] = 0.0f;
-        facc_b[tok] = 0.0f;
+        sm.facc[warp][tok][0][lane] = 0.0f;
+        sm.facc[warp][tok][1][lane] = 0.0f;
     }
 
     for (int k0 = 0; k0 < a.m.k; k0 += kChunkInputs) {
@@ -192,8 +229,7 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
         __syncthreads();
 
         // Eight 16-row slices = the 128 inputs of this chunk.
-#pragma unroll
-        for (int s = 0; s < 8; ++s) {
+        auto do_slice = [&](int s) {
             const int ks = k0 / kTile + s;
             const uint32_t* tp = a.m.trellis + (size_t) ks * slice_stride + (size_t) tc * W;
             uint32_t f[4];
@@ -215,6 +251,15 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
                     hacc_b[tok] = __hfma2(w3, x8, hacc_b[tok]);
                 }
             }
+        };
+        // K=4's register/shuffle slice path stays fully unrolled; staging K != 4 paths run unrolled-by-1 so
+        // the compiler does not pipeline eight separate LDS-stage/decode iterations across each other.
+        if constexpr (K == 4) {
+#pragma unroll
+            for (int s = 0; s < 8; ++s) do_slice(s);
+        } else {
+#pragma unroll 1
+            for (int s = 0; s < 8; ++s) do_slice(s);
         }
 
         // Widen the FP16x2 accumulators to F32 once per 128-input chunk.
@@ -223,8 +268,10 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
             if (tok < T) {
                 const __half2 za = hacc_a[tok];
                 const __half2 zb = hacc_b[tok];
-                facc_a[tok] = __fadd_rn(facc_a[tok], __fadd_rn(__low2float(za), __high2float(za)));
-                facc_b[tok] = __fadd_rn(facc_b[tok], __fadd_rn(__low2float(zb), __high2float(zb)));
+                sm.facc[warp][tok][0][lane] = __fadd_rn(
+                    sm.facc[warp][tok][0][lane], __fadd_rn(__low2float(za), __high2float(za)));
+                sm.facc[warp][tok][1][lane] = __fadd_rn(
+                    sm.facc[warp][tok][1][lane], __fadd_rn(__low2float(zb), __high2float(zb)));
                 hacc_a[tok] = __float2half2_rn(0.0f);
                 hacc_b[tok] = __float2half2_rn(0.0f);
             }
@@ -236,8 +283,8 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
 #pragma unroll
     for (int tok = 0; tok < kMaxVerifyT; ++tok) {
         if (tok < T) {
-            float sa = facc_a[tok];
-            float sb = facc_b[tok];
+            float sa = sm.facc[warp][tok][0][lane];
+            float sb = sm.facc[warp][tok][1][lane];
             sa = __fadd_rn(sa, strata::kernels::w32::xor_float(sa, 1));
             sa = __fadd_rn(sa, strata::kernels::w32::xor_float(sa, 2));
             sb = __fadd_rn(sb, strata::kernels::w32::xor_float(sb, 1));

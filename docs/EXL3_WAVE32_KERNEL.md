@@ -1,11 +1,15 @@
 # EXL3 Wave32 kernel on gfx1151 (card `54aa90`, workstream c)
 
-Status (node3, 2026-12-30): **design + isolated Wave32 kernel source + host CPU parity harness landed and PASS;
-node2/gfx1151 device compile, spill gate and microbench are PREREG-ready but NOT RUN** (no node2 GPU work; awaiting
-orchestrator-scheduled exclusive window).
+Status (node3, 2026-12-31): **W2 device gate initially failed fail-closed at G0 VGPR<=64** (15/48
+`wave32_gemv_kernel` variants >64, max 85, no spills). The register-pressure rework on branch
+`feat/w2b-vgpr-rework` (card `1ed7f5`, off main `978177b49`) now passes the node3 ROCm-devkit compile-only
+fatbin/assembly resource gate for all 48 kernels: **max VGPR 62, 0 VGPR/SGPR spills, ScratchSize 0, no dynamic
+stack, wave32=true, 0 spills in fatbin metadata**. Host parity/negctls/ASAN/UBSAN/check_switches/prereg dry-run
+PASS on node3; node2 W2 parity/microbench re-run and cold review are still pending (no node2 GPU work).
 
-Branch: `feat/54aa90-exl3-wave32` off `main` `dedb03b97`. Worktree
-`~/work/wt/unbiased-halo/54aa90-exl3-wave32`; scratch `~/scratch/unbiased-halo/54aa90-exl3-wave32`.
+Historical branch: `feat/54aa90-exl3-wave32` off `main` `dedb03b97`; current rework branch
+`feat/w2b-vgpr-rework` off `main` `978177b49`. Rework worktree
+`~/work/wt/unbiased-halo/w2b-vgpr-rework`; scratch `~/scratch/unbiased-halo/w2b-vgpr-rework`.
 Bootstrap branch `~/work/wt/unbiased-halo/exl3-bootstrap` (`tools/exl3_ref.py`, `tools/exl3_parity.py`,
 `docs/EXL3_BOOTSTRAP.md`) was used **read-only** for format reference/golden generation; it was not modified.
 No `.codegraph/` exists in this repo, so discovery used targeted `rg`/reads (flagged).
@@ -57,15 +61,22 @@ modified. Format/geometry inherited from `docs/STQ-TRELLIS-FEASIBILITY.md` §8 a
   the Hadamard output epilogue (`H(raw) * svh`, optional `alpha`/`bias`) run in FP32.
 - K=4 uses one word per lane + wave shuffle of the previous lane's word (register path, no LDS tile staging);
   other K stage the tile in a per-wave LDS slot (≤64 words = 256 B) and use the shared portable extractor.
+- Register-pressure rework (card `1ed7f5`): per-lane FP32 chunk accumulators (`facc`) live in LDS (touched once
+  per 128-input chunk), K=5..8 decode state pairs/quads one chunk at a time with a compile fence between chunks
+  (prevents all 8 CB decode/mul1-bytesum chains from being interleaved), and K!=4 slice loops run unrolled-by-1.
+  K=4 keeps its unrolled register/shuffle slice path. Arithmetic order and bits are unchanged.
 - Odd half-step `k2=3/5/7` is valid in the portable reference (`lane_frag_generic`, `PackedExpertHook`) but is
   **not** in the native Wave32 GPU dispatch; `supported_wave32` requires integer K=1..8 (`k2` even 2..16).
 
-### 2.2 Resource budget (target, node2-verified)
+### 2.2 Resource budget (rework measured on node3 devkit; node2 W2 re-run pending)
 
 - LDS per block: `xhat[4][128]` FP16 = 1,024 B + `out[4][128]` FP32 = 2,048 B + stage
-  `8 waves × 64 words` = 2,048 B ≈ **5.1 KB** (matches §8's ~7–8 KB envelope; no occupancy cost).
-- Registers: `__launch_bounds__(256, 4)` target. Live state per lane at T=4: 8 FP16×2 accumulators + 8 FP32
-  accumulators + 4 decoded fragment words + 4 activation values + addressing/loop state, estimated ≤ 55 VGPR.
+  `8 waves × 64 words` = 2,048 B + `facc[8][4][2][32]` FP32 = 8,192 B = **13,312 B (13.0 KB)**. The 8 KB `facc`
+  array is the trade for dropping 8 live VGPRs per lane; it is touched only once per 128-input chunk.
+- Registers: `__launch_bounds__(256, 4)` target. Live state per lane at T=4: 8 FP16×2 `hacc` + 4 decoded fragment
+  words + smem `facc` (no register array) + activation/addressing state. Node3 devkit compile-only result (TheRock
+  7.14.1 gfx1151 `-O3`, 48 kernels): **max VGPR 62** (`K5CB2`/`K6CB2`), 0 VGPR/SGPR spills, ScratchSize 0,
+  Dynamic Stack false, wave32=true; worst before rework was 85 (`K7CB2`).
   **Gate (fail-closed): all `wave32_*` kernels ≤ 64 VGPR and 0 spills**, measured from gfx1151 device assembly
   metadata (`vgpr_count`, `vgpr_spill_count`) / `-Rpass-analysis=kernel-resource-usage` by the prereg runner.
 - `v_pk_fma_f16` is emitted from `__hfma2`; `wave32_xor.hpp` supplies the gfx11 DPP exchanges for `had128`.
@@ -131,8 +142,8 @@ ssh node2 'timeout --kill-after=5 1800 python3 <worktree>/tools/exl3_wave32_node
 ```
 
 (Requires the branch checked out/synced on node2 at `<worktree>`; orchestrator handles sync. Node2 is the primary
-build/bench lane; node3 secondary is host-only (host parity, prereg unit tests, dry-run) because node3 policy forbids
-ROCm device compiles and has no GPU sensors for `gpu_gate.py`.) The runner wraps each phase (`kernel-build`, `parity`, `microbench`) as:
+build/bench lane; node3 secondary is host-only for host parity, prereg unit tests, dry-run, and (via the sanctioned
+node3 ROCm devkit compile-only path, no GPU) G0 fatbin/assembly resource pre-checks. The runner wraps each phase (`kernel-build`, `parity`, `microbench`) as:
 
 ```bash
 python3 ~/house/jigs/node2-run.py --mode build|bench --max-jobs 4 --timeout <N> -- \
@@ -179,8 +190,9 @@ bench — node2 workhorse RAM headroom is ample.
 
 ## 5. Open items / handoff
 
-- **Not done by design:** node2/gfx1151 GPU compile, VGPR/spill measurement, device parity, and microbench
-  (needs scheduled exclusive window). Host evidence is node3-only and says nothing about GPU spill/bandwidth yet.
+- **Not done:** node2/gfx1151 W2 GPU parity/verify/negctls/microbench re-run (needs scheduled exclusive window),
+  which is required before any promotion. The G0 resource gate is now pre-verified on node3 devkit compile-only
+  (max VGPR 62, 0 spills, 48/48 kernels) and must still be reproduced by the node2 W2 runner.
 - Interface (b): `PackedExpertHook` now matches pack v1 §5/§8.1 exactly (per-expert gu/d types, transposed down,
   align64 padding, mixed-rate/half-step representable); half-step `k2` native kernel specialization is a follow-up
   if (b) emits 1.5/2.5/3.5 bpw production packs.
