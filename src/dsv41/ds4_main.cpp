@@ -90,7 +90,7 @@ void usage() {
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F]\n"
-                 "           [--vision on|off] [--mmap-experts on|off|auto] [--head-vocab FILE] [--head-vocab-fallback] [--batch N|--slots N]\n"
+                 "           [--vision on|off] [--mmap-experts on|off|auto] [--head-vocab FILE] [--head-vocab-fallback] [--batch N]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -118,6 +118,7 @@ struct Lines {
                     ctrl.request_stop_slot(bstop_slot);
                     continue;
                 }
+                if (l == "BSTOP" || l.rfind("BSTOP ", 0) == 0) continue;   // ignore out-of-bounds/malformed BSTOP
                 std::lock_guard<std::mutex> lk(mu);
                 if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
                     stop.store(true);
@@ -730,7 +731,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                        bs.req.temperature, bs.req.top_p, bs.req.top_k, bs.req.min_p, bs.req.seed,
                        bs.counter, bs.got, off, acc, err, bs.req.cum)) {
                 std::fprintf(stderr, "ds4: slot %d: %s\n", sl, err.c_str());
-                std::printf("ERR %s\n", err.c_str());
                 finish_b_slot(sl, "cancel");
                 return;
             }
@@ -765,7 +765,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::printf("%s\n", strata::ds4::ms::format_bgen_err(
                                         "no such free slot (--batch " + std::to_string(n_slots < 2 ? 0 : n_slots) + ")")
                                         .c_str());
-                std::printf("%s\n", strata::ds4::ms::format_badm(bslot, false).c_str());
                 std::fflush(stdout);
                 return true;
             }
@@ -813,7 +812,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         Req r;
         if (!parse_gen(eff_line, r, geni)) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
-            if (is_bgen) std::printf("%s\n", strata::ds4::ms::format_badm(target_slot, false).c_str());
+            std::fflush(stdout);
+            return true;
+        }
+        if (is_bgen && r.max_new <= 0) {
+            std::printf("%s\n", strata::ds4::ms::format_bgen_err("max_new must be > 0").c_str());
             std::fflush(stdout);
             return true;
         }
@@ -828,8 +831,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (!h_err.empty()) {
                 std::printf("ERR %s\n", h_err.c_str());
-                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
-                if (is_bgen) std::printf("%s\n", strata::ds4::ms::format_badm(target_slot, false).c_str());
                 std::fflush(stdout);
                 return true;
             }
@@ -854,8 +855,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         e = "a picture's span does not start at an image token of the prompt";
             if (!e.empty()) {
                 std::printf("ERR %s\n", e.c_str());
-                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
-                if (is_bgen) std::printf("%s\n", strata::ds4::ms::format_badm(target_slot, false).c_str());
                 std::fflush(stdout);
                 return true;
             }
@@ -902,7 +901,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
             std::printf("ERR the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", r.ids.size(),
                         r.max_new, (long long) m.max_context());
-            if (is_bgen) std::printf("%s\n", strata::ds4::ms::format_badm(target_slot, false).c_str());
             std::fflush(stdout);
             return true;
         }
@@ -996,8 +994,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (!ok) {
             std::fprintf(stderr, "ds4: %s\n", err.c_str());
             std::printf("ERR %s\n", err.c_str());
-            std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
-            if (is_bgen) std::printf("%s\n", strata::ds4::ms::format_badm(target_slot, false).c_str());
             std::fflush(stdout);
             m.reset();
             slot_held.clear();
@@ -1149,15 +1145,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     if (bstate[(size_t) sl].active) finish_b_slot(sl, "cancel");
                 break;
             }
+            if (in.ctrl.yield_req.exchange(false, std::memory_order_acq_rel)) {
+                continue;
+            }
             const int next_s = sched.next_slot();
             if (next_s >= 0) step_b_slot(next_s);
         }
     }
-    if (n_slots > 1) m.select_slot(0);
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in
     // RAM is written to the folder, so the next run reads on from them
     if (slot_max > 0) {
-        if (held.empty()) slot_put(" as the engine ended");
+        for (int sl = 0; sl < n_slots; ++sl) {
+            if (n_slots > 1) m.select_slot(sl);
+            if (held_slots[(size_t) sl].empty()) slot_put(" as the engine ended");
+        }
         size_t written = 0;
         while (true) {   // (a write can take the folder's least recently used conversation away: the list is asked again)
             size_t i = SIZE_MAX;
@@ -1471,7 +1472,17 @@ int main(int argc, char** argv) {
         else if (a == "--vision") o.vision = val("--vision") != "off";
         else if (a == "--head-vocab") o.head_vocab = val("--head-vocab");
         else if (a == "--head-vocab-fallback") o.head_vocab_fallback = true;
-        else if (a == "--batch" || a == "--slots") o.active_slots = std::atoi(val(a.c_str()).c_str());
+        else if (a == "--batch") {
+            const std::string v = val("--batch");
+            char* e = nullptr;
+            const long bs = std::strtol(v.c_str(), &e, 10);
+            if (e == v.c_str() || *e != '\0' || bs <= 0 || bs > strata::ds4::ms::kMaxActiveSlots) {
+                std::fprintf(stderr, "strata-dsv41: --batch must be an integer in [1, %d] (got '%s')\n",
+                             strata::ds4::ms::kMaxActiveSlots, v.c_str());
+                return 2;
+            }
+            o.active_slots = (int) bs;
+        }
         else if (a == "--mmap-experts") {
             const std::string v = val("--mmap-experts");
             o.mmap_experts = v == "on" ? 1 : v == "off" ? 0 : -1;

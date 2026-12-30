@@ -81,6 +81,7 @@ struct SlotBytes {
     size_t tok_hist_bytes = 0;
     size_t logits_bytes = 0;
     size_t specq_bytes = 0;
+    size_t snap_bytes = 0;
     size_t total_bytes = 0;
 };
 
@@ -116,8 +117,9 @@ inline SlotBytes estimate_slot_bytes(const SlotGeo& g) {
     }
     b.tok_hist_bytes = (size_t) std::max<int64_t>(0, g.max_context) * sizeof(int32_t);
     b.logits_bytes = (size_t) g.kwin * (size_t) std::max(0, g.vocab) * sizeof(float);
+    b.snap_bytes = (size_t) std::max(0, g.n_layers_total - g.n_mtp) * one_win + one_comp;
     b.total_bytes = b.kv_ik_bytes + b.win_ring_bytes + b.comp_partial_bytes + b.check_bytes +
-                    b.spec_bak_bytes + b.tok_hist_bytes + b.logits_bytes + b.specq_bytes;
+                    b.spec_bak_bytes + b.tok_hist_bytes + b.logits_bytes + b.specq_bytes + b.snap_bytes;
     return b;
 }
 

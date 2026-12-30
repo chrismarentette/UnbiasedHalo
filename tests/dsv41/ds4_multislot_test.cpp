@@ -82,7 +82,8 @@ void test_row_sizes_and_uma_accounting() {
     check(std::fabs(kv256_mib - 230.0) < 0.05, "kv_ik_256k_eq_230_mib");
     check(std::fabs(win_mib - 2.77148) < 0.02, "win_ring_43x128x528_eq_2p77_mib");
     check(b64.total_bytes < b128.total_bytes && b128.total_bytes < b256.total_bytes, "slot_bytes_monotone");
-    check(tot256_mib < 270.0 && tot256_mib > 235.0, "total_256k_around_0p25_gib");
+    check(b256.snap_bytes > 0, "snap_bytes_accounted");
+    check(tot256_mib < 275.0 && tot256_mib > 235.0, "total_256k_around_0p25_gib");
 
     std::string err;
     check(ms::validate_active_slots(1, err), "validate_slots_1");
@@ -472,7 +473,21 @@ void test_source_wiring() {
           "cu_cache_tick_respects_freeze");
     check(cu.find("INFO batch_slots=") != std::string::npos, "cu_emits_batch_slots_info");
 
-    check(main_cpp.find("a == \"--batch\" || a == \"--slots\"") != std::string::npos, "main_parses_batch_flag");
+    check(main_cpp.find("a == \"--batch\"") != std::string::npos, "main_parses_batch_flag");
+    check(main_cpp.find("\"--slots\"") == std::string::npos, "main_does_not_claim_slots_flag");
+    check(main_cpp.find("format_badm(bslot, false)") == std::string::npos, "main_no_badm_after_bgen_slot_err");
+    {
+        size_t pos = 0, badm_cnt = 0;
+        while ((pos = main_cpp.find("format_badm(target_slot, false)", pos)) != std::string::npos) {
+            ++badm_cnt;
+            ++pos;
+        }
+        check(badm_cnt == 1, "main_badm_false_only_on_prefill_cancel");
+    }
+    check(main_cpp.find("max_new <= 0") != std::string::npos, "main_rejects_bgen_max_new_le_0");
+    check(main_cpp.find("l.rfind(\"BSTOP \", 0) == 0") != std::string::npos, "main_ignores_oob_bstop");
+    check(main_cpp.find("yield_req.exchange(false") != std::string::npos, "main_wires_yield_req");
+    check(cu.find("!co_decode_frozen) l.cpu_hits.push_back(e);") != std::string::npos, "cu_skips_cpu_hits_when_frozen");
     check(main_cpp.find("try_parse_bgen") != std::string::npos, "main_handles_bgen");
     check(main_cpp.find("try_parse_bstop") != std::string::npos, "main_handles_bstop");
     check(main_cpp.find("format_badm") != std::string::npos, "main_emits_badm");
