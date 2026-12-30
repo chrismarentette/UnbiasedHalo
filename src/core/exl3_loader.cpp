@@ -2,8 +2,10 @@
 #include "strata/exl3_loader.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -42,6 +44,69 @@ struct JsonValue {
         return it == object.end() ? nullptr : &it->second;
     }
 };
+
+std::string json_escape_string(const std::string& in) {
+    std::string out;
+    out.push_back('"');
+    for (unsigned char c : in) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+void json_dump_value(const JsonValue& v, std::string& out) {
+    switch (v.type) {
+    case JsonValue::Type::Null: out += "null"; break;
+    case JsonValue::Type::Bool: out += v.boolean ? "true" : "false"; break;
+    case JsonValue::Type::Number: out += v.raw_number; break;
+    case JsonValue::Type::String: out += json_escape_string(v.str); break;
+    case JsonValue::Type::Array: {
+        out.push_back('[');
+        for (size_t i = 0; i < v.array.size(); ++i) {
+            if (i) out.push_back(',');
+            json_dump_value(v.array[i], out);
+        }
+        out.push_back(']');
+        break;
+    }
+    case JsonValue::Type::Object: {
+        out.push_back('{');
+        bool first = true;
+        for (const auto& kv : v.object) {
+            if (!first) out.push_back(',');
+            first = false;
+            out += json_escape_string(kv.first);
+            out.push_back(':');
+            json_dump_value(kv.second, out);
+        }
+        out.push_back('}');
+        break;
+    }
+    }
+}
+
+std::string json_dump_text(const JsonValue& v) {
+    std::string out;
+    json_dump_value(v, out);
+    return out;
+}
 
 class JsonParser {
 public:
@@ -340,6 +405,58 @@ bool json_double(const JsonValue& v, double& out) {
     return true;
 }
 
+bool json_i64(const JsonValue& v, int64_t& out) {
+    if (!v.is_number()) return false;
+    const std::string& s = v.raw_number;
+    if (s.empty() || s.find_first_of(".eE") != std::string::npos) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long x = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || *end != '\0') return false;
+    out = static_cast<int64_t>(x);
+    return true;
+}
+
+bool json_bool(const JsonValue& v, bool& out) {
+    if (!v.is_bool()) return false;
+    out = v.boolean;
+    return true;
+}
+
+bool mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+bool add_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    out = a + b;
+    return true;
+}
+
+bool safe_aux_name(const std::string& name) {
+    if (name.empty() || name.size() > 1024) return false;
+    if (name.front() == '/' || name.back() == '/') return false;
+    size_t seg_len = 0;
+    size_t seg_start = 0;
+    for (size_t i = 0; i <= name.size(); ++i) {
+        if (i == name.size() || name[i] == '/') {
+            if (seg_len == 0 || seg_len > 255) return false;
+            const std::string seg = name.substr(seg_start, seg_len);
+            if (seg == "." || seg == "..") return false;
+            seg_len = 0;
+            seg_start = i + 1;
+        } else {
+            const unsigned char c = static_cast<unsigned char>(name[i]);
+            if (c == '\\' || c == ':' || c < 0x21 || c > 0x7e) return false;
+            if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '+')) return false;
+            ++seg_len;
+        }
+    }
+    return true;
+}
+
 const JsonValue* require_key(const JsonValue& obj, const std::string& key, const std::string& where,
                              std::string& err) {
     const JsonValue* v = obj.get(key);
@@ -432,6 +549,9 @@ bool resolve_under(const fs::path& root_abs, const std::string& rel, const std::
     return true;
 }
 
+uint16_t le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
 uint32_t le32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
@@ -528,6 +648,35 @@ bool parse_plane(const JsonValue& tensor_obj, const std::string& key, const std:
 
 // ---- family hooks -------------------------------------------------------------------------------------------
 
+bool validate_lfm3_tokenizer_json(const std::string& text, const std::string& label, std::string& err) {
+    if (text.empty()) {
+        err = "LFM3 tokenizer file is empty: " + label;
+        return false;
+    }
+    JsonValue root;
+    JsonParser p(text);
+    std::string perr;
+    if (!p.parse(root, perr)) {
+        err = label + ": " + perr;
+        return false;
+    }
+    if (!root.is_object()) {
+        err = "LFM3 tokenizer file must be a JSON object: " + label;
+        return false;
+    }
+    const JsonValue* model = root.get("model");
+    if (!model || !model->is_object()) {
+        err = "LFM3 tokenizer file has no 'model' object: " + label;
+        return false;
+    }
+    const JsonValue* type = model->get("type");
+    if (!type || !type->is_string() || type->str != "BPE") {
+        err = "LFM3 tokenizer model.type must be 'BPE' (GPT-2 byte-level BPE): " + label;
+        return false;
+    }
+    return true;
+}
+
 bool validate_lfm3_tokenizer(const fs::path& path, std::string& err) {
     fs::path file = path;
     std::error_code ec;
@@ -538,39 +687,30 @@ bool validate_lfm3_tokenizer(const fs::path& path, std::string& err) {
         err = "LFM3 tokenizer file is missing: " + file.string();
         return false;
     }
-    if (fs::file_size(file, ec) == 0 || ec) {
-        err = "LFM3 tokenizer file is empty: " + file.string();
-        return false;
-    }
+    std::string text;
+    if (!read_text_file(file, text, err)) return false;
     // Validate content/schema regardless of file extension: an unsupported or garbage tokenizer file is refused
     // fail-closed rather than trusted by name.
-    JsonValue root;
-    if (!parse_json_file(file, root, err)) return false;
-    if (!root.is_object()) {
-        err = "LFM3 tokenizer file must be a JSON object: " + file.string();
-        return false;
-    }
-    const JsonValue* model = root.get("model");
-    if (!model || !model->is_object()) {
-        err = "LFM3 tokenizer file has no 'model' object: " + file.string();
-        return false;
-    }
-    const JsonValue* type = model->get("type");
-    if (!type || !type->is_string() || type->str != "BPE") {
-        err = "LFM3 tokenizer model.type must be 'BPE' (GPT-2 byte-level BPE): " + file.string();
-        return false;
-    }
-    return true;
+    return validate_lfm3_tokenizer_json(text, file.string(), err);
 }
 
-bool validate_lfm3_config(const fs::path& path, std::string& err) {
-    JsonValue root;
-    if (!parse_json_file(path, root, err)) return false;
-    if (!root.is_object()) {
-        err = "LFM3 config.json must be a JSON object: " + path.string();
+bool validate_lfm3_config_json(const std::string& text, const std::string& label, std::string& err) {
+    if (text.empty()) {
+        err = "LFM3 config.json is empty: " + label;
         return false;
     }
-    const std::string where = path.string();
+    JsonValue root;
+    JsonParser p(text);
+    std::string perr;
+    if (!p.parse(root, perr)) {
+        err = label + ": " + perr;
+        return false;
+    }
+    if (!root.is_object()) {
+        err = "LFM3 config.json must be a JSON object: " + label;
+        return false;
+    }
+    const std::string where = label;
     std::string model_type;
     if (!require_string(root, "model_type", where, model_type, err)) return false;
     if (model_type != "lfm3") {
@@ -624,9 +764,27 @@ bool validate_lfm3_config(const fs::path& path, std::string& err) {
     return true;
 }
 
+bool validate_lfm3_config(const fs::path& path, std::string& err) {
+    std::string text;
+    if (!read_text_file(path, text, err)) return false;
+    return validate_lfm3_config_json(text, path.string(), err);
+}
+
 bool validate_lfm3_pack(const Exl3Pack& pack, std::string& err) {
-    if (!validate_lfm3_config(pack.config_path, err)) return false;
-    if (!validate_lfm3_tokenizer(pack.tokenizer_path, err)) return false;
+    if (pack.config_embedded) {
+        if (!validate_lfm3_config_json(pack.config_json, pack.config_source.empty() ? "embedded config.json" : pack.config_source, err))
+            return false;
+    } else if (!validate_lfm3_config(pack.config_path, err)) {
+        return false;
+    }
+    if (pack.tokenizer_embedded) {
+        if (!validate_lfm3_tokenizer_json(pack.tokenizer_json,
+                                          pack.tokenizer_source.empty() ? "embedded tokenizer.json" : pack.tokenizer_source,
+                                          err))
+            return false;
+    } else if (!validate_lfm3_tokenizer(pack.tokenizer_path, err)) {
+        return false;
+    }
     // LFM3 bootstrap layer kinds: at least one layer and every tensor name must be a recognized LFM3 name family.
     // This is intentionally a family-surface check, not a full tensor table: the EXL3 pack may quantize any matrix
     // whose axes are multiples of 128 and leave the rest dense.
@@ -643,6 +801,985 @@ const Exl3FamilyHooks g_family_hooks[] = {
     {"lfm3", "LFM3 (LFM3-Omni-2B bootstrap)", true, validate_lfm3_pack},
     {"qwen4exp", "Qwen3.8-Flash-Next (QFN)", false, nullptr},
 };
+
+// ---- canonical single-file UHX3PACK v1 validation (docs/EXL3_PACK_FORMAT.md) ---------------------------------
+
+bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool canonical_range(uint64_t off, uint64_t bytes, uint64_t data_offset, uint64_t file_bytes, bool require_data,
+                     const std::string& what, std::string& err) {
+    if (require_data && off < data_offset) {
+        err = what + ": offset before data section";
+        return false;
+    }
+    if (off > file_bytes || bytes > file_bytes - off) {
+        err = what + ": range past end of file";
+        return false;
+    }
+    return true;
+}
+
+bool read_stream_range(std::ifstream& fp, uint64_t off, uint64_t len, std::string& out, uint64_t cap,
+                       const std::string& what, std::string& err) {
+    if (len > cap) {
+        err = what + ": exceeds " + std::to_string(cap) + "-byte metadata cap";
+        return false;
+    }
+    if (len > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        err = what + ": length too large";
+        return false;
+    }
+    out.assign(static_cast<size_t>(len), '\0');
+    if (len == 0) return true;
+    fp.clear();
+    fp.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+    if (!fp) {
+        err = what + ": seek failed";
+        return false;
+    }
+    fp.read(out.data(), static_cast<std::streamsize>(len));
+    if (!fp || static_cast<uint64_t>(fp.gcount()) != len) {
+        err = what + ": short read";
+        return false;
+    }
+    return true;
+}
+
+bool canonical_matrix_blob_bytes(int64_t k, int64_t n, int64_t k2, uint64_t& out) {
+    if (k <= 0 || n <= 0 || !exl3_valid_k2(static_cast<int>(k2))) return false;
+    uint64_t tiles = 0, trellis = 0, suh = 2u * static_cast<uint64_t>(k), svh = 2u * static_cast<uint64_t>(n);
+    if (!mul_u64(static_cast<uint64_t>(k / 16), static_cast<uint64_t>(n / 16), tiles) ||
+        !mul_u64(tiles, static_cast<uint64_t>(16) * static_cast<uint64_t>(k2), trellis))
+        return false;
+    uint64_t total = 0;
+    if (!add_u64(suh, svh, total) || !add_u64(total, trellis, out)) return false;
+    return true;
+}
+
+bool canonical_align64(uint64_t v, uint64_t& out) {
+    if (v > std::numeric_limits<uint64_t>::max() - 63u) return false;
+    out = ((v + 63u) / 64u) * 64u;
+    return true;
+}
+
+bool canon_j_str(const JsonValue& o, const char* key, std::string& out, const std::string& pfx,
+                 std::string& err, bool required = true) {
+    const JsonValue* v = o.get(key);
+    if (!v) {
+        if (!required) return true;
+        err = pfx + "missing field '" + key + "'";
+        return false;
+    }
+    if (!v->is_string()) {
+        err = pfx + "field '" + key + "' is not a string";
+        return false;
+    }
+    out = v->str;
+    return true;
+}
+
+bool canon_j_int(const JsonValue& o, const char* key, int64_t& out, const std::string& pfx, std::string& err,
+                 bool required = true) {
+    const JsonValue* v = o.get(key);
+    if (!v) {
+        if (!required) return true;
+        err = pfx + "missing field '" + key + "'";
+        return false;
+    }
+    if (!json_i64(*v, out)) {
+        err = pfx + "field '" + key + "' is not an integer";
+        return false;
+    }
+    return true;
+}
+
+bool canon_j_bool(const JsonValue& o, const char* key, bool& out, const std::string& pfx, std::string& err,
+                  bool required = false) {
+    const JsonValue* v = o.get(key);
+    if (!v) {
+        if (!required) return true;
+        err = pfx + "missing field '" + key + "'";
+        return false;
+    }
+    if (!json_bool(*v, out)) {
+        err = pfx + "field '" + key + "' is not a bool";
+        return false;
+    }
+    return true;
+}
+
+bool canon_i32_pos(int64_t v) { return v > 0 && v <= std::numeric_limits<int32_t>::max(); }
+bool canon_i32_nonneg(int64_t v) { return v >= 0 && v <= std::numeric_limits<int32_t>::max(); }
+bool canon_place_ok(int64_t p) { return p >= 0 && p <= 4; }
+
+bool canonical_read_tables(std::ifstream& fp, uint64_t tables_offset, uint64_t tables_bytes, uint64_t file_bytes,
+                           uint64_t data_offset, const JsonValue& lays, std::vector<Exl3ExpertLayoutDesc>& out_layouts,
+                           std::string& err) {
+    if (!lays.is_array()) {
+        err = "manifest: expert_layouts is not an array";
+        return false;
+    }
+    std::set<int> layers;
+    for (const JsonValue& lo : lays.array) {
+        if (!lo.is_object()) {
+            err = "manifest: expert layout not object";
+            return false;
+        }
+        Exl3ExpertLayoutDesc lay;
+        int64_t layer = 0, n_experts = 0, n_embd = 0, n_ff = 0, recbytes = 0, toff = 0, tbytes = 0, pdef = 0;
+        std::string pfx = "expert layout: ";
+        if (!canon_j_str(lo, "name", lay.name, pfx, err) || !canon_j_int(lo, "layer", layer, pfx, err) ||
+            !canon_j_int(lo, "n_experts", n_experts, pfx, err) ||
+            !canon_j_int(lo, "n_embd", n_embd, pfx, err) || !canon_j_int(lo, "n_ff", n_ff, pfx, err) ||
+            !canon_j_int(lo, "record_bytes", recbytes, pfx, err) ||
+            !canon_j_int(lo, "table_offset", toff, pfx, err) ||
+            !canon_j_int(lo, "table_bytes", tbytes, pfx, err) ||
+            !canon_j_int(lo, "placement_default", pdef, pfx, err, false)) {
+            return false;
+        }
+        pfx = "expert layout '" + lay.name + "': ";
+        if (lay.name.empty()) {
+            err = "expert layout: empty name";
+            return false;
+        }
+        if (!canon_i32_nonneg(layer) || !canon_i32_pos(n_experts) || !canon_i32_pos(n_embd) ||
+            !canon_i32_pos(n_ff) || n_embd % kExl3Hadamard || n_ff % kExl3Hadamard) {
+            err = pfx + "bad expert/layer dims";
+            return false;
+        }
+        if (recbytes != static_cast<int64_t>(kExl3ExpertRecordBytes)) {
+            err = pfx + "record_bytes != 32";
+            return false;
+        }
+        uint64_t expect_tbytes = 0;
+        if (!mul_u64(static_cast<uint64_t>(n_experts), kExl3ExpertRecordBytes, expect_tbytes) ||
+            static_cast<uint64_t>(tbytes) != expect_tbytes) {
+            err = pfx + "table_bytes != n_experts*32";
+            return false;
+        }
+        if (expect_tbytes > kMaxMetadataBytes) {
+            err = pfx + "expert layout table exceeds 64 MiB cap";
+            return false;
+        }
+        if (!canon_place_ok(pdef)) {
+            err = pfx + "bad placement_default";
+            return false;
+        }
+        if (toff < 0 || tbytes < 0) {
+            err = pfx + "negative table offset/bytes";
+            return false;
+        }
+        uint64_t table_end = 0, tables_end = 0;
+        if (!add_u64(static_cast<uint64_t>(toff), static_cast<uint64_t>(tbytes), table_end) ||
+            !add_u64(tables_offset, tables_bytes, tables_end) ||
+            static_cast<uint64_t>(toff) < tables_offset || table_end > tables_end) {
+            err = pfx + "expert table not contained in header tables section";
+            return false;
+        }
+        if (layers.count(static_cast<int>(layer))) {
+            err = pfx + "duplicate expert layout layer";
+            return false;
+        }
+        const JsonValue* roles = lo.get("roles");
+        if (!roles || !roles->is_array() || roles->array.size() != 3) {
+            err = pfx + "roles array must have 3 entries";
+            return false;
+        }
+        for (const JsonValue& ro : roles->array) {
+            if (!ro.is_object()) {
+                err = pfx + "role entry not object";
+                return false;
+            }
+            Exl3ExpertRole r;
+            int64_t rk = 0, rn = 0;
+            std::string src;
+            if (!canon_j_str(ro, "role", r.role, pfx, err) || !canon_j_int(ro, "k", rk, pfx, err) ||
+                !canon_j_int(ro, "n", rn, pfx, err) || !canon_j_str(ro, "type_source", src, pfx, err))
+                return false;
+            if ((src != "gu_type" && src != "d_type") || !canon_i32_pos(rk) || !canon_i32_pos(rn)) {
+                err = pfx + "bad role type_source/dims";
+                return false;
+            }
+            r.k = static_cast<int>(rk);
+            r.n = static_cast<int>(rn);
+            r.uses_gu = (src == "gu_type");
+            lay.roles.push_back(std::move(r));
+        }
+        if (lay.roles[0].role != "gate" || lay.roles[1].role != "up" || lay.roles[2].role != "down" ||
+            !lay.roles[0].uses_gu || !lay.roles[1].uses_gu || lay.roles[2].uses_gu ||
+            lay.roles[0].k != static_cast<int>(n_embd) || lay.roles[0].n != static_cast<int>(n_ff) ||
+            lay.roles[1].k != static_cast<int>(n_embd) || lay.roles[1].n != static_cast<int>(n_ff) ||
+            lay.roles[2].k != static_cast<int>(n_ff) || lay.roles[2].n != static_cast<int>(n_embd)) {
+            err = pfx + "roles must be gate[k=n_embd,n=n_ff], up[same], down[k=n_ff,n=n_embd]";
+            return false;
+        }
+        lay.layer = static_cast<int>(layer);
+        lay.n_experts = static_cast<int>(n_experts);
+        lay.n_embd = static_cast<int>(n_embd);
+        lay.n_ff = static_cast<int>(n_ff);
+        lay.record_bytes = static_cast<uint32_t>(recbytes);
+        lay.table_offset = static_cast<uint64_t>(toff);
+        lay.table_bytes = static_cast<uint64_t>(tbytes);
+        lay.placement_default = static_cast<int16_t>(pdef);
+        lay.records.reserve(static_cast<size_t>(n_experts));
+        uint8_t raw[kExl3ExpertRecordBytes];
+        for (int64_t e = 0; e < n_experts; ++e) {
+            const uint64_t rec_off = lay.table_offset + static_cast<uint64_t>(e) * kExl3ExpertRecordBytes;
+            fp.clear();
+            fp.seekg(static_cast<std::streamoff>(rec_off), std::ios::beg);
+            fp.read(reinterpret_cast<char*>(raw), sizeof raw);
+            if (!fp || static_cast<size_t>(fp.gcount()) != sizeof raw) {
+                err = pfx + "short layout table read";
+                return false;
+            }
+            Exl3ExpertRecord r;
+            r.offset = le64(raw + 0);
+            r.blob_bytes = le32(raw + 8);
+            r.gate_up_bytes = le32(raw + 12);
+            r.gu_type = le16(raw + 16);
+            r.d_type = le16(raw + 18);
+            r.placement = static_cast<int16_t>(le16(raw + 20));
+            r.flags = le16(raw + 22);
+            r.reserved = le64(raw + 24);
+            int gcb = 0, gk2 = 0, dcb = 0, dk2 = 0;
+            if (!exl3_parse_type_id(r.gu_type, gcb, gk2) || !exl3_parse_type_id(r.d_type, dcb, dk2)) {
+                err = pfx + "invalid expert type tag";
+                return false;
+            }
+            if (((gk2 == 3 || gk2 == 5 || gk2 == 7) && gcb != 2) ||
+                ((dk2 == 3 || dk2 == 5 || dk2 == 7) && dcb != 2)) {
+                err = pfx + "half-step expert k2 requires mul1 (cb=2)";
+                return false;
+            }
+            if (!canon_place_ok(r.placement) || r.flags != 0 || r.reserved != 0) {
+                err = pfx + "bad record placement/flags/reserved";
+                return false;
+            }
+            uint64_t gate_bytes = 0, down_bytes = 0, gate_aligned = 0, up_aligned = 0, gate_up = 0, blob = 0;
+            if (!canonical_matrix_blob_bytes(n_embd, n_ff, gk2, gate_bytes) ||
+                !canonical_matrix_blob_bytes(n_ff, n_embd, dk2, down_bytes) ||
+                !canonical_align64(gate_bytes, gate_aligned) || !canonical_align64(gate_bytes, up_aligned) ||
+                !add_u64(gate_aligned, up_aligned, gate_up) || !add_u64(gate_up, down_bytes, blob)) {
+                err = pfx + "expert blob size overflow";
+                return false;
+            }
+            if (r.gate_up_bytes != gate_up) {
+                err = pfx + "gate_up_bytes mismatch";
+                return false;
+            }
+            if (r.blob_bytes != blob) {
+                err = pfx + "blob_bytes mismatch";
+                return false;
+            }
+            if (r.offset % 64u != 0) {
+                err = pfx + "expert offset not 64-byte aligned";
+                return false;
+            }
+            if (!canonical_range(r.offset, r.blob_bytes, data_offset, file_bytes, true, pfx, err)) return false;
+            lay.records.push_back(r);
+        }
+        layers.insert(lay.layer);
+        out_layouts.push_back(std::move(lay));
+    }
+    return true;
+}
+
+bool validate_metadata_json_object(const std::string& text, const std::string& label, std::string& err);
+
+bool load_canonical_pack(const fs::path& canonical_path, Exl3Pack& out, std::string& err) {
+    std::error_code ec;
+    if (!fs::exists(canonical_path, ec) || !fs::is_regular_file(canonical_path, ec)) {
+        err = "canonical EXL3 pack does not exist or is not a regular file: " + canonical_path.string();
+        return false;
+    }
+    std::ifstream fp(canonical_path, std::ios::binary);
+    if (!fp.is_open()) {
+        err = "cannot open canonical EXL3 pack: " + canonical_path.string();
+        return false;
+    }
+    fp.seekg(0, std::ios::end);
+    const std::streamoff sz_off = fp.tellg();
+    if (sz_off < 0) {
+        err = "cannot determine canonical EXL3 pack size: " + canonical_path.string();
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(sz_off);
+    if (file_size < kExl3CanonicalHeaderBytes) {
+        err = "pack: file shorter than header";
+        return false;
+    }
+    fp.seekg(0, std::ios::beg);
+    uint8_t hdr[kExl3CanonicalHeaderBytes];
+    fp.read(reinterpret_cast<char*>(hdr), sizeof hdr);
+    if (!fp || fp.gcount() != static_cast<std::streamsize>(sizeof hdr)) {
+        err = "pack: short header read";
+        return false;
+    }
+    if (std::memcmp(hdr, kExl3CanonicalMagic, 8) != 0) {
+        err = "pack: bad magic";
+        return false;
+    }
+    const uint32_t version = le32(hdr + 8);
+    const uint32_t header_bytes = le32(hdr + 12);
+    const uint32_t flags = le32(hdr + 16);
+    const uint32_t reserved0 = le32(hdr + 20);
+    const uint64_t manifest_offset = le64(hdr + 24);
+    const uint64_t manifest_bytes = le64(hdr + 32);
+    const uint64_t tables_offset = le64(hdr + 40);
+    const uint64_t tables_bytes = le64(hdr + 48);
+    const uint64_t data_offset = le64(hdr + 56);
+    const uint64_t file_bytes = le64(hdr + 64);
+    const uint32_t alignment = le32(hdr + 72);
+    const uint32_t reserved1 = le32(hdr + 76);
+    if (version != kExl3CanonicalFileVersion) {
+        err = "pack: unsupported format version";
+        return false;
+    }
+    if (header_bytes != kExl3CanonicalHeaderBytes) {
+        err = "pack: bad header_bytes";
+        return false;
+    }
+    if (flags != kExl3CanonicalFlagsAllowed) {
+        err = "pack: unsupported header flags";
+        return false;
+    }
+    if (reserved0 != 0 || reserved1 != 0) {
+        err = "pack: header reserved field is non-zero";
+        return false;
+    }
+    if (alignment < kExl3CanonicalAlignmentMin || alignment > kExl3CanonicalAlignmentMax ||
+        (alignment & (alignment - 1u)) != 0) {
+        err = "pack: bad alignment";
+        return false;
+    }
+    if (file_bytes != file_size) {
+        err = "pack: file size != header file_bytes";
+        return false;
+    }
+    if (data_offset < kExl3CanonicalHeaderBytes || data_offset % alignment != 0 || data_offset > file_bytes) {
+        err = "pack: bad data_offset";
+        return false;
+    }
+    if (manifest_offset < kExl3CanonicalHeaderBytes || tables_offset < kExl3CanonicalHeaderBytes) {
+        err = "pack: section overlaps header";
+        return false;
+    }
+    if ((manifest_offset % 8u) != 0 || (tables_offset % 8u) != 0) {
+        err = "pack: manifest/tables offset not 8-byte aligned";
+        return false;
+    }
+    if (!canonical_range(manifest_offset, manifest_bytes, kExl3CanonicalHeaderBytes, file_bytes, false, "manifest",
+                         err))
+        return false;
+    if (!canonical_range(tables_offset, tables_bytes, kExl3CanonicalHeaderBytes, file_bytes, false, "tables", err))
+        return false;
+    if (manifest_bytes && tables_bytes) {
+        uint64_t m_end = 0, t_end = 0;
+        if (add_u64(manifest_offset, manifest_bytes, m_end) && add_u64(tables_offset, tables_bytes, t_end) &&
+            manifest_offset < t_end && tables_offset < m_end) {
+            err = "pack: manifest/tables overlap";
+            return false;
+        }
+    }
+    std::string manifest;
+    if (!read_stream_range(fp, manifest_offset, manifest_bytes, manifest, kMaxMetadataBytes, "manifest", err))
+        return false;
+    JsonValue root;
+    {
+        JsonParser p(manifest);
+        std::string perr;
+        if (!p.parse(root, perr)) {
+            err = "manifest: " + perr;
+            return false;
+        }
+    }
+    if (!root.is_object()) {
+        err = "manifest: root is not an object";
+        return false;
+    }
+    std::string fmt;
+    int64_t mver = 0;
+    if (!canon_j_str(root, "format", fmt, "manifest: ", err) ||
+        !canon_j_int(root, "version", mver, "manifest: ", err))
+        return false;
+    if (fmt != "uh-exl3-pack" || mver != static_cast<int64_t>(kExl3CanonicalFileVersion)) {
+        err = "manifest: format/version mismatch";
+        return false;
+    }
+    std::string model_config_json;
+    const JsonValue* mc = root.get("model_config");
+    if (mc) {
+        if (!mc->is_object() && mc->type != JsonValue::Type::Null) {
+            err = "manifest: model_config is not an object";
+            return false;
+        }
+        if (mc->is_object()) model_config_json = json_dump_text(*mc);
+    }
+    std::vector<Exl3MatrixDesc> matrices;
+    std::vector<Exl3DenseDesc> dense;
+    std::vector<Exl3EmbeddingDesc> embeddings;
+    const JsonValue* tensors = root.get("tensors");
+    if (!tensors || !tensors->is_array()) {
+        err = "manifest: missing tensors array";
+        return false;
+    }
+    for (size_t idx = 0; idx < tensors->array.size(); ++idx) {
+        const JsonValue& t = tensors->array[idx];
+        if (!t.is_object()) {
+            err = "manifest: tensor entry not object";
+            return false;
+        }
+        std::string name, kind;
+        if (!canon_j_str(t, "name", name, "manifest: ", err) ||
+            !canon_j_str(t, "kind", kind, "manifest: ", err))
+            return false;
+        if (name.empty()) {
+            err = "manifest: empty tensor name";
+            return false;
+        }
+        const std::string pfx = "tensor '" + name + "': ";
+        if (kind == "exl3_matrix") {
+            Exl3MatrixDesc m;
+            m.name = name;
+            int64_t k = 0, n = 0, k2 = 0, cb = 0, type_id = 0, bo = 0, bb = 0, po = 0;
+            int64_t bias_off = 0, bias_bytes = 0;
+            if (!canon_j_int(t, "k", k, pfx, err) || !canon_j_int(t, "n", n, pfx, err) ||
+                !canon_j_int(t, "k2", k2, pfx, err) || !canon_j_int(t, "cb", cb, pfx, err) ||
+                !canon_j_int(t, "type_id", type_id, pfx, err) ||
+                !canon_j_int(t, "blob_offset", bo, pfx, err) ||
+                !canon_j_int(t, "blob_bytes", bb, pfx, err) ||
+                !canon_j_int(t, "placement", po, pfx, err) ||
+                !canon_j_int(t, "bias_offset", bias_off, pfx, err, false) ||
+                !canon_j_int(t, "bias_bytes", bias_bytes, pfx, err, false))
+                return false;
+            if (!canon_i32_pos(k) || !canon_i32_pos(n) || k % kExl3Hadamard || n % kExl3Hadamard) {
+                err = pfx + "k/n must be positive multiples of 128 (int32-sized)";
+                return false;
+            }
+            if (!canon_i32_nonneg(k2) || k2 > 32 || !canon_i32_nonneg(cb) || cb > 2 ||
+                !exl3_valid_k2(static_cast<int>(k2))) {
+                err = pfx + "bad k2/cb";
+                return false;
+            }
+            if ((k2 == 3 || k2 == 5 || k2 == 7) && cb != 2) {
+                err = pfx + "half-step k2 requires mul1 (cb=2)";
+                return false;
+            }
+            if (!canon_i32_nonneg(type_id) || type_id > 65535) {
+                err = pfx + "type_id out of range";
+                return false;
+            }
+            const uint16_t expect_tid = exl3_type_id(static_cast<int>(cb), static_cast<int>(k2));
+            if (type_id != expect_tid) {
+                err = pfx + "type_id does not match cb/k2";
+                return false;
+            }
+            const JsonValue* kv = t.get("K");
+            double kfield = 0.0;
+            if (!kv || !json_double(*kv, kfield)) {
+                err = pfx + (kv ? "field 'K' is not a number" : "missing field 'K'");
+                return false;
+            }
+            if (!std::isfinite(kfield) || std::fabs(kfield - exl3_K_of_k2(static_cast<int>(k2))) > 1e-9) {
+                err = pfx + "K field disagrees with k2";
+                return false;
+            }
+            if (!canon_place_ok(po)) {
+                err = pfx + "bad placement";
+                return false;
+            }
+            if (bb < 0 || bo < 0 || bias_off < 0 || bias_bytes < 0) {
+                err = pfx + "negative matrix blob/bias offset or size";
+                return false;
+            }
+            uint64_t want_blob = 0;
+            if (!canonical_matrix_blob_bytes(k, n, k2, want_blob) ||
+                static_cast<uint64_t>(bb) != want_blob) {
+                err = pfx + "blob_bytes does not match geometry";
+                return false;
+            }
+            if (!canonical_range(static_cast<uint64_t>(bo), static_cast<uint64_t>(bb), data_offset, file_bytes,
+                                 true, pfx, err))
+                return false;
+            if (bias_bytes != 0) {
+                if (bias_bytes != 2 * n) {
+                    err = pfx + "bias_bytes != 2*n";
+                    return false;
+                }
+                if (!canonical_range(static_cast<uint64_t>(bias_off), static_cast<uint64_t>(bias_bytes),
+                                     data_offset, file_bytes, true, pfx, err))
+                    return false;
+            } else if (bias_off != 0) {
+                err = pfx + "bias_offset set with zero bias_bytes";
+                return false;
+            }
+            m.k = static_cast<int>(k);
+            m.n = static_cast<int>(n);
+            m.k2 = static_cast<int>(k2);
+            m.cb = static_cast<int>(cb);
+            m.type_id = static_cast<uint16_t>(type_id);
+            m.blob_offset = static_cast<uint64_t>(bo);
+            m.blob_bytes = static_cast<uint64_t>(bb);
+            m.placement = static_cast<int16_t>(po);
+            m.bias_offset = static_cast<uint64_t>(bias_off);
+            m.bias_bytes = static_cast<uint64_t>(bias_bytes);
+            matrices.push_back(std::move(m));
+        } else if (kind == "dense") {
+            Exl3DenseDesc d;
+            d.name = name;
+            int64_t po = 0, bo = 0, bb = 0, rows = 0, cols = 0;
+            if (!canon_j_str(t, "dtype", d.dtype, pfx, err) ||
+                !canon_j_int(t, "blob_offset", bo, pfx, err) ||
+                !canon_j_int(t, "blob_bytes", bb, pfx, err) ||
+                !canon_j_int(t, "placement", po, pfx, err) ||
+                !canon_j_int(t, "rows", rows, pfx, err, false) ||
+                !canon_j_int(t, "cols", cols, pfx, err, false))
+                return false;
+            if (d.dtype.empty() || !canon_i32_nonneg(rows) || !canon_i32_nonneg(cols) || bb < 0 || bo < 0 ||
+                !canon_place_ok(po)) {
+                err = pfx + "bad dense fields";
+                return false;
+            }
+            if (const JsonValue* shp = t.get("shape")) {
+                if (!shp->is_array() || shp->array.empty()) {
+                    err = pfx + "dense shape must be a non-empty array";
+                    return false;
+                }
+                uint64_t elems = 1;
+                for (const JsonValue& dimj : shp->array) {
+                    int64_t dim = 0;
+                    if (!json_i64(dimj, dim) || dim <= 0 || dim > std::numeric_limits<int32_t>::max()) {
+                        err = pfx + "dense shape dimensions must be positive int32 integers";
+                        return false;
+                    }
+                    if (!mul_u64(elems, static_cast<uint64_t>(dim), elems)) {
+                        err = pfx + "dense shape product overflows";
+                        return false;
+                    }
+                    d.shape.push_back(static_cast<uint64_t>(dim));
+                }
+                uint64_t elem_bytes = 0;
+                if (d.dtype == "F16" || d.dtype == "BF16") elem_bytes = 2;
+                else if (d.dtype == "F32") elem_bytes = 4;
+                if (elem_bytes != 0) {
+                    uint64_t want = 0;
+                    if (!mul_u64(elems, elem_bytes, want) || want != static_cast<uint64_t>(bb)) {
+                        err = pfx + "dense shape*dtype size does not match blob_bytes";
+                        return false;
+                    }
+                }
+            }
+            if (!canonical_range(static_cast<uint64_t>(bo), static_cast<uint64_t>(bb), data_offset, file_bytes,
+                                 true, pfx, err))
+                return false;
+            d.rows = static_cast<uint64_t>(rows);
+            d.cols = static_cast<uint64_t>(cols);
+            d.blob_offset = static_cast<uint64_t>(bo);
+            d.blob_bytes = static_cast<uint64_t>(bb);
+            d.placement = static_cast<int16_t>(po);
+            dense.push_back(std::move(d));
+        } else if (kind == "exl3_token_embedding") {
+            Exl3EmbeddingDesc e;
+            e.name = name;
+            e.kind = Exl3EmbeddingKind::TokenEmbedding;
+            int64_t rows = 0, dim = 0, K = 0, k2 = 0, groups = 0, row_words = 0, po = 0;
+            int64_t row_off = 0, row_bytes = 0, signs_off = 0, signs_bytes = 0;
+            bool swappable = true;
+            if (!canon_j_int(t, "rows", rows, pfx, err) || !canon_j_int(t, "dim", dim, pfx, err) ||
+                !canon_j_int(t, "K", K, pfx, err) || !canon_j_int(t, "k2", k2, pfx, err) ||
+                !canon_j_int(t, "groups", groups, pfx, err) ||
+                !canon_j_int(t, "row_words", row_words, pfx, err) ||
+                !canon_j_int(t, "row_offset", row_off, pfx, err) ||
+                !canon_j_int(t, "row_bytes", row_bytes, pfx, err) ||
+                !canon_j_int(t, "signs_offset", signs_off, pfx, err) ||
+                !canon_j_int(t, "signs_bytes", signs_bytes, pfx, err) ||
+                !canon_j_int(t, "placement", po, pfx, err) ||
+                !canon_j_bool(t, "swappable", swappable, pfx, err))
+                return false;
+            if (!canon_i32_pos(rows) || !canon_i32_pos(dim) || !canon_i32_nonneg(K) || K < 1 || K > 8 ||
+                !canon_i32_nonneg(k2) || k2 != 2 * K || !canon_i32_pos(groups) ||
+                !canon_i32_pos(row_words) || row_off < 0 || row_bytes < 0 || signs_off < 0 || signs_bytes < 0) {
+                err = pfx + "bad token embedding shape/K";
+                return false;
+            }
+            const int64_t expect_groups = (dim + kExl3EmbedGroupDim - 1) / kExl3EmbedGroupDim;
+            if (groups != expect_groups) {
+                err = pfx + "groups != ceil(dim/256)";
+                return false;
+            }
+            const int64_t ring_words = 1 + 16 * K;
+            uint64_t group_words = 0, row_span_expect = 0, sign_span = 0;
+            if (!mul_u64(static_cast<uint64_t>(groups), static_cast<uint64_t>(ring_words), group_words) ||
+                static_cast<uint64_t>(row_words) != group_words ||
+                !mul_u64(group_words, 2u, row_span_expect) ||
+                static_cast<uint64_t>(row_bytes) != row_span_expect) {
+                err = pfx + "row_words/row_bytes mismatch";
+                return false;
+            }
+            if (!mul_u64(static_cast<uint64_t>(groups),
+                         static_cast<uint64_t>(kExl3EmbedGroupDim) * 2u, sign_span) ||
+                static_cast<uint64_t>(signs_bytes) != sign_span) {
+                err = pfx + "signs_bytes mismatch";
+                return false;
+            }
+            if (!canon_place_ok(po)) {
+                err = pfx + "bad placement";
+                return false;
+            }
+            uint64_t row_span = 0;
+            if (!mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(row_bytes), row_span) ||
+                !canonical_range(static_cast<uint64_t>(row_off), row_span, data_offset, file_bytes, true, pfx, err))
+                return false;
+            if (!canonical_range(static_cast<uint64_t>(signs_off), static_cast<uint64_t>(signs_bytes), data_offset,
+                                 file_bytes, true, pfx, err))
+                return false;
+            e.rows = static_cast<int>(rows);
+            e.dim = static_cast<int>(dim);
+            e.K = static_cast<int>(K);
+            e.k2 = static_cast<int>(k2);
+            e.groups = static_cast<int>(groups);
+            e.row_words = static_cast<int>(row_words);
+            e.row_offset = static_cast<uint64_t>(row_off);
+            e.row_bytes = static_cast<uint64_t>(row_bytes);
+            e.signs_offset = static_cast<uint64_t>(signs_off);
+            e.signs_bytes = static_cast<uint64_t>(signs_bytes);
+            e.swappable = swappable;
+            e.placement = static_cast<int16_t>(po);
+            embeddings.push_back(std::move(e));
+        } else if (kind == "exl3_ngram_table") {
+            Exl3EmbeddingDesc e;
+            e.name = name;
+            e.kind = Exl3EmbeddingKind::NgramTable;
+            int64_t rows = 0, dim = 0, K = 0, k2 = 0, row_words = 0, po = 0, num_heads = 0;
+            int64_t row_off = 0, row_bytes = 0;
+            int64_t hb_off = 0, hb_bytes = 0, ho_off = 0, ho_bytes = 0, hv_off = 0, hv_bytes = 0;
+            int64_t lm_off = 0, lm_bytes = 0;
+            bool swappable = true;
+            if (!canon_j_int(t, "rows", rows, pfx, err) || !canon_j_int(t, "dim", dim, pfx, err) ||
+                !canon_j_int(t, "K", K, pfx, err) || !canon_j_int(t, "k2", k2, pfx, err) ||
+                !canon_j_int(t, "row_words", row_words, pfx, err) ||
+                !canon_j_int(t, "row_offset", row_off, pfx, err) ||
+                !canon_j_int(t, "row_bytes", row_bytes, pfx, err) ||
+                !canon_j_int(t, "num_heads", num_heads, pfx, err) ||
+                !canon_j_int(t, "head_bias_offset", hb_off, pfx, err) ||
+                !canon_j_int(t, "head_bias_bytes", hb_bytes, pfx, err) ||
+                !canon_j_int(t, "head_offsets_offset", ho_off, pfx, err) ||
+                !canon_j_int(t, "head_offsets_bytes", ho_bytes, pfx, err) ||
+                !canon_j_int(t, "head_vocab_sizes_offset", hv_off, pfx, err) ||
+                !canon_j_int(t, "head_vocab_sizes_bytes", hv_bytes, pfx, err) ||
+                !canon_j_int(t, "layer_multipliers_offset", lm_off, pfx, err) ||
+                !canon_j_int(t, "layer_multipliers_bytes", lm_bytes, pfx, err) ||
+                !canon_j_int(t, "placement", po, pfx, err) ||
+                !canon_j_bool(t, "swappable", swappable, pfx, err))
+                return false;
+            if (!canon_i32_pos(rows) || !canon_i32_pos(dim) || !canon_i32_nonneg(K) || K < 1 || K > 8 ||
+                !canon_i32_nonneg(k2) || k2 != 2 * K || !canon_i32_pos(row_words) ||
+                !canon_i32_pos(num_heads) || row_off < 0 || row_bytes < 0 || hb_off < 0 || hb_bytes < 0 ||
+                ho_off < 0 || ho_bytes < 0 || hv_off < 0 || hv_bytes < 0 || lm_off < 0 || lm_bytes < 0) {
+                err = pfx + "bad ngram shape/K";
+                return false;
+            }
+            uint64_t dk = 0;
+            if (!mul_u64(static_cast<uint64_t>(dim), static_cast<uint64_t>(K), dk) || dk % 16 != 0) {
+                err = pfx + "bad ngram shape/K";
+                return false;
+            }
+            const uint64_t expect_row_words = 1 + dk / 16;
+            if (expect_row_words > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+                static_cast<uint64_t>(row_words) != expect_row_words) {
+                err = pfx + "row_words mismatch";
+                return false;
+            }
+            if (static_cast<uint64_t>(row_bytes) != 2u * static_cast<uint64_t>(row_words)) {
+                err = pfx + "row_bytes mismatch";
+                return false;
+            }
+            uint64_t nh_dim = 0, hb_need = 0, heads8 = 0;
+            if (!mul_u64(static_cast<uint64_t>(num_heads), static_cast<uint64_t>(dim), nh_dim) ||
+                !mul_u64(nh_dim, 2u, hb_need) || !mul_u64(static_cast<uint64_t>(num_heads), 8u, heads8) ||
+                static_cast<uint64_t>(hb_bytes) != hb_need || static_cast<uint64_t>(ho_bytes) != heads8 ||
+                static_cast<uint64_t>(hv_bytes) != heads8 || lm_bytes % 8 != 0) {
+                err = pfx + "bad ngram aux sizes";
+                return false;
+            }
+            if (!canon_place_ok(po)) {
+                err = pfx + "bad placement";
+                return false;
+            }
+            uint64_t row_span = 0;
+            if (!mul_u64(static_cast<uint64_t>(rows), static_cast<uint64_t>(row_bytes), row_span) ||
+                !canonical_range(static_cast<uint64_t>(row_off), row_span, data_offset, file_bytes, true, pfx, err))
+                return false;
+            if (!canonical_range(static_cast<uint64_t>(hb_off), static_cast<uint64_t>(hb_bytes), data_offset,
+                                 file_bytes, true, pfx, err) ||
+                !canonical_range(static_cast<uint64_t>(ho_off), static_cast<uint64_t>(ho_bytes), data_offset,
+                                 file_bytes, true, pfx, err) ||
+                !canonical_range(static_cast<uint64_t>(hv_off), static_cast<uint64_t>(hv_bytes), data_offset,
+                                 file_bytes, true, pfx, err) ||
+                !canonical_range(static_cast<uint64_t>(lm_off), static_cast<uint64_t>(lm_bytes), data_offset,
+                                 file_bytes, true, pfx, err))
+                return false;
+            if (const JsonValue* hj = t.get("hash")) {
+                if (!hj->is_object()) {
+                    err = pfx + "hash is not an object";
+                    return false;
+                }
+                if (const JsonValue* cbj = hj->get("codebook")) {
+                    if (!cbj->is_string() || cbj->str != "mul1") {
+                        err = pfx + "ngram hash codebook must be 'mul1' in pack v1";
+                        return false;
+                    }
+                }
+                e.hash_json = json_dump_text(*hj);
+            }
+            e.rows = static_cast<int>(rows);
+            e.dim = static_cast<int>(dim);
+            e.K = static_cast<int>(K);
+            e.k2 = static_cast<int>(k2);
+            e.row_words = static_cast<int>(row_words);
+            e.row_offset = static_cast<uint64_t>(row_off);
+            e.row_bytes = static_cast<uint64_t>(row_bytes);
+            e.num_heads = static_cast<int>(num_heads);
+            e.head_bias_offset = static_cast<uint64_t>(hb_off);
+            e.head_bias_bytes = static_cast<uint64_t>(hb_bytes);
+            e.head_offsets_offset = static_cast<uint64_t>(ho_off);
+            e.head_offsets_bytes = static_cast<uint64_t>(ho_bytes);
+            e.head_vocab_sizes_offset = static_cast<uint64_t>(hv_off);
+            e.head_vocab_sizes_bytes = static_cast<uint64_t>(hv_bytes);
+            e.layer_multipliers_offset = static_cast<uint64_t>(lm_off);
+            e.layer_multipliers_bytes = static_cast<uint64_t>(lm_bytes);
+            e.swappable = swappable;
+            e.placement = static_cast<int16_t>(po);
+            embeddings.push_back(std::move(e));
+        } else {
+            err = pfx + "unknown tensor kind '" + kind + "'";
+            return false;
+        }
+    }
+    std::vector<Exl3AuxFileDesc> aux_files;
+    if (const JsonValue* files = root.get("files")) {
+        if (!files->is_array()) {
+            err = "manifest: files is not an array";
+            return false;
+        }
+        for (const JsonValue& f : files->array) {
+            if (!f.is_object()) {
+                err = "manifest: file entry not object";
+                return false;
+            }
+            Exl3AuxFileDesc a;
+            int64_t off = 0, bytes = 0;
+            if (!canon_j_str(f, "name", a.name, "manifest: ", err) ||
+                !canon_j_int(f, "blob_offset", off, "manifest: ", err) ||
+                !canon_j_int(f, "blob_bytes", bytes, "manifest: ", err))
+                return false;
+            if (!safe_aux_name(a.name) || bytes < 0 || off < 0) {
+                err = "manifest: bad/unsafe aux file entry '" + a.name + "'";
+                return false;
+            }
+            if (static_cast<uint64_t>(bytes) > kMaxMetadataBytes) {
+                err = "manifest: aux file '" + a.name + "' exceeds 64 MiB cap";
+                return false;
+            }
+            for (const auto& prev : aux_files) {
+                if (prev.name == a.name) {
+                    err = "manifest: duplicate aux file name '" + a.name + "'";
+                    return false;
+                }
+            }
+            if (!canonical_range(static_cast<uint64_t>(off), static_cast<uint64_t>(bytes), data_offset, file_bytes,
+                                 true, "file '" + a.name + "'", err))
+                return false;
+            a.offset = static_cast<uint64_t>(off);
+            a.bytes = static_cast<uint64_t>(bytes);
+            aux_files.push_back(std::move(a));
+        }
+    }
+    std::vector<Exl3ExpertLayoutDesc> expert_layouts;
+    if (const JsonValue* lays = root.get("expert_layouts")) {
+        if (!canonical_read_tables(fp, tables_offset, tables_bytes, file_bytes, data_offset, *lays, expert_layouts,
+                                   err))
+            return false;
+    }
+    {
+        std::set<std::string> names;
+        auto add_name = [&](const std::string& nm, const char* what) -> bool {
+            if (!names.insert(nm).second) {
+                err = std::string("duplicate tensor name '") + nm + "' (" + what + ")";
+                return false;
+            }
+            return true;
+        };
+        for (const auto& m : matrices)
+            if (!add_name(m.name, "matrix")) return false;
+        for (const auto& d : dense)
+            if (!add_name(d.name, "dense")) return false;
+        for (const auto& e : embeddings)
+            if (!add_name(e.name, "embedding")) return false;
+    }
+    // Resolve embedded config/tokenizer sidecars.  Both are required for the config/family surface; CLI/env
+    // overrides (resolve_exl3_assets) can replace them with external files.
+    std::string config_json, tokenizer_json, config_source, tokenizer_source;
+    if (!model_config_json.empty()) {
+        config_json = model_config_json;
+        config_source = "manifest:model_config";
+    } else {
+        const Exl3AuxFileDesc* cfg_aux = nullptr;
+        for (const auto& a : aux_files)
+            if (a.name == "config.json") {
+                cfg_aux = &a;
+                break;
+            }
+        if (!cfg_aux) {
+            err = "canonical pack has no config (manifest model_config or aux config.json)";
+            return false;
+        }
+        if (!read_stream_range(fp, cfg_aux->offset, cfg_aux->bytes, config_json, kMaxMetadataBytes,
+                               "aux " + cfg_aux->name, err))
+            return false;
+        config_source = "aux:" + cfg_aux->name;
+    }
+    const Exl3AuxFileDesc* tok_aux = nullptr;
+    for (const auto& a : aux_files)
+        if (a.name == "tokenizer.json") {
+            tok_aux = &a;
+            break;
+        }
+    if (!tok_aux) {
+        for (const auto& a : aux_files)
+            if (ends_with(a.name, "tokenizer.json")) {
+                tok_aux = &a;
+                break;
+            }
+    }
+    if (!tok_aux) {
+        err = "canonical pack has no tokenizer.json aux file";
+        return false;
+    }
+    if (!read_stream_range(fp, tok_aux->offset, tok_aux->bytes, tokenizer_json, kMaxMetadataBytes,
+                           "aux " + tok_aux->name, err))
+        return false;
+    tokenizer_source = "aux:" + tok_aux->name;
+
+    // Family derivation: optional manifest "family", else model_type in manifest model_config / aux config.json.
+    std::string family;
+    if (const JsonValue* fv = root.get("family")) {
+        if (!fv->is_string()) {
+            err = "manifest: 'family' must be a string";
+            return false;
+        }
+        family = fv->str;
+    }
+    auto derive_model_type = [&](const std::string& text, const std::string& label, bool& had_key,
+                                 std::string& value, std::string& e) -> bool {
+        had_key = false;
+        JsonValue doc;
+        JsonParser p(text);
+        std::string perr;
+        if (!p.parse(doc, perr)) {
+            e = label + ": " + perr;
+            return false;
+        }
+        if (!doc.is_object()) {
+            e = label + " must be a JSON object";
+            return false;
+        }
+        if (const JsonValue* mt = doc.get("model_type")) {
+            had_key = true;
+            if (!mt->is_string()) {
+                e = label + ": 'model_type' must be a string";
+                return false;
+            }
+            value = mt->str;
+        }
+        return true;
+    };
+    if (family.empty()) {
+        bool had = false;
+        std::string mt;
+        if (!derive_model_type(config_json, config_source, had, mt, err)) return false;
+        if (had) family = mt;
+    }
+    if (!validate_metadata_json_object(config_json, config_source, err)) return false;
+    if (!validate_metadata_json_object(tokenizer_json, tokenizer_source, err)) return false;
+
+    out = Exl3Pack{};
+    out.schema = Exl3PackSchema::CanonicalSingleFileV1;
+    out.manifest.format = "uh-exl3-pack";
+    out.manifest.version = 1;
+    out.manifest.family = family;
+    if (const JsonValue* mn = root.get("model_name")) {
+        if (!mn->is_string()) {
+            err = "manifest: 'model_name' must be a string";
+            return false;
+        }
+        out.manifest.model_name = mn->str;
+    }
+    out.root_dir = canonical_path.parent_path().string();
+    out.manifest_path = canonical_path.string();
+    out.pack_path = canonical_path.string();
+    out.raw_manifest_json = manifest;
+    out.model_config_json = model_config_json;
+    out.matrices = std::move(matrices);
+    out.dense = std::move(dense);
+    out.embeddings = std::move(embeddings);
+    out.expert_layouts = std::move(expert_layouts);
+    out.aux_files = std::move(aux_files);
+    out.config_json = std::move(config_json);
+    out.tokenizer_json = std::move(tokenizer_json);
+    out.config_embedded = true;
+    out.tokenizer_embedded = true;
+    out.config_source = std::move(config_source);
+    out.tokenizer_source = std::move(tokenizer_source);
+    out.exl3_tensors = out.matrices.size();
+    out.dense_tensors = out.dense.size();
+    for (const auto& m : out.matrices) {
+        if (!add_u64(out.exl3_bytes, m.blob_bytes, out.exl3_bytes)) {
+            err = "total EXL3 bytes overflows uint64";
+            return false;
+        }
+        if (m.bias_bytes && !add_u64(out.exl3_bytes, m.bias_bytes, out.exl3_bytes)) {
+            err = "total EXL3 bytes overflows uint64";
+            return false;
+        }
+    }
+    for (const auto& d : out.dense) {
+        if (!add_u64(out.dense_bytes, d.blob_bytes, out.dense_bytes)) {
+            err = "total dense bytes overflows uint64";
+            return false;
+        }
+    }
+    if (!family.empty()) {
+        const Exl3FamilyHooks* hook = exl3_family_hooks(family);
+        if (!hook || !hook->implemented) {
+            err = canonical_path.string() + ": " + exl3_family_refusal(family);
+            return false;
+        }
+        if (!hook->validate(out, err)) return false;
+    }
+    return true;
+}
+
+bool validate_metadata_json_object(const std::string& text, const std::string& label, std::string& err) {
+    if (text.empty()) {
+        err = label + ": empty metadata JSON";
+        return false;
+    }
+    JsonValue doc;
+    JsonParser p(text);
+    std::string perr;
+    if (!p.parse(doc, perr)) {
+        err = label + ": " + perr;
+        return false;
+    }
+    if (!doc.is_object()) {
+        err = label + ": metadata JSON must be an object";
+        return false;
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -703,6 +1840,23 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
     if (!fs::exists(input, ec)) {
         err = "EXL3 pack path does not exist: " + path;
         return false;
+    }
+    // Schema dispatch: canonical single-file UHX3PACK v1 (preferred) vs explicit legacy directory adapter.
+    if (!fs::is_directory(input, ec) && fs::is_regular_file(input, ec)) {
+        std::ifstream probe(input, std::ios::binary);
+        char magic[8] = {};
+        probe.read(magic, sizeof magic);
+        const bool magic_ok = probe.gcount() == static_cast<std::streamsize>(sizeof magic) &&
+                              std::memcmp(magic, kExl3CanonicalMagic, sizeof kExl3CanonicalMagic) == 0;
+        const bool looks_canonical = magic_ok || input.extension() == ".exl3pack";
+        if (looks_canonical) {
+            fs::path canon = fs::weakly_canonical(fs::absolute(input).lexically_normal(), ec);
+            if (ec) {
+                err = "cannot canonicalize canonical EXL3 pack '" + path + "': " + ec.message();
+                return false;
+            }
+            return load_canonical_pack(canon, out, err);
+        }
     }
     fs::path manifest_path = input;
     fs::path root = input;
@@ -935,6 +2089,7 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
     }
 
     out = Exl3Pack{};
+    out.schema = Exl3PackSchema::LegacyDirectoryV1;
     out.manifest = std::move(m);
     out.root_dir = root.string();
     out.manifest_path = manifest_path.string();
@@ -1076,38 +2231,133 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
     return true;
 }
 
-bool resolve_exl3_assets(const Exl3Pack& pack, const std::string& config_override,
-                         const std::string& tokenizer_override, std::string& config_out,
-                         std::string& tokenizer_out, std::string& err) {
+namespace {
+
+bool resolve_exl3_assets_impl(const Exl3Pack& pack, const std::string& config_override,
+                              const std::string& tokenizer_override, std::string& config_out,
+                              std::string& tokenizer_out, std::string& config_json_out,
+                              std::string& tokenizer_json_out, std::string& err) {
     err.clear();
+    config_json_out.clear();
+    tokenizer_json_out.clear();
     std::error_code ec;
     auto normalize = [&](const std::string& p) { return fs::absolute(fs::path(p)).lexically_normal(); };
-    fs::path config = config_override.empty() ? fs::path(pack.config_path) : normalize(config_override);
-    fs::path tokenizer = tokenizer_override.empty() ? fs::path(pack.tokenizer_path) : normalize(tokenizer_override);
-    if (!fs::exists(config, ec) || !fs::is_regular_file(config, ec)) {
-        err = "EXL3 config path is missing or not a file: " + config.string();
-        return false;
-    }
-    if (!fs::exists(tokenizer, ec)) {
-        err = "EXL3 tokenizer path is missing: " + tokenizer.string();
-        return false;
-    }
-    if (!fs::is_regular_file(tokenizer, ec) && !fs::is_directory(tokenizer, ec)) {
-        err = "EXL3 tokenizer path is neither a file nor a directory: " + tokenizer.string();
-        return false;
-    }
     Exl3Pack view = pack;
-    view.config_path = config.string();
-    view.tokenizer_path = tokenizer.string();
+    const bool canonical = pack.schema == Exl3PackSchema::CanonicalSingleFileV1;
+
+    if (!config_override.empty()) {
+        fs::path config = normalize(config_override);
+        if (!fs::exists(config, ec) || !fs::is_regular_file(config, ec)) {
+            err = "EXL3 config path is missing or not a file: " + config.string();
+            return false;
+        }
+        std::string text;
+        if (!read_text_file(config, text, err)) return false;
+        view.config_path = config.string();
+        view.config_json = std::move(text);
+        view.config_embedded = true;
+        view.config_source = "override:" + config.string();
+        config_out = config.string();
+    } else if (canonical) {
+        if (!view.config_embedded || view.config_json.empty()) {
+            err = "canonical EXL3 pack has no embedded config sidecar";
+            return false;
+        }
+        config_out = view.config_path;  // empty: resolved from embedded sidecar
+    } else {
+        fs::path config = fs::path(pack.config_path);
+        if (!fs::exists(config, ec) || !fs::is_regular_file(config, ec)) {
+            err = "EXL3 config path is missing or not a file: " + config.string();
+            return false;
+        }
+        config_out = config.string();
+    }
+
+    if (!tokenizer_override.empty()) {
+        fs::path tokenizer = normalize(tokenizer_override);
+        if (!fs::exists(tokenizer, ec)) {
+            err = "EXL3 tokenizer path is missing: " + tokenizer.string();
+            return false;
+        }
+        if (!fs::is_regular_file(tokenizer, ec) && !fs::is_directory(tokenizer, ec)) {
+            err = "EXL3 tokenizer path is neither a file nor a directory: " + tokenizer.string();
+            return false;
+        }
+        fs::path file = tokenizer;
+        if (fs::is_directory(tokenizer, ec)) file = tokenizer / "tokenizer.json";
+        if (!fs::exists(file, ec) || !fs::is_regular_file(file, ec)) {
+            err = "EXL3 tokenizer file is missing: " + file.string();
+            return false;
+        }
+        std::string text;
+        if (!read_text_file(file, text, err)) return false;
+        view.tokenizer_path = tokenizer.string();
+        view.tokenizer_json = std::move(text);
+        view.tokenizer_embedded = true;
+        view.tokenizer_source = "override:" + file.string();
+        tokenizer_out = tokenizer.string();
+    } else if (canonical) {
+        if (!view.tokenizer_embedded || view.tokenizer_json.empty()) {
+            err = "canonical EXL3 pack has no embedded tokenizer sidecar";
+            return false;
+        }
+        tokenizer_out = view.tokenizer_path;  // empty: resolved from embedded sidecar
+    } else {
+        fs::path tokenizer = fs::path(pack.tokenizer_path);
+        if (!fs::exists(tokenizer, ec)) {
+            err = "EXL3 tokenizer path is missing: " + tokenizer.string();
+            return false;
+        }
+        if (!fs::is_regular_file(tokenizer, ec) && !fs::is_directory(tokenizer, ec)) {
+            err = "EXL3 tokenizer path is neither a file nor a directory: " + tokenizer.string();
+            return false;
+        }
+        if (fs::is_directory(tokenizer, ec)) {
+            fs::path file = tokenizer / "tokenizer.json";
+            if (!fs::exists(file, ec) || !fs::is_regular_file(file, ec)) {
+                err = "EXL3 tokenizer directory has no tokenizer.json: " + file.string();
+                return false;
+            }
+        }
+        tokenizer_out = tokenizer.string();
+    }
+
+    if (canonical) {
+        // Validate config/tokenizer JSON for ALL canonical packs, including overrides on family-less packs.
+        if (!validate_metadata_json_object(view.config_json, view.config_source, err)) return false;
+        if (!validate_metadata_json_object(view.tokenizer_json, view.tokenizer_source, err)) return false;
+        config_json_out = view.config_json;
+        tokenizer_json_out = view.tokenizer_json;
+    }
+    if (view.manifest.family.empty()) {
+        // Canonical packs without a declared family/model_type are structurally validated only (no family hook).
+        if (!canonical) {
+            err = "unsupported EXL3 model family (architecture '')";
+            return false;
+        }
+        return true;
+    }
     const Exl3FamilyHooks* hook = exl3_family_hooks(view.manifest.family);
     if (!hook || !hook->implemented) {
         err = exl3_family_refusal(view.manifest.family);
         return false;
     }
     if (!hook->validate(view, err)) return false;
-    config_out = config.string();
-    tokenizer_out = tokenizer.string();
+    if (!canonical) {
+        if (view.config_embedded) config_json_out = view.config_json;
+        if (view.tokenizer_embedded) tokenizer_json_out = view.tokenizer_json;
+    }
     return true;
+}
+
+}  // namespace
+
+bool resolve_exl3_assets(const Exl3Pack& pack, const std::string& config_override,
+                         const std::string& tokenizer_override, std::string& config_out,
+                         std::string& tokenizer_out, std::string& err) {
+    std::string config_json, tokenizer_json;
+    return resolve_exl3_assets_impl(pack, config_override, tokenizer_override, config_out, tokenizer_out,
+                                    config_json, tokenizer_json, err);
 }
 
 // ---- CLI / env selection ------------------------------------------------------------------------------------
@@ -1194,7 +2444,11 @@ bool detect_file_format(const fs::path& p, ModelSourceFormat& out, std::string& 
         out = ModelSourceFormat::NativeStrata;
         return true;
     }
-    if (p.extension() == ".json") {
+    if (got >= 8 && std::memcmp(head, kExl3CanonicalMagic, 8) == 0) {
+        out = ModelSourceFormat::Exl3Pack;
+        return true;
+    }
+    if (p.extension() == ".json" || p.extension() == ".exl3pack") {
         out = ModelSourceFormat::Exl3Pack;
         return true;
     }
@@ -1280,9 +2534,14 @@ bool select_model_source(const Exl3SelectRequest& req, Exl3Selection& out, std::
         Exl3Pack pack_obj;
         if (!load_exl3_pack(source_path, pack_obj, err)) return false;
         std::string cfg, tok;
-        if (!resolve_exl3_assets(pack_obj, config, tokenizer, cfg, tok, err)) return false;
+        if (!resolve_exl3_assets_impl(pack_obj, config, tokenizer, cfg, tok, out.config_json,
+                                      out.tokenizer_json, err))
+            return false;
         out.format = ModelSourceFormat::Exl3Pack;
-        out.model_path = pack_obj.root_dir;
+        out.pack_schema = pack_obj.schema;
+        out.pack_path = pack_obj.pack_path;
+        out.model_path = pack_obj.schema == Exl3PackSchema::CanonicalSingleFileV1 ? pack_obj.pack_path
+                                                                                     : pack_obj.root_dir;
         out.pack_manifest = pack_obj.manifest_path;
         out.family = pack_obj.manifest.family;
         out.config_path = cfg;

@@ -175,6 +175,107 @@ void mutate_binary_byte(const fs::path& dir, size_t at, uint8_t value) {
     write_bytes(dir / "weights.bin", b.data(), b.size());
 }
 
+std::vector<uint8_t> read_bytes(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot read " + p.string());
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+uint64_t t_rd64(const std::vector<uint8_t>& b, size_t at) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(b.at(at + i)) << (8 * i);
+    return v;
+}
+void t_put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.at(at + i) = static_cast<uint8_t>(v >> (8 * i));
+}
+void t_put64(std::vector<uint8_t>& b, size_t at, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.at(at + i) = static_cast<uint8_t>(v >> (8 * i));
+}
+uint64_t t_align64(uint64_t v) { return ((v + 63u) / 64u) * 64u; }
+
+std::string canonical_manifest_of(const std::vector<uint8_t>& pack) {
+    const uint64_t off = t_rd64(pack, 24);
+    const uint64_t bytes = t_rd64(pack, 32);
+    return std::string(reinterpret_cast<const char*>(pack.data() + off), static_cast<size_t>(bytes));
+}
+
+// Appends a replacement manifest after EOF and patches only manifest/file_bytes header fields.
+std::vector<uint8_t> rewrite_canonical_manifest(const std::vector<uint8_t>& good, const std::string& new_manifest) {
+    std::vector<uint8_t> out = good;
+    const uint64_t off = t_align64(out.size());
+    out.resize(static_cast<size_t>(off), 0);
+    out.insert(out.end(), new_manifest.begin(), new_manifest.end());
+    t_put64(out, 24, off);
+    t_put64(out, 32, new_manifest.size());
+    t_put64(out, 64, out.size());
+    return out;
+}
+
+// Minimal canonical single-file pack builder (header 80, data_offset 128, aux blobs, optional tables, manifest).
+void write_canonical_pack(
+    const fs::path& path, const std::vector<std::pair<std::string, std::string>>& aux,
+    const std::function<std::string(const std::map<std::string, std::pair<uint64_t, uint64_t>>&, uint64_t)>&
+        manifest_fn,
+    const std::vector<uint8_t>& tables = {}) {
+    std::map<std::string, std::pair<uint64_t, uint64_t>> offs;
+    uint64_t pos = 128;
+    std::vector<uint8_t> buf(128, 0);
+    for (const auto& a : aux) {
+        const uint64_t off = t_align64(pos);
+        if (buf.size() < off) buf.resize(static_cast<size_t>(off), 0);
+        offs[a.first] = {off, a.second.size()};
+        buf.insert(buf.end(), a.second.begin(), a.second.end());
+        pos = off + a.second.size();
+    }
+    const uint64_t tables_off = t_align64(pos);
+    if (!tables.empty()) {
+        if (buf.size() < tables_off) buf.resize(static_cast<size_t>(tables_off), 0);
+        buf.insert(buf.end(), tables.begin(), tables.end());
+        pos = tables_off + tables.size();
+    }
+    const uint64_t manifest_off = t_align64(pos);
+    const std::string man = manifest_fn(offs, tables_off);
+    if (buf.size() < manifest_off) buf.resize(static_cast<size_t>(manifest_off), 0);
+    buf.insert(buf.end(), man.begin(), man.end());
+    std::memcpy(buf.data(), kExl3CanonicalMagic, 8);
+    t_put32(buf, 8, kExl3CanonicalFileVersion);
+    t_put32(buf, 12, kExl3CanonicalHeaderBytes);
+    t_put32(buf, 16, 0);
+    t_put32(buf, 20, 0);
+    t_put64(buf, 24, manifest_off);
+    t_put64(buf, 32, man.size());
+    t_put64(buf, 40, tables_off);
+    t_put64(buf, 48, tables.size());
+    t_put64(buf, 56, 128);
+    t_put64(buf, 64, buf.size());
+    t_put32(buf, 72, 64);
+    t_put32(buf, 76, 0);
+    write_bytes(path, buf.data(), buf.size());
+}
+
+fs::path find_canonical_fixture() {
+    std::error_code ec;
+    std::vector<fs::path> roots;
+    fs::path self(__FILE__);
+    if (!self.is_absolute()) self = fs::absolute(self);
+    if (!ec) {
+        fs::path r = fs::weakly_canonical(self, ec);
+        if (!ec) roots.push_back(r.parent_path().parent_path().parent_path());
+    }
+    fs::path c = fs::current_path();
+    for (int i = 0; i < 6; ++i) {
+        roots.push_back(c);
+        const fs::path parent = c.parent_path();
+        if (parent == c) break;
+        c = parent;
+    }
+    for (const auto& r : roots) {
+        const fs::path p = r / "tests" / "data" / "exl3" / "synthetic.exl3pack";
+        if (fs::exists(p, ec)) return p;
+    }
+    return {};
+}
+
 std::map<std::string, std::string> g_env;
 const char* test_env(const char* name) {
     auto it = g_env.find(name);
@@ -188,9 +289,13 @@ int check_pack_cli(const std::string& path) {
         std::fprintf(stderr, "EXL3 pack check FAILED: %s\n", err.c_str());
         return 1;
     }
-    std::printf("EXL3 pack OK: %s family=%s exl3_tensors=%zu dense_tensors=%zu exl3_bytes=%llu dense_bytes=%llu\n",
-                pack.root_dir.c_str(), pack.manifest.family.c_str(), pack.exl3_tensors, pack.dense_tensors,
-                (unsigned long long) pack.exl3_bytes, (unsigned long long) pack.dense_bytes);
+    const char* schema = pack.schema == Exl3PackSchema::CanonicalSingleFileV1 ? "canonical" : "legacy";
+    std::printf("EXL3 pack OK: %s schema=%s family=%s exl3_tensors=%zu dense_tensors=%zu "
+                "embeddings=%zu expert_layouts=%zu aux_files=%zu exl3_bytes=%llu dense_bytes=%llu\n",
+                (pack.pack_path.empty() ? pack.root_dir : pack.pack_path).c_str(), schema,
+                pack.manifest.family.c_str(), pack.exl3_tensors, pack.dense_tensors, pack.embeddings.size(),
+                pack.expert_layouts.size(), pack.aux_files.size(), (unsigned long long) pack.exl3_bytes,
+                (unsigned long long) pack.dense_bytes);
     return 0;
 }
 
@@ -261,6 +366,17 @@ int main(int argc, char** argv) {
               "CLI parser refuses missing value");
 
         // ---- family hooks
+        {
+            int hcb = -1, hk2 = -1;
+            check(exl3_type_id(0, 3) == 0 && exl3_type_id(1, 5) == 0 && exl3_type_id(0, 7) == 0 &&
+                      exl3_type_id(2, 3) == static_cast<uint16_t>(kExl3TypeBase | (2 << 5) | 3) &&
+                      exl3_type_id(2, 8) == static_cast<uint16_t>(kExl3TypeBase | (2 << 5) | 8) &&
+                      exl3_parse_type_id(static_cast<uint16_t>(kExl3TypeBase | 3), hcb, hk2) == false &&
+                      exl3_parse_type_id(static_cast<uint16_t>(kExl3TypeBase | (1 << 5) | 5), hcb, hk2) == false &&
+                      exl3_parse_type_id(static_cast<uint16_t>(kExl3TypeBase | (2 << 5) | 3), hcb, hk2) &&
+                      hcb == 2 && hk2 == 3,
+                  "half-step type helpers require mul1 (cb=2) and round-trip valid mul1 tags");
+        }
         const Exl3FamilyHooks* lfm = exl3_family_hooks("lfm3");
         const Exl3FamilyHooks* qfn = exl3_family_hooks("qwen4exp");
         check(lfm && lfm->implemented && exl3_family_refusal("lfm3").empty(), "lfm3 family hook implemented");
@@ -571,6 +687,327 @@ int main(int argc, char** argv) {
         std::string err;
         check(!select_model_source(req, sel, err) && err.find("invalid magic") != std::string::npos,
               "selection propagates EXL3 pack validation failure");
+    }
+
+
+    // ---- canonical single-file UHX3PACK v1 schema (packfmt fixture @ dd955f 7decf201a)
+    {
+        const fs::path fixture = find_canonical_fixture();
+        check(!fixture.empty(), "canonical packfmt synthetic.exl3pack fixture located");
+        if (!fixture.empty()) {
+            Exl3Pack cp;
+            std::string err;
+            const bool ok = load_exl3_pack(fixture.string(), cp, err);
+            check(ok, "canonical synthetic.exl3pack fixture loads" + (ok ? std::string() : ": " + err));
+            if (ok) {
+                check(cp.schema == Exl3PackSchema::CanonicalSingleFileV1 && cp.manifest.format == "uh-exl3-pack" &&
+                          cp.manifest.version == 1 && cp.pack_path == fs::weakly_canonical(fixture).string(),
+                      "canonical schema/header identified");
+                check(cp.matrices.size() == 4 && cp.dense.size() == 1 && cp.embeddings.size() == 2 &&
+                          cp.expert_layouts.size() == 1 && cp.aux_files.size() == 3,
+                      "canonical descriptors: 4 matrices, 1 dense, 2 embeddings, 1 expert layout, 3 aux files");
+                bool saw_q = false, saw_half = false, saw_mcg = false;
+                for (const auto& m : cp.matrices) {
+                    if (m.name == "model.layers.0.self_attn.q_proj") {
+                        saw_q = m.k == 256 && m.n == 256 && m.k2 == 8 && m.cb == 2 &&
+                                m.type_id == 58184 && m.bias_bytes == 512 && m.bias_offset != 0;
+                    }
+                    if (m.name == "model.layers.0.self_attn.k_proj")
+                        saw_half = m.k2 == 3 && m.cb == 2 && m.type_id == 58179;
+                    if (m.name == "model.layers.0.self_attn.v_proj")
+                        saw_mcg = m.k2 == 6 && m.cb == 1 && m.type_id == 58150;
+                }
+                check(saw_q && saw_half && saw_mcg,
+                      "canonical half-step k2=3, mcg, mul1 bias-bearing matrix descriptors parsed");
+                check(cp.dense[0].name == "model.norm.weight" && cp.dense[0].dtype == "F16" && cp.dense[0].rows == 256 &&
+                          cp.dense[0].shape.size() == 1 && cp.dense[0].shape[0] == 256,
+                      "canonical dense descriptor dtype/rows/shape");
+                bool tok_emb = false, ngram = false;
+                for (const auto& e : cp.embeddings) {
+                    if (e.kind == Exl3EmbeddingKind::TokenEmbedding) {
+                        tok_emb = e.name == "model.embed_tokens" && e.rows == 8 && e.dim == 256 && e.K == 2 &&
+                                  e.groups == 1 && e.row_bytes == 66 && e.signs_bytes == 512 && e.swappable;
+                    }
+                    if (e.kind == Exl3EmbeddingKind::NgramTable) {
+                        ngram = e.rows == 16 && e.dim == 160 && e.K == 2 && e.num_heads == 4 &&
+                                e.row_words == 21 && e.head_bias_bytes == 1280 &&
+                                e.hash_json.find("\"codebook\":\"mul1\"") != std::string::npos;
+                    }
+                }
+                check(tok_emb && ngram, "canonical token-embedding and ngram descriptors parsed");
+                const auto& lay = cp.expert_layouts[0];
+                check(lay.name == "layers.0.experts" && lay.layer == 0 && lay.n_experts == 2 && lay.n_embd == 256 &&
+                          lay.n_ff == 128 && lay.roles.size() == 3 && lay.records.size() == 2 &&
+                          lay.records[0].gu_type == 58182 && lay.records[0].d_type == 58180 &&
+                          lay.records[1].gu_type == 58184 && lay.records[1].d_type == 58179 &&
+                          lay.records[0].offset % 64 == 0 && lay.records[0].blob_bytes > 0,
+                      "canonical v8 per-expert mixed-rate layout records parsed");
+                check(cp.config_embedded && cp.tokenizer_embedded &&
+                          cp.config_source == "manifest:model_config" &&
+                          cp.tokenizer_source == "aux:tokenizer.json" && !cp.config_json.empty() &&
+                          !cp.tokenizer_json.empty() && !cp.model_config_json.empty() &&
+                          !cp.raw_manifest_json.empty(),
+                      "canonical embedded config/tokenizer/raw manifest surface populated");
+            }
+            check_pack_cli(fixture.string());
+
+            // selection auto-detects/validates the canonical single-file pack directly
+            Exl3SelectRequest req;
+            req.cli.model = fixture.string();
+            Exl3Selection sel;
+            const bool sel_ok = select_model_source(req, sel, err);
+            check(sel_ok && sel.format == ModelSourceFormat::Exl3Pack &&
+                      sel.pack_schema == Exl3PackSchema::CanonicalSingleFileV1 && sel.exl3_validated &&
+                      sel.pack_path == fs::weakly_canonical(fixture).string() && !sel.config_json.empty() &&
+                      !sel.tokenizer_json.empty(),
+                  "selection auto-detects canonical single-file EXL3 pack" +
+                      (sel_ok ? std::string() : ": " + err));
+
+            // canonical family-empty override validation + single-read content propagation
+            const fs::path garbage_cfg = tmp.path / "canonical-garbage-config.json";
+            const fs::path garbage_tok = tmp.path / "canonical-garbage-tokenizer.json";
+            write_text(garbage_cfg, "not json {{{");
+            write_text(garbage_tok, "garbage tok");
+            std::string gcfg, gtok, gerr;
+            check(!resolve_exl3_assets(cp, garbage_cfg.string(), "", gcfg, gtok, gerr) &&
+                      gerr.find("JSON byte") != std::string::npos,
+                  "canonical family-empty garbage config override refused by resolve_exl3_assets");
+            check(!resolve_exl3_assets(cp, "", garbage_tok.string(), gcfg, gtok, gerr) &&
+                      gerr.find("JSON byte") != std::string::npos,
+                  "canonical family-empty garbage tokenizer override refused by resolve_exl3_assets");
+            Exl3SelectRequest greq;
+            greq.cli.pack = fixture.string();
+            greq.cli.config = garbage_cfg.string();
+            Exl3Selection gsel;
+            check(!select_model_source(greq, gsel, gerr),
+                  "selection refuses canonical family-empty garbage config override");
+            greq.cli.config.clear();
+            greq.cli.tokenizer = garbage_tok.string();
+            check(!select_model_source(greq, gsel, gerr),
+                  "selection refuses canonical family-empty garbage tokenizer override");
+            const fs::path good_cfg_override = tmp.path / "canonical-override-config.json";
+            const fs::path good_tok_override = tmp.path / "canonical-override-tokenizer.json";
+            write_text(good_cfg_override, kValidConfig);
+            write_text(good_tok_override, kValidTokenizer);
+            greq.cli.config = good_cfg_override.string();
+            greq.cli.tokenizer = good_tok_override.string();
+            Exl3Selection osel;
+            const bool ov_ok = select_model_source(greq, osel, gerr);
+            check(ov_ok && osel.config_path == fs::absolute(good_cfg_override).lexically_normal().string() &&
+                      osel.tokenizer_path == fs::absolute(good_tok_override).lexically_normal().string() &&
+                      osel.config_json == kValidConfig && osel.tokenizer_json == kValidTokenizer,
+                  "canonical valid overrides propagate validated content without duplicate reread" +
+                      (ov_ok ? std::string() : ": " + gerr));
+
+            // canonical family positive: model_config model_type lfm3 + BPE tokenizer aux
+            const fs::path lfm_pack = tmp.path / "canonical-lfm3.exl3pack";
+            write_canonical_pack(
+                lfm_pack, {{"tokenizer.json", kValidTokenizer}},
+                [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
+                    const auto& t = offs.at("tokenizer.json");
+                    return std::string(
+                               R"({"format":"uh-exl3-pack","version":1,"model_config":)" + std::string(kValidConfig) +
+                               R"(,"tensors":[],"files":[{"name":"tokenizer.json","blob_offset":)") +
+                           std::to_string(t.first) + R"(,"blob_bytes":)" + std::to_string(t.second) + "}]}";
+                });
+            Exl3Pack lfm;
+            check(load_exl3_pack(lfm_pack.string(), lfm, err) && lfm.manifest.family == "lfm3" &&
+                      lfm.exl3_tensors == 0 && lfm.config_embedded,
+                  "canonical LFM3 pack (model_config model_type + tokenizer aux) validates family hook" +
+                      (err.empty() ? std::string() : ": " + err));
+
+            // canonical family positive via aux config.json fallback
+            const fs::path auxcfg_pack = tmp.path / "canonical-auxcfg.exl3pack";
+            write_canonical_pack(
+                auxcfg_pack, {{"config.json", kValidConfig}, {"tokenizer.json", kValidTokenizer}},
+                [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
+                    const auto& c = offs.at("config.json");
+                    const auto& t = offs.at("tokenizer.json");
+                    return std::string(R"({"format":"uh-exl3-pack","version":1,"tensors":[],"files":[)") +
+                           R"({"name":"config.json","blob_offset":)" + std::to_string(c.first) +
+                           R"(,"blob_bytes":)" + std::to_string(c.second) + R"(},{"name":"tokenizer.json","blob_offset":)" +
+                           std::to_string(t.first) + R"(,"blob_bytes":)" + std::to_string(t.second) + "}]}";
+                });
+            Exl3Pack auxcfg;
+            check(load_exl3_pack(auxcfg_pack.string(), auxcfg, err) && auxcfg.manifest.family == "lfm3" &&
+                      auxcfg.config_source == "aux:config.json",
+                  "canonical pack derives family from aux config.json model_type" +
+                      (err.empty() ? std::string() : ": " + err));
+
+            // canonical family refusals and missing sidecars
+            const fs::path qfn_pack = tmp.path / "canonical-qfn.exl3pack";
+            write_canonical_pack(
+                qfn_pack, {{"tokenizer.json", kValidTokenizer}},
+                [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
+                    const auto& t = offs.at("tokenizer.json");
+                    return std::string(
+                               R"({"format":"uh-exl3-pack","version":1,"model_config":{"model_type":"qwen4exp"},"tensors":[],"files":[{"name":"tokenizer.json","blob_offset":)") +
+                           std::to_string(t.first) + R"(,"blob_bytes":)" + std::to_string(t.second) + "}]}";
+                });
+            Exl3Pack badp;
+            check(!load_exl3_pack(qfn_pack.string(), badp, err) && err.find("recognised but not implemented") != std::string::npos,
+                  "canonical qwen4exp family explicit not-implemented refusal");
+
+            const fs::path unk_fam_pack = tmp.path / "canonical-unknown-family.exl3pack";
+            write_canonical_pack(
+                unk_fam_pack, {{"tokenizer.json", kValidTokenizer}},
+                [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
+                    const auto& t = offs.at("tokenizer.json");
+                    return std::string(
+                               R"({"format":"uh-exl3-pack","version":1,"family":"llama","model_config":)" +
+                               std::string(kValidConfig) +
+                               R"(,"tensors":[],"files":[{"name":"tokenizer.json","blob_offset":)") +
+                           std::to_string(t.first) + R"(,"blob_bytes":)" + std::to_string(t.second) + "}]}";
+                });
+            check(!load_exl3_pack(unk_fam_pack.string(), badp, err) &&
+                      err.find("unsupported EXL3 model family") != std::string::npos,
+                  "canonical unknown declared family explicit refusal");
+
+            const fs::path no_tok_pack = tmp.path / "canonical-no-tokenizer.exl3pack";
+            write_canonical_pack(no_tok_pack, {{"config.json", kValidConfig}},
+                                 [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
+                                     const auto& c = offs.at("config.json");
+                                     return std::string(
+                                                R"({"format":"uh-exl3-pack","version":1,"tensors":[],"files":[{"name":"config.json","blob_offset":)") +
+                                            std::to_string(c.first) + R"(,"blob_bytes":)" + std::to_string(c.second) + "}]}";
+                                 });
+            check(!load_exl3_pack(no_tok_pack.string(), badp, err) && err.find("no tokenizer.json aux file") != std::string::npos,
+                  "canonical pack missing tokenizer aux refused");
+
+            const fs::path no_cfg_pack = tmp.path / "canonical-no-config.exl3pack";
+            write_canonical_pack(no_cfg_pack, {{"tokenizer.json", kValidTokenizer}},
+                                 [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
+                                     const auto& t = offs.at("tokenizer.json");
+                                     return std::string(
+                                                R"({"format":"uh-exl3-pack","version":1,"tensors":[],"files":[{"name":"tokenizer.json","blob_offset":)") +
+                                            std::to_string(t.first) + R"(,"blob_bytes":)" + std::to_string(t.second) + "}]}";
+                                 });
+            check(!load_exl3_pack(no_cfg_pack.string(), badp, err) && err.find("no config") != std::string::npos,
+                  "canonical pack missing config refused");
+
+            // canonical negative controls built from the canonical fixture bytes
+            const std::vector<uint8_t> good = read_bytes(fixture);
+            const std::string good_manifest = canonical_manifest_of(good);
+            auto neg_pack = [&](const std::string& name, const std::vector<uint8_t>& bytes,
+                                const std::string& what, const std::string& needle) {
+                const fs::path p = tmp.path / (name + ".exl3pack");
+                write_bytes(p, bytes.data(), bytes.size());
+                Exl3Pack o;
+                std::string e;
+                const bool ok = load_exl3_pack(p.string(), o, e);
+                check(!ok && e.find(needle) != std::string::npos,
+                      what + (ok ? " (accepted!)" : " [" + e + "]"));
+            };
+            auto mut_hdr = [&](size_t at, uint32_t v) {
+                std::vector<uint8_t> b = good;
+                t_put32(b, at, v);
+                return b;
+            };
+            auto mut_hdr64 = [&](size_t at, uint64_t v) {
+                std::vector<uint8_t> b = good;
+                t_put64(b, at, v);
+                return b;
+            };
+            auto mut_man = [&](const std::string& from, const std::string& to) {
+                return rewrite_canonical_manifest(good, replace_once(good_manifest, from, to));
+            };
+
+            {
+                std::vector<uint8_t> b = good;
+                b[0] = 'X';
+                neg_pack("c-bad-magic", b, "canonical bad magic refused", "bad magic");
+            }
+            {
+                std::vector<uint8_t> b(good.begin(), good.begin() + 40);
+                write_text(tmp.path / "c-short.exl3pack", std::string(reinterpret_cast<const char*>(b.data()), b.size()));
+                Exl3Pack o;
+                std::string e;
+                check(!load_exl3_pack((tmp.path / "c-short.exl3pack").string(), o, e) &&
+                          e.find("shorter than header") != std::string::npos,
+                      "canonical truncated header refused");
+            }
+            neg_pack("c-version", mut_hdr(8, 2), "canonical version 2 refused", "unsupported format version");
+            neg_pack("c-hdrbytes", mut_hdr(12, 64), "canonical header_bytes != 80 refused", "bad header_bytes");
+            neg_pack("c-flags", mut_hdr(16, 1), "canonical non-zero flags refused", "unsupported header flags");
+            neg_pack("c-reserved0", mut_hdr(20, 1), "canonical reserved0 non-zero refused", "reserved field is non-zero");
+            neg_pack("c-reserved1", mut_hdr(76, 1), "canonical reserved1 non-zero refused", "reserved field is non-zero");
+            neg_pack("c-align", mut_hdr(72, 24), "canonical non-power-of-two alignment refused", "bad alignment");
+            neg_pack("c-align-small", mut_hdr(72, 8), "canonical alignment below 16 refused", "bad alignment");
+            neg_pack("c-align-large", mut_hdr(72, 2u << 20), "canonical alignment above 1 MiB refused", "bad alignment");
+            neg_pack("c-filesize", mut_hdr64(64, good.size() + 1), "canonical file_bytes mismatch refused",
+                     "file size != header file_bytes");
+            neg_pack("c-dataoffset", mut_hdr64(56, 129), "canonical unaligned data_offset refused", "bad data_offset");
+            neg_pack("c-dataoffset-small", mut_hdr64(56, 64), "canonical data_offset inside header refused",
+                     "bad data_offset");
+            neg_pack("c-manifest-overlap", mut_hdr64(40, t_rd64(good, 24)),
+                     "canonical manifest/tables overlap refused", "manifest/tables overlap");
+            neg_pack("c-manifest-header", mut_hdr64(24, 32),
+                     "canonical manifest_offset below header refused", "section overlaps header");
+            neg_pack("c-bad-json", rewrite_canonical_manifest(good, "{\"format\":\"uh-exl3-pack\","),
+                     "canonical malformed manifest JSON refused", "JSON byte");
+            neg_pack("c-bad-format", mut_man("\"format\":\"uh-exl3-pack\"", "\"format\":\"exl3-pack\""),
+                     "canonical wrong manifest format refused", "format/version mismatch");
+            neg_pack("c-bad-version", mut_man("],\"version\":1}", "],\"version\":2}"),
+                     "canonical wrong manifest version refused", "format/version mismatch");
+            neg_pack("c-bad-k2", mut_man("\"k2\":8", "\"k2\":9"),
+                     "canonical invalid k2=9 refused", "bad k2/cb");
+            neg_pack("c-bad-typeid", mut_man("\"type_id\":58184", "\"type_id\":58185"),
+                     "canonical type_id mismatch refused", "type_id does not match");
+            {
+                std::string m = replace_once(good_manifest, "\"cb\":2,\"k\":128,\"k2\":3",
+                                             "\"cb\":1,\"k\":128,\"k2\":3");
+                m = replace_once(m, "\"type_id\":58179", "\"type_id\":58147");
+                neg_pack("c-halfstep-cb", rewrite_canonical_manifest(good, m),
+                         "canonical half-step k2 with non-mul1 cb refused", "half-step k2 requires mul1 (cb=2)");
+            }
+            neg_pack("c-bad-bias", mut_man("\"bias_bytes\":512", "\"bias_bytes\":510"),
+                     "canonical bias_bytes != 2*n refused", "bias_bytes != 2*n");
+            neg_pack("c-ngram-dim-overflow", mut_man("\"dim\":160", "\"dim\":9223372036854775807"),
+                     "canonical ngram INT64_MAX dim overflow refused", "bad ngram shape/K");
+            neg_pack("c-manifest-align", mut_hdr64(24, t_rd64(good, 24) + 4),
+                     "canonical manifest_offset 8-byte misalignment refused",
+                     "manifest/tables offset not 8-byte aligned");
+            neg_pack("c-tables-align", mut_hdr64(40, t_rd64(good, 40) + 4),
+                     "canonical tables_offset 8-byte misalignment refused",
+                     "manifest/tables offset not 8-byte aligned");
+            neg_pack("c-bad-dense-dtype", mut_man("\"dtype\":\"F16\"", "\"dtype\":\"F32\""),
+                     "canonical dense shape*dtype mismatch refused", "shape*dtype size");
+            neg_pack("c-bad-ngram-codebook", mut_man("\"hash\":{\"codebook\":\"mul1\"", "\"hash\":{\"codebook\":\"mcg\""),
+                     "canonical ngram non-mul1 hash codebook refused", "ngram hash codebook must be 'mul1'");
+            neg_pack("c-dup-name", mut_man("\"name\":\"model.layers.0.self_attn.k_proj\"",
+                                           "\"name\":\"model.layers.0.self_attn.q_proj\""),
+                     "canonical duplicate tensor name refused", "duplicate tensor name");
+            neg_pack("c-bad-kind", mut_man("\"kind\":\"dense\"", "\"kind\":\"fp8\""),
+                     "canonical unknown tensor kind refused", "unknown tensor kind");
+            neg_pack("c-unsafe-aux", mut_man("\"name\":\"config.json\"", "\"name\":\"../config.json\""),
+                     "canonical unsafe aux traversal name refused", "bad/unsafe aux file entry");
+            neg_pack("c-dup-aux", mut_man("\"name\":\"tokenizer.json\"", "\"name\":\"config.json\""),
+                     "canonical duplicate aux file name refused", "duplicate aux file name");
+            neg_pack("c-expert-table", mut_man("\"table_offset\":129816", "\"table_offset\":129000"),
+                     "canonical expert table outside tables section refused", "not contained in header tables section");
+            {
+                std::vector<uint8_t> b = good;
+                const uint64_t tables_off = t_rd64(good, 40);
+                b[static_cast<size_t>(tables_off + 16)] = 0;
+                b[static_cast<size_t>(tables_off + 17)] = 0;
+                neg_pack("c-expert-type", b, "canonical invalid expert record type tag refused",
+                         "invalid expert type tag");
+            }
+            {
+                std::vector<uint8_t> b = good;
+                const uint64_t tables_off = t_rd64(good, 40);
+                b[static_cast<size_t>(tables_off + 22)] = 1;
+                neg_pack("c-expert-flags", b, "canonical non-zero expert record flags refused",
+                         "bad record placement/flags/reserved");
+            }
+            {
+                std::vector<uint8_t> b = good;
+                const uint64_t tables_off = t_rd64(good, 40);
+                b[static_cast<size_t>(tables_off + 24)] = 1;
+                neg_pack("c-expert-reserved", b, "canonical non-zero expert record reserved refused",
+                         "bad record placement/flags/reserved");
+            }
+        }
     }
 
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);

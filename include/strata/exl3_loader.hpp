@@ -9,19 +9,25 @@
 // I/O is deliberately limited to the pack's manifest and small metadata/config/tokenizer files; large weight
 // payloads are only stat()ed / header-checked and never read into memory.
 //
-// Pack contract (v1, owned by this workstream; workstreams b/c/e/d build against it - see the doc for the full
-// JSON schema and the interface notes):
-//   <pack_dir>/manifest.json       format "exl3-pack", version 1, family, asset paths, tensor descriptors
-//   <pack_dir>/<data_file>         binary container: 32 B header + payload, offsets in the manifest are absolute
-//   <pack_dir>/<config_path>       HF-style config.json (derived from the on-hand GGUF metadata)
-//   <pack_dir>/<tokenizer_path>    tokenizer.json (or a directory containing it)
-// The binary header is:
-//   bytes 0..7   magic "EXL3PK01"
+// Two explicit pack schemas are accepted at this boundary:
+//   1. Canonical single-file UH EXL3 pack v1 (preferred; docs/EXL3_PACK_FORMAT.md on feat/dd955f-exl3-packfmt):
+//      magic "UHX3PACK", 80 B header, JSON manifest, binary per-expert v8 layout tables, EXL3 matrices with
+//      integer or half-step bitrates (k2=3/5/7, mul1 only), token-embedding and n-gram ring tables, raw dense
+//      tensors and aux sidecar files (config.json / tokenizer.json / ...).  Weight payloads are never read.
+//   2. Legacy loader-v1 directory adapter ("exl3-pack" v1 + EXL3PK01 32 B container; explicit schema tag):
+//      <pack_dir>/manifest.json, <data_file> (32 B header + payload), config_path, tokenizer_path.
+// The canonical single-file header is:
+//   bytes 0..7   magic "UHX3PACK"
 //   u32 LE       version (1)
-//   u32 LE       header_bytes (>= 32)
-//   u32 LE       flags (must be 0 in v1; any unknown flag is refused)
-//   u32 LE       reserved (must be 0)
-//   u64 LE       payload_bytes (file_size - header_bytes, exact)
+//   u32 LE       header_bytes (80)
+//   u32 LE       flags (0)
+//   u32 LE       reserved0 (0)
+//   u64 LE       manifest_offset, manifest_bytes
+//   u64 LE       tables_offset, tables_bytes
+//   u64 LE       data_offset (multiple of alignment)
+//   u64 LE       file_bytes (exact file size)
+//   u32 LE       alignment (power of two, 16..1 MiB)
+//   u32 LE       reserved1 (0)
 #pragma once
 
 #include <cstdint>
@@ -35,8 +41,50 @@ inline constexpr uint32_t kExl3PackFileVersion = 1;
 inline constexpr uint32_t kExl3PackHeaderBytes = 32;
 inline constexpr uint32_t kExl3PackFlagsAllowed = 0;
 inline constexpr uint32_t kExl3PackManifestVersion = 1;
+inline constexpr char kExl3CanonicalMagic[8] = {'U', 'H', 'X', '3', 'P', 'A', 'C', 'K'};
+inline constexpr uint32_t kExl3CanonicalFileVersion = 1;
+inline constexpr uint32_t kExl3CanonicalHeaderBytes = 80;
+inline constexpr uint32_t kExl3CanonicalFlagsAllowed = 0;
+inline constexpr uint32_t kExl3CanonicalAlignmentMin = 16;
+inline constexpr uint32_t kExl3CanonicalAlignmentMax = 1u << 20;
+inline constexpr uint32_t kExl3CanonicalDefaultAlignment = 64;
 inline constexpr int kExl3Tile = 16;
 inline constexpr int kExl3Hadamard = 128;
+inline constexpr int kExl3EmbedGroupDim = 256;
+inline constexpr uint16_t kExl3TypeBase = 0xE300;
+inline constexpr uint16_t kExl3TypeMask = 0xe3ff;
+inline constexpr uint16_t kExl3TypeDenseBF16 = 0x0001;
+inline constexpr uint16_t kExl3TypeDenseF16 = 0x0002;
+inline constexpr uint16_t kExl3TypeDenseF32 = 0x0003;
+inline constexpr uint32_t kExl3ExpertRecordBytes = 32;
+
+/// Valid canonical k2 = 2*K: even 2..16 (K=1..8) plus odd half-steps 3/5/7 (K=1.5/2.5/3.5).
+inline bool exl3_valid_k2(int k2) {
+    if (k2 == 3 || k2 == 5 || k2 == 7) return true;
+    return k2 >= 2 && k2 <= 16 && (k2 % 2 == 0);
+}
+inline double exl3_K_of_k2(int k2) { return k2 / 2.0; }
+inline bool exl3_half_step_k2(int k2) { return k2 == 3 || k2 == 5 || k2 == 7; }
+inline uint16_t exl3_type_id(int cb, int k2) {
+    if (cb < 0 || cb > 2 || !exl3_valid_k2(k2)) return 0;
+    if (exl3_half_step_k2(k2) && cb != 2) return 0;  // half-steps require mul1 (cb=2)
+    return static_cast<uint16_t>(kExl3TypeBase | (static_cast<uint16_t>(cb) << 5) | static_cast<uint16_t>(k2));
+}
+inline bool exl3_parse_type_id(uint16_t type_id, int& cb, int& k2) {
+    if ((type_id & 0xff00u) != kExl3TypeBase) return false;
+    const int c = (type_id >> 5) & 3;
+    const int k = type_id & 31;
+    if (c > 2 || !exl3_valid_k2(k)) return false;
+    if (exl3_half_step_k2(k) && c != 2) return false;  // half-steps require mul1 (cb=2)
+    if ((type_id & ~static_cast<uint16_t>(kExl3TypeBase | (3 << 5) | 31)) != 0) return false;
+    cb = c;
+    k2 = k;
+    return true;
+}
+/// Canonical matrix blob bytes: suh fp16[k] + svh fp16[n] + 16x16 trellis tiles (16*k2 bytes per tile).
+inline uint64_t exl3_canonical_matrix_bytes(uint64_t k, uint64_t n, uint64_t k2) {
+    return 2u * k + 2u * n + (k / 16u) * (n / 16u) * 16u * k2;
+}
 
 /// Trellis bytes of a k x n EXL3 matrix at K bits (k and n multiples of 16; callers require 128).
 inline uint64_t exl3_trellis_bytes(uint64_t k, uint64_t n, uint64_t K) {
@@ -60,6 +108,88 @@ bool model_source_format_from_name(const std::string& name, ModelSourceFormat& o
 enum class Exl3TensorKind {
     Exl3 = 0,  ///< 16x16-tile EXL3 matrix (trellis + suh + svh)
     Dense,     ///< dense BF16/F16/F32 tensor (pass-through)
+};
+
+/// Which pack schema was validated/loaded.  Canonical is the preferred native single-file schema; legacy is
+/// the explicit directory adapter from 16cab6.
+enum class Exl3PackSchema {
+    LegacyDirectoryV1 = 1,
+    CanonicalSingleFileV1 = 2,
+};
+
+// ---- canonical single-file schema descriptors (docs/EXL3_PACK_FORMAT.md) ----
+struct Exl3MatrixDesc {
+    std::string name;
+    int k = 0, n = 0;
+    int k2 = 0;             ///< 2*K (integer or half-step 3/5/7)
+    int cb = 0;             ///< 0 3inst, 1 mcg, 2 mul1
+    uint16_t type_id = 0;   ///< 0xE300 | (cb << 5) | k2
+    uint64_t blob_offset = 0, blob_bytes = 0;
+    int16_t placement = 0;  ///< 0 unplaced, 1 vram, 2 ram, 3 nvme, 4 cpu_lane
+    uint64_t bias_offset = 0, bias_bytes = 0;  ///< optional fp16 bias[n]
+};
+
+struct Exl3DenseDesc {
+    std::string name, dtype;  ///< raw safetensors dtype string (F16/BF16/F32/raw)
+    uint64_t rows = 0, cols = 0;
+    std::vector<uint64_t> shape;
+    uint64_t blob_offset = 0, blob_bytes = 0;
+    int16_t placement = 0;
+};
+
+enum class Exl3EmbeddingKind { TokenEmbedding = 1, NgramTable = 2 };
+
+struct Exl3EmbeddingDesc {
+    std::string name;
+    Exl3EmbeddingKind kind = Exl3EmbeddingKind::TokenEmbedding;
+    int rows = 0, dim = 0, K = 0, k2 = 0, row_words = 0;
+    uint64_t row_offset = 0, row_bytes = 0;  ///< array spans rows * row_bytes; row-addressable if swappable
+    bool swappable = true;
+    int16_t placement = 0;
+    // token embedding
+    int groups = 0;
+    uint64_t signs_offset = 0, signs_bytes = 0;
+    // ngram table
+    int num_heads = 0;
+    uint64_t head_bias_offset = 0, head_bias_bytes = 0;
+    uint64_t head_offsets_offset = 0, head_offsets_bytes = 0;
+    uint64_t head_vocab_sizes_offset = 0, head_vocab_sizes_bytes = 0;
+    uint64_t layer_multipliers_offset = 0, layer_multipliers_bytes = 0;
+    std::string hash_json;  ///< raw optional hash object (codebook must be "mul1" when present)
+};
+
+struct Exl3ExpertRecord {
+    uint64_t offset = 0;
+    uint32_t blob_bytes = 0;
+    uint32_t gate_up_bytes = 0;
+    uint16_t gu_type = 0;
+    uint16_t d_type = 0;
+    int16_t placement = 0;
+    uint16_t flags = 0;
+    uint64_t reserved = 0;
+};
+
+struct Exl3ExpertRole {
+    std::string role;  ///< gate / up / down
+    int k = 0, n = 0;
+    bool uses_gu = true;
+};
+
+struct Exl3ExpertLayoutDesc {
+    int layer = -1;
+    std::string name;
+    int n_experts = 0;
+    int n_embd = 0, n_ff = 0;
+    uint64_t table_offset = 0, table_bytes = 0;
+    uint32_t record_bytes = kExl3ExpertRecordBytes;
+    int16_t placement_default = 0;
+    std::vector<Exl3ExpertRole> roles;
+    std::vector<Exl3ExpertRecord> records;
+};
+
+struct Exl3AuxFileDesc {
+    std::string name;  ///< validated safe relative segment path
+    uint64_t offset = 0, bytes = 0;
 };
 
 struct Exl3Plane {
@@ -92,15 +222,33 @@ struct Exl3PackManifest {
 };
 
 struct Exl3Pack {
+    Exl3PackSchema schema = Exl3PackSchema::LegacyDirectoryV1;
     Exl3PackManifest manifest;
-    std::string root_dir;       ///< absolute pack directory
-    std::string manifest_path;  ///< absolute manifest.json path
-    std::string config_path;    ///< absolute, validated
-    std::string tokenizer_path; ///< absolute file or directory, validated
-    size_t exl3_tensors = 0;
-    size_t dense_tensors = 0;
-    uint64_t exl3_bytes = 0;    ///< trellis+suh+svh bytes over all EXL3 tensors
+    std::string root_dir;       ///< absolute pack directory (canonical: parent directory of the pack file)
+    std::string manifest_path;  ///< legacy: manifest.json; canonical: the single pack file path
+    std::string pack_path;      ///< canonical single-file pack path (empty for legacy directory)
+    std::string config_path;    ///< legacy: absolute validated path (canonical: empty when embedded)
+    std::string tokenizer_path; ///< legacy: absolute file or directory (canonical: empty when embedded)
+    size_t exl3_tensors = 0;    ///< legacy: EXL3 tensors; canonical: matrices.size()
+    size_t dense_tensors = 0;   ///< legacy: dense tensors; canonical: dense.size()
+    uint64_t exl3_bytes = 0;    ///< legacy trellis+suh+svh bytes; canonical matrix blob bytes
     uint64_t dense_bytes = 0;
+
+    // Canonical single-file schema surface (empty for legacy directory packs).
+    std::string raw_manifest_json;
+    std::string model_config_json;  ///< canonical manifest "model_config" object (compact JSON; empty if absent)
+    std::vector<Exl3MatrixDesc> matrices;
+    std::vector<Exl3DenseDesc> dense;
+    std::vector<Exl3EmbeddingDesc> embeddings;
+    std::vector<Exl3ExpertLayoutDesc> expert_layouts;
+    std::vector<Exl3AuxFileDesc> aux_files;
+    /// Embedded config/tokenizer sidecar contents used by the config/family surface.
+    std::string config_json;
+    std::string tokenizer_json;
+    bool config_embedded = false;
+    bool tokenizer_embedded = false;
+    std::string config_source;     ///< "model_config", "aux:config.json", "override:<path>" or legacy path
+    std::string tokenizer_source;  ///< "aux:tokenizer.json", "override:<path>" or legacy path
 };
 
 /// Model-family hook.  The table is intentionally conservative: a family is either implemented (has a validator)
@@ -158,10 +306,14 @@ struct Exl3SelectRequest {
 struct Exl3Selection {
     ModelSourceFormat format = ModelSourceFormat::Unknown;
     std::string model_path;       ///< GGUF/native path, or the pack dir/manifest for Exl3Pack
-    std::string pack_manifest;    ///< Exl3Pack only
-    std::string family;           ///< Exl3Pack only (recognised/implemented family)
-    std::string config_path;      ///< Exl3Pack only (resolved)
-    std::string tokenizer_path;   ///< Exl3Pack only (resolved)
+    std::string pack_manifest;    ///< Exl3Pack only (legacy manifest.json or canonical pack file)
+    Exl3PackSchema pack_schema = Exl3PackSchema::LegacyDirectoryV1;  ///< Exl3Pack only
+    std::string pack_path;        ///< canonical single-file pack path (empty for legacy)
+    std::string family;           ///< Exl3Pack only (derived/declared family; empty if canonical pack omits one)
+    std::string config_path;      ///< Exl3Pack only (resolved path; empty when embedded in canonical pack)
+    std::string tokenizer_path;   ///< Exl3Pack only (resolved path; empty when embedded)
+    std::string config_json;      ///< resolved config JSON content (canonical embedded or override)
+    std::string tokenizer_json;   ///< resolved tokenizer JSON content (canonical embedded or override)
     bool exl3_validated = false;
 };
 
