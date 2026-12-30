@@ -2326,7 +2326,7 @@ bool strata_context::start_engine(const common_params & params, const std::strin
 
     const std::filesystem::path checkpoint(params.model.path);
     const bool is_pack = checkpoint.extension() == ".strata";
-    impl->engine_is_hy4 = is_pack;
+    impl->engine_is_hy4 = is_pack || engine_exe.find("strata-hy4") != std::string::npos;
     std::vector<std::string> argv;
     argv.push_back(engine_exe);
     argv.push_back("--serve");
@@ -2339,8 +2339,6 @@ bool strata_context::start_engine(const common_params & params, const std::strin
                 return false;
             }
         }
-    }
-    if (impl->engine_is_hy4) {
 #ifndef STRATA_HY4_VOCAB
         err = "rebuild the front end with libzstd development files to read .strata checkpoints";
         return false;
@@ -2352,6 +2350,17 @@ bool strata_context::start_engine(const common_params & params, const std::strin
         argv.insert(argv.end(), {"--model", checkpoint.string()});
         if (std::find(engine_args.begin(), engine_args.end(), "--engram") == engine_args.end()) {
             argv.insert(argv.end(), {"--engram", (checkpoint.parent_path() / "Hy4-Flash-Engram-Q8.strata").string()});
+        }
+    } else if (impl->engine_is_hy4) {
+        if (!params.mmproj.path.empty()) {
+            err = "Hy4 text serving accepts a text checkpoint and its Engram shard";
+            return false;
+        }
+        const bool has_model =
+            std::find(engine_args.begin(), engine_args.end(), "--model") != engine_args.end() ||
+            std::find(engine_args.begin(), engine_args.end(), "--native") != engine_args.end();
+        if (!has_model) {
+            argv.insert(argv.end(), {"--model", checkpoint.string()});
         }
     }
     for (const auto & a : engine_args) {
@@ -2379,7 +2388,7 @@ void strata_context::set_vram_reserve_state(const std::string & path, int wait_s
 
 bool strata_context::load(common_params & params, std::string & err) {
     auto & I = *impl;
-    if (I.engine_is_hy4) {
+    auto apply_hy4_defaults = [&]() -> bool {
         auto & defaults = params.default_template_kwargs;
         if (defaults.count("enable_thinking") && defaults.at("enable_thinking") == "false") {
             defaults["reasoning_effort"] = json("no_think").dump();
@@ -2391,29 +2400,47 @@ bool strata_context::load(common_params & params, std::string & err) {
             }
             defaults["reasoning_effort"] = json(hy4_effort(effort.get<std::string>())).dump();
         }
+        return true;
+    };
+    if (I.engine_is_hy4 && !apply_hy4_defaults()) {
+        return false;
     }
     I.params = params;
 
     // the vocabulary and the chat template, from the GGUF's metadata; no tensor is read
+    const bool is_pack = std::filesystem::path(params.model.path).extension() == ".strata";
     llama_model_params mparams = llama_model_default_params();
     mparams.vocab_only = true;
 #ifdef STRATA_HY4_VOCAB
-    if (I.engine_is_hy4) {
+    if (is_pack) {
         I.model = load_hy4_vocab(params.model.path, mparams, err);
-
     } else
 #endif
-    {
+    if (I.engine_is_hy4) {
+        // Hy4 GGUFs may omit tokenizer.ggml.eot_token_id and/or use custom ROCmFPX tensor types;
+        // load via the 0-tensor KV-only path so EOT 120008 is registered consistently.
+        I.model = load_gguf_vocab_only(params.model.path, mparams, err);
+    } else {
         I.model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     }
-    if (I.model == nullptr && !I.engine_is_hy4) {
-        // An architecture this llama.cpp does not know (e.g. GLM 5.3 Flash's "glm5-next") or a GGUF whose
-        // tensor table uses custom ggml types (e.g. ROCmFPX 101/103) still has an ordinary vocabulary and
-        // chat template; the engine, not llama.cpp, runs the tensors. Parse only the GGUF header + KV section
-        // (skipping the tensor table) and load vocabulary-only.
+    if (I.model == nullptr && !is_pack && !I.engine_is_hy4) {
+        // An architecture this llama.cpp does not know (e.g. GLM 5.3 Flash's "glm5-next", Hy4's "hy_v4_flash")
+        // or a GGUF whose tensor table uses custom ggml types (e.g. ROCmFPX 101/103) still has an ordinary
+        // vocabulary and chat template; the engine, not llama.cpp, runs the tensors. Parse only the GGUF header
+        // + KV section (skipping the tensor table) and load vocabulary-only.
         LOG_WRN("vocabulary load failed; retrying from GGUF KV metadata only (0 tensors, vocabulary only)\n");
         std::string kv_err;
-        I.model = load_gguf_vocab_only(params.model.path, mparams, kv_err);
+        bool arch_is_hy4 = false;
+        I.model = load_gguf_vocab_only(params.model.path, mparams, kv_err, &arch_is_hy4);
+        if (I.model != nullptr && arch_is_hy4) {
+            I.engine_is_hy4 = true;
+            if (!apply_hy4_defaults()) {
+                llama_model_free(I.model);
+                I.model = nullptr;
+                return false;
+            }
+            I.params = params;
+        }
         if (I.model == nullptr && err.empty()) {
             err = kv_err;
         }

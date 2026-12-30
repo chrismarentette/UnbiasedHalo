@@ -2869,10 +2869,14 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   # The literal marking (frontend/literals.hpp) over llama.cpp's vendored nlohmann json, which has the same interface
   # as common_json: no model, no llama.cpp library.
   # Zero-tensor GGUF vocab-only loader unit test (custom ggml_type 101/103 + negctls).
-  add_executable(gguf_vocab_test EXCLUDE_FROM_ALL frontend/tests/gguf_vocab_test.cpp frontend/gguf_vocab.cpp)
+  add_executable(gguf_vocab_test frontend/tests/gguf_vocab_test.cpp frontend/gguf_vocab.cpp)
   target_include_directories(gguf_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
   target_link_libraries(gguf_vocab_test PRIVATE llama)
   target_compile_features(gguf_vocab_test PRIVATE cxx_std_20)
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME gguf_vocab_test COMMAND gguf_vocab_test)
+    set_tests_properties(gguf_vocab_test PROPERTIES TIMEOUT 60)
+  endif()
 
   add_executable(hy4_sampling_test EXCLUDE_FROM_ALL frontend/tests/hy4_sampling_test.cpp)
   target_compile_features(hy4_sampling_test PRIVATE cxx_std_17)
