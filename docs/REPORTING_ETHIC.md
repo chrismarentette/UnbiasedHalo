@@ -53,7 +53,7 @@ Every published report in `UnbiasedHalo` operates under the following declared c
 
 
 * **Architecture-Bound Optimizations:** Techniques such as Hybrid `5,23` PHOTON exploit `Inkling-2-Mini`'s specific 3× looped core (`L11`/`L17` vs. exact `L5`/`L23`). Results do not automatically transfer to standard Transformers or hybrid linear-attention MoEs (`Qwen3.8-Flash-Next`) without independent re-validation.
-* **Deterministic (`temp=0`) Horizon Limits:** Short greedy matches (`64` tokens) are smoke tests, not equivalence proofs. Tiny logit shifts (`mean KL ~1e-4`–`1e-2`) still produce occasional near-tie token flips over multi-thousand-token generations.
+* **Deterministic (`temp=0`) Horizon Limits:** Short greedy matches (`64` tokens) are smoke tests, not equivalence proofs. Tiny logit shifts (`mean KL ~1e-4`–`1e-2`) still produce occasional near-tie token flips over multi-thousand-token generations. Cross-engine exact greedy token parity is therefore informational only (report first divergence index + top-2 logprob margin when available); output-quality gates are KLD/top-1 non-degradation vs the baseline arm plus near-tie margin reporting, and same-engine determinism (identical config repeated) remains a hard requirement (see `docs/CHECKPOINT_GATE.md`).
 
 ---
 

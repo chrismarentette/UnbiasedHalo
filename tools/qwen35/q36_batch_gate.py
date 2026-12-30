@@ -3,7 +3,9 @@
   python q36_batch_gate.py --exe E --args "--model M --max-context 8192 --batch 4" --slots 4 --n 128 [--golden G.json]
                        [--long 3000] [--keys "temperature=0.7 seed=3"] [--out F.json]
 
-1. every prompt alone (GEN) on the same engine -> solo tokens (and, with --golden, equal to the base engine's);
+1. every prompt alone (GEN) on the same engine -> solo tokens. With --golden, the base
+   engine's tokens are compared as INFORMATIONAL cross-engine parity only (first
+   divergence reported; never a standalone pass/fail gate);
 2. the first --slots prompts through BGEN, admitted one after the other, then decoding together -> every slot's tokens
    must equal its solo tokens; the decode rate of the window phase;
 3. --waves: the 10 prompts in waves of --slots (slot reuse: the cached state of a finished slot is taken over);
@@ -20,8 +22,33 @@ def same(a, b):
     return a == b
 
 
+def golden_report(solo, golden):
+    """Informational cross-engine exact-greedy comparison: never flips the gate."""
+    rows = []
+    for i, (x, y) in enumerate(zip(solo, golden)):
+        k = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), None)
+        exact = (k is None and len(x) == len(y))
+        if not exact and k is None:
+            k = min(len(x), len(y))
+        rows.append({"prompt": i, "exact": exact, "first_divergence_index": None if exact else k})
+    return {"informational": True, "pass_fail_gate": False,
+            "identical": sum(r["exact"] for r in rows), "of": len(rows), "prompts": rows}
+
+
+def selftest():
+    # Cross-engine exact greedy mismatch alone must be informational, not a gate failure.
+    rep = golden_report([[1, 2, 3], [4, 5]], [[1, 9, 3], [4, 5]])
+    assert rep["informational"] is True and rep["pass_fail_gate"] is False, rep
+    assert rep["identical"] == 1 and rep["of"] == 2, rep
+    assert rep["prompts"][0]["first_divergence_index"] == 1, rep
+    assert rep["prompts"][1]["exact"] is True, rep
+    print("SELFTEST PASS (q36_batch_gate: golden cross-engine greedy mismatch informational; "
+          "same-engine solo-vs-batch/waves/long checks remain hard)")
+    return 0
+
+
 ap = argparse.ArgumentParser()
-ap.add_argument("--exe", required=True)
+ap.add_argument("--exe", default=None)
 ap.add_argument("--args", default="")
 ap.add_argument("--slots", type=int, default=4)
 ap.add_argument("--n", type=int, default=128)
@@ -34,7 +61,12 @@ ap.add_argument("--skip-solo-bench", action="store_true")
 ap.add_argument("--out", default=None)
 ap.add_argument("--log", default=None)
 ap.add_argument("--env", default="")
+ap.add_argument("--selftest", action="store_true", help="host-side check of golden policy; starts no engine")
 a = ap.parse_args()
+if a.selftest:
+    sys.exit(selftest())
+if not a.exe:
+    ap.error("--exe is required unless --selftest")
 env = dict(kv.split("=", 1) for kv in a.env.split() if "=" in kv)
 eng = Eng(a.exe, shlex.split(a.args), env=env, log=a.log)
 print("ready:", eng.ready, "info:", eng.info, "load %.1fs" % eng.load_s, flush=True)
@@ -51,9 +83,15 @@ for i, ids in enumerate(prompts):
 print("solo: %d prompts, decode %.1f tok/s median" % (len(solo), sorted(solo_rate)[len(solo_rate) // 2]), flush=True)
 if a.golden:
     g = json.load(open(a.golden))["tokens"]
-    eq = [same(x, y) for x, y in zip(solo, g)]
-    print("solo vs golden (base engine):", "identical %d of %d" % (sum(eq), len(eq)), flush=True)
-    ok &= all(eq)
+    rep = golden_report(solo, g)
+    print("solo vs golden (base engine, INFORMATIONAL cross-engine parity):",
+          "identical %d of %d" % (rep["identical"], rep["of"]), flush=True)
+    for row in rep["prompts"]:
+        if not row["exact"]:
+            print("  p%02d first divergence at %s" % (row["prompt"], row["first_divergence_index"]))
+    # Cross-engine exact greedy parity is never a standalone pass/fail gate;
+    # same-engine solo-vs-batch/waves/long determinism below remains hard.
+    res["golden"] = rep
 res["solo_tok_s_median"] = sorted(solo_rate)[len(solo_rate) // 2]
 
 # 2. batch

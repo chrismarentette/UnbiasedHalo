@@ -194,9 +194,9 @@ were not attempted.
 
 The gates are in `tools/qwen35/` and talk to the engine through its serve protocol (no server needed); run them under the box's GPU lock:
 
-- `q36_solo_gate.py` + `q36_cmp_gate.py`: the 10 parity prompts x 128 greedy tokens through `GEN`, compared with another build's.
-- `q36_batch_gate.py --slots N --waves --long 2500`: every slot's tokens equal its solo tokens, slots reused, a long prompt read beside
-  decoding slots. `q36_proto_edge.py`: `max_new` 1, `BSTOP`, a busy slot, `STOP` during a prompt read, held-state reuse, sampled requests,
+- `q36_solo_gate.py` + `q36_cmp_gate.py`: the 10 parity prompts x 128 greedy tokens through `GEN`. Cross-engine exact greedy parity is reported as informational (first divergence index and top-2 margin when available) and never a standalone pass/fail gate; same-engine repeat determinism (`--mode same-engine`, or `--mode auto` with identical engine metadata) fails on mismatch (see `docs/CHECKPOINT_GATE.md` Output-Quality & Parity Gate policy).
+- `q36_batch_gate.py --slots N --waves --long 2500`: same-engine determinism — every slot's tokens equal its solo tokens, slots reused, a long prompt read beside
+  decoding slots (`--golden` cross-engine comparison is informational only). `q36_proto_edge.py`: `max_new` 1, `BSTOP`, a busy slot, `STOP` during a prompt read, held-state reuse, sampled requests,
   the context's end. `q36_interleave_probe.py`: what the decoding slots see while a long prompt is read.
 - `q36_vision_cmp.py` (with `q36_mtmd_dump.cpp` built against llama.cpp): the picture comparison above; `q36_vision_proto.py`: pictures through
   `GENI` / `BGENI` (solo, in a batch, the conversation cache); `q36_vision_serve.py` and `q36_serve_par.py` / `q36_serve_handoff.py`:
