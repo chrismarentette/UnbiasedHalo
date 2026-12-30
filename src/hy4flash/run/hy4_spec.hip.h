@@ -255,6 +255,7 @@ public:
                 S.t_plain += dt;
                 ++S.plain_iters;
                 fwd = a + 1;
+                r.prefix_snap_after_chunk(a, a + 1, false, 0);  // periodic anchor across accepted position
                 if (!push_emit(nx)) break;
                 continue;
             }
@@ -323,6 +324,7 @@ public:
                 S.t_plain += dtp;
                 ++S.plain_after_draft;
                 fwd = a + 1;
+                r.prefix_snap_after_chunk(a, a + 1, false, 0);  // periodic anchor across accepted position
                 ++S.hist[0];
                 if (!seeded) note_iter((now_s() - ti0) * 1000.0, 1, true);
                 S.t_spec_total += (now_s() - ti0) * 1000.0;
@@ -467,6 +469,7 @@ public:
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int)tok.size());
+            if (fwd > a) r.prefix_snap_after_chunk(a, fwd, false, 0);  // periodic anchors across accepted positions
             const double itms = (now_s() - ti0) * 1000.0;
             S.t_spec_total += itms;
             if (!seeded) note_iter(itms, n + 1, true);

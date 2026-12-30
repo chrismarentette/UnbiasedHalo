@@ -9,8 +9,10 @@
 //   stdin, any time:         STOP (end the running request at the next token / chunk boundary: DONE ... cancel)   QUIT (or EOF: free the GPU and exit)
 //
 // Only protocol lines go to stdout; everything else goes to stderr. v1 keeps no session between requests (each GEN reads its whole prompt) unless --session-reuse 1: then a
-// prompt that extends the tokens whose KV is resident exactly (no rollback) reads only the rest and says RESUME n. Rollback to a shorter common prefix is not attempted (the SWA ring
-// and the IndexPool's pooled groups would need the care the design note describes); that case resets and reads everything.
+// prompt that extends the tokens whose KV is resident exactly reads only the rest and says RESUME n. With --session-reuse 1 we also save bounded host-only snapshots
+// (SWA window ring + IndexPool ivg tail; sparse MLA KV is append-only by position) at the end of prefill and every 4096 positions during prefill/decode. A prompt
+// whose longest common prefix with the resident sequence is shorter (e.g. a chat template or client that strips the trailing <think> block from the previous assistant
+// turn) restores the highest valid snapshot at or before that prefix and prefills only the delta; if the mismatch precedes every snapshot it resets cold (fail-closed).
 //
 // Written against Runner's committed API (init, forward_chunk, head, logits, d_argmax, prefetch_engram, eio); no kernel is touched.
 #pragma once
@@ -36,6 +38,7 @@
 #include <vector>
 
 #include "hy4_graph.hip.h"
+#include "hy4_prefix_rollback.h"
 #include "hy4_spec.hip.h"
 
 namespace hy4 {
@@ -360,9 +363,31 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (vf < ((size_t)4 << 30)) venc.unload();
             r.vis = &vctx;
         }
-        // KV reuse: only a pure extension of what is resident
+        // KV reuse: exact append, or snapshot-validated partial-prefix rollback (fail-closed cold reset otherwise).
         int start = 0;
-        if (!has_images && o.session_reuse && fwd > 0 && fwd < T0 && (int)tok.size() >= fwd && std::equal(tok.begin(), tok.begin() + fwd, q.ids.begin())) start = fwd;
+        const bool reuse_ok = !has_images && o.session_reuse;
+        if (!reuse_ok) {
+            r.prefix_snap_set_enabled(false);
+            r.prefix_snap_clear();
+        } else {
+            r.prefix_snap_set_enabled(true);
+            const int held_n = (int)tok.size() >= fwd ? fwd : 0;
+            const psnap::PrefixReusePlan plan = psnap::plan_prefix_reuse(tok, held_n, q.ids, r.prefix_snap_metas(), true);
+            if (plan.from_snapshot) {
+                if (r.prefix_snapshot_restore(plan.snapshot_index)) {
+                    start = plan.start;
+                } else {
+                    start = 0;
+                    r.prefix_snap_clear();
+                }
+            } else if (plan.resumed) {
+                start = plan.start;
+                r.prefix_snap_invalidate_after(start);
+            } else {
+                start = 0;
+                r.prefix_snap_clear();
+            }
+        }
         tok.assign(q.ids.begin(), q.ids.end());
         fwd = 0;
         if (start > 0) proto("RESUME %d", start);
@@ -372,8 +397,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         bool cancelled = false, failed = false;
         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
         while (done < T0) {
+            const int p0 = done;
             int T = std::min(r.Tc, T0 - done);
-            if (!r.forward_chunk(tok.data(), done, T, err)) {
+            if (!r.forward_chunk(tok.data(), p0, T, err)) {
                 failed = true;
                 break;
             }
@@ -386,6 +412,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
             HCK(hipStreamSynchronize(r.st));
             r.pflush();
+            if (reuse_ok) r.prefix_snap_after_chunk(p0, done, last, T0);
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             fwd = done;
@@ -398,6 +425,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("ERR forward: %s", err.c_str());
             return 1;
         }
+        if (reuse_ok && !cancelled) r.prefix_snapshot_save(T0, true);  // turn-boundary anchor (catches <think> strips)
         const double prompt_ms = (now_s() - t0) * 1000.0;
         int made = 0;
         const char* finish = "length";
@@ -405,6 +433,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (cancelled) {
             proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
             fwd = 0;
+            r.prefix_snap_clear();
             continue;
         }
         const int room = max_ctx - T0 - 1;
@@ -469,6 +498,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             r.head(1, 0);
             HCK(hipStreamSynchronize(r.st));
             r.pflush();
+            if (reuse_ok) r.prefix_snap_after_chunk(pos, pos + 1, false, 0);
         }
         if (failed) {
             proto("ERR forward: %s", err.c_str());
@@ -476,6 +506,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         if (nonfinite) finish = "nonfinite";
         if (!o.session_reuse || has_images) fwd = 0;
+        if (fwd <= 0) r.prefix_snap_clear();
+        else r.prefix_snap_invalidate_after(fwd);
+        r.prefix_snap_set_enabled(false);
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
         // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused> <verify_steps>
