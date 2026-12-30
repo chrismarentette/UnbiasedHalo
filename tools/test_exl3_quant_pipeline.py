@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import pathlib
+import shlex
 import struct
 import sys
 import tempfile
@@ -41,36 +42,48 @@ def _fp16(vals: list[float]) -> bytes:
     return struct.pack(f"<{len(vals)}e", *vals)
 
 
+def _add_exl3_module(tensors: dict, storage: dict, key: str, K: int, *,
+                     mul1_value: int = P.MUL1_MULTIPLIER, include_trellis: bool = True,
+                     suh_vals: list[float] | None = None) -> None:
+    k_tiles = n_tiles = 2
+    storage[key] = {
+        "quant_format": "exl3", "bits_per_weight": K,
+        "mul1_multiplier": mul1_value,
+    }
+    tensors[f"{key}.suh"] = ("F16", [k_tiles * 16],
+                             _fp16(suh_vals if suh_vals is not None else [1.0] * (k_tiles * 16)))
+    tensors[f"{key}.svh"] = ("F16", [n_tiles * 16], _fp16([1.0] * (n_tiles * 16)))
+    tensors[f"{key}.mul1"] = ("I32", [], struct.pack("<I", mul1_value))
+    if include_trellis:
+        tensors[f"{key}.trellis"] = (
+            "I16", [k_tiles, n_tiles, 16 * K], b"\0" * (k_tiles * n_tiles * 16 * K * 2))
+
+
 def _make_output_dir(d: pathlib.Path, bits: float = 4.0, codebook: str = "mul1",
-                     suh_vals: list[float] | None = None, include_trellis: bool = True) -> pathlib.Path:
+                     suh_vals: list[float] | None = None, include_trellis: bool = True,
+                     head_bits: int = 6, include_head: bool = True,
+                     mul1_value: int = P.MUL1_MULTIPLIER,
+                     embed_bits: int = 16) -> pathlib.Path:
     d.mkdir(parents=True, exist_ok=True)
     cfg = {
         "architectures": ["Lfm3ForCausalLM"], "model_type": "lfm3",
         "quantization_config": {
             "quant_method": "exl3", "version": "1.7.6", "bits": bits,
-            "head_bits": 6, "codebook": codebook,
+            "head_bits": head_bits, "codebook": codebook,
         },
     }
     (d / "config.json").write_text(json.dumps(cfg))
-    storage = {
-        "model.layers.0.feed_forward.w1": {
-            "quant_format": "exl3", "bits_per_weight": int(bits) if float(bits).is_integer() else bits,
-            "mul1_multiplier": P.MUL1_MULTIPLIER,
-        }
-    }
+    storage: dict = {}
+    tensors: dict = {}
+    # realistic decoder module at the requested body bitrate
+    _add_exl3_module(tensors, storage, "model.layers.0.feed_forward.w1", int(bits),
+                     mul1_value=mul1_value, include_trellis=include_trellis, suh_vals=suh_vals)
+    # dense embedding entry (embed_bits=16 default)
+    storage["model.embed_tokens"] = {"quant_format": "fp16", "bits_per_weight": embed_bits}
+    # ExLlamaV3 writes a separate lm_head at head_bits (default 6) next to the dense embedding
+    if include_head and head_bits != 16:
+        _add_exl3_module(tensors, storage, "lm_head", int(head_bits), mul1_value=mul1_value)
     (d / "quantization_config.json").write_text(json.dumps({"tensor_storage": storage}))
-    k_tiles = 2
-    n_tiles = 2
-    K = int(bits)
-    tensors = {
-        "model.layers.0.feed_forward.w1.suh": ("F16", [k_tiles * 16],
-                                               _fp16(suh_vals if suh_vals is not None else [1.0] * (k_tiles * 16))),
-        "model.layers.0.feed_forward.w1.svh": ("F16", [n_tiles * 16], _fp16([1.0] * (n_tiles * 16))),
-        "model.layers.0.feed_forward.w1.mul1": ("I32", [], struct.pack("<I", P.MUL1_MULTIPLIER)),
-    }
-    if include_trellis:
-        tensors["model.layers.0.feed_forward.w1.trellis"] = (
-            "I16", [k_tiles, n_tiles, 16 * K], b"\0" * (k_tiles * n_tiles * 16 * K * 2))
     _write_safetensors(d / "model.safetensors", tensors)
     return d
 
@@ -159,22 +172,33 @@ def _greedy_doc(token_ids=None, eos_reason="stop_token") -> dict:
 
 
 def _gate_receipts(tmp: pathlib.Path, *, run4_kwargs=None, reload_kwargs=None,
-                   greedy_ref=None, greedy4=None, quant4_ok=True, preflight_ok=True) -> dict:
+                   greedy_ref=None, greedy4=None, quant4_ok=True, preflight_ok=True,
+                   hf_ok=True, pinned_ok=True, host_ok=True, g0_ok=True, g0b_ok=True,
+                   g0c_ok=True, preflight_ruler_sha="ruler-sha", include_reload=True,
+                   score_reload_finite=True) -> dict:
     ref = _write_run(tmp, "ref")
     run4 = _write_run(tmp, "run4", **(run4_kwargs or {}))
-    reload = _write_run(tmp, "reload", **(reload_kwargs or {}))
-    pre = {"checks": {
-        "G0": {"ok": preflight_ok, "issues": [] if preflight_ok else ["g0"]},
-        "G0b": {"ok": True, "issues": []},
-        "G0c": {"ok": True, "issues": []},
-    }}
+    reload = _write_run(tmp, "reload", **(reload_kwargs or {})) if include_reload else None
+    pre = {
+        "ok": bool(preflight_ok),
+        "issues": [] if preflight_ok else ["preflight failed"],
+        "checks": {
+            "G0": {"ok": g0_ok, "issues": [] if g0_ok else ["g0"]},
+            "G0_hf": {"ok": hf_ok, "issues": [] if hf_ok else ["hf hash mismatch"]},
+            "G0b": {"ok": g0b_ok, "issues": [] if g0b_ok else ["ruler"],
+                    "stats": {"ruler_sha256": preflight_ruler_sha}},
+            "G0c": {"ok": g0c_ok, "issues": [] if g0c_ok else ["g0c"]},
+            "pinned_env": {"ok": pinned_ok, "issues": [] if pinned_ok else ["venv smoke failed"]},
+            "host_guard": {"ok": host_ok, "issues": [] if host_ok else ["mem/psi guard failed"]},
+        },
+    }
     quant4 = {"ok": quant4_ok, "output_verify": {"ok": quant4_ok, "issues": [] if quant4_ok else ["bad"],
                                                  "stats": {}}}
     return {
         "preflight": pre, "quant4": quant4,
         "score_ref": {"score_metadata": {"all_finite": True}},
         "score_exl3_4": {"score_metadata": {"all_finite": True}},
-        "score_reload": {"score_metadata": {"all_finite": True}},
+        "score_reload": {"score_metadata": {"all_finite": bool(score_reload_finite)}},
         "ref_tsv": ref, "run4_tsv": run4, "reload_tsv": reload,
         "greedy_ref": greedy_ref or _greedy_doc(),
         "greedy_exl3_4": greedy4 or _greedy_doc(),
@@ -216,23 +240,38 @@ class PipelineTest(unittest.TestCase):
             (sd / "code.txt").write_text("changed\n")
             self.assertFalse(P.validate_ruler(rp, sd)["ok"])
 
-    def test_output_validation_and_negctls(self):
+    def test_output_validation_realistic_head6_and_negctls(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = pathlib.Path(d)
+            # realistic ExLlamaV3 4.0 bpw checkpoint: decoder K=4, lm_head K=6, dense embed_bits=16
             ok = _make_output_dir(tmp / "ok")
             r = P.validate_output_dir(ok, 4.0)
             self.assertTrue(r["ok"], r["issues"])
-            self.assertEqual(r["stats"]["exl3_modules"], 1)
-            self.assertEqual(r["stats"]["checked_scale_tensors"], 2)
+            self.assertEqual(r["stats"]["exl3_modules"], 2)
+            self.assertEqual(r["stats"]["checked_scale_tensors"], 4)
+            # wrong decoder K
             bad_bits = _make_output_dir(tmp / "bad_bits", bits=3.0)
             self.assertFalse(P.validate_output_dir(bad_bits, 4.0)["ok"])
+            # wrong head K (lm_head must be K=6, not K=4)
+            bad_head = _make_output_dir(tmp / "bad_head", head_bits=4)
+            self.assertFalse(P.validate_output_dir(bad_head, 4.0)["ok"])
+            # wrong codebook
             bad_cb = _make_output_dir(tmp / "bad_cb", codebook="mcg")
             self.assertFalse(P.validate_output_dir(bad_cb, 4.0)["ok"])
+            # non-finite suh
             nan_vals = [float("nan")] + [1.0] * 31
             bad_nan = _make_output_dir(tmp / "bad_nan", suh_vals=nan_vals)
             self.assertFalse(P.validate_output_dir(bad_nan, 4.0)["ok"])
+            # missing trellis
             no_trellis = _make_output_dir(tmp / "no_trellis", include_trellis=False)
             self.assertFalse(P.validate_output_dir(no_trellis, 4.0)["ok"])
+            # wrong .mul1 tensor value (even if JSON multiplier says the right thing)
+            bad_mul1 = _make_output_dir(tmp / "bad_mul1", mul1_value=0x12345678)
+            self.assertFalse(P.validate_output_dir(bad_mul1, 4.0)["ok"])
+            # head_bits=16 dense head: no lm_head exl3 module; accepted only with expected_head_bits=16
+            dense_head = _make_output_dir(tmp / "dense_head", head_bits=16, include_head=False)
+            self.assertFalse(P.validate_output_dir(dense_head, 4.0)["ok"])
+            self.assertTrue(P.validate_output_dir(dense_head, 4.0, expected_head_bits=16)["ok"])
 
     def test_hf_dir_validation_and_hash_receipt_negctl(self):
         with tempfile.TemporaryDirectory() as d:
@@ -350,6 +389,81 @@ class PipelineTest(unittest.TestCase):
             rep = P.evaluate_gate(rec, expected_positions=50)
             self.assertFalse(rep["ok"])
             self.assertFalse(rep["checks"]["P0_exl3_4_config_K4_mul1_scales_finite"]["ok"])
+
+    def test_gate_missing_reload_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = pathlib.Path(d)
+            rec = _gate_receipts(tmp, include_reload=False)
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # non-finite reload receipt also fails closed
+            tmp2 = tmp / "nonfinite"
+            tmp2.mkdir()
+            rec = _gate_receipts(tmp2, score_reload_finite=False)
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+
+    def test_gate_preflight_failures_negctl(self):
+        cases = [
+            ("preflight_ok", "G0_preflight_ok"),
+            ("hf_ok", "G0_hf_lossless_hashes"),
+            ("pinned_ok", "G0_pinned_env"),
+            ("host_ok", "G0_host_guard"),
+            ("g0_ok", "G0_source_lossless"),
+            ("g0b_ok", "G0b_ruler_frozen"),
+            ("g0c_ok", "G0c_cpu_parity"),
+        ]
+        for i, (kw, check_name) in enumerate(cases):
+            with self.subTest(kw=kw):
+                with tempfile.TemporaryDirectory() as d:
+                    tmp = pathlib.Path(d)
+                    rec = _gate_receipts(tmp, **{kw: False})
+                    rep = P.evaluate_gate(rec, expected_positions=50)
+                    self.assertFalse(rep["ok"])
+                    self.assertFalse(rep["checks"][check_name]["ok"])
+
+    def test_gate_ruler_sha_crosscheck_negctl(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = pathlib.Path(d)
+            rec = _gate_receipts(tmp, preflight_ruler_sha="other-ruler")
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["G0b_ruler_sha_matches_scores"]["ok"])
+
+    def test_validate_exllamav3_dir_non_git(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = pathlib.Path(d)
+            ed = tmp / "exl"
+            (ed / "exllamav3" / "conversion").mkdir(parents=True)
+            (ed / "convert.py").write_text("")
+            (ed / "exllamav3" / "version.py").write_text('__version__ = "1.7.6"\n')
+            (ed / "exllamav3" / "conversion" / "convert_model.py").write_text("")
+            self.assertTrue(P.validate_exllamav3_dir(ed)["ok"])
+            (ed / "exllamav3" / "version.py").write_text('__version__ = "1.7.5"\n')
+            self.assertFalse(P.validate_exllamav3_dir(ed)["ok"])
+            (ed / "exllamav3" / "version.py").write_text('__version__ = "1.7.6"\n')
+            (ed / "exllamav3" / "conversion" / "convert_model.py").unlink()
+            self.assertFalse(P.validate_exllamav3_dir(ed)["ok"])
+
+    def test_window_plan_ssh_quoting(self):
+        a = argparse.Namespace(
+            tag="exl3 lfm3'; touch /tmp/pwn; echo '", ports="18092", min_mem_gib=80.0,
+            window_timeout_s=2700, step_timeout_s=900, code_dir="/code",
+            scratch_dir="/scratch/exl3", venv_python="/venvs/exl3/bin/python",
+            exllamav3_dir="/src/exllamav3", gguf="/models/LFM3.gguf", hf_dir="/scratch/hf",
+            ruler="/code/data/ruler.json", source_set="/code/data/v1",
+            probe_json=None, hf_validate_json=None, g0c_report=None, with_ladder=False,
+        )
+        plan = P.build_window_plan(a)
+        outer = shlex.split(plan["window_cmd_ssh"])
+        self.assertEqual(outer[:2], ["ssh", "node2"])
+        self.assertEqual(len(outer), 3)
+        remote = shlex.split(outer[2])
+        self.assertIn(a.tag, remote)
+        self.assertIn("/scratch/exl3/exl3_node2_driver.sh", remote)
+        self.assertNotIn(";", [x for x in remote if x == ";"])
 
     def test_quantize_command_flags(self):
         cmd = P.build_quantize_command(

@@ -27,7 +27,7 @@ environment plan:
 | `tools/exl3_quant_pipeline.py` | `preflight` (G0/G0b/G0c + pinned env smoke + host guards), `quantize` (pinned ExLlamaV3 command + output verification + manifest), `score` (invokes `exl3_score.py` in the venv), `gate` (G0/P0/P1 + descriptive 3.0 bpw / greedy parity), `window-plan` (exact node2-exclusive-window + node2-run driver), `selftest`. Pure stdlib; no torch/GPU import. |
 | `tools/exl3_score.py` | Runs inside the isolated node2 ROCm10 venv. `smoke` (torch ROCm10/gfx1151/exllamav3_ext), `score` (teacher-forced top-64 logits TSV + `.seg.json` + optional fixed greedy prompts with top-2 margins and repetition check). |
 | `tools/exl3_convert_entry.py` | Thin entrypoint calling the installed `exllamav3.conversion.convert_model` (same body as upstream `convert.py`), so the venv's compiled extension is used instead of an unbuilt source tree. |
-| `tools/test_exl3_quant_pipeline.py` | 13 pure-Python tests/negctls (probe/ruler/output validation, mixed-ruler/target-mismatch/reload-delta/greedy-loop/threshold failures, deterministic JSON, quantize flags, window guards). |
+| `tools/test_exl3_quant_pipeline.py` | 19 pure-Python tests/negctls (probe/ruler/output validation including realistic decoder K=4 + lm_head K=6, mixed-ruler/target-mismatch/missing-reload/preflight-failure/ruler-sha/reload-delta/greedy-loop/threshold failures, deterministic JSON, quantize flags, non-git pin check, window guards/SSH quoting). |
 
 Run the node3 tests/negctls at any time (no GPU/torch/network):
 
@@ -97,17 +97,25 @@ window only after `757cb3` tears down and the orchestrator gives GO.
 BOOT=/home/ctmar/work/wt/unbiased-halo/exl3-bootstrap
 GGUF=/home/ctmar/models/LFM3-Omni-2B/LFM3-Omni-2B-BF16.gguf
 STAGE=/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/stage
-mkdir -p "$STAGE/code/tools" "$STAGE/code/data/quant_quality/v1_lfm3" "$STAGE/code/data/quant_quality/v1"
+mkdir -p "$STAGE/code/tools" "$STAGE/code/data/quant_quality/v1_lfm3" "$STAGE/code/data/quant_quality/v1" \
+         "$STAGE/code/include/strata/dsv41" "$STAGE/code/include/strata/kernels" "$STAGE/code/src/dsv41/vendor"
 
 # 1) Stage owned scripts + bootstrap emitter/probe/parity/ruler + frozen source texts.
 cp tools/exl3_quant_pipeline.py tools/exl3_score.py tools/exl3_convert_entry.py "$STAGE/code/tools/"
 cp "$BOOT/tools/exl3_bootstrap.py" "$BOOT/tools/exl3_hf.py" "$BOOT/tools/safetensors_io.py" \
    "$BOOT/tools/exl3_parity.py" "$BOOT/tools/exl3_ref.py" "$BOOT/tools/gguf_reader.py" \
    "$BOOT/tools/strata_tokenizer.py" "$STAGE/code/tools/"
+# exl3_parity.py resolves ROOT=HERE.parent and compiles ROOT/src/dsv41/vendor/exl3_cpu.cpp with ROOT/include.
+cp include/strata/dsv41/exl3_cpu.hpp "$STAGE/code/include/strata/dsv41/"
+cp include/strata/kernels/f16_bits.hpp "$STAGE/code/include/strata/kernels/"
+cp src/dsv41/vendor/exl3_cpu.cpp "$STAGE/code/src/dsv41/vendor/"
 cp "$BOOT/data/quant_quality/v1_lfm3/set.ids.json" "$STAGE/code/data/quant_quality/v1_lfm3/"
 cp data/quant_quality/v1/*.txt "$STAGE/code/data/quant_quality/v1/"
 
 # 2) Emit the lossless BF16 HF dir on node3 (if not already emitted) and verify tensor hashes.
+#    The bootstrap worktree already has a verified draft at
+#    /home/ctmar/scratch/unbiased-halo/exl3-bootstrap/hf_lfm3_draft (3,458,411,432 B, 287 tensors,
+#    hf_validate.json hashes_verified=true); either copy it to "$STAGE/hf_lfm3_bf16" or re-emit as below.
 python3 "$STAGE/code/tools/exl3_hf.py" emit --gguf "$GGUF" --out "$STAGE/hf_lfm3_bf16" --verify
 python3 "$STAGE/code/tools/exl3_hf.py" validate --gguf "$GGUF" --hf-dir "$STAGE/hf_lfm3_bf16" \
   --verify-tensor-hashes > "$STAGE/hf_validate.json"
@@ -182,9 +190,8 @@ Run the window from node3 (outer `timeout --kill-after=5` is outermost; `node2-e
 `lane:node2`, hard-stops `:8086`, checks UMA/ports, runs the driver, and restores `:8086` + lane in `finally`):
 
 ```sh
-ssh node2 'timeout --kill-after=5 3000 python3 ~/house/jigs/node2-exclusive-window.py run \
-  --tag exl3-lfm3 --ports 18092 --min-mem-gib 80 --timeout-s 2700 \
-  -- bash /home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/exl3_node2_driver.sh'
+# (window-plan prints this with safe remote quoting; absolute path avoids tilde/quote nesting)
+ssh node2 'timeout --kill-after=5 3000 python3 /home/ctmar/house/jigs/node2-exclusive-window.py run --tag exl3-lfm3 --ports 18092 --min-mem-gib 80 --timeout-s 2700 -- bash /home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/exl3_node2_driver.sh'
 ```
 
 Equivalent local-on-node2 form (if already on node2):
@@ -201,11 +208,13 @@ Driver steps (every step wrapped by `node2-run.py --mode bench --allow-loaded --
 
 1. `preflight` — G0/G0b/G0c receipts, pinned ExLlamaV3 source commit check, venv smoke, host guards.
 2. `quantize` 4.0 bpw primary (`--bits 4.0 --head-bits 6 --embed-bits 16 --codebook mul1`), output verification
-   (K=4/mul1/suh/svh finite) + sha256 manifest.
+   (decoder K=4, lm_head K=6, mul1 marker value, suh/svh finite) + sha256 manifest.
 3. Optional `quantize` 3.0 bpw ladder (`--bits 3.0`, same flags).
 4. `score` frozen ruler: `ref` (BF16 HF dir) + `exl3_4` (+ optional `exl3_3`) + `exl3_4_reload` probe subset
    (`--limit-positions 100`), plus greedy prompts for `ref` and `exl3_4`.
-5. `gate` — mandatory G0/G0b/G0c/P0/P1; writes `receipts/gate.json`; exits non-zero on failure.
+5. `gate` — mandatory G0/G0b/G0c/P0/P1; requires preflight `ok` plus G0_hf/pinned_env/host_guard checks, requires
+   reload evidence (missing reload fails closed), and cross-checks scorer `ruler_sha256` against preflight G0b; writes
+   `receipts/gate.json`; exits non-zero on failure.
 
 ### Guards / abort rules
 

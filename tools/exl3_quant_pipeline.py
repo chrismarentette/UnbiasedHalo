@@ -40,6 +40,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import struct
@@ -470,9 +471,35 @@ def validate_g0c(report: dict) -> dict:
     }}
 
 
+def _module_role(key: str) -> str:
+    """Classify an ExLlamaV3 module key for bitrate expectations."""
+    k = key.strip(".")
+    tail = k.rsplit(".", 1)[-1]
+    if k == "lm_head" or tail == "lm_head":
+        return "head"
+    if k == "model.embed_tokens" or tail == "embed_tokens" or k.endswith("embed_tokens"):
+        return "embed"
+    return "decoder"
+
+
+def _expected_module_bits(key: str, decoder_bits: float, head_bits: int, embed_bits: int) -> float:
+    role = _module_role(key)
+    if role == "head":
+        return float(head_bits)
+    if role == "embed":
+        return float(embed_bits)
+    return float(decoder_bits)
+
+
 def validate_output_dir(out_dir: pathlib.Path, expected_bits: float, expected_head_bits: int = 6,
-                        expected_codebook: str = "mul1", expected_version: str = EXLLAMAV3_VERSION) -> dict:
-    """Verify an ExLlamaV3 EXL3 checkpoint: config K/mul1, every exl3 module trellis/suh/svh, scales finite."""
+                        expected_codebook: str = "mul1", expected_version: str = EXLLAMAV3_VERSION,
+                        expected_embed_bits: int = 16) -> dict:
+    """Verify an ExLlamaV3 EXL3 checkpoint: config K/mul1, per-module K (decoder/head/embed), scales finite.
+
+    ExLlamaV3 quantizes the decoder matrices at `--bits`, the lm_head at `--head_bits` (default 6), and the
+    embedding at `--embed_bits` (default 16 = dense).  A valid 4.0 bpw checkpoint therefore has decoder K=4 and
+    lm_head K=6; the validator must accept that instead of requiring every exl3 module at K=4.
+    """
     out_dir = pathlib.Path(out_dir)
     issues: list[str] = []
     stats: dict[str, Any] = {}
@@ -516,10 +543,20 @@ def validate_output_dir(out_dir: pathlib.Path, expected_bits: float, expected_he
     exl3_modules = {k: v for k, v in storage.items() if isinstance(v, dict) and v.get("quant_format") == "exl3"}
     if not exl3_modules:
         issues.append("no exl3 modules in quantization_config.json tensor_storage")
+    roles = {_module_role(k) for k in exl3_modules}
+    if expected_head_bits != 16 and "head" not in roles:
+        issues.append(f"no EXL3 lm_head module at head_bits={expected_head_bits}")
+    if expected_embed_bits != 16 and "embed" not in roles:
+        issues.append(f"no EXL3 embedding module at embed_bits={expected_embed_bits}")
     for key, v in exl3_modules.items():
+        role = _module_role(key)
+        want_bits = _expected_module_bits(key, expected_bits, expected_head_bits, expected_embed_bits)
+        if want_bits == 16.0:
+            issues.append(f"{key}: {role} module is EXL3 but expected dense (bits=16)")
+            break
         bpw = v.get("bits_per_weight")
-        if bpw is None or abs(float(bpw) - float(expected_bits)) > 1e-6:
-            issues.append(f"{key}: bits_per_weight={bpw!r} != {expected_bits}")
+        if bpw is None or abs(float(bpw) - want_bits) > 1e-6:
+            issues.append(f"{key}: bits_per_weight={bpw!r} != {want_bits} ({role})")
             break
         if expected_codebook == "mul1" and v.get("mul1_multiplier") != MUL1_MULTIPLIER:
             issues.append(f"{key}: mul1_multiplier={v.get('mul1_multiplier')!r} != {MUL1_MULTIPLIER}")
@@ -539,6 +576,8 @@ def validate_output_dir(out_dir: pathlib.Path, expected_bits: float, expected_he
     checked_scales = 0
     checked_trellis = 0
     for key in exl3_modules:
+        role = _module_role(key)
+        want_bits = _expected_module_bits(key, expected_bits, expected_head_bits, expected_embed_bits)
         te = entries.get(f"{key}.trellis")
         suh = entries.get(f"{key}.suh")
         svh = entries.get(f"{key}.svh")
@@ -549,12 +588,21 @@ def validate_output_dir(out_dir: pathlib.Path, expected_bits: float, expected_he
         if expected_codebook == "mul1" and mul1 is None:
             issues.append(f"{key}: missing mul1 marker")
             break
+        if mul1 is not None:
+            if mul1["dtype"] != "I32" or mul1["nbytes"] != 4:
+                issues.append(f"{key}.mul1 dtype/size {mul1['dtype']}/{mul1['nbytes']} != I32/4")
+                break
+            got_mult = struct.unpack("<I", read_tensor_bytes(mul1))[0]
+            if expected_codebook == "mul1" and got_mult != MUL1_MULTIPLIER:
+                issues.append(f"{key}.mul1 value={got_mult:#x} != {MUL1_MULTIPLIER:#x}")
+                break
         if te["dtype"] != "I16":
             issues.append(f"{key}.trellis dtype={te['dtype']} != I16")
             break
         shape = te["shape"]
-        if len(shape) != 3 or int(shape[-1]) != 16 * int(round(float(expected_bits))):
-            issues.append(f"{key}.trellis shape={shape} does not encode K={expected_bits}")
+        want_k = int(round(want_bits))
+        if len(shape) != 3 or int(shape[-1]) != 16 * want_k:
+            issues.append(f"{key}.trellis shape={shape} does not encode K={want_bits} ({role})")
             break
         if suh["dtype"] != "F16" or svh["dtype"] != "F16":
             issues.append(f"{key}: suh/svh dtype {suh['dtype']}/{svh['dtype']} != F16")
@@ -578,8 +626,8 @@ def validate_output_dir(out_dir: pathlib.Path, expected_bits: float, expected_he
         "tensors": len(entries),
         "checked_trellis": checked_trellis,
         "checked_scale_tensors": checked_scales,
-        "bits": bits, "head_bits": qcfg.get("head_bits"), "codebook": qcfg.get("codebook"),
-        "version": qcfg.get("version"),
+        "bits": bits, "head_bits": qcfg.get("head_bits"), "embed_bits": expected_embed_bits,
+        "codebook": qcfg.get("codebook"), "version": qcfg.get("version"),
     }
     return {"ok": not issues, "issues": issues, "stats": stats}
 
@@ -662,7 +710,7 @@ def cmd_quantize(a) -> int:
     receipt["ok"] = res["rc"] == 0
     if res["rc"] == 0 and not a.skip_verify:
         vr = validate_output_dir(out_dir, a.bits, expected_head_bits=a.head_bits,
-                                 expected_codebook=a.codebook)
+                                 expected_codebook=a.codebook, expected_embed_bits=a.embed_bits)
         receipt["output_verify"] = vr
         receipt["ok"] = bool(vr["ok"])
         receipt["output_manifest"] = sha256_manifest(out_dir)
@@ -933,12 +981,20 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
             issues.append(f"{name}: {detail}")
 
     pre = receipts.get("preflight") or {}
-    add("G0_source_lossless", bool((pre.get("checks") or {}).get("G0", {}).get("ok")),
-        (pre.get("checks") or {}).get("G0", {}).get("issues", ["missing preflight G0"]))
-    add("G0b_ruler_frozen", bool((pre.get("checks") or {}).get("G0b", {}).get("ok")),
-        (pre.get("checks") or {}).get("G0b", {}).get("issues", ["missing preflight G0b"]))
-    add("G0c_cpu_parity", bool((pre.get("checks") or {}).get("G0c", {}).get("ok")),
-        (pre.get("checks") or {}).get("G0c", {}).get("issues", ["missing preflight G0c"]))
+    pre_checks = pre.get("checks") or {}
+    add("G0_preflight_ok", bool(pre.get("ok")), pre.get("issues", ["missing preflight receipt"]))
+    add("G0_source_lossless", bool((pre_checks.get("G0") or {}).get("ok")),
+        (pre_checks.get("G0") or {}).get("issues", ["missing preflight G0"]))
+    add("G0_hf_lossless_hashes", bool((pre_checks.get("G0_hf") or {}).get("ok")),
+        (pre_checks.get("G0_hf") or {}).get("issues", ["missing preflight G0_hf"]))
+    add("G0b_ruler_frozen", bool((pre_checks.get("G0b") or {}).get("ok")),
+        (pre_checks.get("G0b") or {}).get("issues", ["missing preflight G0b"]))
+    add("G0c_cpu_parity", bool((pre_checks.get("G0c") or {}).get("ok")),
+        (pre_checks.get("G0c") or {}).get("issues", ["missing preflight G0c"]))
+    add("G0_pinned_env", bool((pre_checks.get("pinned_env") or {}).get("ok")),
+        (pre_checks.get("pinned_env") or {}).get("issues", ["missing preflight pinned_env"]))
+    add("G0_host_guard", bool((pre_checks.get("host_guard") or {}).get("ok")),
+        (pre_checks.get("host_guard") or {}).get("issues", ["missing preflight host_guard"]))
 
     q4 = receipts.get("quant4") or {}
     q4v = q4.get("output_verify") or {}
@@ -951,6 +1007,11 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
     run4, run4_meta = read_run(receipts["run4_tsv"])
     cmp4 = compare_pair(ref_run, run4, ref_meta, run4_meta)
     add("P0_same_ruler_and_targets_exl3_4", cmp4["ok"], cmp4["issues"])
+    pre_ruler_sha = ((pre_checks.get("G0b") or {}).get("stats") or {}).get("ruler_sha256")
+    ruler_shas = {"preflight_G0b": pre_ruler_sha, "ref": ref_meta.get("ruler_sha256"),
+                  "exl3_4": run4_meta.get("ruler_sha256")}
+    ruler_ok = bool(pre_ruler_sha) and all(v == pre_ruler_sha for v in ruler_shas.values())
+    add("G0b_ruler_sha_matches_scores", ruler_ok, ruler_shas)
     total_positions = cmp4["metrics"]["all"]["positions"]
     exp = expected_positions
     if exp is None:
@@ -971,14 +1032,16 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
     add("P0_greedy_terminates_ref", gr["ok"], gr["issues"])
     add("P0_greedy_terminates_exl3_4", g4["ok"], g4["issues"])
 
-    reload_ok = True
-    reload_detail: Any = "reload receipt not provided"
+    reload_ok = False
+    reload_detail: Any = "missing reload TSV/receipt (fail-closed)"
     if receipts.get("reload_tsv") is not None:
         run_r, run_r_meta = read_run(receipts["reload_tsv"])
         cmpr = compare_pair(run4, run_r, run4_meta, run_r_meta)
         m = cmpr["metrics"]["all"]
+        sr = receipts.get("score_reload") or {}
+        reload_finite = bool((sr.get("score_metadata") or {}).get("all_finite"))
         reload_ok = bool(
-            cmpr["ok"] and m["positions"] > 0 and
+            cmpr["ok"] and m["positions"] > 0 and reload_finite and
             m["max_abs_target_logp_delta"] <= RELOAD_MAX_LOGP_DELTA and
             m["max_abs_topk_logp_delta"] <= RELOAD_MAX_LOGP_DELTA and
             m["argmax_mismatch"] == 0
@@ -987,6 +1050,7 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
                          "max_abs_target_logp_delta": m["max_abs_target_logp_delta"],
                          "max_abs_topk_logp_delta": m["max_abs_topk_logp_delta"],
                          "argmax_mismatch": m["argmax_mismatch"],
+                         "reload_receipt_finite": reload_finite,
                          "tolerance": RELOAD_MAX_LOGP_DELTA}
     add("P0_exl3_4_reload_matches", reload_ok, reload_detail)
 
@@ -1008,6 +1072,8 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
         add("P0_ladder_exl3_3_config_K3_mul1_scales_finite",
             bool(q3.get("ok") and q3v.get("ok")), {"verify_issues": q3v.get("issues")})
         add("P0_same_ruler_and_targets_exl3_3", cmp3["ok"], cmp3["issues"])
+        add("G0b_ruler_sha_matches_exl3_3", bool(pre_ruler_sha) and run3_meta.get("ruler_sha256") == pre_ruler_sha,
+            {"preflight_G0b": pre_ruler_sha, "exl3_3": run3_meta.get("ruler_sha256")})
         add("P0_all_logits_finite_exl3_3",
             bool((receipts.get("score_exl3_3") or {}).get("score_metadata", {}).get("all_finite")),
             (receipts.get("score_exl3_3") or {}).get("score_metadata", {}).get("all_finite"))
@@ -1061,6 +1127,40 @@ def cmd_gate(a) -> int:
         print(f"  exl3_3 (descriptive): pos={m3['positions']} meanKL={m3['kl']:.5f} "
               f"top1={100*m3['top1']:.2f}% PPL={m3['ppl']:.4f} ratio={m3['ppl_ratio']:.4f}")
     return 0 if report["ok"] else 1
+
+
+def validate_exllamav3_dir(path: pathlib.Path, expected_commit: str = EXLLAMAV3_COMMIT,
+                            expected_version: str = EXLLAMAV3_VERSION) -> dict:
+    """Pin check for a source tree: git HEAD when available, else convert.py + exllamav3/version.py."""
+    path = pathlib.Path(path)
+    issues: list[str] = []
+    stats: dict[str, Any] = {"path": str(path)}
+    if not path.exists():
+        stats["missing"] = True
+        return {"ok": True, "issues": [], "stats": stats}
+    if (path / ".git").exists():
+        res = run_cmd(["git", "-C", str(path), "rev-parse", "HEAD"], timeout=30)
+        head = res["stdout"].strip()
+        stats["git_head"] = head
+        if res["rc"] != 0 or head != expected_commit:
+            issues.append(f"ExLlamaV3 HEAD {head!r} != pinned {expected_commit}")
+        return {"ok": not issues, "issues": issues, "stats": stats}
+    stats["non_git"] = True
+    if not (path / "convert.py").is_file():
+        issues.append("exllamav3 dir has no convert.py")
+    ver_path = path / "exllamav3" / "version.py"
+    if not ver_path.is_file():
+        issues.append("exllamav3 dir has no exllamav3/version.py")
+    else:
+        txt = ver_path.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"__version__\s*=\s*['\"]([^'\"]+)['\"]", txt)
+        ver = m.group(1) if m else None
+        stats["version"] = ver
+        if ver != expected_version:
+            issues.append(f"ExLlamaV3 version.py __version__={ver!r} != {expected_version!r}")
+    if not (path / "exllamav3" / "conversion" / "convert_model.py").is_file():
+        issues.append("exllamav3 dir has no exllamav3/conversion/convert_model.py")
+    return {"ok": not issues, "issues": issues, "stats": stats}
 
 
 # ------------------------------------------------------------------------------------------------ preflight cmd
@@ -1138,21 +1238,7 @@ def cmd_preflight(a) -> int:
         # Pinned source / venv smoke
         pin = {"ok": True, "issues": [], "stats": {}}
         if a.exllamav3_dir:
-            ed = pathlib.Path(a.exllamav3_dir)
-            if (ed / ".git").exists():
-                res = run_cmd(["git", "-C", str(ed), "rev-parse", "HEAD"], timeout=30)
-                head = res["stdout"].strip()
-                pin["stats"]["git_head"] = head
-                if head != EXLLAMAV3_COMMIT:
-                    pin["ok"] = False
-                    pin["issues"].append(f"ExLlamaV3 HEAD {head} != pinned {EXLLAMAV3_COMMIT}")
-            elif ed.is_dir():
-                pin["stats"]["source_dir"] = str(ed)
-                if not (ed / "convert.py").is_file():
-                    pin["ok"] = False
-                    pin["issues"].append("exllamav3 dir has no convert.py")
-            else:
-                pin["stats"]["source_dir_missing"] = str(ed)
+            pin = validate_exllamav3_dir(pathlib.Path(a.exllamav3_dir))
         if a.venv_python and not a.skip_venv_smoke:
             res = run_cmd([a.venv_python, str(DEFAULT_SCORER), "smoke"], timeout=300,
                           log_path=tmpdir / "venv_smoke.log")
@@ -1340,12 +1426,15 @@ def build_window_plan(args: argparse.Namespace) -> dict:
         f"--ports {shlex.quote(args.ports)} --min-mem-gib {min_avail} --timeout-s {int(args.window_timeout_s)} "
         f"-- bash {shlex.quote(driver_path)}"
     )
-    window_cmd_ssh = (
-        f"ssh node2 'timeout --kill-after=5 {int(args.window_timeout_s) + 300} "
-        f"python3 ~/house/jigs/node2-exclusive-window.py run --tag {shlex.quote(args.tag)} "
-        f"--ports {shlex.quote(args.ports)} --min-mem-gib {min_avail} --timeout-s {int(args.window_timeout_s)} "
-        f"-- bash {shlex.quote(driver_path)}'"
-    )
+    remote_argv = [
+        "timeout", "--kill-after=5", str(int(args.window_timeout_s) + 300),
+        "python3", "/home/ctmar/house/jigs/node2-exclusive-window.py", "run",
+        "--tag", str(args.tag), "--ports", str(args.ports),
+        "--min-mem-gib", str(min_avail), "--timeout-s", str(int(args.window_timeout_s)),
+        "--", "bash", driver_path,
+    ]
+    remote_cmd = shlex.join(remote_argv)
+    window_cmd_ssh = f"ssh node2 {shlex.quote(remote_cmd)}"
     return {
         "driver_path": driver_path, "driver": driver,
         "window_cmd_local": window_cmd_local, "window_cmd_ssh": window_cmd_ssh,
