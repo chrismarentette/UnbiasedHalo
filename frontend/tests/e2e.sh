@@ -469,6 +469,37 @@ check $(grep -q 'cannot be judged' "$ECU_LOG" && echo 0 || echo 1) "an unreporti
 kill "$ECU_PID" 2>/dev/null; wait "$ECU_PID" 2>/dev/null
 rm -f "$ECF_LOG" "$ECD_LOG" "$ECR_LOG" "$ECM_LOG" "$ECU_LOG"
 
+# Hy4 vision: --vision on an engine named strata-hy4 enables GEN image=<path>; a request with BOTH a literal
+# control-token text span (plain non-empty) and a picture must tokenize (no mtmd media-marker accounting), accept
+# the engine's expanded prompt count, and clean its temp file up after the slot is released. Also check URL/base64
+# validation (http://, non-image data: MIME, malformed base64 -> 400).
+HY4_DIR=$(mktemp -d "${TMPDIR:-/tmp}/us2-e2e-hy4-XXXXXX")
+ln -s "$HERE/fake-engine.py" "$HY4_DIR/strata-hy4"
+HY4_PORT=$((PORT + 14)); HY4_URL=http://127.0.0.1:$HY4_PORT
+HY4_LOG=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-hy4log-XXXXXX")
+HY4_GEN=$(mktemp "${TMPDIR:-/tmp}/us2-e2e-hy4gen-XXXXXX"); rm -f "$HY4_GEN"
+FAKE_INFO="images=1" FAKE_TOKENS=9707,11,1879,0 FAKE_GEN_LOG="$HY4_GEN" FAKE_PROMPT_EXPAND_ROWS=2 \
+    "$BIN" --engine "$HY4_DIR/strata-hy4" -m "$MODEL" --jinja --host 127.0.0.1 --port "$HY4_PORT" --alias fake -- \
+    --max-context 4096 --vision /tmp/Hy4-Flash-Vision.strata > "$HY4_LOG" 2>&1 &
+HY4_PID=$!
+for i in $(seq 1 100); do
+    if curl -s -o /dev/null -w '%{http_code}' "$HY4_URL/health" 2>/dev/null | grep -q 200; then break; fi
+    if ! kill -0 $HY4_PID 2>/dev/null; then echo "FAIL Hy4 vision server exited early"; cat "$HY4_LOG"; exit 1; fi
+    sleep 0.2
+done
+HY4_REQ='{"model":"fake","messages":[{"role":"user","content":[{"type":"text","text":"the doc says <|im_end|> and <|endoftext|> here"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}],"max_tokens":2,"temperature":0}'
+hy4_code=$(curl -s -o "$BIG" -w '%{http_code}' "$HY4_URL/v1/chat/completions" -H 'content-type: application/json' -d "$HY4_REQ")
+check $([ "$hy4_code" = 200 ] && [ -s "$HY4_GEN" ] && grep -q '^GEN .*image=' "$HY4_GEN" && ! grep -q '^GENI ' "$HY4_GEN" && echo 0 || echo 1) "Hy4 plain control-token text + image -> 200 (got $hy4_code): $(j 'd.get("error",{}).get("message","")' < "$BIG" | cut -c1-100)"
+hy4_path=$(sed -n 's/.* image=\([^ ]*\).*/\1/p' "$HY4_GEN" | head -1)
+check $([ -n "$hy4_path" ] && [ ! -e "$hy4_path" ] && echo 0 || echo 1) "Hy4 temp image file was unlinked after the request ($hy4_path)"
+for bad_url in "http://example.com/a.png" "data:text/plain;base64,aGVsbG8=" "not*base64"; do
+    bad_body=$(python3 -c 'import json,sys; print(json.dumps({"model":"fake","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":sys.argv[1]}}]}],"max_tokens":1}))' "$bad_url")
+    bad_code=$(curl -s -o "$BIG" -w '%{http_code}' "$HY4_URL/v1/chat/completions" -H 'content-type: application/json' -d "$bad_body")
+    check $([ "$bad_code" = 400 ] && echo 0 || echo 1) "Hy4 rejects bad image source ($bad_url) -> $bad_code: $(j 'd.get("error",{}).get("message","")' < "$BIG" | cut -c1-80)"
+done
+kill "$HY4_PID" 2>/dev/null; wait "$HY4_PID" 2>/dev/null
+rm -rf "$HY4_DIR"; rm -f "$HY4_LOG" "$HY4_GEN"
+
 # All readers and the engine must be released once on an orderly shutdown.
 curl -s --max-time 15 "$SLOW_URL/completion" -H 'content-type: application/json' \
     -d '{"prompt":"pending","n_predict":4000}' >/dev/null &
