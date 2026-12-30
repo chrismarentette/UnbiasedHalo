@@ -8,7 +8,8 @@
 //
 // --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop`; per request
 // `GEN <max_new> [key=value ...] <id,id,...>` answered by `T <id>` lines and `DONE <generated> <prompt> <prompt ms>
-// <decode ms> <stop|length|cancel> 0 0 <reused> 0 0`; `STOP` ends a request early, `QUIT` the engine.  A prompt that
+// <decode ms> <stop|length|cancel> <drafts_accepted> <drafts_offered> <reused> <verify_steps> 0`; `STOP` ends a
+// request early, `QUIT` the engine.  (Field 9 is verify_steps; the trailing field 10 is 0, a reserved slot.)  A prompt that
 // continues the state (the conversation so far) reuses it; one that only shares the last prompt's start goes back to
 // that prompt's end; anything else starts over.  `GENI <max_new> [keys] <file> <ids>` carries the prompt's pictures
 // (the file: see read_pics); the state is shared only where the same picture sits at the same place.  With
@@ -186,6 +187,13 @@ static long long g_round_pos = 0;
 // kept = drafts that passed the confidence floor and were verified (0 when none were); accepted = drafts the trunk kept;
 // pos = context position of the token the round decodes after; ndrafts = drafts the drafter produced (kept or not); the
 // confidences are the drafter's sigmoid scores for ALL ndrafts, so a threshold sweep can re-cut the same log.
+static std::string sanitize_round_tag(const std::string& tag) {
+    std::string out = tag;
+    for (char& c : out)
+        if (c == '\t' || c == '\n' || c == '\r') c = '_';
+    return out;
+}
+
 static void log_round(int keep, int acc) {
     if (g_round_log == nullptr) return;
     std::fprintf(g_round_log, "%s\t%d\t%d\t%lld\t%d", g_round_tag.c_str(), keep, acc, g_round_pos, g_round_nd);
@@ -1435,7 +1443,7 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
             m.set_head_mode(use_sub);
             std::fprintf(stderr, "strata-dsv41: head (%s): %s\n", segs[si].name.c_str(), h_why.c_str());
         }
-        g_round_tag = segs[si].name;
+        g_round_tag = sanitize_round_tag(segs[si].name);
         m.reset();
         for (size_t a = 0; a < ids.size();) {
             const int T = (int) std::min<size_t>((size_t) window, ids.size() - a);

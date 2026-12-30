@@ -6,7 +6,11 @@ Engine round-log format (v2, current):
 `kept` = drafts that passed the confidence floor and were verified (0 if the floor cut all of them);
 `accepted` = drafts the trunk kept; `pos` = context position the round decodes after; `ndrafts` =
 drafts the drafter produced; confidences are the drafter's sigmoid scores for every draft (kept or not).
-Legacy files with `tag kept accepted conf_0 ...` (no pos/ndrafts) are also parsed.
+Lines are classified as v2 iff they have at least 5 columns and columns 3/4 (pos, ndrafts) are integer
+tokens; a v2 line must then have exactly `5 + ndrafts` columns (so `ndrafts=0`, 5 columns, is valid).
+Any other line is parsed as legacy `tag kept accepted conf_0 ...` (no pos/ndrafts) iff every column from 3
+onward parses as a float; legacy accepts any number of confidences (including zero). Malformed lines are
+skipped with a warning rather than silently misparsed.
 
 Usage:
     python3 tools/dsv41/dspark_rounds.py --round-log run.rounds.tsv [--engine-stderr run.err] [--json out.json]
@@ -23,6 +27,13 @@ from collections import defaultdict
 from pathlib import Path
 
 
+_INT_TOKEN = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _is_int_token(token: str) -> bool:
+    return bool(_INT_TOKEN.match(token))
+
+
 def parse_round_log(path: Path | str) -> tuple[list[dict], list[str]]:
     """Parse a DS4_ROUND_LOG file into round dicts and a list of malformed-line warnings."""
     rounds: list[dict] = []
@@ -34,24 +45,33 @@ def parse_round_log(path: Path | str) -> tuple[list[dict], list[str]]:
                 continue
             parts = line.split("\t")
             try:
+                if len(parts) < 3:
+                    raise ValueError("expected at least 3 columns")
                 tag = parts[0]
                 keep = int(parts[1])
                 acc = int(parts[2])
                 if keep < 0 or acc < 0 or acc > keep:
                     raise ValueError("invalid accepted/kept counts")
-                if len(parts) >= 6 and len(parts) == 5 + int(parts[4]):
+                if len(parts) >= 5 and _is_int_token(parts[3]) and _is_int_token(parts[4]):
+                    # v2: tag keep accepted pos ndrafts conf_0 ... conf_{ndrafts-1}
                     pos = int(parts[3])
                     ndrafts = int(parts[4])
+                    if ndrafts < 0:
+                        raise ValueError("negative ndrafts")
+                    if len(parts) != 5 + ndrafts:
+                        raise ValueError(
+                            f"v2 column count {len(parts)} != 5 + ndrafts ({5 + ndrafts})")
                     conf = [float(x) for x in parts[5:]]
                     if ndrafts < keep:
                         raise ValueError("ndrafts < kept")
                 else:
-                    # legacy: tag keep accepted conf...
+                    # legacy: tag keep accepted conf_0 ... conf_{N-1} (any N, including 0)
                     pos = None
-                    conf = [float(x) for x in parts[3:]]
+                    try:
+                        conf = [float(x) for x in parts[3:]]
+                    except ValueError:
+                        raise ValueError("columns from 3 onward are neither v2 pos/ndrafts nor float confidences")
                     ndrafts = len(conf)
-                # pad/truncate conf to ndrafts defensively
-                conf = (conf + [0.0] * ndrafts)[:ndrafts]
                 rounds.append({"line": lineno, "tag": tag, "keep": keep, "accepted": acc, "pos": pos,
                                "ndrafts": ndrafts, "conf": conf})
             except (ValueError, IndexError) as e:
