@@ -96,6 +96,53 @@ Two facts about the arms, because they change what the numbers mean:
   position of prefill per step thanks to the cached prefix, and whose `--ctx-size` must cover the whole scored
   sequence or the walk silently re-encodes and the positions stop meaning the same thing.
 
+## Gemma-4 reference policy and prompt alignment
+
+`strata-poly` runs Gemma 4 with an fp16 KV cache (the default; `--kv q8_0` is rejected for `gemma4` at load,
+`src/poly/engine.cpp@kv_q8_gate`). A llama.cpp Vulkan reference for Gemma 4 must therefore match that cache:
+`-ctk f16 -ctv f16 -fa on`. A `q8_0` KV reference is a different numerical configuration, not a parity reference:
+on the 0252d2 vision prompt it ends `"...yellow circle in the center."` (27 tokens) while f16 KV + FA and
+`strata-poly` both produce `"...yellow circle in the center where they meet."` (30 tokens). If q8_0 KV for Gemma 4
+is wanted for VRAM, track and gate it as a separate feature (`docs/Q8_KV.md`).
+
+### Acceptance anchored to llama.cpp's own noise floor
+
+Gemma-4-26B-A4B is a 128-expert top-8 MoE with unscaled attention: small backend rounding differences flip router
+top-8 selections and amplify over 30 layers. Measured with the same llama.cpp b1088 build on the same short prompt
+token ids, CPU-f16-fa vs Vulkan-f16-fa top-32 KL is 0.22-0.51 across positions 0-2 (0.249 / 0.505 / 0.317) and
+greedy continuations differ (`Wait...` vs `The capital...`). An acceptance bar such as "mean KL << 0.01 vs Vulkan
+and exact greedy on raw temp-0 text" is stricter than llama.cpp's own cross-backend noise floor on this model.
+Acceptance for Gemma 4 must be anchored to that measured same-binary spread (T1/T2 definitions in
+`docs/CORRECTNESS-PLAN.md`, with the T2 floor taken from llama.cpp CPU vs Vulkan on the same KV configuration), or
+use deterministic non-chaotic tasks: the vision chat prompt (byte-identical expected content) and confident-token
+teacher forcing.
+
+### Prompt BOS/template alignment
+
+Raw `/completion` text prompts add Gemma-4 BOS token 100 on llama-server but not in the `strata-poly` frontend:
+the same text was compared as `[100, 45518, ...]` against `[45518, ...]`, and that is a prompt mismatch, not an
+engine difference. Prefer chat-template prompts on both engines (`/v1/chat/completions` with
+`chat_template_kwargs: {"enable_thinking": false}` for Gemma 4, as the vision gate already does), or tokenize once
+and pass explicit prompt token ids with identical BOS policy to both sides. Before comparing any output, check the
+prompt token sequences with `tools/parity_prompt_policy.py` (`compare_prompt_tokens`), which fails on a BOS prefix
+or any content difference.
+
+### Corrected Gemma-4 re-gate plan (deferred to a node2 slot; not run in this card)
+
+1. Build `strata-poly` / `poly_expert_parity` from main with the standard HIP flags, under the node2 resource guard
+   (`node2-run.py --mode build --max-jobs 4`, `:8086 /running` empty, prod config/binary shas unchanged).
+2. Reference: llama.cpp b1088 Vulkan with the same model and `-ctk f16 -ctv f16 -fa on`; vision prompt through
+   `/v1/chat/completions`, `enable_thinking=false`, expected content
+   `"A white square contains a red rectangle on the left, a blue rectangle on the right, and a yellow circle in the center where they meet."`
+   (30 completion tokens, prompt_tokens 115).
+3. Text: chat-template prompts or identical explicit prompt token ids verified equal before scoring; expect
+   `strata-poly` greedy to match llama.cpp CPU-f16-fa on the short prompt (`[108, 20470, 236764, 564]`) and lie
+   within llama.cpp's own CPU-vs-Vulkan spread, not an absolute KL < 0.01.
+4. Component: `poly_expert_parity MODEL.gguf` must recognize combined `ffn_gate_up_exps.weight`
+   (`src/poly/expert_layout.hpp@find_expert_layouts`) and pass with the engine's `kTail=256` zero tail
+   (`src/poly/runtime.hpp@ktail`, `src/poly/mmq.cu@mmq_fits`), covering the non-256-multiple Q8_0 shapes (704,
+   2112) without NaN decode.
+
 ## Testing the checks themselves
 
 The room guard is the kind of check that passes forever while being wrong, so it is run through the falsification

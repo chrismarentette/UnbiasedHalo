@@ -91,6 +91,11 @@ EXPECT: tuple[tuple[str, str, str, int], ...] = (
     ('src/ik2/ik2_rdna.inc', 'experts_rdna_reg32', 'experts_rdna_reg32_kernel\\(', 1),
     ('src/kernels/cuda/fused_gr.cu', 'gr_down_v3', 'gr_down_v3_kernel\\(', 1),
     ('src/kernels/cuda/fused_gr.cu', 'unroll1', '#pragma unroll 1\\s+// v0\\.4\\.8: no q-interleaving', 1),
+    ('src/poly/runtime.hpp', 'ktail', 'constexpr size_t kTail = 256;', 1),
+    ('src/poly/mmq.cu', 'mmq_fits', 'bool Mmq::fits\\(', 1),
+    ('src/poly/engine.cpp', 'kv_q8_gate', 'only supported for qwen35moe and qwen35 models in v1', 1),
+    ('src/poly/expert_layout.hpp', 'find_expert_layouts',
+     'find_expert_layouts\\(const std::vector<ExpertTensorRef>& ts\\)', 1),
 )
 
 # Paths that only exist upstream (the post-4058aa782 layout, and the submodule): counted, never resolved.
