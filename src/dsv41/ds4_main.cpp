@@ -20,11 +20,13 @@
 // reading it again (also without slots).  STRATA_DS4_REUSE=0 turns every reuse off (each request reads its whole prompt).
 #include "ds4_head_vocab.hpp"
 #include "ds4_model.hpp"
+#include "ds4_multislot.hpp"
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
 #include <atomic>
@@ -88,36 +90,52 @@ void usage() {
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F]\n"
-                 "           [--vision on|off] [--mmap-experts on|off|auto] [--head-vocab FILE] [--head-vocab-fallback]\n"
+                 "           [--vision on|off] [--mmap-experts on|off|auto] [--head-vocab FILE] [--head-vocab-fallback] [--batch N]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
 }
 
-// stdin lines on a thread, so a request can see STOP while it decodes
+// stdin lines on a thread, so a request can see STOP / BSTOP <slot> / BYIELD while it decodes
 struct Lines {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::string> q;
     bool eof = false;
     std::atomic<bool> stop{false};
+    strata::ds4::ms::SlotControl ctrl;
     void start() {
         std::thread([this] {
             std::string l;
             while (std::getline(std::cin, l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (l == "BYIELD") {
+                    ctrl.yield_req.store(true, std::memory_order_release);
+                    continue;
+                }
+                int bstop_slot = -1;
+                if (strata::ds4::ms::try_parse_bstop(l, bstop_slot)) {
+                    ctrl.request_stop_slot(bstop_slot);
+                    continue;
+                }
+                if (l == "BSTOP" || l.rfind("BSTOP ", 0) == 0) continue;   // ignore out-of-bounds/malformed BSTOP
                 std::lock_guard<std::mutex> lk(mu);
                 if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
                     stop.store(true);
+                    ctrl.request_stop_all();
                     continue;
                 }
-                if (l == "QUIT") stop.store(true);
+                if (l == "QUIT") {
+                    stop.store(true);
+                    ctrl.request_stop_all();
+                }
                 q.push_back(l);
                 cv.notify_all();
             }
             std::lock_guard<std::mutex> lk(mu);
             eof = true;
             stop.store(true);
+            ctrl.request_stop_all();
             cv.notify_all();
         }).detach();
     }
@@ -128,6 +146,17 @@ struct Lines {
         l = q.front();
         q.pop_front();
         return true;
+    }
+    bool try_next(std::string& l) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (q.empty()) return false;
+        l = q.front();
+        q.pop_front();
+        return true;
+    }
+    bool eof_reached() {
+        std::lock_guard<std::mutex> lk(mu);
+        return eof;
     }
 };
 
@@ -326,13 +355,29 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
-    std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
+    std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; "
+                         "BGEN/BGENI <slot> ...; BSTOP <slot>; BYIELD; STOP, QUIT\n");
     Lines in;
     in.start();
     std::string line;
     unsigned long long counter = 0;
     long long hv_full_reqs = 0;
-    std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
+    const int n_slots = std::clamp(m.active_slots(), 1, strata::ds4::ms::kMaxActiveSlots);
+    strata::ds4::ms::RoundRobinSched sched(n_slots);
+    std::array<std::vector<Pic>, strata::ds4::ms::kMaxActiveSlots> held_slots;
+    std::vector<Pic>& held = held_slots[0];   // legacy solo GEN/GENI uses slot 0
+    struct BatchSlot {
+        bool active = false;
+        Req req;
+        int tok = -1;
+        long long produced = 0, limit = 0, d_off = 0, d_acc = 0, verify_steps = 0;
+        bool cool = false;
+        unsigned long long counter = 0;
+        std::vector<int> got;
+        double t_dec0 = 0.0;
+        strata::ds4::Stats s_dec;
+    };
+    std::array<BatchSlot, strata::ds4::ms::kMaxActiveSlots> bstate{};
     SpanCache spans;
     const int img_tok = m.image_token();
     // CONVERSATION SLOTS: a request that does not continue the conversation in the model first sets that one aside
@@ -650,20 +695,130 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::signal(SIGPIPE, SIG_IGN);
 #endif
     }
-    while (in.next(line)) {
-        if (line == "QUIT") break;
-        const bool geni = line.rfind("GENI ", 0) == 0;
-        if (!geni && line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
-            std::fflush(stdout);
-            continue;
+    const auto finish_b_slot = [&](int sl, const char* finish) {
+        BatchSlot& bs = bstate[(size_t) sl];
+        if (!bs.active) return;
+        const double dec_ms = now_ms() - bs.t_dec0;
+        std::printf("%s\n", strata::ds4::ms::format_bdone(sl, bs.produced, finish, dec_ms,
+                                                          bs.d_acc, bs.d_off, bs.verify_steps).c_str());
+        std::fflush(stdout);
+        bs.active = false;
+        bs.got.clear();
+        sched.deactivate(sl);
+        m.set_co_decode(sched.swaps_frozen());
+        m.save_profile();
+    };
+    const auto is_eos_tok = [&](int tk) {
+        for (int e : eos)
+            if (tk == e) return true;
+        return false;
+    };
+    const auto step_b_slot = [&](int sl) {
+        BatchSlot& bs = bstate[(size_t) sl];
+        if (!bs.active) return;
+        if (in.ctrl.is_slot_stopped(sl)) {
+            finish_b_slot(sl, "cancel");
+            return;
         }
-        in.stop.store(false);
+        m.select_slot(sl);
+        m.set_co_decode(sched.swaps_frozen());
+        if (bs.got.empty()) {
+            const int room = (int) std::min<long long>(bs.limit - bs.produced, m.max_context() - m.pos());
+            int off = 0, acc = 0;
+            std::string err;
+            const bool try_spec = (bs.req.spec < 0 ? spec : bs.req.spec != 0) && !bs.cool;
+            if (!round(m, bs.tok, room, try_spec, bs.req.conf >= 0 ? bs.req.conf : conf_min,
+                       bs.req.temperature, bs.req.top_p, bs.req.top_k, bs.req.min_p, bs.req.seed,
+                       bs.counter, bs.got, off, acc, err, bs.req.cum)) {
+                std::fprintf(stderr, "ds4: slot %d: %s\n", sl, err.c_str());
+                finish_b_slot(sl, "cancel");
+                return;
+            }
+            bs.d_off += off;
+            bs.d_acc += acc;
+            if (off > 0) ++bs.verify_steps;
+            bs.cool = try_spec && off == 0;
+            std::reverse(bs.got.begin(), bs.got.end());
+        }
+        const int next_tok = bs.got.back();
+        bs.got.pop_back();
+        bs.tok = next_tok;
+        ++bs.produced;
+        std::printf("%s\n", strata::ds4::ms::format_bt(sl, next_tok).c_str());
+        std::fflush(stdout);
+        if (is_eos_tok(next_tok)) {
+            finish_b_slot(sl, "stop");
+        } else if (in.ctrl.is_slot_stopped(sl)) {
+            finish_b_slot(sl, "cancel");
+        } else if (bs.produced >= bs.limit || m.pos() >= m.max_context()) {
+            finish_b_slot(sl, "length");
+        }
+    };
+    const auto handle_cmd = [&](const std::string& cmd) -> bool {
+        if (cmd == "QUIT") return false;
+        bool b_geni = false;
+        int bslot = -1;
+        std::string gen_equiv;
+        const bool is_bgen = strata::ds4::ms::try_parse_bgen(cmd, b_geni, bslot, gen_equiv);
+        if (is_bgen) {
+            if (n_slots < 2 || bslot < 0 || bslot >= n_slots || bstate[(size_t) bslot].active) {
+                std::printf("%s\n", strata::ds4::ms::format_bgen_err(
+                                        "no such free slot (--batch " + std::to_string(n_slots < 2 ? 0 : n_slots) + ")")
+                                        .c_str());
+                std::fflush(stdout);
+                return true;
+            }
+        }
+        const std::string& eff_line = is_bgen ? gen_equiv : cmd;
+        const bool geni = is_bgen ? b_geni : (eff_line.rfind("GENI ", 0) == 0);
+        if (!is_bgen && !geni && eff_line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR unsupported command '%s' (GEN, GENI, BGEN, BGENI, BSTOP, BYIELD, STOP and QUIT)\n",
+                        cmd.substr(0, cmd.find(' ')).c_str());
+            std::fflush(stdout);
+            return true;
+        }
+        if (!is_bgen && sched.active_count() > 0) {
+            std::printf("ERR busy: batch slots active\n");
+            std::fflush(stdout);
+            return true;
+        }
+        // Serialized prefill admission (single stream, zero duplicate prefill arena in Phase 0-1).
+        std::lock_guard<std::mutex> prefill_lk(in.ctrl.prefill_mu);
+        const int target_slot = is_bgen ? bslot : 0;
+        std::vector<Pic>& slot_held = is_bgen ? held_slots[(size_t) target_slot] : held;
+        if (is_bgen) {
+            in.ctrl.clear_slot_stop(target_slot);
+            sched.set_admitting(true);
+            m.set_co_decode(sched.swaps_frozen());
+        } else {
+            in.stop.store(false);
+            in.ctrl.global_stop.store(false, std::memory_order_release);
+        }
+        struct AdmitGuard {
+            strata::ds4::ms::RoundRobinSched& sched;
+            strata::ds4::Model& m;
+            bool on;
+            ~AdmitGuard() {
+                if (on) {
+                    sched.set_admitting(false);
+                    m.set_co_decode(sched.swaps_frozen());
+                }
+            }
+        } admit_guard{sched, m, is_bgen};
+        const auto stop_now = [&]() -> bool {
+            return is_bgen ? in.ctrl.is_slot_stopped(target_slot) : in.stop.load();
+        };
+        m.select_slot(target_slot);
         Req r;
-        if (!parse_gen(line, r, geni)) {
+        if (!parse_gen(eff_line, r, geni)) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
             std::fflush(stdout);
-            continue;
+            return true;
+        }
+        if (is_bgen && r.max_new <= 0) {
+            std::printf("%s\n", strata::ds4::ms::format_bgen_err("max_new must be > 0").c_str());
+            std::fflush(stdout);
+            return true;
         }
         {
             std::string h_err, h_why;
@@ -676,9 +831,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (!h_err.empty()) {
                 std::printf("ERR %s\n", h_err.c_str());
-                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
                 std::fflush(stdout);
-                continue;
+                return true;
             }
             m.set_head_mode(use_sub);
             if (m.head_vocab_size() > 0) {
@@ -701,14 +855,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         e = "a picture's span does not start at an image token of the prompt";
             if (!e.empty()) {
                 std::printf("ERR %s\n", e.c_str());
-                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
                 std::fflush(stdout);
-                continue;
+                return true;
             }
         }
         if (!reuse) {   // (STRATA_DS4_REUSE=0, for A/Bs and tests: every request is a fresh read of its whole prompt)
             m.reset();
-            held.clear();
+            slot_held.clear();
         }
         const auto& st = m.tokens();
         const size_t n_state = st.size();
@@ -721,23 +874,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             return false;
         };
         for (const Pic& q : pics)
-            if ((size_t) q.start < c && !same(held, q)) c = (size_t) q.start;
-        for (const Pic& q : held)
+            if ((size_t) q.start < c && !same(slot_held, q)) c = (size_t) q.start;
+        for (const Pic& q : slot_held)
             if ((size_t) q.start < c && !same(pics, q)) c = (size_t) q.start;
         size_t from = 0;
         bool took = false, continued = false;   // (continued: the conversation goes on - its anchor stays)
-        // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
-        // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
-        // as a continuation, the take below would never run for the folder's conversations, the case they are for
-        if ((n_state > 0 || slot_max <= 0) && c == n_state && n_state < r.ids.size()) {   // (slots off: as before)
+        if ((n_state > 0 || slot_max <= 0) && c == n_state && n_state < r.ids.size()) {
             from = n_state;
             continued = true;
         }
         else {
-            // CONVERSATION SLOTS: this prompt does not continue the conversation in the model - that one is set aside
-            // first (another one takes the model, and its state is lost otherwise), then the kept conversation this
-            // prompt does continue is taken back - if it goes further back than the checkpoints the state itself holds
-            if (held.empty()) slot_put("");
+            if (slot_held.empty()) slot_put("");
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
             const int64_t rs = m.restorable(limit);
             bool whole = false;
@@ -750,22 +897,21 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 from = (size_t) m.pos();
             else m.reset();
         }
-        if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
+        if (took || from == 0) slot_held.clear();
         if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
             std::printf("ERR the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", r.ids.size(),
                         r.max_new, (long long) m.max_context());
             std::fflush(stdout);
-            continue;
+            return true;
         }
         std::string err;
         bool ok = true;
-        // the pictures whose spans the prompt reads (the rest the state holds): encoded (or the cache's), checked
         if (!pics.empty()) {
             std::vector<strata::ds4::Image> imgs;
             const double te = now_ms();
             int encoded = 0;
             for (Pic& q : pics) {
-                for (const Pic& x : held)
+                for (const Pic& x : slot_held)
                     if (x.start == q.start && x.hash == q.hash) q.len = x.len;
                 if (q.len > 0 && (size_t) q.start + q.len <= from) continue;
                 std::shared_ptr<const std::vector<uint16_t>> rows = spans.get(m, q, err);
@@ -790,37 +936,28 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fprintf(stderr, "maya ds4 serve: %zu pictures, %d read (%.0f ms)\n", pics.size(), encoded,
                              now_ms() - te);
             }
-            for (Pic& q : pics) q.rgb = {};   // (only the start, hash and span stay)
+            for (Pic& q : pics) q.rgb = {};
         }
-        // the prompt in windows (PP <read> <total> <ms> <tok/s> <reuse> every 64 tokens), a checkpoint before its last
-        // token and one after it: the next turn re-renders this one, and shares its start up to one of them
         const size_t total = r.ids.size();
         size_t done = from, next_pp = from + 64;
-        m.set_progress([&](int64_t d) {   // (a run of chunks: each one through every layer)
+        m.set_progress([&](int64_t d) {
             const double ms = now_ms() - t0;
             std::printf("PP %zu %zu %.1f %.1f %zu\n", done + (size_t) d, r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (done + (size_t) d - from) / ms : 0.0, from);
             std::fflush(stdout);
         });
-        // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
         static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
-        // (pin=N: the read stops at N for a checkpoint of the shared start; only when this read crosses N, and N leaves
-        //  the prompt's last token to the usual end)
         const size_t pin_at = (r.pin >= 256 && (size_t) r.pin + 1 < total) ? (size_t) r.pin : 0;
-        // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
-        // feeds) and goes back to the state before this prompt - kept here first, in checkpoint 1, which the prompt's
-        // own end overwrites as before - so the next request still shares the conversation up to it
         if (from > 0 && from < total) m.checkpoint(1);
-        m.set_cancel([&in] { return in.stop.load(); });
+        m.set_cancel([&] { return stop_now(); });
         bool stopped = false;
         while (ok && done < total) {
-            if (in.stop.load()) {
+            if (stop_now()) {
                 stopped = true;
                 break;
             }
             size_t n = std::min<size_t>((size_t) m.feed_unit(), total - done);
             if (pin_at > done && pin_at < done + n) n = pin_at - done;
-            // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = done + n == total;
             if (fin && last_window) {
                 ok = (n < 2 || m.feed(r.ids.data() + done, (int) n - 1, 0, err));
@@ -845,33 +982,62 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
             if (!back) {
                 m.reset();
-                held.clear();
+                slot_held.clear();
             }
             std::fprintf(stderr, "ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                          total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, back ? from : (size_t) 0);
+            if (is_bgen) std::printf("%s\n", strata::ds4::ms::format_badm(target_slot, false).c_str());
             std::fflush(stdout);
-            continue;
+            return true;
         }
         if (!ok) {
             std::fprintf(stderr, "ds4: %s\n", err.c_str());
             std::printf("ERR %s\n", err.c_str());
-            std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
             std::fflush(stdout);
             m.reset();
-            held.clear();
-            continue;
+            slot_held.clear();
+            return true;
         }
-        held = std::move(pics);
+        slot_held = std::move(pics);
         m.checkpoint(0);
-        if (!continued && slot_max > 0) m.pin();   // (a new run of prompts: where it may be rendered again from)
+        if (!continued && slot_max > 0) m.pin();
         const double t1 = now_ms();
         long long produced = 0;
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         long long d_off = 0, d_acc = 0;
         bool cool = false;
-        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
+        unsigned long long req_counter = is_bgen ? 0ULL : counter;
+        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, req_counter++);
+        if (!is_bgen) counter = req_counter;
+        if (is_bgen) {
+            std::printf("T %d\n", tok);
+            produced = 1;
+            const char* fin = is_eos_tok(tok) ? "stop" : stop_now() ? "cancel"
+                              : (produced >= limit || m.pos() >= m.max_context()) ? "length" : nullptr;
+            const bool cont = fin == nullptr;
+            std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0\n", produced, r.ids.size(), t1 - t0,
+                        now_ms() - t1, cont ? "length" : fin, from);
+            if (cont) {
+                BatchSlot& bs = bstate[(size_t) target_slot];
+                bs = BatchSlot{};
+                bs.active = true;
+                bs.req = r;
+                bs.tok = tok;
+                bs.produced = 1;
+                bs.limit = limit;
+                bs.counter = req_counter;
+                bs.t_dec0 = now_ms();
+                bs.s_dec = m.stats();
+                sched.activate(target_slot);
+            }
+            sched.set_admitting(false);
+            m.set_co_decode(sched.swaps_frozen());
+            std::printf("%s\n", strata::ds4::ms::format_badm(target_slot, cont).c_str());
+            std::fflush(stdout);
+            return true;
+        }
         std::vector<int> got;
         // STAT for the Monitor every 8 tokens and at the end, over this answer so far: the GLM engine's keys (speed, the
         // VRAM hit, promotions a token) and DeepSeek's own - experts a token on the CPU lane, MB a token the storage
@@ -960,11 +1126,39 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
                                     per_position(s_dec, s).c_str());
         m.save_profile();
+        return true;
+    };
+    while (true) {
+        if (sched.active_count() == 0) {
+            if (!in.next(line)) break;
+            if (!handle_cmd(line)) break;
+        } else {
+            bool quitting = false;
+            while (in.try_next(line)) {
+                if (!handle_cmd(line)) {
+                    quitting = true;
+                    break;
+                }
+            }
+            if (quitting || in.eof_reached()) {
+                for (int sl = 0; sl < n_slots; ++sl)
+                    if (bstate[(size_t) sl].active) finish_b_slot(sl, "cancel");
+                break;
+            }
+            if (in.ctrl.yield_req.exchange(false, std::memory_order_acq_rel)) {
+                continue;
+            }
+            const int next_s = sched.next_slot();
+            if (next_s >= 0) step_b_slot(next_s);
+        }
     }
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in
     // RAM is written to the folder, so the next run reads on from them
     if (slot_max > 0) {
-        if (held.empty()) slot_put(" as the engine ended");
+        for (int sl = 0; sl < n_slots; ++sl) {
+            if (n_slots > 1) m.select_slot(sl);
+            if (held_slots[(size_t) sl].empty()) slot_put(" as the engine ended");
+        }
         size_t written = 0;
         while (true) {   // (a write can take the folder's least recently used conversation away: the list is asked again)
             size_t i = SIZE_MAX;
@@ -1278,6 +1472,17 @@ int main(int argc, char** argv) {
         else if (a == "--vision") o.vision = val("--vision") != "off";
         else if (a == "--head-vocab") o.head_vocab = val("--head-vocab");
         else if (a == "--head-vocab-fallback") o.head_vocab_fallback = true;
+        else if (a == "--batch") {
+            const std::string v = val("--batch");
+            char* e = nullptr;
+            const long bs = std::strtol(v.c_str(), &e, 10);
+            if (e == v.c_str() || *e != '\0' || bs <= 0 || bs > strata::ds4::ms::kMaxActiveSlots) {
+                std::fprintf(stderr, "strata-dsv41: --batch must be an integer in [1, %d] (got '%s')\n",
+                             strata::ds4::ms::kMaxActiveSlots, v.c_str());
+                return 2;
+            }
+            o.active_slots = (int) bs;
+        }
         else if (a == "--mmap-experts") {
             const std::string v = val("--mmap-experts");
             o.mmap_experts = v == "on" ? 1 : v == "off" ? 0 : -1;
@@ -1333,6 +1538,10 @@ int main(int argc, char** argv) {
         std::string hv_err;
         if (!strata::ds4::hv::validate_cli_flags(o.head_vocab, o.head_vocab_fallback,
                                                  !dump.empty() || !score_ids.empty(), hv_err)) {
+            std::fprintf(stderr, "strata-dsv41: %s\n", hv_err.c_str());
+            return 2;
+        }
+        if (!strata::ds4::ms::validate_active_slots(o.active_slots, hv_err)) {
             std::fprintf(stderr, "strata-dsv41: %s\n", hv_err.c_str());
             return 2;
         }

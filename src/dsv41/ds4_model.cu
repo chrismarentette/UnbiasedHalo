@@ -16,6 +16,7 @@
 #include "ds4_model.hpp"
 #include "ds4_engram_io.hpp"
 #include "ds4_head_vocab.hpp"
+#include "ds4_multislot.hpp"
 #include "ds4_skip_unpicked.hpp"
 
 #include "ds4_gguf.cuh"
@@ -2926,6 +2927,9 @@ struct Model::Impl {
             c_accd.resize((size_t) NH * S * DQ * (E / NH));
             c_yd.resize(S * E);
         }
+        // Per-sequence mutable state (unbiased-halo:652464): allocate extra slot buffers before place_experts()
+        // so expert placement accounts deterministically for the ~0.25-0.26 GiB/slot footprint.
+        if (!init_seqs(err)) return false;
         // the experts: VRAM slots in what each device has left, the rest on the host
         if (!place_experts(err)) return false;
         if (!load_experts(err)) return false;
@@ -4842,6 +4846,13 @@ struct Model::Impl {
             std::snprintf(line, sizeof line, "ds4: %d routed experts on the CPU lane (%.1f GB of RAM, %d NUMA parts), %d threads\n", nh,
                           hb_ / 1e9, NH, cpu_threads());
         s << line;
+        if (o.active_slots >= 2) {
+            char ml[256];
+            std::snprintf(ml, sizeof ml,
+                          "ds4: active slots: %d (~%.1f MiB/slot at max_context=%lld, single-stream round-robin)\n",
+                          o.active_slots, (double) seq_bytes_est.total_bytes / 1048576.0, (long long) o.max_context);
+            s << ml;
+        }
         return s.str();
     }
 
@@ -4981,7 +4992,7 @@ struct Model::Impl {
     // at a window boundary: the store's ready slots become the device's (zero-copy) experts, taken back when it needs the room;
     // each touched layer's whole table is written again (VRAM slots, the store's, 0), in stream order before the next window
     void store_sync() {
-        if (!store || !store->gpu_mapped()) return;
+        if (!store || !store->gpu_mapped() || co_decode_frozen) return;
         std::vector<ExpertStore::Vis> ev;
         store->sync(ev, [&](int layer, int e) { return L[(size_t) layer].slot[(size_t) e] < 0; });
         if (ev.empty()) return;
@@ -5005,6 +5016,274 @@ struct Model::Impl {
             cudaSetDevice(devs[0].id);
             cudaMemcpyAsync(l.zc_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice, devs[0].st);
         }
+    }
+
+    // Per-sequence mutable state (unbiased-halo:652464): one Seq per active slot (1 or 2).
+    // When cur_seq == s, Impl's live fields (L[i].win/c_kv/..., srcs[si].ckv/ik, devs[head_dev].logits,
+    // d_specq, pos, toks, ctoks, ck, slot_held, imgs, cur_topk_n, cur_cand_n, n_logits, logits_all,
+    // chunk_logits, hv_active, h_specq, drafts_q*) hold slot s's active state; select_seq(t) swaps
+    // Impl <-> seqs[cur_seq] and seqs[t] <-> Impl in O(1) without touching kernels or extra streams.
+    struct Seq {
+        std::vector<std::vector<uint8_t*>> win, ring_bak, snap_win;
+        std::vector<std::vector<float*>> c_kv, c_score, c_snap, c_rows, snap_kv, snap_sc;
+        std::vector<std::vector<uint8_t*>> ckv, ik;
+        float* logits = nullptr;
+        strata::dsv41k::SpecList* d_specq = nullptr;
+        int64_t pos = 0;
+        std::vector<int32_t> toks, ctoks;
+        Check ck[kChecks];
+        bool slot_held = false;
+        std::vector<Image> imgs;
+        int cur_topk_n[kWin] = {}, cur_cand_n[kWin] = {};
+        int n_logits = 0;
+        bool logits_all = false;
+        std::vector<float> chunk_logits;
+        bool hv_active = false;
+        std::vector<strata::dsv41k::SpecList> h_specq = std::vector<strata::dsv41k::SpecList>(kWin);
+        bool drafts_q = false, drafts_q_sub = false;
+        float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
+        int dq_top_k = 0;
+        uint64_t dq_seed = 0, dq_counter = 0;
+    };
+    std::vector<Seq> seqs;
+    int cur_seq = 0;
+    bool co_decode_frozen = false;
+    ms::SlotBytes seq_bytes_est;
+
+    void capture_seq_ptrs(Seq& q) const {
+        q.win.resize(L.size());
+        q.c_kv.resize(L.size());
+        q.c_score.resize(L.size());
+        q.ring_bak.resize(L.size());
+        q.c_snap.resize(L.size());
+        q.c_rows.resize(L.size());
+        q.snap_win.resize(L.size());
+        q.snap_kv.resize(L.size());
+        q.snap_sc.resize(L.size());
+        for (size_t i = 0; i < L.size(); ++i) {
+            const size_t nm = (size_t) L[i].nm;
+            q.win[i].resize(nm, nullptr);
+            q.c_kv[i].resize(nm, nullptr);
+            q.c_score[i].resize(nm, nullptr);
+            q.ring_bak[i].resize(nm, nullptr);
+            q.c_snap[i].resize(nm, nullptr);
+            q.c_rows[i].resize(nm, nullptr);
+            q.snap_win[i].resize(nm, nullptr);
+            q.snap_kv[i].resize(nm, nullptr);
+            q.snap_sc[i].resize(nm, nullptr);
+            for (int m = 0; m < L[i].nm; ++m) {
+                const Layer& lm = m == 0 ? L[i] : L[i].mates[(size_t) (m - 1)];
+                q.win[i][(size_t) m] = lm.win;
+                q.c_kv[i][(size_t) m] = lm.c_kv;
+                q.c_score[i][(size_t) m] = lm.c_score;
+                q.ring_bak[i][(size_t) m] = lm.ring_bak;
+                q.c_snap[i][(size_t) m] = lm.c_snap;
+                q.c_rows[i][(size_t) m] = lm.c_rows;
+                q.snap_win[i][(size_t) m] = lm.snap_win;
+                q.snap_kv[i][(size_t) m] = lm.snap_kv;
+                q.snap_sc[i][(size_t) m] = lm.snap_sc;
+            }
+        }
+        q.ckv.resize(srcs.size());
+        q.ik.resize(srcs.size());
+        for (size_t si = 0; si < srcs.size(); ++si) {
+            q.ckv[si] = srcs[si].ckv;
+            q.ik[si] = srcs[si].ik;
+        }
+        q.logits = devs[(size_t) head_dev].logits;
+        q.d_specq = d_specq;
+    }
+
+    void install_seq_ptrs(const Seq& q) {
+        for (size_t i = 0; i < L.size(); ++i)
+            for (int m = 0; m < L[i].nm; ++m) {
+                Layer& lm = member(L[i], m);
+                lm.win = q.win[i][(size_t) m];
+                lm.c_kv = q.c_kv[i][(size_t) m];
+                lm.c_score = q.c_score[i][(size_t) m];
+                lm.ring_bak = q.ring_bak[i][(size_t) m];
+                lm.c_snap = q.c_snap[i][(size_t) m];
+                lm.c_rows = q.c_rows[i][(size_t) m];
+                lm.snap_win = q.snap_win[i][(size_t) m];
+                lm.snap_kv = q.snap_kv[i][(size_t) m];
+                lm.snap_sc = q.snap_sc[i][(size_t) m];
+            }
+        for (size_t si = 0; si < srcs.size(); ++si) {
+            srcs[si].ckv = q.ckv[si];
+            srcs[si].ik = q.ik[si];
+        }
+        devs[(size_t) head_dev].logits = q.logits;
+        d_specq = q.d_specq;
+    }
+
+    void swap_seq_host(Seq& q) {
+        std::swap(pos, q.pos);
+        toks.swap(q.toks);
+        ctoks.swap(q.ctoks);
+        for (int i = 0; i < kChecks; ++i) std::swap(ck[i], q.ck[i]);
+        std::swap(slot_held, q.slot_held);
+        imgs.swap(q.imgs);
+        for (int i = 0; i < kWin; ++i) {
+            std::swap(cur_topk_n[i], q.cur_topk_n[i]);
+            std::swap(cur_cand_n[i], q.cur_cand_n[i]);
+        }
+        std::swap(n_logits, q.n_logits);
+        std::swap(logits_all, q.logits_all);
+        chunk_logits.swap(q.chunk_logits);
+        std::swap(hv_active, q.hv_active);
+        h_specq.swap(q.h_specq);
+        std::swap(drafts_q, q.drafts_q);
+        std::swap(drafts_q_sub, q.drafts_q_sub);
+        std::swap(dq_temp, q.dq_temp);
+        std::swap(dq_top_p, q.dq_top_p);
+        std::swap(dq_min_p, q.dq_min_p);
+        std::swap(dq_top_k, q.dq_top_k);
+        std::swap(dq_seed, q.dq_seed);
+        std::swap(dq_counter, q.dq_counter);
+    }
+
+    bool select_seq(int slot) {
+        if (slot < 0 || slot >= (int) seqs.size()) return false;
+        if (slot == cur_seq) return true;
+        capture_seq_ptrs(seqs[(size_t) cur_seq]);
+        swap_seq_host(seqs[(size_t) cur_seq]);
+        install_seq_ptrs(seqs[(size_t) slot]);
+        swap_seq_host(seqs[(size_t) slot]);
+        cur_seq = slot;
+        return true;
+    }
+
+    ms::SlotPtrSet seq_ptr_set(const Seq& q) const {
+        ms::SlotPtrSet ps;
+        for (size_t i = 0; i < q.win.size(); ++i) {
+            for (const auto* p : q.win[i]) ps.win.push_back(p);
+            for (const auto* p : q.c_kv[i]) ps.c_kv.push_back(p);
+            for (const auto* p : q.c_score[i]) ps.c_score.push_back(p);
+            for (const auto* p : q.ring_bak[i]) ps.ring_bak.push_back(p);
+            for (const auto* p : q.c_snap[i]) ps.c_snap.push_back(p);
+            for (const auto* p : q.c_rows[i]) ps.c_rows.push_back(p);
+            for (const auto* p : q.snap_win[i]) ps.snap_win.push_back(p);
+            for (const auto* p : q.snap_kv[i]) ps.snap_kv.push_back(p);
+            for (const auto* p : q.snap_sc[i]) ps.snap_sc.push_back(p);
+        }
+        for (size_t si = 0; si < q.ckv.size(); ++si) {
+            for (const auto* p : q.ckv[si]) ps.ckv.push_back(p);
+            for (const auto* p : q.ik[si]) ps.ik.push_back(p);
+        }
+        ps.logits = q.logits;
+        ps.d_specq = q.d_specq;
+        return ps;
+    }
+
+    bool init_seqs(std::string& err) {
+        if (!ms::validate_active_slots(o.active_slots, err)) return false;
+        ms::SlotGeo sg;
+        sg.max_context = o.max_context;
+        sg.hd = g.hd;
+        sg.ix_hd = g.ix_hd;
+        sg.win = g.win;
+        sg.kwin = kWin;
+        sg.n_layers_total = (int) L.size();
+        sg.n_mtp = g.n_mtp;
+        sg.vocab = g.vocab;
+        sg.specq_elem_bytes = sizeof(strata::dsv41k::SpecList);
+        sg.n_checks = kChecks;
+        for (const Src& sr : srcs) sg.src_ratios.push_back(sr.ratio);
+        for (const Layer& l : L)
+            if (l.kv_src && l.ratio > 1) sg.comp_ratios.push_back(l.ratio);
+        sg.n_tp_members = L.empty() ? 1 : std::max(1, L[0].nm);
+        seq_bytes_est = ms::estimate_slot_bytes(sg);
+        seqs.resize((size_t) o.active_slots);
+        cur_seq = 0;
+        capture_seq_ptrs(seqs[0]);
+        if (o.active_slots <= 1) return true;
+        // Deterministic load-time UMA check before allocating extra slot buffers.
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            size_t fr = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr, &tot));
+            const size_t res_b = (size_t) o.reserve_mib << 20;
+            if (!ms::check_slot_budget(fr, res_b, seq_bytes_est.total_bytes, o.active_slots - 1, err)) return false;
+        }
+        for (int s = 1; s < o.active_slots; ++s) {
+            Seq& q = seqs[(size_t) s];
+            q.win.resize(L.size());
+            q.c_kv.resize(L.size());
+            q.c_score.resize(L.size());
+            q.ring_bak.resize(L.size());
+            q.c_snap.resize(L.size());
+            q.c_rows.resize(L.size());
+            q.snap_win.resize(L.size());
+            q.snap_kv.resize(L.size());
+            q.snap_sc.resize(L.size());
+            for (size_t i = 0; i < L.size(); ++i) {
+                const Layer& l0 = L[i];
+                const size_t nm = (size_t) l0.nm;
+                q.win[i].assign(nm, nullptr);
+                q.c_kv[i].assign(nm, nullptr);
+                q.c_score[i].assign(nm, nullptr);
+                q.ring_bak[i].assign(nm, nullptr);
+                q.c_snap[i].assign(nm, nullptr);
+                q.c_rows[i].assign(nm, nullptr);
+                q.snap_win[i].assign(nm, nullptr);
+                q.snap_kv[i].assign(nm, nullptr);
+                q.snap_sc[i].assign(nm, nullptr);
+                for (int m = 0; m < l0.nm; ++m) {
+                    const Layer& lm = m == 0 ? l0 : l0.mates[(size_t) (m - 1)];
+                    Dev& d = devs[(size_t) lm.dev];
+                    if (!dalloc(d, q.win[i][(size_t) m], (size_t) g.win * win_rb(), err, &d.caches)) return false;
+                    CK(cudaMemsetAsync(q.win[i][(size_t) m], 0, (size_t) g.win * win_rb(), d.st));
+                    if (lm.c_kv != nullptr) {
+                        if (!dalloc(d, q.c_kv[i][(size_t) m], (size_t) lm.ratio * g.hd, err, &d.caches) ||
+                            !dalloc(d, q.c_score[i][(size_t) m], (size_t) lm.ratio * g.hd, err, &d.caches))
+                            return false;
+                        CK(cudaMemsetAsync(q.c_kv[i][(size_t) m], 0, (size_t) lm.ratio * g.hd * 4, d.st));
+                        CK(cudaMemsetAsync(q.c_score[i][(size_t) m], 0, (size_t) lm.ratio * g.hd * 4, d.st));
+                    }
+                    if (lm.ring_bak != nullptr &&
+                        !dalloc(d, q.ring_bak[i][(size_t) m], (size_t) kWin * win_rb(), err, &d.caches))
+                        return false;
+                    if (lm.c_snap != nullptr &&
+                        !dalloc(d, q.c_snap[i][(size_t) m], (size_t) 2 * lm.ratio * g.hd, err, &d.caches))
+                        return false;
+                    if (lm.c_rows != nullptr &&
+                        !dalloc(d, q.c_rows[i][(size_t) m], (size_t) 2 * kWin * g.hd, err, &d.caches))
+                        return false;
+                }
+            }
+            q.ckv.resize(srcs.size());
+            q.ik.resize(srcs.size());
+            for (size_t si = 0; si < srcs.size(); ++si) {
+                const Src& sr = srcs[si];
+                q.ckv[si].assign(devs.size(), nullptr);
+                q.ik[si].assign(devs.size(), nullptr);
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    Dev& d = devs[di];
+                    if (sr.ckv[di] != nullptr &&
+                        !dalloc(d, q.ckv[si][di], (size_t) sr.cap * ckv_rb(), err, &d.caches))
+                        return false;
+                    if (sr.ik[di] != nullptr &&
+                        !dalloc(d, q.ik[si][di], (size_t) sr.cap * ik_rb(), err, &d.caches))
+                        return false;
+                }
+            }
+            Dev& hd = devs[(size_t) head_dev];
+            if (!dalloc(hd, q.logits, (size_t) kWin * g.vocab, err, &hd.caches)) return false;
+            if (g.n_mtp > 0 && !dalloc(hd, q.d_specq, (size_t) kWin, err, &hd.caches)) return false;
+            q.hv_active = hv_active;
+        }
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            CK(cudaStreamSynchronize(d.st));
+        }
+        std::vector<ms::SlotPtrSet> psets;
+        psets.reserve(seqs.size());
+        for (const Seq& q : seqs) psets.push_back(seq_ptr_set(q));
+        if (!ms::check_slot_isolation_ptrs(psets, err)) return false;
+        std::fprintf(stderr, "ds4: multislot: %d active decode slots allocated (~%.1f MiB/slot at max_context=%lld, "
+                             "single stream round-robin)\n",
+                     o.active_slots, (double) seq_bytes_est.total_bytes / 1048576.0, (long long) o.max_context);
+        return true;
     }
 
     int cpu_threads() const {
@@ -6300,7 +6579,7 @@ struct Model::Impl {
     // follows finds the hot experts in VRAM.  Rounds of the ordinary swap rule (the hottest CPU-lane pick of each layer
     // in, its coldest VRAM expert out) until nothing is worth moving or DS4_SETTLE_MS (6000) is spent
     void cache_settle() {
-        if (!o.expert_cache || cache_ths.empty()) return;
+        if (!o.expert_cache || cache_ths.empty() || co_decode_frozen) return;
         static const double budget = env_f("DS4_SETTLE_MS", 6000.0f);
         if (budget <= 0.0) return;
         const double t0 = now_ms();
@@ -6356,7 +6635,7 @@ struct Model::Impl {
         if (n > 0) std::fprintf(stderr, "ds4: RAM store: %.1f GB free: gave back %zu chunks (%zu slots left)\n", avail / 1e9, n, store->slots_allocated());
     }
     void cache_tick_swaps(int T) {
-        if (!o.expert_cache || cache_ths.empty()) return;
+        if (!o.expert_cache || cache_ths.empty() || co_decode_frozen) return;
         std::vector<Swap> ready;
         std::vector<RamSwap> rready;
         {
@@ -6636,7 +6915,7 @@ struct Model::Impl {
                             st.ahead_hit2 += (fl[e] >> 2) & 1;
                         }
                         if (l.slot[(size_t) e] < 0) {
-                            l.cpu_hits.push_back(e);
+                            if (!co_decode_frozen) l.cpu_hits.push_back(e);
                             if (T == 1 && !l.zc.empty() && l.zc[(size_t) e]) {   // the device computed it from the store's slot
                                 store->touch(li, e);
                                 ++st.store_zc;
@@ -8081,7 +8360,7 @@ struct Model::Impl {
                 pr[e] += (uint32_t) cnt;
                 if (cnt > 0) {   // (the expert cache learns from a chunked prompt as from windows: heat, and the CPU lane's hits)
                     l.heat[(size_t) e] += (float) cnt;
-                    if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
+                    if (l.slot[(size_t) e] < 0 && !co_decode_frozen) l.cpu_hits.push_back(e);
                 }
             }
             st.experts += (int64_t) T * l.k_exp;
@@ -10066,7 +10345,7 @@ struct Model::Impl {
                 }
                 ++pr[e];
                 l.heat[(size_t) e] += 1.0f;
-                if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
+                if (l.slot[(size_t) e] < 0 && !co_decode_frozen) l.cpu_hits.push_back(e);
                 per[(size_t) e].push_back({t, i});
             }
         }
@@ -10199,6 +10478,9 @@ struct Model::Impl {
                       (long long) o.max_context, (long long) o.max_context, g.nl * g.n_exp - nh, nh, ram_held,
                       hv_sub.loaded() ? hv_sub.size() : 0, hv_fallback ? 1 : 0);
         v.push_back(b);
+        if (o.active_slots >= 2) {
+            v.push_back("INFO batch_slots=" + std::to_string(o.active_slots));
+        }
         if (commit_kept > 0) {   // (Windows, an integrated GPU: the commit kept experts off the GPU - the server says so)
             std::snprintf(b, sizeof b,
                           "NOTE experts: %.0f GB stay off the GPU - Windows' page file is too small to hold them there; "
@@ -10323,6 +10605,11 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
     return p_->slot_load(data, bytes, n_pos, err);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
+int Model::active_slots() const { return p_->seqs.empty() ? p_->o.active_slots : (int) p_->seqs.size(); }
+int Model::current_slot() const { return p_->cur_seq; }
+bool Model::select_slot(int slot) { return p_->select_seq(slot); }
+void Model::set_co_decode(bool frozen) { p_->co_decode_frozen = frozen; }
+bool Model::co_decode() const { return p_->co_decode_frozen; }
 void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
