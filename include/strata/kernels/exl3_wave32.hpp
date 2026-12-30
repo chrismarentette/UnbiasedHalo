@@ -59,6 +59,13 @@ inline int tile_words(int k2) { return 4 * k2; }
 /// Bitrates the portable reference understands (exllamav3 1.6 half steps 3/5/7 included for format-b hooks).
 inline bool k2_valid(int k2) { return (k2 >= 2 && k2 <= 16 && (k2 & 1) == 0) || k2 == 3 || k2 == 5 || k2 == 7; }
 
+/// Pack v1 type rules: half steps 3/5/7 require the mul1 codebook (cb=2); cb 0/1 are integer K only.
+inline bool cb_k2_valid(int cb, int k2) {
+    if (cb < 0 || cb > 2 || !k2_valid(k2)) return false;
+    if ((k2 & 1) != 0 && cb != 2) return false;
+    return true;
+}
+
 /// The native Wave32 GPU kernel specialises integer K=1..8 (k2 even); odd half-step k2 is format-valid but
 /// routes through the generic reference / a future kernel specialisation, not this native dispatch.
 inline bool k2_native_wave32(int k2) { return k2 >= 2 && k2 <= 16 && (k2 & 1) == 0; }
@@ -67,7 +74,7 @@ inline bool supported_wave32(const Wave32Mat& m) {
     if (m.trellis == nullptr || m.suh == nullptr || m.svh == nullptr) return false;
     if (m.k <= 0 || m.n <= 0 || (m.k % kBand) != 0 || (m.n % kBand) != 0) return false;
     if (!k2_native_wave32(m.k2)) return false;
-    if (m.cb < 0 || m.cb > 2) return false;
+    if (!cb_k2_valid(m.cb, m.k2)) return false;
     const int ld = m.ld != 0 ? m.ld : m.n / kTile;
     if (ld < m.n / kTile) return false;
     return true;
@@ -87,34 +94,97 @@ inline Wave32Mat make_wave32_mat(const uint32_t* trellis, const uint16_t* suh, c
     return m;
 }
 
-// ---------------------------------------------------------------- interface hook (b): packed expert/blob offsets
-// Pack format (b) owns the on-disk/VRAM blob layout; this adapter is the stable seam so the Wave32 kernel does not
-// depend on that layout. Fill offsets in bytes from `blob` for each of the gate/up/down matrices (3 parts), the
-// per-matrix bitrate k2 and codebook, and the matrix k/n; part index selects gate(0), up(1) or down(2).
-struct PackedBlobHook {
+// ---------------------------------------------------------------- interface hook (b): pack v1 expert blob layout
+// Matches docs/EXL3_PACK_FORMAT.md §3.2, §5 and §8.1 (pack workstream b): one expert blob holds gate, up and
+// down matrix blobs; gate/up share n_embd -> n_ff geometry and `gu_type`; down is transposed
+// (n_ff -> n_embd) with its own `d_type` (independent k2 and cb, mixed-rate v8). Matrix blob layout is
+// suh fp16[k] at 0, svh fp16[n] at 2k, trellis uint32[k/16][n/16][4*k2] at 2*(k+n).
+// Type tag: 0xE300 | (cb << 5) | k2. Padding between gate/up is zero bytes to 64-byte alignment.
+constexpr uint16_t kPackTypeBase = 0xE300;
+constexpr uint16_t kPackTypeMask = 0xE3FF;
+
+inline uint16_t pack_exl3_type_id(int cb, int k2) {
+    if (!cb_k2_valid(cb, k2)) return 0;
+    return static_cast<uint16_t>(kPackTypeBase | (cb << 5) | k2);
+}
+
+inline bool parse_pack_exl3_type(uint16_t type_id, int& cb, int& k2) {
+    if ((type_id & ~kPackTypeMask) != 0) return false;
+    if ((type_id & kPackTypeBase) != kPackTypeBase) return false;
+    const int c = (type_id >> 5) & 3;
+    const int k = type_id & 0x1F;
+    if (!cb_k2_valid(c, k)) return false;
+    cb = c;
+    k2 = k;
+    return true;
+}
+
+inline size_t pack_matrix_bytes(int k, int n, int k2) {
+    if (k <= 0 || n <= 0 || (k % kTile) != 0 || (n % kTile) != 0 || !k2_valid(k2)) return 0;
+    return static_cast<size_t>(2) * k + static_cast<size_t>(2) * n +
+           static_cast<size_t>(k / kTile) * static_cast<size_t>(n / kTile) * static_cast<size_t>(16 * k2);
+}
+
+inline size_t pack_align64(size_t v) { return (v + 63u) & ~static_cast<size_t>(63u); }
+
+/// One pack-v1 expert blob record (record.offset points at this blob; record.blob_bytes is its exact size).
+struct PackedExpertHook {
     const uint8_t* blob = nullptr;
-    size_t trellis_off[3] = {0, 0, 0};
-    size_t suh_off[3] = {0, 0, 0};
-    size_t svh_off[3] = {0, 0, 0};
-    int k2[3] = {0, 0, 0};
-    int cb = 2;
-    int k = 0, n = 0;
-    int ld = 0;
+    size_t blob_bytes = 0;
+    int n_embd = 0, n_ff = 0;
+    uint16_t gu_type = 0;   // type tag shared by gate and up
+    uint16_t d_type = 0;    // independent down type tag
 };
 
-/// Build the Wave32 view of one matrix in a packed expert blob (no copy, no validation of the offsets themselves).
-inline Wave32Mat mat_from_packed_blob(const PackedBlobHook& h, int part) {
-    if (h.blob == nullptr || part < 0 || part > 2) return Wave32Mat{};
+/// Zero-copy views of the three matrices in a pack-v1 expert blob.
+struct PackedExpertMats {
+    Wave32Mat gate, up, down;
+    size_t gate_off = 0, up_off = 0, down_off = 0;
+    bool layout_ok = false;      // offsets/bounds/type tags/dims valid for the pack v1 contract
+    bool native_ok = false;      // all three matrices are accepted by the native Wave32 dispatch
+};
+
+inline Wave32Mat pack_matrix_view(const uint8_t* base, int k, int n, int cb, int k2) {
     Wave32Mat m;
-    m.trellis = reinterpret_cast<const uint32_t*>(h.blob + h.trellis_off[part]);
-    m.suh = reinterpret_cast<const uint16_t*>(h.blob + h.suh_off[part]);
-    m.svh = reinterpret_cast<const uint16_t*>(h.blob + h.svh_off[part]);
-    m.k = h.k;
-    m.n = h.n;
-    m.k2 = h.k2[part];
-    m.cb = h.cb;
-    m.ld = h.ld;
+    m.suh = reinterpret_cast<const uint16_t*>(base);
+    m.svh = reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(2) * k);
+    m.trellis = reinterpret_cast<const uint32_t*>(base + static_cast<size_t>(2) * (k + n));
+    m.k = k;
+    m.n = n;
+    m.k2 = k2;
+    m.cb = cb;
+    m.ld = 0;   // full matrix row-slice: n/16
     return m;
+}
+
+/// Resolve gate(0)/up(1)/down(2) views from a pack v1 expert blob. `layout_ok` validates the exact blob size,
+/// 64-byte padded gate/up offsets, transposed down geometry and type tags; `native_ok` additionally requires
+/// integer k2 (1..8) and supported_wave32 on all three views. Half-step k2 is representable (layout_ok true,
+/// native_ok false) without losing the seam.
+inline PackedExpertMats packed_expert_mats(const PackedExpertHook& h) {
+    PackedExpertMats out;
+    if (h.blob == nullptr || h.blob_bytes == 0 || h.n_embd <= 0 || h.n_ff <= 0) return out;
+    if ((h.n_embd % kBand) != 0 || (h.n_ff % kBand) != 0) return out;
+    int gcb = 0, gk2 = 0, dcb = 0, dk2 = 0;
+    if (!parse_pack_exl3_type(h.gu_type, gcb, gk2)) return out;
+    if (!parse_pack_exl3_type(h.d_type, dcb, dk2)) return out;
+    const size_t gate_bytes = pack_matrix_bytes(h.n_embd, h.n_ff, gk2);
+    const size_t up_bytes = gate_bytes;
+    const size_t down_bytes = pack_matrix_bytes(h.n_ff, h.n_embd, dk2);
+    if (gate_bytes == 0 || down_bytes == 0) return out;
+    const size_t gate_off = 0;
+    const size_t up_off = pack_align64(gate_bytes);
+    const size_t down_off = up_off + pack_align64(up_bytes);
+    if (h.blob_bytes != down_off + down_bytes) return out;
+    out.gate_off = gate_off;
+    out.up_off = up_off;
+    out.down_off = down_off;
+    out.gate = pack_matrix_view(h.blob + gate_off, h.n_embd, h.n_ff, gcb, gk2);
+    out.up = pack_matrix_view(h.blob + up_off, h.n_embd, h.n_ff, gcb, gk2);
+    out.down = pack_matrix_view(h.blob + down_off, h.n_ff, h.n_embd, dcb, dk2);
+    out.layout_ok = true;
+    out.native_ok = supported_wave32(out.gate) && supported_wave32(out.up) && supported_wave32(out.down);
+    return out;
 }
 
 // ---------------------------------------------------------------- portable arithmetic (host + device)
@@ -140,7 +210,8 @@ STRATA_EXL3_W32_HD inline uint16_t f16_add_bits(uint16_t a, uint16_t b) {
 }
 
 // FP16 fused multiply-add, RNE, as __hfma2 on device. The exact double product/sum is rounded once via f32->f16;
-// the host parity test checks all 65,536 mul1 codebook entries against the independent numpy oracle.
+// the host parity test checks a 64-bit FNV-1a digest over all 65,536 mul1 codebook entries against the bootstrap
+// numpy oracle (tools/exl3_ref.py), pinned in tests/kernels/exl3_wave32_parity.cpp.
 STRATA_EXL3_W32_HD inline uint16_t f16_fma_bits(uint16_t a, uint16_t b, uint16_t c) {
     const double v = static_cast<double>(strata::kernels::f32_from_f16(a)) *
                          static_cast<double>(strata::kernels::f32_from_f16(b)) +

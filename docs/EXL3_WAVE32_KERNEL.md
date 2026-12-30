@@ -14,14 +14,15 @@ No `.codegraph/` exists in this repo, so discovery used targeted `rg`/reads (fla
 
 | File | Role |
 |---|---|
-| `include/strata/kernels/exl3_wave32.hpp` | New Wave32 contract: `Wave32Mat`, `PackedBlobHook`+`mat_from_packed_blob` (pack hook b), `Wave32Args`/`Wave32ReconstructArgs` (prompt hook e), `supported_wave32`, portable trellis/lane decode primitives (`lane_states_full`, `lane_frag_full`, `lane_frag_generic`, `decode_pair_bits`), launcher declarations under GPU builds |
+| `include/strata/kernels/exl3_wave32.hpp` | New Wave32 contract: `Wave32Mat`, `PackedExpertHook`+`packed_expert_mats` (pack hook b, pack v1 §5/§8.1), `Wave32Args`/`Wave32ReconstructArgs` (prompt hook e), `supported_wave32`, portable trellis/lane decode primitives (`lane_states_full`, `lane_frag_full`, `lane_frag_generic`, `decode_pair_bits`), launcher declarations under GPU builds |
 | `src/kernels/exl3_wave32.cu` | New gfx1151 Wave32 decode/verify kernel (`wave32_gemv_kernel<K,CB>`) + prompt reconstruct hook kernel (`wave32_reconstruct_inner_kernel<K,CB>`), K=1..8 × cb 0..2 dispatch |
 | `tests/kernels/exl3_wave32_ref.hpp` | Host-only independent float64 reference + Wave32 arithmetic model (FP16 rotation/xhat, FP16x2 block accumulation, xor1/xor2 reduction, FP32 output rotation) |
 | `tests/kernels/exl3_wave32_parity.cpp` | Host-runnable parity harness (no ROCm/GPU/weights) with exact/tolerance gates, negative controls, K=1..8, rectangular shapes, T=4 verify, external bootstrap golden |
 | `tools/exl3_wave32_parity.py` | Compiles and runs the host harness with `g++` on node3; writes optional JSON |
 | `tests/hip/exl3_wave32_parity.cu` | Node2/GPU parity test (device vs host model/ref, T=4 vs T=1 bitwise, reconstruct hook, negctls) |
 | `tests/hip/exl3_wave32_bench.cu` | Node2/gfx1151 microbench: QFN-shape L2 row + DRAM-sized T=1/T=4 vs stream-read roofline |
-| `tools/exl3_wave32_node2_prereg.py` | Window-only build/parity/bench runner with fail-closed VGPR/spill gate and PREREG JSON |
+| `tools/exl3_wave32_node2_prereg.py` | Window-only phaserunner: wraps kernel-build/parity/microbench in `node2-run.py` + `gpu_gate.py`, fail-closed fatbin/assembly resource gate, PSI/mem abort monitor, `/tmp` teardown, PREREG JSON |
+| `tools/test_exl3_wave32_node2_prereg.py` | Host-only tests for the resource parsers, fatbin receipt gates, fail-closed unparsed inputs, and wrapper plan |
 | `CMakeLists.txt` | Registers `test_exl3_wave32_parity` as a pure-host test (no GPU) |
 
 The vendored `include/strata/dsv41/exl3.hpp`, `include/strata/dsv41/exl3_cpu.hpp`,
@@ -56,7 +57,7 @@ modified. Format/geometry inherited from `docs/STQ-TRELLIS-FEASIBILITY.md` §8 a
   the Hadamard output epilogue (`H(raw) * svh`, optional `alpha`/`bias`) run in FP32.
 - K=4 uses one word per lane + wave shuffle of the previous lane's word (register path, no LDS tile staging);
   other K stage the tile in a per-wave LDS slot (≤64 words = 256 B) and use the shared portable extractor.
-- Odd half-step `k2=3/5/7` is valid in the portable reference (`lane_frag_generic`, `PackedBlobHook`) but is
+- Odd half-step `k2=3/5/7` is valid in the portable reference (`lane_frag_generic`, `PackedExpertHook`) but is
   **not** in the native Wave32 GPU dispatch; `supported_wave32` requires integer K=1..8 (`k2` even 2..16).
 
 ### 2.2 Resource budget (target, node2-verified)
@@ -71,11 +72,17 @@ modified. Format/geometry inherited from `docs/STQ-TRELLIS-FEASIBILITY.md` §8 a
 
 ### 2.3 Interface hooks
 
-- **Pack format (b):** `PackedBlobHook` carries byte offsets for `trellis/suh/svh` per gate/up/down part
-  (`0/1/2`), per-part `k2` and `cb`; `mat_from_packed_blob(h, part)` produces the zero-copy `Wave32Mat` view.
-  The actual blob layout remains owned by (b); orchestrator should reconcile offsets/field names when (b) lands.
-  Half-step `k2` is representable in the hook and supported by the reference/generic lane decode; native GPU
-  dispatch currently covers integer K=1..8 only (a follow-up template if production packs need half steps).
+- **Pack format (b), exact pack v1 contract:** `PackedExpertHook` matches `docs/EXL3_PACK_FORMAT.md` §3.2/§5/§8.1
+  (pack workstream b, branch `dd955f-exl3-packfmt`): blob = gate (n_embd→n_ff, `gu_type`), pad-to-64, up (same
+  shape/type), pad-to-64, down (transposed n_ff→n_embd, independent `d_type`). Each matrix blob is suh fp16[k] at
+  0, svh fp16[n] at 2k, trellis uint32[k/16][n/16][4*k2] at 2(k+n). Type tags are `0xE300|(cb<<5)|k2`
+  (`pack_exl3_type_id`/`parse_pack_exl3_type`; half steps require cb=2). `packed_expert_mats` resolves zero-copy
+  gate/up/down views and validates exact blob bytes/offsets/shapes; `layout_ok` covers real v8 mixed-rate blobs
+  (half-step representable) while `native_ok` additionally requires integer K=1..8 `supported_wave32` on all three.
+  Host parity tests a realistic mixed blob: gate/up 256×512 K4 cb2 + transposed down 512×256 K3 cb1, every part
+  decoded vs the float64 reference, plus half-step down K1.5 layout and negative controls (truncation/type
+  tag/half-step-cb1/misaligned dims). Native GPU dispatch still covers integer K=1..8 only; half-step remains a
+  follow-up template if (b) emits 1.5/2.5/3.5 bpw production packs.
 - **Prompt path (e):** `Wave32ReconstructArgs` + `launch_wave32_reconstruct_inner` decode the inner `W'` values
   (no rotations/scales) to FP16 bits `[k][n]` row-major for a prompt-path FP16 GEMM; `Wave32Args.xhat`/
   `xhat_stride` accepts pre-rotated `H(x*suh)` FP16 rows so decode and prompt paths can share rotated activations.
@@ -93,15 +100,16 @@ Gates and observed results (full run, 43 shape rows, log in scratch `host_parity
 | Lane fragment mapping, exact bits, K=1..8 mul1 + K=4 cb0/cb1 | mismatches == 0 | 0 for all, including K=4 register+shuffle path |
 | Lane placement vs format `(row,col)` formula | 0 bad | 0 |
 | Half-step `k2=3/5/7` generic lane decode (format-b hook) | 0 mismatches, native=false | 0 / PASS |
+| All 65,536 mul1 codebook states vs bootstrap oracle digest (FNV-1a 64 of uint16 bits) | exact digest `0x65248af2541fe19d` | PASS |
 | Wave32 model vs float64 reference, K=1..8 × 128×256, 256×128, 256×640, 640×256, 384×512 + cb0/1 K=4 | max relative ≤ **5e-3** | max **1.08e-3** (all 43 rows PASS) |
-| Verify T=4 vs independent ref, and T=4 vs T=1 per token | rel ≤ 5e-3; bitwise_bad == 0 | rel worst 7.8e-4; **bitwise_bad=0** |
+| Verify T=4 vs independent ref, and T=4 vs T=1 per token | rel ≤ 5e-3; bitwise_bad == 0 | rel worst 9.196e-4; **bitwise_bad=0** |
 | Pre-rotated `xhat` prompt hook vs on-the-fly rotation | bitwise equal | PASS (max_abs 0) |
 | External bootstrap oracle golden (`exl3_ref.py`, 128×256 K=3) | ref max_abs ≤ 1e-12; model rel ≤5e-3 | ref **2.8e-17**; model rel **5.9e-4** |
 | Negctl `svh*2` | rel diff > 0.1 | 1.000 |
 | Negctl corrupted trellis word | rel diff > 1e-3 | 1.4e-2 |
 | Negctl wrong codebook (cb2 model vs cb2 ref, decode with cb0) | rel > 5e-2 | 1.39 |
 | Negctl `supported_wave32` rejects k/n not ×128, k2 0/3/18, cb 3, null ptr, `ld` too small | all rejected | PASS |
-| Pack hook (b) zero-copy offset view | pointer/offset math | PASS |
+| Pack hook (b) expert seam: gate/up 256×512 K4 cb2 + down 512×256 K3 cb1 (transposed) + half-step K1.5 layout + truncation/type-tag/half-step-cb1/dim negctls | layout/offsets exact; each part model vs ref ≤5e-3 | layout PASS; gate/up/down rel 7.5e-4/6.7e-4/7.9e-4; negctls PASS |
 
 Tolerance rationale: FP16 weight codebook, FP16 xhat, and FP16×2 accumulation per 128-input chunk are the
 documented kernel arithmetic; the float64 reference ignores those roundings, so 5e-3 relative is the declared
@@ -111,39 +119,63 @@ output gate, while lane state/placement and the T=4/T=1 verify contract are exac
 
 The node2 runner is `tools/exl3_wave32_node2_prereg.py`; `--dry-run` on node3 prints the plan without compiling.
 It refuses non-node2 hosts and requires `--window-ack <GO-id>`; it does not stop/restart any service or model.
-Invocation in the approved window (outer timeout + `node2-run.py` wrapper mandatory):
+Invocation in the approved window (outer SSH timeout mandatory; the runner itself wraps every phase):
 
 ```bash
-ssh node2 'timeout --kill-after=5 1200 python3 ~/house/jigs/node2-run.py --mode build --max-jobs 4 --timeout 900 -- \
-  python3 <worktree>/tools/exl3_wave32_node2_prereg.py --window-ack <GO-id> --stage all --work /tmp/exl3_w32_node2'
+ssh node2 'timeout --kill-after=5 1800 python3 <worktree>/tools/exl3_wave32_node2_prereg.py \
+  --window-ack <GO-id> --stage all --work /tmp/exl3_w32_node2'
 ```
 
-(Requires the branch checked out/synced on node2 at `<worktree>`; orchestrator handles sync. Node3 does not
-compile ROCm device code.)
+(Requires the branch checked out/synced on node2 at `<worktree>`; orchestrator handles sync. Node2 is the primary
+build/bench lane; node3 secondary is host-only (host parity, prereg unit tests, dry-run) because node3 policy forbids
+ROCm device compiles and has no GPU sensors for `gpu_gate.py`.) The runner wraps each phase (`kernel-build`, `parity`, `microbench`) as:
 
-Stages and gates (fail-closed; unparseable resource metadata exits 3):
+```bash
+python3 ~/house/jigs/node2-run.py --mode build|bench --max-jobs 4 --timeout <N> -- \
+  python3 ~/house/jigs/gpu_gate.py --gate exl3-w2 --phase <kernel-build|parity|microbench> \
+  --out ~/scratch/house/node2-gpu-gates -- <internal phase command>
+```
 
-1. **G0 build (gfx1151, hipcc `--offload-arch=gfx1151 -O3`):** compile
-   `src/kernels/exl3_wave32.cu` + parity/bench tests; device-only assembly resource extraction requires every
-   `wave32_gemv_kernel`/`wave32_reconstruct_inner_kernel` specialization **≤64 VGPR, 0 spills**.
+`gpu_gate.py` samples node2 GPU busy/VRAM/GTT/MemAvailable/PSI per phase; the runner requires a parsed receipt with
+`exit_code==0`, `samples_n>=1`, non-null MemAvailable/PSI, validates PSI ≤5/mem thresholds, then runs
+`gpu_gate.py --report <gate-out>` and writes the markdown table + JSON receipts. A monitor thread aborts a phase
+(process group kill) if `/proc/pressure/memory` avg10 > **5.0** or MemAvailable < **2.0 GiB**; preflight aborts on
+the same conditions. The `/tmp` work dir is removed at exit unless `--keep-work`; artifacts (`54aa90--fatbin-wave32.json`,
+`54aa90--bench.json`, `54aa90--phase-*.json`, `54aa90--prereg-report.json`, table) are copied to `--gate-out` first.
+
+Phases/gates (fail-closed; unparseable resource metadata fails, never silently passes):
+
+1. **G0 kernel-build (gfx1151, hipcc `--offload-arch=gfx1151 -O3`):** compile `src/kernels/exl3_wave32.cu` +
+   parity/bench tests; run `tools/amd_audit/fatbin_triage.py <parity-bin> --filter wave32 --require-clean
+   "wave32_(gemv|reconstruct)" --json` over the real compiled `.hip_fatbin` (gate: every wave32 kernel
+   `wave32=true`, VGPR≤64, VGPR spills=0, **SGPR spills=0**, `dynamic_stack=false`), plus device-assembly/Rpass
+   resource parse (`Num VGPRs`/`vgpr_count`, SGPR, spill counts, **ScratchSize/private_segment_fixed_size=0**);
+   either source unparsed/incomplete fails the phase.
 2. **G1–G4 parity (`tests/hip/exl3_wave32_parity`):** K=1..8 on 256×128 + rectangular 128×256/256×640, cb 0/1/2;
    device vs host model rel ≤1e-3 and vs float64 ref rel ≤5e-3; verify T=4 bitwise equals T=1 per token;
    reconstruct hook exact bits; negctls svh*2 >0.1, trellis corrupt >1e-3, invalid shape/k2/T rejected.
-3. **G5 perf (`tests/hip/exl3_wave32_bench`):** DRAM-sized 16384×8192 K=4 T=1 must achieve ≥ **0.85 ×**
+3. **G5 microbench (`tests/hip/exl3_wave32_bench`):** DRAM-sized 16384×8192 K=4 T=1 must achieve ≥ **0.85 ×**
    same-buffer stream-read baseline GB/s; QFN-shaped 2560×640 K=4 L2 row and T=4 large row are recorded
-   (descriptive). PREREG JSON written to `--work/prereg_report.json`.
+   (descriptive). PREREG JSON written to `<gate-out>/54aa90--prereg-report.json`.
+
+Host-side PREREG tooling evidence (node3, no GPU): `python3 -m unittest tools/test_exl3_wave32_node2_prereg.py`
+→ 9 tests PASS (metadata/comment/Rpass assembly samples incl dirty VGPR spill, SGPR spill, ScratchSize, VGPR>64,
+dynamic stack, wave32 false; fatbin receipt gates; unparsed fail-closed; wrapper plan) and
+`python3 -m unittest discover -s tools/amd_audit -p test_fatbin_triage.py` → 9 tests PASS (shared
+fatbin_triage parser). `--dry-run` prints the exact node2-run+gpu_gate plan without compiling.
 
 Window safety: only after orchestrator GO with `:8086` unloaded (`node2-run.py` default require-unloaded and
-min-avail-gib checks); abort if `/proc/pressure/memory` avg10 > 5, MemAvailable approaches zero, SSH stalls, or OOM
-risk appears; do not co-schedule with other heavy work. Expected footprint: ~67 MB trellis buffers for the large
-bench (~70 MB GPU + host vectors), tens of seconds compile + bench — node2 workhorse RAM headroom is ample.
+min-avail-gib checks); PSI/memory abort monitor + `/tmp` teardown as above; do not co-schedule with other heavy work.
+Expected footprint: ~67 MB trellis buffers for the large bench (~70 MB GPU + host vectors), tens of seconds compile +
+bench — node2 workhorse RAM headroom is ample.
 
 ## 5. Open items / handoff
 
 - **Not done by design:** node2/gfx1151 GPU compile, VGPR/spill measurement, device parity, and microbench
   (needs scheduled exclusive window). Host evidence is node3-only and says nothing about GPU spill/bandwidth yet.
-- Interface (b): reconcile `PackedBlobHook` offsets/field names with the pack-format worker; half-step `k2`
-  native kernel specialization is a follow-up if (b) emits 1.5/2.5/3.5 bpw production packs.
+- Interface (b): `PackedExpertHook` now matches pack v1 §5/§8.1 exactly (per-expert gu/d types, transposed down,
+  align64 padding, mixed-rate/half-step representable); half-step `k2` native kernel specialization is a follow-up
+  if (b) emits 1.5/2.5/3.5 bpw production packs.
 - Interface (e): prompt path can consume `launch_wave32_reconstruct_inner` FP16 `W'` rows or pre-rotated `xhat`;
   full prompt GEMM wiring belongs to (e).
 - Next step: orchestrator schedules node2 exclusive window and runs the PREREG command above; if G0/G1–G5 pass,

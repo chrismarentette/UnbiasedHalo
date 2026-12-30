@@ -180,6 +180,24 @@ bool check_odd_k2_lane(Rng& rng, int k2) {
     return ok;
 }
 
+// Exact digest over all 65,536 mul1 codebook entries, generated read-only from the bootstrap branch's independent
+// numpy oracle (tools/exl3_ref.py mul1_table()): FNV-1a 64 mixing each state's uint16 fp16 bits in state order.
+bool check_mul1_oracle_digest() {
+    uint64_t h = 14695981039346656037ull;
+    for (uint32_t st = 0; st < 65536u; ++st) {
+        uint16_t lo = 0, hi = 0;
+        decode_pair_bits(2, st, 0u, lo, hi);
+        h ^= static_cast<uint64_t>(lo);
+        h *= 1099511628211ull;
+    }
+    const uint64_t expected = 0x65248af2541fe19dull;
+    const bool ok = h == expected;
+    std::printf("  mul1 codebook all 65536 states vs bootstrap oracle digest: %016llx (expected %016llx) %s\n",
+                static_cast<unsigned long long>(h), static_cast<unsigned long long>(expected),
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 // ---------------------------------------------------------------- model vs reference
 constexpr double kOutputRelTol = 5e-3;   // declared tolerance: FP16 weight/xhat + FP16x2 block accumulation
 
@@ -320,6 +338,120 @@ bool check_bootstrap_golden() {
     return ok;
 }
 
+// Realistic pack-v1 expert blob (pack workstream b docs/EXL3_PACK_FORMAT.md §5/§8.1): gate/up share gu_type and
+// n_embd->n_ff; down is transposed n_ff->n_embd with independent d_type/cb/k2; 64-byte alignment between parts.
+void fill_pack_matrix(uint8_t* base, int k, int n, int k2, Rng& rng) {
+    const size_t suh_bytes = static_cast<size_t>(2) * k;
+    const size_t svh_bytes = static_cast<size_t>(2) * n;
+    const size_t nw = static_cast<size_t>(tile_words(k2));
+    const size_t words = static_cast<size_t>(k / 16) * static_cast<size_t>(n / 16) * nw;
+    auto* suh = reinterpret_cast<uint16_t*>(base);
+    auto* svh = reinterpret_cast<uint16_t*>(base + suh_bytes);
+    auto* tr = reinterpret_cast<uint32_t*>(base + suh_bytes + svh_bytes);
+    for (int i = 0; i < k; ++i)
+        suh[i] = f16_bits_from_f32(rng.uniform(0.004f, 0.02f) * (rng.next() & 1 ? -1.0f : 1.0f));
+    for (int i = 0; i < n; ++i)
+        svh[i] = f16_bits_from_f32(rng.uniform(0.6f, 1.6f) * (rng.next() & 1 ? -1.0f : 1.0f));
+    for (size_t i = 0; i < words; ++i) tr[i] = rng.next();
+}
+
+bool check_pack_expert_hook(Rng& rng) {
+    bool ok = true;
+    const int H = 256, F = 512;   // n_embd, n_ff (multiples of 128)
+    const int gcb = 2, gk2 = 8;   // gu: K=4 mul1
+    const int dcb = 1, dk2 = 6;   // down: K=3 mcg (independent cb/k2)
+    const uint16_t gu_type = pack_exl3_type_id(gcb, gk2);
+    const uint16_t d_type = pack_exl3_type_id(dcb, dk2);
+    const size_t gate_bytes = pack_matrix_bytes(H, F, gk2);
+    const size_t down_bytes = pack_matrix_bytes(F, H, dk2);
+    const size_t up_off = pack_align64(gate_bytes);
+    const size_t down_off = up_off + pack_align64(gate_bytes);
+    const size_t total = down_off + down_bytes;
+    std::vector<uint8_t> blob(total, 0);
+    fill_pack_matrix(blob.data(), H, F, gk2, rng);
+    fill_pack_matrix(blob.data() + up_off, H, F, gk2, rng);
+    fill_pack_matrix(blob.data() + down_off, F, H, dk2, rng);
+
+    PackedExpertHook hook{blob.data(), total, H, F, gu_type, d_type};
+    const PackedExpertMats m = packed_expert_mats(hook);
+    bool layout = m.layout_ok && m.native_ok;
+    layout &= m.gate_off == 0 && m.up_off == up_off && m.down_off == down_off;
+    layout &= m.gate.k == H && m.gate.n == F && m.gate.k2 == gk2 && m.gate.cb == gcb;
+    layout &= m.up.k == H && m.up.n == F && m.up.k2 == gk2 && m.up.cb == gcb;
+    layout &= m.down.k == F && m.down.n == H && m.down.k2 == dk2 && m.down.cb == dcb;   // transposed down
+    layout &= m.gate.trellis == reinterpret_cast<const uint32_t*>(blob.data() + 2 * (H + F));
+    layout &= m.up.trellis == reinterpret_cast<const uint32_t*>(blob.data() + up_off + 2 * (H + F));
+    layout &= m.down.trellis == reinterpret_cast<const uint32_t*>(blob.data() + down_off + 2 * (F + H));
+    layout &= supported_wave32(m.gate) && supported_wave32(m.up) && supported_wave32(m.down);
+    std::printf("  pack hook (b) realistic expert gate/up 256x512 K4 cb2 + down 512x256 K3 cb1: layout %s\n",
+                layout ? "PASS" : "FAIL");
+    ok &= layout;
+
+    // Decode all three matrices through the Wave32 model vs the float64 reference (checks down transpose).
+    const size_t gate_off = 0;
+    auto run_part = [&](const Wave32Mat& mat, size_t off, const char* name) {
+        const uint8_t* base = blob.data() + off;
+        std::vector<uint32_t> tr;
+        const size_t nw = static_cast<size_t>(tile_words(mat.k2));
+        const size_t words = static_cast<size_t>(mat.k / 16) * static_cast<size_t>(mat.n / 16) * nw;
+        const auto* p = reinterpret_cast<const uint32_t*>(base + 2 * (mat.k + mat.n));
+        tr.assign(p, p + words);
+        std::vector<uint16_t> suh(mat.k), svh(mat.n);
+        std::memcpy(suh.data(), base, static_cast<size_t>(2) * mat.k);
+        std::memcpy(svh.data(), base + static_cast<size_t>(2) * mat.k, static_cast<size_t>(2) * mat.n);
+        const auto x = make_x(rng, 1, mat.k);
+        const auto yr = ref_apply(tr, suh, svh, mat.k, mat.n, mat.k2, mat.cb, x);
+        const auto ym = wave32_model_gemv(tr, suh, svh, mat.k, mat.n, mat.k2, mat.cb, x, 1);
+        const Err e = compare(ym, yr);
+        const bool part_ok = e.rel <= kOutputRelTol;
+        std::printf("  pack hook (b) expert %s %dx%d K=%d cb=%d: model-vs-ref rel=%.3e %s\n", name, mat.k, mat.n,
+                    mat.k2 / 2, mat.cb, e.rel, part_ok ? "PASS" : "FAIL");
+        return part_ok;
+    };
+    ok &= run_part(m.gate, gate_off, "gate");
+    ok &= run_part(m.up, up_off, "up");
+    ok &= run_part(m.down, down_off, "down");
+
+    // Half-step d_type (K=1.5 mul1, k2=3) is representable by the seam but not native Wave32 dispatch.
+    {
+        const uint16_t hs_type = pack_exl3_type_id(2, 3);
+        const size_t hs_down_bytes = pack_matrix_bytes(F, H, 3);
+        const size_t hs_total = down_off + hs_down_bytes;
+        std::vector<uint8_t> hs_blob(hs_total, 0);
+        fill_pack_matrix(hs_blob.data(), H, F, gk2, rng);
+        fill_pack_matrix(hs_blob.data() + up_off, H, F, gk2, rng);
+        fill_pack_matrix(hs_blob.data() + down_off, F, H, 3, rng);
+        PackedExpertHook hh{hs_blob.data(), hs_total, H, F, gu_type, hs_type};
+        const PackedExpertMats hm = packed_expert_mats(hh);
+        const bool hs_ok = hm.layout_ok && !hm.native_ok && hm.down.k2 == 3 && hm.down.cb == 2 &&
+                           hm.gate.k2 == gk2;
+        std::printf("  pack hook (b) half-step down K=1.5 layout_ok/native_false: %s\n", hs_ok ? "PASS" : "FAIL");
+        ok &= hs_ok;
+    }
+
+    // Negative controls for the pack seam: truncated blob, bad type tag, half-step cb1, misaligned dims.
+    bool neg = true;
+    {
+        PackedExpertHook bad = hook;
+        bad.blob_bytes = total - 1;
+        neg &= !packed_expert_mats(bad).layout_ok;
+        bad = hook;
+        bad.gu_type = 0x1234;
+        neg &= !packed_expert_mats(bad).layout_ok;
+        bad = hook;
+        bad.d_type = static_cast<uint16_t>(0xE300u | (1 << 5) | 3);   // half-step requires cb=2
+        neg &= !packed_expert_mats(bad).layout_ok;
+        bad = hook;
+        bad.n_embd = H + 64;
+        neg &= !packed_expert_mats(bad).layout_ok;
+        int pcb = 0, pk2 = 0;
+        neg &= pack_exl3_type_id(1, 3) == 0 && !parse_pack_exl3_type(0xE303u, pcb, pk2);
+    }
+    std::printf("  pack hook (b) negctls truncated/type-tag/half-step-cb1/dims: %s\n", neg ? "PASS" : "FAIL");
+    ok &= neg;
+    return ok;
+}
+
 // ---------------------------------------------------------------- negative controls + interface checks
 bool check_negctls(Rng& rng) {
     bool ok = true;
@@ -381,33 +513,6 @@ bool check_negctls(Rng& rng) {
     std::printf("  negctl supported_wave32 rejects invalid shape/k2/cb/null/ld: %s\n", reject_ok ? "PASS" : "FAIL");
     ok &= reject_ok;
 
-    // 5) packed-blob hook (b) offset math returns the same views.
-    {
-        const size_t tr_bytes = tr.size() * sizeof(uint32_t);
-        const size_t suh_bytes = suh.size() * sizeof(uint16_t);
-        const size_t svh_bytes = svh.size() * sizeof(uint16_t);
-        std::vector<uint8_t> blob(suh_bytes + svh_bytes + tr_bytes);
-        std::memcpy(blob.data(), suh.data(), suh_bytes);
-        std::memcpy(blob.data() + suh_bytes, svh.data(), svh_bytes);
-        std::memcpy(blob.data() + suh_bytes + svh_bytes, tr.data(), tr_bytes);
-        PackedBlobHook h;
-        h.blob = blob.data();
-        h.k = k;
-        h.n = n;
-        h.cb = 2;
-        h.suh_off[0] = 0;
-        h.svh_off[0] = suh_bytes;
-        h.trellis_off[0] = suh_bytes + svh_bytes;
-        h.k2[0] = k2;
-        const Wave32Mat hm = mat_from_packed_blob(h, 0);
-        const bool hook_ok = supported_wave32(hm) &&
-                             hm.trellis == reinterpret_cast<const uint32_t*>(blob.data() + h.trellis_off[0]) &&
-                             hm.suh == reinterpret_cast<const uint16_t*>(blob.data() + h.suh_off[0]) &&
-                             hm.svh == reinterpret_cast<const uint16_t*>(blob.data() + h.svh_off[0]);
-        std::printf("  pack hook (b) offset view: %s\n", hook_ok ? "PASS" : "FAIL");
-        ok &= hook_ok;
-        ok &= !mat_from_packed_blob(h, 3).trellis;
-    }
     return ok;
 }
 
@@ -442,6 +547,7 @@ int main(int argc, char** argv) {
     ok &= check_odd_k2_lane(rng, 3);
     ok &= check_odd_k2_lane(rng, 5);
     ok &= check_odd_k2_lane(rng, 7);
+    ok &= check_mul1_oracle_digest();
 
     std::printf("[2] Wave32 arithmetic model vs float64 reference (tol rel<=%.1e)\n", kOutputRelTol);
     std::vector<ShapeResult> rows;
@@ -452,6 +558,7 @@ int main(int argc, char** argv) {
 
     std::printf("[4] negative controls and hooks\n");
     ok &= check_negctls(rng);
+    ok &= check_pack_expert_hook(rng);
 
     std::printf("HOST PARITY %s\n", ok ? "OK" : "FAILED");
     if (json_path != nullptr) {

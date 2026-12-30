@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Host-only tests for tools/exl3_wave32_node2_prereg.py resource parsers and wrapper plan (card 54aa90).
+
+Runs on node3 with no ROCm/GPU: uses realistic synthetic AMDGPU assembly/metadata samples, fatbin_triage JSON
+receipts and dry-run wrapper checks. Also run `python3 -m unittest discover -s tools/amd_audit -p test_fatbin_triage.py`
+to prove the shared fatbin_triage parser itself on its host tests.
+"""
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import sys
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+spec = importlib.util.spec_from_file_location("exl3_w32_prereg", HERE / "exl3_wave32_node2_prereg.py")
+P = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(P)
+
+
+METADATA_S = """\
+.amdgpu_metadata
+  - .args:
+      - .size: 16
+    .name: _Z21wave32_gemv_kernelILi3ELi4EEvN6strata7kernels8exl3_w32N11Wave32ArgsE
+    .vgpr_count: 56
+    .sgpr_count: 30
+    .vgpr_spill_count: 0
+    .sgpr_spill_count: 0
+    .private_segment_fixed_size: 0
+    .group_segment_fixed_size: 5120
+    .uses_dynamic_stack: false
+    .workgroup_processor_mode: 1
+  - .args:
+    .name: _Z27wave32_reconstruct_inner_kernelILi8ELi2EEvN6strata7kernels8exl3_w32N21Wave32ReconstructArgsE
+    .vgpr_count: 48
+    .sgpr_count: 24
+    .vgpr_spill_count: 0
+    .sgpr_spill_count: 0
+    .private_segment_fixed_size: 0
+    .group_segment_fixed_size: 0
+    .uses_dynamic_stack: false
+    .workgroup_processor_mode: 1
+.end_amdgpu_metadata
+"""
+
+COMMENT_S = """\
+_ZN6strata7kernels8exl3_w3218wave32_gemv_kernelILi4ELi2EEEvNS0_10Wave32ArgsE:
+; Num VGPRs: 40
+; Num SGPRs: 24
+; ScratchSize: 0
+; MemoryBound: 1
+v_mov_b32_e32 v0, 0
+.size _ZN6strata7kernels8exl3_w3218wave32_gemv_kernelILi4ELi2EEEvNS0_10Wave32ArgsE, .-_
+"""
+
+RPASS_DIAG = """\
+foo.cu:12:1: remark: Function _Z21wave32_gemv_kernelILi4ELi2EEvN6strata7kernels8exl3_w32N11Wave32ArgsE uses 64 VGPRs, 32 SGPRs, 0 VGPR spills, 0 SGPR spills, ScratchSize 0 [-Rpass-analysis=kernel-resource-usage]
+"""
+
+DIRTY_S = METADATA_S.replace(".vgpr_spill_count: 0", ".vgpr_spill_count: 2", 1)
+DIRTY_SGPR = METADATA_S.replace(".sgpr_spill_count: 0", ".sgpr_spill_count: 1", 1)
+DIRTY_SCRATCH = METADATA_S.replace(".private_segment_fixed_size: 0", ".private_segment_fixed_size: 64", 1)
+DIRTY_VGPR = METADATA_S.replace(".vgpr_count: 56", ".vgpr_count: 72", 1)
+DIRTY_STACK = METADATA_S.replace(".uses_dynamic_stack: false", ".uses_dynamic_stack: true", 1)
+DIRTY_WAVE32 = METADATA_S.replace(".workgroup_processor_mode: 1", ".workgroup_processor_mode: 0", 1)
+INCOMPLETE_S = """\
+.amdgpu_metadata
+  - .args:
+    .name: _Z21wave32_gemv_kernelILi3ELi4EEvN6strata7kernels8exl3_w32N11Wave32ArgsE
+    .vgpr_count: 40
+.end_amdgpu_metadata
+"""
+
+
+def fatbin_receipt(vgpr=56, vspill=0, sspill=0, dyn=False, wave32=True, sgpr=30, lds=5120):
+    return {
+        "tool": "fatbin_triage",
+        "kernels": [{
+            "name": "_Z21wave32_gemv_kernelILi4ELi2EEvN6strata7kernels8exl3_w32N11Wave32ArgsE",
+            "vgpr": vgpr, "sgpr": sgpr, "vgpr_spill": vspill, "sgpr_spill": sspill,
+            "dynamic_stack": dyn, "wave32": wave32, "lds": lds,
+        }],
+    }
+
+
+class ResourceParserTests(unittest.TestCase):
+    def test_metadata_asm_clean(self):
+        r = P.parse_resources(METADATA_S)
+        self.assertTrue(r["measured"] and r["complete"], r)
+        self.assertEqual(r["max_vgpr"], 56)
+        self.assertEqual(r["max_sgpr"], 30)
+        self.assertEqual(r["max_vgpr_spills"], 0)
+        self.assertEqual(r["max_sgpr_spills"], 0)
+        self.assertEqual(r["max_scratch_bytes"], 0)
+        self.assertTrue(r["all_wave32"])
+        self.assertTrue(P.evaluate_asm_resources(r)["ok"], r)
+
+    def test_asm_dirty_negctls(self):
+        for name, sample in [("vgpr_spill", DIRTY_S), ("sgpr_spill", DIRTY_SGPR),
+                             ("scratch", DIRTY_SCRATCH), ("vgpr_count", DIRTY_VGPR),
+                             ("dynamic_stack", DIRTY_STACK), ("wave32_mode", DIRTY_WAVE32)]:
+            r = P.parse_resources(sample)
+            ev = P.evaluate_asm_resources(r)
+            self.assertFalse(ev["ok"], f"{name} should fail gate: {ev}")
+
+    def test_comment_style_asm(self):
+        r = P.parse_resources(COMMENT_S)
+        self.assertTrue(r["measured"] and r["complete"], r)
+        self.assertEqual(r["max_vgpr"], 40)
+        self.assertEqual(r["max_sgpr"], 24)
+        self.assertEqual(r["max_scratch_bytes"], 0)
+        ev = P.evaluate_asm_resources(r)
+        self.assertTrue(ev["ok"], ev)
+
+    def test_rpass_diag_parse(self):
+        r = P.parse_resources("", RPASS_DIAG)
+        self.assertTrue(r["measured"] and r["complete"], r)
+        self.assertEqual(r["max_vgpr"], 64)
+        self.assertEqual(r["max_sgpr"], 32)
+        self.assertEqual(r["max_scratch_bytes"], 0)
+        self.assertTrue(P.evaluate_asm_resources(r)["ok"], r)
+
+    def test_unparsed_fails_closed(self):
+        for text in ("", "no kernels here", INCOMPLETE_S):
+            r = P.parse_resources(text)
+            ev = P.evaluate_asm_resources(r)
+            self.assertFalse(ev["ok"], f"expected fail-closed for {text!r}: {ev}")
+            self.assertFalse(r["complete"])
+
+    def test_fatbin_receipt_gate(self):
+        ev = P.evaluate_fatbin_receipt(fatbin_receipt())
+        self.assertTrue(ev["ok"], ev)
+        self.assertEqual(ev["max_vgpr"], 56)
+        for kw in ({"vgpr": 72}, {"vspill": 2}, {"sspill": 1}, {"dyn": True}, {"wave32": False}):
+            ev = P.evaluate_fatbin_receipt(fatbin_receipt(**kw))
+            self.assertFalse(ev["ok"], f"{kw} should fail: {ev}")
+        self.assertFalse(P.evaluate_fatbin_receipt({"tool": "other", "kernels": []})["ok"])
+        self.assertFalse(P.evaluate_fatbin_receipt({"tool": "fatbin_triage", "kernels": []})["ok"])
+        missing = fatbin_receipt()
+        del missing["kernels"][0]["sgpr_spill"]
+        ev = P.evaluate_fatbin_receipt(missing)
+        self.assertFalse(ev["ok"])
+        self.assertEqual(ev["reason"], "missing_fields")
+
+
+class WrapperPlanTests(unittest.TestCase):
+    def test_wrapper_command_mandatory_jigs(self):
+        root = pathlib.Path("/repo")
+        work = pathlib.Path("/tmp/w")
+        for phase, mode in (("kernel-build", "build"), ("parity", "bench"), ("microbench", "bench")):
+            cmd = P.wrapper_command(root, work, "/rocm", "hipcc", "exl3-w2",
+                                    pathlib.Path("/scratch/gates"), phase, 900)
+            s = " ".join(cmd)
+            self.assertIn("node2-run.py", s)
+            self.assertIn("gpu_gate.py", s)
+            self.assertIn("--gate exl3-w2", s)
+            self.assertIn(f"--phase {phase}", s)
+            self.assertIn(f"--mode {mode}", s)
+            self.assertIn(f"--internal-phase {phase}", s)
+            self.assertIn("--out /scratch/gates", s)
+
+    def test_prereg_mentions_instrumentation_teardown_abort(self):
+        txt = str(P.PREREG)
+        self.assertIn("gpu_gate.py", txt)
+        self.assertIn("kernel-build", txt)
+        self.assertIn("parity", txt)
+        self.assertIn("microbench", txt)
+        self.assertIn("teardown", txt)
+        self.assertIn("PSI", txt)
+        self.assertIn("ScratchSize", P.PREREG["gates"]["G0_build"])
+
+    def test_dry_run_wrapper_plan(self):
+        import io
+        import contextlib
+        out = io.StringIO()
+        old = sys.argv
+        try:
+            sys.argv = ["exl3_wave32_node2_prereg.py", "--dry-run", "--stage", "all",
+                        "--work", "/tmp/exl3_w32_teardown_test"]
+            with contextlib.redirect_stdout(out):
+                rc = P.main()
+        finally:
+            sys.argv = old
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("node2-run.py", text)
+        self.assertIn("gpu_gate.py", text)
+        for ph in ("kernel-build", "parity", "microbench"):
+            self.assertIn(f"--phase {ph}", text)
+        self.assertIn("remove /tmp/exl3_w32_teardown_test", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
