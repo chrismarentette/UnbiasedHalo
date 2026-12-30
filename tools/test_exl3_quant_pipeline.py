@@ -7,7 +7,9 @@ import hashlib
 import json
 import math
 import pathlib
+import re
 import shlex
+import subprocess
 import struct
 import sys
 import tempfile
@@ -178,23 +180,74 @@ def _write_run(tmp: pathlib.Path, name: str, *, n_per_seg: int = 10, target_logp
     return tsv
 
 
-def _greedy_doc(token_ids=None, eos_reason="stop_token") -> dict:
-    token_ids = token_ids or [1, 2, 3]
-    return {"prompts": [
-        {"prompt": f"p{i}", "token_ids": list(token_ids), "eos_reason": eos_reason,
-         "logits_finite": True, "margins": [1.0] * len(token_ids)}
-        for i in range(3)
-    ]}
+def _greedy_doc(token_ids=None, eos_reason="max_new_tokens", *, max_new_tokens=128,
+                logits_finite=True, repeats=None, repeat_matches=None,
+                argmax_matches_tokens=True, error=None,
+                sampler="GreedySampler(argmax)", stop_conditions=None,
+                stop_on_loop=False, greedy_repeats=None, prompts=None,
+                include_repeat_eos=True, prompt_strings=None) -> dict:
+    token_ids = list(token_ids if token_ids is not None else [1, 2, 3])
+    if prompts is not None:
+        prompt_rows = prompts
+    else:
+        rep_ids = repeats if repeats is not None else [list(token_ids), list(token_ids)]
+        rm = repeat_matches if repeat_matches is not None else all(list(r) == token_ids for r in rep_ids)
+        canonical = prompt_strings if prompt_strings is not None else P.GREEDY_PROMPTS
+        prompt_rows = []
+        for i in range(3):
+            row = {"prompt": canonical[i] if i < len(canonical) else f"p{i}",
+                   "prompt_ids": [i + 1, i + 2], "token_ids": list(token_ids),
+                   "eos_reason": eos_reason, "new_tokens": len(token_ids),
+                   "logits_finite": logits_finite, "margins": [1.0] * len(token_ids),
+                   "argmaxes": list(token_ids) if argmax_matches_tokens else [99] * len(token_ids),
+                   "argmax_matches_tokens": argmax_matches_tokens,
+                   "repeat_token_ids": [list(r) for r in rep_ids],
+                   "repeat_matches": bool(rm), "error": error}
+            if include_repeat_eos:
+                row["repeat_eos_reasons"] = [eos_reason] * len(rep_ids)
+            prompt_rows.append(row)
+    return {
+        "prompts": prompt_rows,
+        "max_new_tokens": max_new_tokens,
+        "sampler": sampler,
+        "stop_conditions": stop_conditions if stop_conditions is not None else [124900],
+        "stop_on_loop": stop_on_loop,
+        "decode_special_tokens": False,
+        "greedy_repeats": greedy_repeats if greedy_repeats is not None else 2,
+    }
 
 
 def _gate_receipts(tmp: pathlib.Path, *, run4_kwargs=None, reload_kwargs=None,
+                   reload_baseline_kwargs=None,
                    greedy_ref=None, greedy4=None, quant4_ok=True, preflight_ok=True,
                    hf_ok=True, pinned_ok=True, host_ok=True, g0_ok=True, g0b_ok=True,
                    g0c_ok=True, preflight_ruler_sha="ruler-sha", include_reload=True,
-                   score_reload_finite=True) -> dict:
+                   include_reload_baseline=True, score_reload_finite=True,
+                   score_reload_baseline_finite=True) -> dict:
     ref = _write_run(tmp, "ref")
     run4 = _write_run(tmp, "run4", **(run4_kwargs or {}))
     reload = _write_run(tmp, "reload", **(reload_kwargs or {})) if include_reload else None
+    reload_baseline = (_write_run(tmp, "ref_reload", **(reload_baseline_kwargs or {}))
+                       if include_reload_baseline else None)
+    def _write_doc(name, doc):
+        fp = tmp / f"{name}.json"
+        fp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+        return fp
+
+    def _out_receipt(path, finite=True):
+        return {"score_metadata": {"all_finite": bool(finite)},
+                "outputs": {str(path): {"sha256": _sha(path.read_bytes()),
+                                        "size": path.stat().st_size}}}
+
+    g_ref_doc = greedy_ref or _greedy_doc()
+    g4_doc = greedy4 or _greedy_doc()
+    g_ref_path = _write_doc("greedy_ref", g_ref_doc)
+    g4_path = _write_doc("greedy_exl3_4", g4_doc)
+    g_ref_rec = _out_receipt(g_ref_path)
+    g4_rec = _out_receipt(g4_path)
+    reload_rec = _out_receipt(reload, score_reload_finite) if reload is not None else None
+    reload_base_rec = (_out_receipt(reload_baseline, score_reload_baseline_finite)
+                       if reload_baseline is not None else None)
     pre = {
         "ok": bool(preflight_ok),
         "issues": [] if preflight_ok else ["preflight failed"],
@@ -214,10 +267,16 @@ def _gate_receipts(tmp: pathlib.Path, *, run4_kwargs=None, reload_kwargs=None,
         "preflight": pre, "quant4": quant4,
         "score_ref": {"score_metadata": {"all_finite": True}},
         "score_exl3_4": {"score_metadata": {"all_finite": True}},
-        "score_reload": {"score_metadata": {"all_finite": bool(score_reload_finite)}},
+        "score_reload": reload_rec,
+        "score_reload_baseline": reload_base_rec,
         "ref_tsv": ref, "run4_tsv": run4, "reload_tsv": reload,
-        "greedy_ref": greedy_ref or _greedy_doc(),
-        "greedy_exl3_4": greedy4 or _greedy_doc(),
+        "reload_baseline_tsv": reload_baseline,
+        "greedy_ref": g_ref_doc,
+        "greedy_exl3_4": g4_doc,
+        "greedy_ref_path": g_ref_path,
+        "greedy_exl3_4_path": g4_path,
+        "greedy_ref_receipt": g_ref_rec,
+        "greedy_exl3_4_receipt": g4_rec,
     }
 
 
@@ -388,6 +447,7 @@ class PipelineTest(unittest.TestCase):
     def test_gate_reload_delta_negctl(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = pathlib.Path(d)
+            # baseline 0 => calibrated tolerance floor 1e-5; 2e-5 delta fails
             rec = _gate_receipts(tmp, reload_kwargs={"target_logp": -1.00002,
                                                      "topk_fn": lambda s, p: _topk(shift=-0.00002)})
             rep = P.evaluate_gate(rec, expected_positions=50)
@@ -400,18 +460,173 @@ class PipelineTest(unittest.TestCase):
             rep = P.evaluate_gate(rec, expected_positions=50)
             self.assertTrue(rep["ok"], rep["issues"])
 
-    def test_gate_greedy_loop_negctl(self):
+    def test_gate_reload_noise_calibration_and_tamper_negctls(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = pathlib.Path(d)
-            rec = _gate_receipts(tmp, greedy4=_greedy_doc(eos_reason="loop_detected"))
+            # BF16 baseline has 1e-4 same-policy delta -> tolerance = 4e-4; exl3 3e-4 passes.
+            rec = _gate_receipts(
+                tmp,
+                reload_baseline_kwargs={"target_logp": -1.0001,
+                                        "topk_fn": lambda s, p: _topk(shift=-0.0001)},
+                reload_kwargs={"target_logp": -1.0003,
+                               "topk_fn": lambda s, p: _topk(shift=-0.0003)},
+            )
             rep = P.evaluate_gate(rec, expected_positions=50)
-            self.assertFalse(rep["ok"])
-            self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
-            tmp2 = tmp / "rep"
+            self.assertTrue(rep["ok"], rep["issues"])
+            self.assertTrue(rep["checks"]["P0_reload_baseline_noise_ok"]["ok"])
+            self.assertTrue(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # tamper beyond 4x baseline (1.2e-3 > 4e-4) must fail (catches real corruption)
+            tmp2 = tmp / "tamper"
             tmp2.mkdir()
-            rec = _gate_receipts(tmp2, greedy4=_greedy_doc(token_ids=[5] * 40))
+            rec = _gate_receipts(
+                tmp2,
+                reload_baseline_kwargs={"target_logp": -1.0001,
+                                        "topk_fn": lambda s, p: _topk(shift=-0.0001)},
+                reload_kwargs={"target_logp": -1.0013,
+                               "topk_fn": lambda s, p: _topk(shift=-0.0013)},
+            )
             rep = P.evaluate_gate(rec, expected_positions=50)
             self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # huge topk delta with zero baseline noise fails
+            tmp3 = tmp / "topk"
+            tmp3.mkdir()
+            rec = _gate_receipts(
+                tmp3,
+                reload_kwargs={"topk_fn": lambda s, p: _topk(shift=-0.5)},
+            )
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # noisy baseline above hard cap fails baseline check and closes exl3 check
+            tmp4 = tmp / "noisy"
+            tmp4.mkdir()
+            rec = _gate_receipts(
+                tmp4,
+                reload_baseline_kwargs={"target_logp": -1.2,
+                                        "topk_fn": lambda s, p: _topk(shift=-0.2)},
+                reload_kwargs={"target_logp": -1.2,
+                               "topk_fn": lambda s, p: _topk(shift=-0.2)},
+            )
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_reload_baseline_noise_ok"]["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # tampering reload TSV bytes after receipt invalidates sha binding
+            tmp6 = tmp / "tsvbind"
+            tmp6.mkdir()
+            rec = _gate_receipts(tmp6)
+            rp = pathlib.Path(rec["reload_tsv"])
+            rp.write_text(rp.read_text() + "# tamper\n")
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # tampering BF16 baseline reload TSV bytes closes baseline + exl3 checks
+            tmp7 = tmp / "basebind"
+            tmp7.mkdir()
+            rec = _gate_receipts(tmp7)
+            bp = pathlib.Path(rec["reload_baseline_tsv"])
+            bp.write_text(bp.read_text() + "# tamper\n")
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_reload_baseline_noise_ok"]["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # missing baseline fails closed
+            tmp5 = tmp / "nobase"
+            tmp5.mkdir()
+            rec = _gate_receipts(tmp5, include_reload_baseline=False)
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_reload_baseline_noise_ok"]["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+
+    def test_gate_reload_same_policy_negctl(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = pathlib.Path(d)
+            # W1 bug shape: reload scored with --limit-positions 100 (different geometry) must fail closed
+            rec = _gate_receipts(
+                tmp,
+                reload_kwargs={"metadata_extra": {"limit_positions": 100}},
+                reload_baseline_kwargs={"metadata_extra": {"limit_positions": 100}},
+            )
+            # baseline also truncated => baseline policy mismatch; exl3 reload policy mismatch too
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_reload_baseline_noise_ok"]["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            tmp2 = tmp / "partial"
+            tmp2.mkdir()
+            rec = _gate_receipts(
+                tmp2,
+                reload_kwargs={"metadata_extra": {"positions_total": 20}},
+            )
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+
+    def test_gate_greedy_negctls(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = pathlib.Path(d)
+            # intrinsic base-model repetition (finite, bounded, deterministic, identical policy/EOS) PASSES
+            rec = _gate_receipts(tmp, greedy4=_greedy_doc(token_ids=[5] * 40))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertTrue(rep["ok"], rep["issues"])
+            self.assertTrue(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
+            # non-finite actual-vocab logits fail
+            tmp2 = tmp / "nonfinite"
+            tmp2.mkdir()
+            rec = _gate_receipts(tmp2, greedy4=_greedy_doc(logits_finite=False))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
+            # deterministic repeat mismatch fails
+            tmp3 = tmp / "nondet"
+            tmp3.mkdir()
+            rec = _gate_receipts(tmp3, greedy4=_greedy_doc(repeats=[[1, 2, 3], [1, 2, 4]]))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
+            # unbounded generation (> max_new_tokens) fails
+            tmp4 = tmp / "unbounded"
+            tmp4.mkdir()
+            rec = _gate_receipts(tmp4, greedy4=_greedy_doc(token_ids=[5] * 129, max_new_tokens=128))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
+            # loop_detected requires stop_on_loop policy; otherwise invalid EOS reason
+            tmp5 = tmp / "loopreason"
+            tmp5.mkdir()
+            rec = _gate_receipts(tmp5, greedy4=_greedy_doc(eos_reason="loop_detected"))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
+            # argmax mismatch / error fields fail
+            tmp6 = tmp / "argmax"
+            tmp6.mkdir()
+            rec = _gate_receipts(tmp6, greedy4=_greedy_doc(argmax_matches_tokens=False))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
+            # policy/EOS parity mismatch ref vs exl3 fails the parity check
+            tmp7 = tmp / "policy"
+            tmp7.mkdir()
+            rec = _gate_receipts(tmp7, greedy4=_greedy_doc(eos_reason="stop_token"))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_greedy_policy_parity_ref_vs_exl3_4"]["ok"])
+            # missing repeat_eos_reasons fails closed
+            tmp8 = tmp / "noeos"
+            tmp8.mkdir()
+            rec = _gate_receipts(tmp8, greedy4=_greedy_doc(include_repeat_eos=False))
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
+            # tampered identical non-canonical prompts fail canonical GREEDY_PROMPTS enforcement
+            tmp9 = tmp / "canon"
+            tmp9.mkdir()
+            bad = _greedy_doc(prompt_strings=["tampered A", "tampered B", "tampered C"])
+            rec = _gate_receipts(tmp9, greedy_ref=bad, greedy4=bad)
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_greedy_policy_parity_ref_vs_exl3_4"]["ok"])
+            # tampering greedy doc bytes after receipt invalidates receipt sha binding
+            tmp10 = tmp / "greedybind"
+            tmp10.mkdir()
+            rec = _gate_receipts(tmp10)
+            gp = pathlib.Path(rec["greedy_exl3_4_path"])
+            gp.write_text(gp.read_text() + " ")
+            rep = P.evaluate_gate(rec, expected_positions=50)
             self.assertFalse(rep["checks"]["P0_greedy_terminates_exl3_4"]["ok"])
 
     def test_gate_quant_failure_negctl(self):
@@ -435,6 +650,14 @@ class PipelineTest(unittest.TestCase):
             rec = _gate_receipts(tmp2, score_reload_finite=False)
             rep = P.evaluate_gate(rec, expected_positions=50)
             self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
+            # non-finite baseline receipt fails baseline + exl3 checks
+            tmp3 = tmp / "nonfinitebase"
+            tmp3.mkdir()
+            rec = _gate_receipts(tmp3, score_reload_baseline_finite=False)
+            rep = P.evaluate_gate(rec, expected_positions=50)
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["checks"]["P0_reload_baseline_noise_ok"]["ok"])
             self.assertFalse(rep["checks"]["P0_exl3_4_reload_matches"]["ok"])
 
     def test_gate_preflight_failures_negctl(self):
@@ -501,6 +724,50 @@ class PipelineTest(unittest.TestCase):
         self.assertIn(a.tag, remote)
         self.assertIn("/scratch/exl3/exl3_node2_driver.sh", remote)
         self.assertNotIn(";", [x for x in remote if x == ";"])
+
+    def test_w1b_driver_embedded_scripts_parse(self):
+        script = HERE.parent / "scripts" / "run_exl3_w1b.sh"
+        txt = script.read_text()
+        r = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        blocks = dict(re.findall(r"^([A-Z_]+_CMD)='(.*?)'\n", txt, flags=re.M | re.S))
+        self.assertEqual(set(blocks), {"LOAD_CMD", "GREEDY_CMD", "RELOAD_CMD", "GATE_CMD"})
+        for name, body in blocks.items():
+            self.assertNotIn("'", body, f"{name} embeds a single quote (shell quoting bug)")
+            rb = subprocess.run(["bash", "-n", "-c", body], capture_output=True, text=True)
+            self.assertEqual(rb.returncode, 0, f"{name}: {rb.stderr}")
+        m = re.search(r'python3 - <<"PY"\n(.*?)\nPY\n', blocks["LOAD_CMD"], re.S)
+        self.assertIsNotNone(m)
+        compile(m.group(1), "<w1b_load_cmd_embedded_python>", "exec")
+        # dry-run still prints exactly the 4 canonical phases and never performs node2 work
+        rd = subprocess.run(["bash", str(script), "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(rd.returncode, 0, rd.stderr)
+        phases = re.findall(r"^DRY-RUN phase=([a-z]+)", rd.stdout, flags=re.M)
+        self.assertEqual(phases, ["load", "greedy", "reload", "gate"])
+        self.assertIn("--gate exl3-w1b", rd.stdout)
+
+    def test_greedy_command_and_dry_run_receipt(self):
+        cmd = P.build_greedy_command(
+            "/venv/bin/python", pathlib.Path("/src/exl3_score.py"), pathlib.Path("/m"),
+            pathlib.Path("/out/greedy.json"), ids=pathlib.Path("/ruler.json"),
+            max_new_tokens=128, greedy_repeat=2)
+        s = " ".join(cmd)
+        self.assertIn(" greedy ", s)
+        self.assertIn("--max-new-tokens 128", s)
+        self.assertIn("--greedy-repeat 2", s)
+        self.assertIn("--ids /ruler.json", s)
+        with tempfile.TemporaryDirectory() as d:
+            rec = pathlib.Path(d) / "greedy_receipt.json"
+            a = argparse.Namespace(
+                python="/venv/bin/python", scorer="/src/exl3_score.py", model_dir="/m",
+                ids="/ruler.json", greedy_out=str(pathlib.Path(d) / "greedy.json"),
+                greedy_prompts=None, device="cuda:0", max_new_tokens=128,
+                greedy_repeat=2, wrap=None, timeout=60, dry_run=True, receipt=str(rec))
+            self.assertEqual(P.cmd_greedy(a), 0)
+            r = json.loads(rec.read_text())
+            self.assertTrue(r["dry_run"])
+            self.assertEqual(r["kind"], "exl3_greedy_receipt")
+            self.assertIn("--greedy-repeat", r["command"])
 
     def test_quantize_command_flags(self):
         cmd = P.build_quantize_command(

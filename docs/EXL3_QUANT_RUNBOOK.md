@@ -81,13 +81,15 @@ Mandatory gates (frozen in `docs/EXL3_BOOTSTRAP.md`; do not move after seeing nu
 | G0 | source probe issues == 0, only BF16/F32/F16 tensors, tensor bytes == `file_size - data_start`, map covers all tensors; HF dir structural + tensor-hash validation (`exl3_hf.py validate --verify-tensor-hashes`) |
 | G0b | ruler frozen: 5 segments x 1,000 ids, exact round-trip, source text sha256 matches |
 | G0c | UH EXL3 CPU kernel parity report: `ok`, tier >= 1, structural rel <= 1e-4, codebook rel <= 2e-3, negctl `svh*2` > 0.1 and trellis corrupt > 1e-3 |
-| P0 | HF ref + EXL3 load through the same ExLlamaV3 LFM3 path; all 4,995 positions finite; greedy on 3 fixed prompts terminates on EOS/length with no NaN/repetition loop; `exl3_4_reload` matches `exl3_4` on the probe subset (`<= 1e-5` logp delta, 0 argmax mismatch); `exl3_4` config reports K=4/mul1 and all `suh`/`svh` finite |
+| P0 | HF ref + EXL3 load through the same ExLlamaV3 LFM3 path; all 4,995 positions finite; greedy on 3 fixed prompts is finite/bounded/deterministic with identical ref-vs-EXL3 policy+EOS parity (actual-vocab logits; base-model repetition descriptive, see W1b PREREG); same-policy fresh-process reload matches full base run within noise-calibrated BF16-baseline tolerance (`max(1e-5, 4x baseline delta)`, argmax <= `2x baseline`, baseline hard caps); `exl3_4` config reports K=4/mul1 and all `suh`/`svh` finite |
 | P1 | overall mean KL <= **0.08**, top-1 agreement >= **90%**, PPL ratio <= **1.03** |
 | Descriptive | 3.0 bpw ladder metrics (integrity checked if run; no quality pass/fail); greedy token parity ref vs `exl3_4` (first divergence, prefix equality, top-2 margins at divergence) |
 
 Fixed greedy prompts: `"The capital of France is"`, `"def add(a, b):\n    return"`, `"Q: What is 2 + 2?\nA:"`
-(max 128 new tokens, greedy/argmax sampler, EOS stop). Repetition heuristic: EOS reason `loop_detected`, a token
-run >= 32, or a 2–8 token pattern repeated >= 16 times consecutively fails P0.
+(max 128 new tokens, greedy/argmax sampler, EOS stop, 2 repeats for determinism). W1b: real-vocab logits
+(ExLlamaV3 masks padded tail to -inf); bounded length + finite/no-error + deterministic repeats + ref/EXL3 policy/EOS
+parity are mandatory; repetition metrics are descriptive because the BF16 base model itself repeats under naked
+prompts (see `docs/EXL3_W1B_HARNESS_REGATE_PREREG.md`).
 
 ## 4. Pre-window staging (node3, no node2 GPU job)
 

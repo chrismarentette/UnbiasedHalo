@@ -80,7 +80,17 @@ P1_MIN_TOP1 = 0.90
 P1_MAX_PPL_RATIO = 1.03
 G0C_STRUCT_REL_TOL = 1e-4
 G0C_CODEBOOK_REL_TOL = 2e-3
-RELOAD_MAX_LOGP_DELTA = 1e-5
+# Reload determinism (W1b):
+#   * Compare ONLY same-policy fresh-process rescoring (same ruler/topk/bos/limit_positions/positions_total):
+#     W1 compared a full 999-position/segment run against a --limit-positions 100 run, which changes tensor
+#     geometry on ROCm and is not a load-determinism test.
+#   * Calibrate the tolerance from a BF16-reference same-policy fresh-process reload baseline measured first.
+#   * Keep hard caps on the baseline itself so a noisy environment cannot widen the tolerance without bound.
+RELOAD_MAX_LOGP_DELTA = 1e-5          # absolute floor (also legacy name)
+RELOAD_NOISE_FACTOR = 4.0             # exl3 delta <= max(floor, factor * bf16 baseline delta)
+RELOAD_ARGMAX_FACTOR = 2              # exl3 argmax mismatches <= factor * bf16 baseline mismatches
+RELOAD_BASELINE_HARD_MAX_LOGP_DELTA = 0.05
+RELOAD_BASELINE_HARD_MAX_ARGMAX_FRAC = 0.02
 
 # Quantizer flags pinned for both arms: ExLlamaV3 v1.7.6 defaults (head_bits=6, embed_bits=16) plus the mul1
 # codebook and explicit calibration/shard/device settings; --no_swap is the integrated-GPU default made explicit.
@@ -793,6 +803,62 @@ def cmd_score(a) -> int:
     return 0
 
 
+def build_greedy_command(python: str, scorer: pathlib.Path, model_dir: pathlib.Path,
+                         greedy_out: pathlib.Path, *, ids: pathlib.Path | None = None,
+                         device: str = "cuda:0", max_new_tokens: int = 128, greedy_repeat: int = 2,
+                         greedy_prompts: pathlib.Path | None = None) -> list[str]:
+    cmd = [
+        python, str(scorer), "greedy",
+        "--model-dir", str(model_dir),
+        "--greedy-out", str(greedy_out),
+        "--device", device,
+        "--max-new-tokens", str(max_new_tokens),
+        "--greedy-repeat", str(greedy_repeat),
+    ]
+    if ids is not None:
+        cmd += ["--ids", str(ids)]
+    if greedy_prompts is not None:
+        cmd += ["--greedy-prompts", str(greedy_prompts)]
+    return cmd
+
+
+def cmd_greedy(a) -> int:
+    greedy_out = pathlib.Path(a.greedy_out)
+    receipt_path = pathlib.Path(a.receipt)
+    cmd = build_greedy_command(
+        a.python, pathlib.Path(a.scorer), pathlib.Path(a.model_dir), greedy_out,
+        ids=pathlib.Path(a.ids) if a.ids else None, device=a.device,
+        max_new_tokens=a.max_new_tokens, greedy_repeat=a.greedy_repeat,
+        greedy_prompts=pathlib.Path(a.greedy_prompts) if a.greedy_prompts else None,
+    )
+    wrap = shlex.split(a.wrap) if a.wrap else []
+    full_cmd = wrap + cmd
+    receipt = {
+        "kind": "exl3_greedy_receipt",
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "model_dir": str(a.model_dir), "ids": str(a.ids) if a.ids else None,
+        "greedy_out": str(greedy_out), "max_new_tokens": a.max_new_tokens,
+        "greedy_repeat": a.greedy_repeat, "command": full_cmd, "dry_run": bool(a.dry_run),
+    }
+    if a.dry_run:
+        print(" ".join(shlex.quote(x) for x in full_cmd))
+        write_json(receipt_path, receipt)
+        return 0
+    log_path = receipt_path.with_suffix(receipt_path.suffix + ".log")
+    res = run_cmd(full_cmd, timeout=a.timeout, log_path=log_path)
+    receipt["result"] = {k: res[k] for k in ("rc", "duration_s", "timed_out", "log")}
+    receipt["ok"] = res["rc"] == 0
+    if res["rc"] == 0 and greedy_out.is_file():
+        receipt["outputs"] = {str(greedy_out): {
+            "size": greedy_out.stat().st_size, "sha256": sha256_file(greedy_out)}}
+    write_json(receipt_path, receipt)
+    if not receipt["ok"]:
+        print(f"GREEDY FAILED rc={res['rc']} see {log_path}", file=sys.stderr)
+        return 1
+    print(f"GREEDY OK model={a.model_dir} out={greedy_out} duration={res['duration_s']:.1f}s")
+    return 0
+
+
 # ------------------------------------------------------------------------------------------------ gate
 def read_run(tsv_path: pathlib.Path) -> tuple[dict, dict]:
     tsv_path = pathlib.Path(tsv_path)
@@ -920,21 +986,107 @@ def _check_repetition_loop(token_ids: list[int]) -> dict:
 
 
 def validate_greedy(doc: dict, expected_prompts: int = 3) -> dict:
+    """Validate one bounded greedy document (finite/no-error/bounded/deterministic policy).
+
+    W1 root cause: ExLlamaV3's greedy sampler masks the padded vocabulary tail to -inf in-place, so the old
+    full-padded-tensor finiteness check failed identically on BF16 ref and exl3_4.  The scorer now checks only
+    actual-vocab logits.  The base model also repeats under naked-prompt greedy decoding (ref repeats " is"
+    x128); repetition is therefore reported descriptively and judged only through bounded termination length
+    plus identical policy/EOS parity with the BF16 reference (no waiver: non-finite/error/unbounded/non-
+    deterministic/argmax-mismatch cases still fail closed).
+    """
     issues: list[str] = []
     prompts = doc.get("prompts") or []
     if len(prompts) != expected_prompts:
         issues.append(f"greedy prompts {len(prompts)} != {expected_prompts}")
+    max_new = doc.get("max_new_tokens")
+    if not isinstance(max_new, int) or isinstance(max_new, bool) or max_new <= 0:
+        issues.append(f"invalid max_new_tokens={max_new!r}")
+        max_new = None
+    repeats = doc.get("greedy_repeats")
+    if not isinstance(repeats, int) or repeats < 2:
+        issues.append(f"deterministic greedy evidence missing: greedy_repeats={repeats!r} < 2")
+    sampler = doc.get("sampler")
+    if not isinstance(sampler, str) or not any(k in sampler for k in ("Greedy", "Argmax")):
+        issues.append(f"unexpected greedy sampler={sampler!r}")
+    stop_on_loop = bool(doc.get("stop_on_loop", False))
+    allowed_eos = {"stop_token", "max_new_tokens", "end_filter"}
+    if stop_on_loop:
+        allowed_eos.add("loop_detected")
     for i, p in enumerate(prompts):
-        if p.get("eos_reason") not in ("stop_token", "max_new_tokens", "end_filter"):
-            issues.append(f"prompt {i}: eos_reason={p.get('eos_reason')!r}")
+        if p.get("error") is not None:
+            issues.append(f"prompt {i}: error={p.get('error')!r}")
+        reason = p.get("eos_reason")
+        if reason not in allowed_eos:
+            issues.append(f"prompt {i}: eos_reason={reason!r} not in {sorted(allowed_eos)}")
         if not p.get("logits_finite", False):
-            issues.append(f"prompt {i}: non-finite logits")
-        if not p.get("token_ids"):
+            issues.append(f"prompt {i}: non-finite logits (actual-vocab)")
+        ids = p.get("token_ids") or []
+        if not ids:
             issues.append(f"prompt {i}: no tokens generated")
-        rep = _check_repetition_loop(p.get("token_ids") or [])
-        if rep["loop_detected"]:
-            issues.append(f"prompt {i}: repetition loop {rep}")
+        if max_new is not None and len(ids) > max_new:
+            issues.append(f"prompt {i}: generated {len(ids)} tokens > max_new_tokens={max_new}")
+        if p.get("new_tokens") is not None and int(p.get("new_tokens")) != len(ids):
+            issues.append(f"prompt {i}: new_tokens={p.get('new_tokens')} != len(token_ids)={len(ids)}")
+        if p.get("argmax_matches_tokens") is not True:
+            issues.append(f"prompt {i}: argmax_matches_tokens={p.get('argmax_matches_tokens')!r}")
+        if p.get("argmaxes") is not None:
+            try:
+                if [int(x) for x in p.get("argmaxes")] != [int(x) for x in ids]:
+                    issues.append(f"prompt {i}: argmaxes != token_ids")
+            except Exception:
+                issues.append(f"prompt {i}: malformed argmaxes")
+        rep_ids = p.get("repeat_token_ids")
+        if not isinstance(rep_ids, list) or len(rep_ids) < 2:
+            issues.append(f"prompt {i}: deterministic repeat_token_ids missing (<2 runs)")
+        else:
+            if repeats is not None and len(rep_ids) != repeats:
+                issues.append(f"prompt {i}: repeat_token_ids len {len(rep_ids)} != greedy_repeats={repeats}")
+            if any(list(r) != list(ids) for r in rep_ids):
+                issues.append(f"prompt {i}: greedy repeats are not deterministic")
+        rep_eos = p.get("repeat_eos_reasons")
+        if not isinstance(rep_eos, list) or len(rep_eos) < 2:
+            issues.append(f"prompt {i}: repeat_eos_reasons missing (<2 runs)")
+        else:
+            if repeats is not None and len(rep_eos) != repeats:
+                issues.append(f"prompt {i}: repeat_eos_reasons len {len(rep_eos)} != greedy_repeats={repeats}")
+            if any(x != reason for x in rep_eos):
+                issues.append(f"prompt {i}: greedy repeat eos_reason drift {rep_eos!r}")
+        if p.get("repeat_matches") is not True:
+            issues.append(f"prompt {i}: repeat_matches={p.get('repeat_matches')!r}")
     return {"ok": not issues, "issues": issues}
+
+
+def validate_greedy_pair(ref_doc: dict, run_doc: dict) -> dict:
+    """Identical greedy policy/EOS-behavior parity between BF16 ref and EXL3 run (token divergence allowed)."""
+    issues: list[str] = []
+    policy_keys = ("max_new_tokens", "sampler", "stop_conditions", "stop_on_loop",
+                   "decode_special_tokens", "greedy_repeats")
+    for k in policy_keys:
+        if ref_doc.get(k) != run_doc.get(k):
+            issues.append(f"policy mismatch {k}: ref={ref_doc.get(k)!r} run={run_doc.get(k)!r}")
+    rp = ref_doc.get("prompts") or []
+    ap = run_doc.get("prompts") or []
+    if len(rp) != len(ap):
+        issues.append(f"prompt count mismatch {len(rp)} != {len(ap)}")
+    if len(rp) != len(GREEDY_PROMPTS):
+        issues.append(f"prompt count {len(rp)} != canonical {len(GREEDY_PROMPTS)}")
+    rows = []
+    for i in range(min(len(rp), len(ap))):
+        r, a = rp[i], ap[i]
+        if r.get("prompt") != a.get("prompt") or r.get("prompt_ids") != a.get("prompt_ids"):
+            issues.append(f"prompt {i}: prompt/prompt_ids differ")
+        if i >= len(GREEDY_PROMPTS) or r.get("prompt") != GREEDY_PROMPTS[i] or a.get("prompt") != GREEDY_PROMPTS[i]:
+            issues.append(f"prompt {i}: not canonical GREEDY_PROMPTS[{i}] "
+                          f"(ref={r.get('prompt')!r} run={a.get('prompt')!r})")
+        if r.get("eos_reason") != a.get("eos_reason"):
+            issues.append(f"prompt {i}: eos_reason mismatch ref={r.get('eos_reason')!r} "
+                          f"run={a.get('eos_reason')!r}")
+        rows.append({"prompt": r.get("prompt"), "ref_eos_reason": r.get("eos_reason"),
+                     "run_eos_reason": a.get("eos_reason"),
+                     "ref_tokens": len(r.get("token_ids") or []),
+                     "run_tokens": len(a.get("token_ids") or [])})
+    return {"ok": not issues, "issues": issues, "prompts": rows}
 
 
 def greedy_parity(ref_doc: dict, run_doc: dict) -> dict:
@@ -966,6 +1118,26 @@ def greedy_parity(ref_doc: dict, run_doc: dict) -> dict:
             "run_margin_at_divergence": am[div] if div is not None and div < len(am) else None,
         })
     return {"prompts": rows, "all_prefix_equality": sum(x["prefix_equality"] for x in rows) / max(len(rows), 1)}
+
+def _bind_receipt_output(receipt: dict | None, path: Any, label: str) -> tuple[bool, list[str]]:
+    """Bind an artifact file to its pipeline receipt output sha256:size (fail-closed)."""
+    if receipt is None:
+        return False, [f"{label}: missing receipt (fail-closed)"]
+    if path is None:
+        return False, [f"{label}: missing artifact path (fail-closed)"]
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return False, [f"{label}: artifact missing {p}"]
+    outputs = receipt.get("outputs") or {}
+    ent = outputs.get(str(p))
+    if ent is None:
+        return False, [f"{label}: receipt has no output entry for {p}"]
+    got_sha = sha256_file(p)
+    if ent.get("sha256") != got_sha:
+        return False, [f"{label}: receipt output sha256 mismatch for {p}: {got_sha} != {ent.get('sha256')}"]
+    if ent.get("size") is not None and int(ent["size"]) != p.stat().st_size:
+        return False, [f"{label}: receipt output size mismatch for {p}: {p.stat().st_size} != {ent.get('size')}"]
+    return True, []
 
 
 def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> dict:
@@ -1032,29 +1204,116 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
 
     gr = validate_greedy(receipts.get("greedy_ref") or {})
     g4 = validate_greedy(receipts.get("greedy_exl3_4") or {})
+    gr_bind_ok, gr_bind_issues = _bind_receipt_output(
+        receipts.get("greedy_ref_receipt"), receipts.get("greedy_ref_path"), "greedy_ref")
+    g4_bind_ok, g4_bind_issues = _bind_receipt_output(
+        receipts.get("greedy_exl3_4_receipt"), receipts.get("greedy_exl3_4_path"), "greedy_exl3_4")
+    gr["issues"] = gr["issues"] + gr_bind_issues
+    g4["issues"] = g4["issues"] + g4_bind_issues
+    gr["ok"] = bool(gr["ok"] and gr_bind_ok)
+    g4["ok"] = bool(g4["ok"] and g4_bind_ok)
     add("P0_greedy_terminates_ref", gr["ok"], gr["issues"])
     add("P0_greedy_terminates_exl3_4", g4["ok"], g4["issues"])
+    gpair = validate_greedy_pair(receipts.get("greedy_ref") or {}, receipts.get("greedy_exl3_4") or {})
+    add("P0_greedy_policy_parity_ref_vs_exl3_4",
+        bool(gr["ok"] and g4["ok"] and gpair["ok"]),
+        {"issues": gpair["issues"], "ref_issues": gr["issues"], "run_issues": g4["issues"],
+         "prompts": gpair["prompts"]})
+
+    # --- reload determinism: BF16 same-policy fresh-process baseline noise first, then calibrated EXL3 check ---
+    def _same_policy(meta_base: dict, meta_reload: dict, pos_base: int, pos_reload: int) -> tuple[bool, dict]:
+        checks = {
+            "limit_positions": meta_base.get("limit_positions") == meta_reload.get("limit_positions"),
+            "positions_total": meta_base.get("positions_total") == meta_reload.get("positions_total"),
+            "positions_rows": pos_base == pos_reload,
+            "bos": meta_base.get("bos") == meta_reload.get("bos"),
+            "topk": meta_base.get("topk") == meta_reload.get("topk"),
+            "ruler_sha256": meta_base.get("ruler_sha256") == meta_reload.get("ruler_sha256"),
+            "scoring_convention": meta_base.get("scoring_convention") == meta_reload.get("scoring_convention"),
+        }
+        return all(checks.values()), checks
+
+    baseline_ok = False
+    baseline_metrics: dict = {}
+    baseline_detail: Any = "missing BF16 baseline reload TSV/receipt (fail-closed)"
+    if receipts.get("reload_baseline_tsv") is not None:
+        rb, rb_meta = read_run(receipts["reload_baseline_tsv"])
+        cmpb = compare_pair(ref_run, rb, ref_meta, rb_meta)
+        mb = cmpb["metrics"]["all"]
+        srb = receipts.get("score_reload_baseline") or {}
+        rb_finite = bool((srb.get("score_metadata") or {}).get("all_finite")) and bool(rb_meta.get("all_finite"))
+        rb_bind_ok, rb_bind_issues = _bind_receipt_output(
+            srb, receipts.get("reload_baseline_tsv"), "reload_baseline")
+        same_b, same_b_checks = _same_policy(ref_meta, rb_meta,
+                                             sum(len(v) for v in ref_run.values()),
+                                             sum(len(v) for v in rb.values()))
+        # positions_total comparison is explicit via meta; use all-position metric count
+        base_pos_expected = int(ref_meta.get("positions_total") or 0)
+        base_am_frac = mb["argmax_mismatch"] / max(mb["positions"], 1)
+        baseline_ok = bool(
+            cmpb["ok"] and same_b and rb_bind_ok and mb["positions"] > 0 and
+            mb["positions"] == base_pos_expected and rb_finite and
+            mb["max_abs_target_logp_delta"] <= RELOAD_BASELINE_HARD_MAX_LOGP_DELTA and
+            mb["max_abs_topk_logp_delta"] <= RELOAD_BASELINE_HARD_MAX_LOGP_DELTA and
+            base_am_frac <= RELOAD_BASELINE_HARD_MAX_ARGMAX_FRAC
+        )
+        baseline_metrics = mb
+        baseline_detail = {
+            "issues": cmpb["issues"], "receipt_binding_issues": rb_bind_issues,
+            "same_policy": same_b, "same_policy_checks": same_b_checks,
+            "positions": mb["positions"], "positions_expected": base_pos_expected,
+            "finite": rb_finite,
+            "max_abs_target_logp_delta": mb["max_abs_target_logp_delta"],
+            "max_abs_topk_logp_delta": mb["max_abs_topk_logp_delta"],
+            "argmax_mismatch": mb["argmax_mismatch"],
+            "mean_kl": mb["kl"],
+            "hard_max_logp_delta": RELOAD_BASELINE_HARD_MAX_LOGP_DELTA,
+            "hard_max_argmax_mismatch_frac": RELOAD_BASELINE_HARD_MAX_ARGMAX_FRAC,
+        }
+    add("P0_reload_baseline_noise_ok", baseline_ok, baseline_detail)
 
     reload_ok = False
-    reload_detail: Any = "missing reload TSV/receipt (fail-closed)"
+    reload_detail: Any = "missing reload TSV/receipt or baseline (fail-closed)"
     if receipts.get("reload_tsv") is not None:
         run_r, run_r_meta = read_run(receipts["reload_tsv"])
         cmpr = compare_pair(run4, run_r, run4_meta, run_r_meta)
         m = cmpr["metrics"]["all"]
         sr = receipts.get("score_reload") or {}
-        reload_finite = bool((sr.get("score_metadata") or {}).get("all_finite"))
-        reload_ok = bool(
-            cmpr["ok"] and m["positions"] > 0 and reload_finite and
-            m["max_abs_target_logp_delta"] <= RELOAD_MAX_LOGP_DELTA and
-            m["max_abs_topk_logp_delta"] <= RELOAD_MAX_LOGP_DELTA and
-            m["argmax_mismatch"] == 0
-        )
-        reload_detail = {"issues": cmpr["issues"], "positions": m["positions"],
-                         "max_abs_target_logp_delta": m["max_abs_target_logp_delta"],
-                         "max_abs_topk_logp_delta": m["max_abs_topk_logp_delta"],
-                         "argmax_mismatch": m["argmax_mismatch"],
-                         "reload_receipt_finite": reload_finite,
-                         "tolerance": RELOAD_MAX_LOGP_DELTA}
+        reload_finite = bool((sr.get("score_metadata") or {}).get("all_finite")) and bool(run_r_meta.get("all_finite"))
+        r_bind_ok, r_bind_issues = _bind_receipt_output(sr, receipts.get("reload_tsv"), "reload")
+        same_r, same_r_checks = _same_policy(run4_meta, run_r_meta,
+                                             sum(len(v) for v in run4.values()),
+                                             sum(len(v) for v in run_r.values()))
+        if baseline_ok:
+            tol_td = max(RELOAD_MAX_LOGP_DELTA, RELOAD_NOISE_FACTOR * baseline_metrics["max_abs_target_logp_delta"])
+            tol_kd = max(RELOAD_MAX_LOGP_DELTA, RELOAD_NOISE_FACTOR * baseline_metrics["max_abs_topk_logp_delta"])
+            allowed_am = int(baseline_metrics["argmax_mismatch"] * RELOAD_ARGMAX_FACTOR)
+            reload_ok = bool(
+                cmpr["ok"] and same_r and r_bind_ok and m["positions"] > 0 and
+                m["positions"] == int(run4_meta.get("positions_total") or 0) and reload_finite and
+                m["max_abs_target_logp_delta"] <= tol_td and
+                m["max_abs_topk_logp_delta"] <= tol_kd and
+                m["argmax_mismatch"] <= allowed_am
+            )
+            reload_detail = {"issues": cmpr["issues"], "receipt_binding_issues": r_bind_issues,
+                             "same_policy": same_r,
+                             "same_policy_checks": same_r_checks, "positions": m["positions"],
+                             "positions_expected": int(run4_meta.get("positions_total") or 0),
+                             "max_abs_target_logp_delta": m["max_abs_target_logp_delta"],
+                             "max_abs_topk_logp_delta": m["max_abs_topk_logp_delta"],
+                             "argmax_mismatch": m["argmax_mismatch"],
+                             "mean_kl": m["kl"], "reload_receipt_finite": reload_finite,
+                             "calibrated_tol_target_logp_delta": tol_td,
+                             "calibrated_tol_topk_logp_delta": tol_kd,
+                             "calibrated_max_argmax_mismatch": allowed_am,
+                             "baseline_max_abs_target_logp_delta": baseline_metrics["max_abs_target_logp_delta"],
+                             "baseline_max_abs_topk_logp_delta": baseline_metrics["max_abs_topk_logp_delta"],
+                             "baseline_argmax_mismatch": baseline_metrics["argmax_mismatch"],
+                             "noise_factor": RELOAD_NOISE_FACTOR, "argmax_factor": RELOAD_ARGMAX_FACTOR,
+                             "tolerance_floor": RELOAD_MAX_LOGP_DELTA}
+        else:
+            reload_detail = {"reason": "BF16 baseline reload noise check failed/missing (fail-closed)",
+                             "baseline_detail": baseline_detail}
     add("P0_exl3_4_reload_matches", reload_ok, reload_detail)
 
     m4 = cmp4["metrics"]["all"]
@@ -1094,7 +1353,12 @@ def evaluate_gate(receipts: dict, *, expected_positions: int | None = None) -> d
         "metrics": {"exl3_4": cmp4["metrics"], "exl3_3_descriptive": ladder,
                     "greedy_parity_descriptive": gp},
         "thresholds": {"P1_max_mean_kl": P1_MAX_MEAN_KL, "P1_min_top1": P1_MIN_TOP1,
-                       "P1_max_ppl_ratio": P1_MAX_PPL_RATIO, "reload_max_logp_delta": RELOAD_MAX_LOGP_DELTA},
+                       "P1_max_ppl_ratio": P1_MAX_PPL_RATIO,
+                       "reload_max_logp_delta": RELOAD_MAX_LOGP_DELTA,
+                       "reload_noise_factor": RELOAD_NOISE_FACTOR,
+                       "reload_argmax_factor": RELOAD_ARGMAX_FACTOR,
+                       "reload_baseline_hard_max_logp_delta": RELOAD_BASELINE_HARD_MAX_LOGP_DELTA,
+                       "reload_baseline_hard_max_argmax_frac": RELOAD_BASELINE_HARD_MAX_ARGMAX_FRAC},
     }
 
 
@@ -1107,13 +1371,19 @@ def cmd_gate(a) -> int:
         "score_exl3_4": read_json(a.score_exl3_4) if a.score_exl3_4 else None,
         "score_exl3_3": read_json(a.score_exl3_3) if a.score_exl3_3 else None,
         "score_reload": read_json(a.score_reload) if a.score_reload else None,
+        "score_reload_baseline": read_json(a.score_reload_baseline) if a.score_reload_baseline else None,
         "ref_tsv": pathlib.Path(a.ref_tsv),
         "run4_tsv": pathlib.Path(a.run4_tsv),
         "run3_tsv": pathlib.Path(a.run3_tsv) if a.run3_tsv else None,
         "reload_tsv": pathlib.Path(a.reload_tsv) if a.reload_tsv else None,
+        "reload_baseline_tsv": pathlib.Path(a.reload_baseline_tsv) if a.reload_baseline_tsv else None,
         "greedy_ref": read_json(a.greedy_ref) if a.greedy_ref else None,
         "greedy_exl3_4": read_json(a.greedy_exl3_4) if a.greedy_exl3_4 else None,
         "greedy_exl3_3": read_json(a.greedy_exl3_3) if a.greedy_exl3_3 else None,
+        "greedy_ref_path": pathlib.Path(a.greedy_ref) if a.greedy_ref else None,
+        "greedy_exl3_4_path": pathlib.Path(a.greedy_exl3_4) if a.greedy_exl3_4 else None,
+        "greedy_ref_receipt": read_json(a.greedy_ref_receipt) if a.greedy_ref_receipt else None,
+        "greedy_exl3_4_receipt": read_json(a.greedy_exl3_4_receipt) if a.greedy_exl3_4_receipt else None,
     }
     report = evaluate_gate(receipts, expected_positions=a.expected_positions)
     if a.out:
@@ -1545,6 +1815,22 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--receipt", required=True)
     s.set_defaults(fn=cmd_score)
 
+    gr = sub.add_parser("greedy")
+    gr.add_argument("--python", required=True)
+    gr.add_argument("--scorer", default=str(DEFAULT_SCORER))
+    gr.add_argument("--model-dir", required=True)
+    gr.add_argument("--ids")
+    gr.add_argument("--greedy-out", required=True)
+    gr.add_argument("--greedy-prompts")
+    gr.add_argument("--device", default="cuda:0")
+    gr.add_argument("--max-new-tokens", type=int, default=128)
+    gr.add_argument("--greedy-repeat", type=int, default=2)
+    gr.add_argument("--wrap")
+    gr.add_argument("--timeout", type=float, default=600)
+    gr.add_argument("--dry-run", action="store_true")
+    gr.add_argument("--receipt", required=True)
+    gr.set_defaults(fn=cmd_greedy)
+
     g = sub.add_parser("gate")
     g.add_argument("--preflight")
     g.add_argument("--quant4")
@@ -1553,13 +1839,17 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--score-exl3-4")
     g.add_argument("--score-exl3-3")
     g.add_argument("--score-reload")
+    g.add_argument("--score-reload-baseline")
     g.add_argument("--ref-tsv", required=True)
     g.add_argument("--run4-tsv", required=True)
     g.add_argument("--run3-tsv")
     g.add_argument("--reload-tsv")
+    g.add_argument("--reload-baseline-tsv")
     g.add_argument("--greedy-ref")
     g.add_argument("--greedy-exl3-4")
     g.add_argument("--greedy-exl3-3")
+    g.add_argument("--greedy-ref-receipt")
+    g.add_argument("--greedy-exl3-4-receipt")
     g.add_argument("--expected-positions", type=int)
     g.add_argument("--out")
     g.set_defaults(fn=cmd_gate)
