@@ -134,7 +134,7 @@ Full transcript in the T8.5 report.
 
 - `src/poly/engine.hpp` — `KvFmt` and `Options::kv_format` (default `kFp16`).
 - `src/poly/main.cpp` — `--kv fp16|q8_0` parsing and help text.
-- `src/poly/engine.cpp` — the `qwen35moe`-only check and the clean rejection for other architectures.
+- `src/poly/engine.cpp` — the Q8_0 gate (`engine.cpp:1008-1011`, calling `qwen35_dense::kv_q8_supported` in `include/strata/poly/qwen35_dense.hpp:29-35`, which allows `qwen35moe` and dense `qwen35`; dense support landed in merge `241eb1033`) and the clean rejection for other architectures.
 - `src/poly/qwen35.hpp`, `src/poly/qwen35.cpp` — the Q8_0 cache pointers, allocation, save/load, the row-size
   print, and the attention path that reads codes+scales.
 - `src/poly/kernels.cu`, `include/strata/poly/kernels.hpp` — `store_q8` / `store_q8_at` and the Q8_0 attention
