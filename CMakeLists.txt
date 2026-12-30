@@ -61,6 +61,9 @@ if(STRATA_HIP_GFX906)
 endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1151 Strix Halo default; gfx1100/gfx1201 best-effort overrides; gfx1012/gfx1030 unvalidated)" OFF)
 option(STRATA_PREFILL_MMQ "Build the optional GGML MMQ prefill path for HIP" OFF)
+# card 754b96: opt-in exact moe_combine + gr_write_norm_rs fusion (compile-time; default OFF keeps the two-kernel
+# path and the default binary byte-identical).  No new runtime env switch (switches.h ceiling ratchet).
+option(STRATA_COMBINE_NORM_FUSE "Opt-in exact moe_combine + gr_write_norm_rs fusion (card 754b96)" OFF)
 # MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K (Unsloth's UD-Q4/Q5/Q6_K_XL experts; on HIP also the dense GGUF
 # projections, STRATA_DENSE_MMQ).  On by default since MODEL-UPDATE Phase 1: on CUDA they are their own library
 # (strata_kq, loaded only for a model with these formats: the engine loads every kernel of its own binary at start,
@@ -741,6 +744,18 @@ if(STRATA_BUILD_TESTS)
            ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/gemm.cu)
   set_tests_properties(hc_upmix_order_test PROPERTIES TIMEOUT 60)
 
+  # 754b96: opt-in exact moe_combine + gr_write_norm_rs fusion eligibility and arithmetic-order host test
+  add_executable(combine_norm_fuse_test tests/prefill/combine_norm_fuse_test.cpp)
+  target_include_directories(combine_norm_fuse_test PRIVATE include)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(combine_norm_fuse_test PRIVATE -ffp-contract=off)
+  endif()
+  add_test(NAME combine_norm_fuse_test COMMAND combine_norm_fuse_test
+           ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/kernels.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/prefill/kernels.hpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/prefill/combine_norm_fuse.hpp)
+  set_tests_properties(combine_norm_fuse_test PROPERTIES TIMEOUT 60)
+
   # id:ccd4df: per-granule hipMemSetAccess for Linux ROCm 7.x VMM (Strata@eea30acc)
   add_executable(vmm_access_test tests/core/vmm_access_test.cpp)
   target_include_directories(vmm_access_test PRIVATE include)
@@ -1216,6 +1231,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  if(STRATA_COMBINE_NORM_FUSE)
+    target_compile_definitions(strata_prefill PRIVATE STRATA_COMBINE_NORM_FUSE=1)
+  endif()
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::hipblaslt)

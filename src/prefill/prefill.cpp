@@ -43,6 +43,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/combine_norm_fuse.hpp"
 
 #include <cuda_runtime.h>
 
@@ -3091,6 +3092,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const int64_t ldx = hc_pad_ldx(D, XN_PAD, pf_hcdown(), hcd_exact(), m.f16_io, T,
                                                pf_switch_min_t(), gr_unfused(), m.xn16_lo != nullptr);
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
+                // ---- the hyper-connection write decision for this half; F-2: fused with the next half's norm when
+                // nothing else touches R in between (not the stage's last half, not before the PLE block of layer 1,
+                // not under a control vector).  Hoisted ahead of the half body so the opt-in combine+norm fusion
+                // (STRATA_COMBINE_NORM_FUSE) can use the same decision at the MoE combine site.
+                const bool next_exists = (half == 0) || (sidx + 1 < loop_plan.size());
+                const int64_t nl = half == 0 ? l : (next_exists ? loop_plan[sidx + 1].layer : LE);
+                const bool steered = half == 1 && strata::kernels::cvec().covers(l);
+                const bool loop_mat = half == 1 && loop_on && stp.materialize_after;
+                const float *cv_dir = nullptr, *cv_s = nullptr;
+                const int* cv_on = nullptr;
+                const bool cv_fused = steered && !loop_mat && cvec_fuse() && !gr_unfused() && next_exists &&
+                                      !(nl == 1 && ple_on) &&
+                                      strata::kernels::cvec().n_embd == N && strata::kernels::cvec().hc == HC &&
+                                      strata::kernels::cvec_tables(&cv_dir, &cv_s, &cv_on);
+                const bool fuse = !gr_unfused() && !loop_mat && next_exists && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
+                const core::WeightRef* wnn = nullptr;
+                if (fuse) {
+                    const core::LayerView vn(*m.wt, nl);
+                    wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
+                    if (!wnn) return false;
+                }
+                bool combined_fused = false;
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                 normed = false;
@@ -4806,13 +4829,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!m.pp->p2p && !m.pp->sums)
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
-                    if (peer_now && m.pp->sums && m.pp->f16)
-                        moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
-                    else if (peer_now && m.pp->sums)
-                        moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
-                    else
-                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
-                                    use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);
+#ifdef STRATA_COMBINE_NORM_FUSE
+                    {
+                        const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+                        CombineNormFuseInputs cni;
+                        cni.enabled = true;
+                        cni.half_is_moe = true;
+                        cni.peer_now = peer_now;
+                        cni.cv_fused = cv_fused;
+                        cni.loop_mat = loop_mat;
+                        cni.steered = steered;
+                        cni.next_exists = next_exists;
+                        cni.ple_block = (nl == 1 && ple_on);
+                        cni.debug_nan = dbg_nan;
+                        cni.gr_unfused = gr_unfused();
+                        cni.have_wnn = wnn != nullptr;
+                        if (combine_norm_fuse_eligible(cni)) {
+                            moe_combine_norm_rs(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.R, m.inj, HC,
+                                                (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo,
+                                                ldx, xf16,
+                                                use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);
+                            combined_fused = true;
+                        }
+                    }
+#endif
+                    if (!combined_fused) {
+                        if (peer_now && m.pp->sums && m.pp->f16)
+                            moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
+                        else if (peer_now && m.pp->sums)
+                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
+                        else
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
+                                        use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);
+                    }
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {
                         cudaStreamSynchronize(m.cs);
@@ -4839,27 +4888,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                 }
-                // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
-                // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
-                // control vector)
-                const bool next_exists = (half == 0) || (sidx + 1 < loop_plan.size());
-                const int64_t nl = half == 0 ? l : (next_exists ? loop_plan[sidx + 1].layer : LE);
-                const bool steered = half == 1 && strata::kernels::cvec().covers(l);
-                const bool loop_mat = half == 1 && loop_on && stp.materialize_after;
-                const float *cv_dir = nullptr, *cv_s = nullptr;
-                const int* cv_on = nullptr;
-                const bool cv_fused = steered && !loop_mat && cvec_fuse() && !gr_unfused() && next_exists &&
-                                      !(nl == 1 && ple_on) &&
-                                      strata::kernels::cvec().n_embd == N && strata::kernels::cvec().hc == HC &&
-                                      strata::kernels::cvec_tables(&cv_dir, &cv_s, &cv_on);
-                const bool fuse = !gr_unfused() && !loop_mat && next_exists && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
-                const core::WeightRef* wnn = nullptr;
-                if (fuse) {
-                    const core::LayerView vn(*m.wt, nl);
-                    wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
-                    if (!wnn) return false;
-                }
-                if (wnn && cv_fused) {
+                // ---- the hyper-connection write of this half (decision hoisted above the half body)
+                if (combined_fused) {
+                    normed = true;   // the fused combine+norm already wrote R, grs and xn16
+                } else if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
                     // of R and report whether R, the row scales and the BF16 image are bit-identical
                     static int checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
