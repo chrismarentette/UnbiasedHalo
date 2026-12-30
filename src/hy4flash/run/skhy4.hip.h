@@ -45,7 +45,14 @@ inline int& lin_dp4a() {
 }  // namespace skd
 
 inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M, float tensor_scale = 1.0f) {
-    if (fmt == FMT_Q8ROW || is_gguf_hy4_fmt(fmt)) linear_h_ref(s, fmt, W, N, K, X, Y, M, tensor_scale);
+    if (fmt == FMT_Q8ROW || is_gguf_hy4_fmt(fmt)) {
+#if HY4_MMA && !HY4_CUDA
+        // Prefill (M >= 32): native GGUF LDS FP16 dequant -> 128x64 Wave32 WMMA. M <= 16 decode/verify stay on the scalar path.
+        if (M >= 32 && is_gguf_wmma_fmt(fmt) && !hy4_is_rdna2() && linear_h_gemm_gguf(s, fmt, W, N, K, X, Y, M, tensor_scale)) return;
+#endif
+        linear_h_ref(s, fmt, W, N, K, X, Y, M, tensor_scale);
+        return;
+    }
     else if (M <= skd::lin_gemv_max_m() && M <= 16) {
 #if HY4_CUDA && HY4_MMA
         if (skd::lin_dp4a() && M <= 8) linear_h_gemv_dp4a(s, fmt, W, N, K, X, Y, M, skd::lin_dp4a() >= 2);

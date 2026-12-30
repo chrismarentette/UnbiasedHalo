@@ -36,7 +36,7 @@ static_assert(sizeof(ExpertDev) == 16, "ExpertDev");
 inline size_t moe_align(size_t x) { return (x + 255) & ~(size_t)255; }
 inline int moe_max128(int P) { return (P >> 7) + (P / 65 < MOE_E ? P / 65 : MOE_E) + 1; }
 // workspace layout: ints [cnt 512 | off 513 | fill 512 | active 512 | nact 1 | wcnt 4 | wl16 512 | wl32 512 | wl64 512] | pairs[P] | wl128_e[M128] | wl128_ty[M128] | h2[P][1536] (half) | y[P][1536] (float),  P = M*16
-// Note: GGUF M > 1 reuses h2 as chunked pair_out (chunk_m <= min(ws_max_m/2, 256)) so moe_ws_bytes(M) stays zero-growth and .strata pays 0 extra bytes.
+// Note: GGUF M > 1 reuses h2 as chunked pair_out (chunk_m <= ws_max_m/2) so moe_ws_bytes(M) stays zero-growth and .strata pays 0 extra bytes.
 inline size_t moe_ws_bytes(int M) {
     const size_t P = (size_t)M * MOE_TOPK;
     const size_t m128 = (size_t)moe_max128((int)P);
@@ -1439,7 +1439,7 @@ inline MoeWs moe_ws_split(void* ws, int P) {
     s.h2 = (__half*)w;
     w += moe_align((size_t)P * MOE_D * 2);
     s.y = (float*)w;
-    // Reuse h2 (P * MOE_D * 2 bytes, unused by GGUF) as chunked pair_out (chunk_m <= min(M/2, 256)).
+    // Reuse h2 (P * MOE_D * 2 bytes, unused by GGUF) as chunked pair_out (chunk_m <= M/2; float needs 2x half bytes).
     s.pair_out = (float*)s.h2;
     return s;
 }
@@ -2028,7 +2028,9 @@ __device__ __forceinline__ float gguf_dot_row_f32(int fmt, const uint8_t* row, c
 __global__ void __launch_bounds__(512) k_moe_gguf_route(const int32_t* __restrict__ idx, int P,
                                                          int* __restrict__ cnt, int* __restrict__ off,
                                                          int* __restrict__ pairs, int* __restrict__ active,
-                                                         int* __restrict__ nact) {
+                                                         int* __restrict__ nact, int* __restrict__ wcnt,
+                                                         int* __restrict__ wl16, int* __restrict__ wl32, int* __restrict__ wl64,
+                                                         int* __restrict__ wl128_e, int* __restrict__ wl128_ty) {
     __shared__ int c[MOE_E], sc[MOE_E], fl[MOE_E], fill[MOE_E];
     const int t = threadIdx.x;
     c[t] = 0;
@@ -2069,6 +2071,35 @@ __global__ void __launch_bounds__(512) k_moe_gguf_route(const int32_t* __restric
         const int pos = atomicAdd(&fill[e], 1);
         pairs[sc[e] + pos] = i;
     }
+    __syncthreads();
+    // Compact per-token-count worklists (zero empty blocks in the WMMA prefill dispatch; reuses the same workspace arrays as .strata).
+    const int b16 = (cv > 0 && cv <= 16) ? 1 : 0;
+    const int b32 = P <= 256 ? (cv == 1 ? 1 : 0) : ((cv > 16 && cv <= 32) ? 1 : 0);
+    const int b64 = P <= 256 ? (cv > 1 ? 1 : 0) : ((cv > 32 && cv <= 64) ? 1 : 0);
+    const int b128 = (cv > 64) ? ((cv + 127) >> 7) : 0;
+    c[t] = b16;
+    sc[t] = b32;
+    fl[t] = b64;
+    fill[t] = b128;
+    __syncthreads();
+    for (int d = 1; d < MOE_E; d <<= 1) {
+        int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        if (t >= d) { a0 = c[t - d]; a1 = sc[t - d]; a2 = fl[t - d]; a3 = fill[t - d]; }
+        __syncthreads();
+        c[t] += a0; sc[t] += a1; fl[t] += a2; fill[t] += a3;
+        __syncthreads();
+    }
+    if (b16) wl16[c[t] - 1] = t;
+    if (b32) wl32[sc[t] - 1] = t;
+    if (b64) wl64[fl[t] - 1] = t;
+    if (b128 > 0) {
+        const int base128 = fill[t] - b128;
+        for (int ty = 0; ty < b128; ++ty) {
+            wl128_e[base128 + ty] = t;
+            wl128_ty[base128 + ty] = ty;
+        }
+    }
+    if (t == MOE_E - 1) { wcnt[0] = c[MOE_E - 1]; wcnt[1] = sc[MOE_E - 1]; wcnt[2] = fl[MOE_E - 1]; wcnt[3] = fill[MOE_E - 1]; }
 }
 
 // Fast per-slot GGUF gate+up (used at M == 1; R3-safe gridDim.x = P, gridDim.y = MOE_D / 8 <= 65535).
@@ -2123,11 +2154,11 @@ __global__ void __launch_bounds__(256) k_moe_gguf_gu(GgufMoeLayerDev layer, cons
 __global__ void __launch_bounds__(256) k_moe_gguf_gu_grouped(GgufMoeLayerDev layer, const __half* __restrict__ z,
                                                               const int* __restrict__ cnt, const int* __restrict__ off,
                                                               const int* __restrict__ pairs, const int* __restrict__ active,
-                                                              const int* __restrict__ nact, float* __restrict__ h_out) {
+                                                              const int* __restrict__ nact, float* __restrict__ h_out, int max_n) {
     if ((int)blockIdx.x >= *nact) return;
     const int e = active[blockIdx.x];
     const int n = cnt[e];
-    if (n <= 0) return;
+    if (n <= 0 || (max_n > 0 && n > max_n)) return;
     const int base = off[e];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.y * 8 + wave;
@@ -2213,11 +2244,11 @@ __global__ void __launch_bounds__(256) k_moe_gguf_dn_grouped(GgufMoeLayerDev lay
                                                               const float* __restrict__ topk_w,
                                                               const int* __restrict__ cnt, const int* __restrict__ off,
                                                               const int* __restrict__ pairs, const int* __restrict__ active,
-                                                              const int* __restrict__ nact, float* __restrict__ pair_out) {
+                                                              const int* __restrict__ nact, float* __restrict__ pair_out, int max_n) {
     if ((int)blockIdx.x >= *nact) return;
     const int e = active[blockIdx.x];
     const int n = cnt[e];
-    if (n <= 0) return;
+    if (n <= 0 || (max_n > 0 && n > max_n)) return;
     const int base = off[e];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.y * 8 + wave;
@@ -2410,11 +2441,11 @@ __global__ void __launch_bounds__(NWAVES * 32)
 k_moe_fp4_gu_1row_grouped(GgufMoeLayerDev layer, const __half* __restrict__ z,
                           const int* __restrict__ cnt, const int* __restrict__ off,
                           const int* __restrict__ pairs, const int* __restrict__ active,
-                          const int* __restrict__ nact, float* __restrict__ h_out) {
+                          const int* __restrict__ nact, float* __restrict__ h_out, int max_n) {
     if ((int)blockIdx.x >= *nact) return;
     const int e = active[blockIdx.x];
     const int n = cnt[e];
-    if (n <= 0) return;
+    if (n <= 0 || (max_n > 0 && n > max_n)) return;
     const int base = off[e];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.y * NWAVES + wave;
@@ -2629,11 +2660,11 @@ k_moe_fp4_dn_1row_grouped(GgufMoeLayerDev layer, const float* __restrict__ h_in,
                           const float* __restrict__ topk_w,
                           const int* __restrict__ cnt, const int* __restrict__ off,
                           const int* __restrict__ pairs, const int* __restrict__ active,
-                          const int* __restrict__ nact, float* __restrict__ pair_out) {
+                          const int* __restrict__ nact, float* __restrict__ pair_out, int max_n) {
     if ((int)blockIdx.x >= *nact) return;
     const int e = active[blockIdx.x];
     const int n = cnt[e];
-    if (n <= 0) return;
+    if (n <= 0 || (max_n > 0 && n > max_n)) return;
     const int base = off[e];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.y * NWAVES + wave;
@@ -2713,6 +2744,192 @@ k_moe_fp4_dn_1row_grouped(GgufMoeLayerDev layer, const float* __restrict__ h_in,
     }
 }
 
+#if HY4_MMA && !HY4_CUDA
+// ---- GGUF Wave32 WMMA grouped MoE prefill kernels (gfx11/gfx12) ----
+// Partition active experts by token count: n <= 16 keeps the existing scalar/fast grouped kernels
+// (k_moe_*_grouped with max_n = 16); n in 17..32 / 33..64 / >64 run the 32 / 64 / 128-token WMMA tiles
+// below. Gate+up share one LDS weight tile (gate rows then up rows, same layout as the .strata kernels),
+// down consumes the fp32 gate-up output through an on-the-fly fp32 -> fp16 A-operand conversion.
+// All kernels write deterministic per-pair outputs to pair_out (no atomicAdd); reduce_pairs sums in fixed
+// slot order. gridDim.x <= 48, gridDim.y <= moe_max128(P) (~1k at Tc=8192), both << 65535 (R3-safe).
+template <int FMT, int WM, int MTW>
+__device__ __forceinline__ void gguf_gu_wmma_body(const GgufMoeLayerDev& layer, int e, int bx, int ty, int n, int base,
+                                                  const int* pairs, const __half* z, float* h_out,
+                                                  half_t* ws, uint32_t* sraw) {
+    constexpr int BMT = WM * MTW * 16;
+    constexpr int WN = 8 / WM;
+    constexpr int BNG = WN * 16;        // gate rows (and up rows) per block: 64 (WM=2), 32 (WM=4)
+    constexpr int BN_W = 2 * BNG;       // 128 or 64
+    constexpr int BK = 16384 / BN_W;    // 128 or 256
+    constexpr int G = BK / 64;          // 2 or 4
+    constexpr int LDW = BK + 8;
+    constexpr int BB = gguf_block_bytes_ct<FMT>();
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave % WM, wn = wave / WM;
+    const int drow = tid / G;
+    const bool is_up = drow >= BNG;
+    const int lrow = is_up ? drow - BNG : drow;
+    const int grow = bx * BNG + lrow;
+    const int nb = MOE_D >> 5;          // 48 blocks of 32
+    const int nsb = MOE_D >> 8;         // 6 super-blocks of 256
+    const size_t rb = (size_t)nb * (size_t)BB;
+    const uint8_t* wr = (is_up ? layer.up : layer.gate) + ((size_t)e * MOE_D + (size_t)grow) * rb;
+    const bool last_row = (grow == MOE_D - 1);
+    const half_t* xrow[MTW];
+#pragma unroll
+    for (int i = 0; i < MTW; ++i) {
+        int ml = ty * BMT + wm * MTW * 16 + i * 16 + (lane & 15);
+        ml = ml < n ? ml : n - 1;
+        xrow[i] = (const half_t*)z + (size_t)(pairs[base + ml] >> 4) * MOE_D;
+    }
+    fv8 acc[MTW][2];
+    acc_zero(acc);
+    const int brow[2] = {wn * 16, BNG + wn * 16};
+    gemm_mainloop_gguf_bk<FMT, MTW, 2, BN_W, BK, false, half_t>(wr, nb, nsb, xrow, ws, sraw, acc, brow, true, last_row, 1.0f);
+    const float gs = layer.gate_scale ? layer.gate_scale[e] : 1.0f;
+    const float us = layer.up_scale ? layer.up_scale[e] : 1.0f;
+    const float lim = layer.swiglu_limit;
+#pragma unroll
+    for (int i = 0; i < MTW; ++i)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int c = bx * BNG + wn * 16 + acc_n(r, lane);
+            const int ml = ty * BMT + wm * MTW * 16 + i * 16 + acc_m(r, lane);
+            if (ml < n) {
+                const float g = acc[i][0][r] * gs;
+                const float u = acc[i][1][r] * us;
+                float sil = g / (1.0f + __expf(-g));
+                if (sil > lim) sil = lim;
+                const float uc = u > lim ? lim : (u < -lim ? -lim : u);
+                h_out[(size_t)pairs[base + ml] * MOE_D + c] = sil * uc;
+            }
+        }
+}
+
+template <int FMT, int WM, int MTW>
+__global__ void __launch_bounds__(256) k_moe_gguf_gu_wmma(GgufMoeLayerDev layer, const __half* __restrict__ z,
+                                                           const int* __restrict__ cnt, const int* __restrict__ off,
+                                                           const int* __restrict__ pairs, const int* __restrict__ wl_e,
+                                                           const int* __restrict__ wl_ty, const int* __restrict__ wcnt_p,
+                                                           float* __restrict__ h_out) {
+    if ((int)blockIdx.y >= *wcnt_p) return;
+    const int e = wl_e[blockIdx.y];
+    const int ty = wl_ty ? wl_ty[blockIdx.y] : 0;
+    const int n = cnt[e];
+    if (n <= 0) return;
+    constexpr int BNG = (8 / WM) * 16;
+    constexpr int BN_W = 2 * BNG;
+    constexpr int BK = 16384 / BN_W;
+    constexpr int NW = gguf_stage_words<FMT>();
+    __shared__ __attribute__((aligned(16))) half_t ws[BN_W * (BK + 8)];
+    __shared__ __attribute__((aligned(16))) uint32_t sraw[256 * NW];
+    gguf_gu_wmma_body<FMT, WM, MTW>(layer, e, blockIdx.x, ty, n, off[e], pairs, z, h_out, ws, sraw);
+}
+
+template <int FMT, int WM, int MTW, int WN, int NTW>
+__device__ __forceinline__ void gguf_dn_wmma_body(const GgufMoeLayerDev& layer, int e, int bx, int ty, int n, int base,
+                                                  const int* pairs, const float* h_in, const float* topk_w,
+                                                  float* pair_out, half_t* ws, uint32_t* sraw) {
+    static_assert(WN * NTW * 16 == 64, "GGUF dn WMMA uses BN_W=64");
+    constexpr int BMT = WM * MTW * 16;
+    constexpr int BN_W = WN * NTW * 16;  // 64
+    constexpr int BK = 16384 / BN_W;     // 256
+    constexpr int G = BK / 64;           // 4
+    constexpr int BB = gguf_block_bytes_ct<FMT>();
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int wm = wave % WM, wn = wave / WM;
+    const int drow = tid / G;
+    const int row = bx * BN_W + drow;
+    const int nb = MOE_D >> 5;
+    const int nsb = MOE_D >> 8;
+    const size_t rb = (size_t)nb * (size_t)BB;
+    const uint8_t* wr = layer.down + ((size_t)e * MOE_D + (size_t)(row < MOE_D ? row : MOE_D - 1)) * rb;
+    const bool last_row = (row == MOE_D - 1);
+    const float* xrow[MTW];
+#pragma unroll
+    for (int i = 0; i < MTW; ++i) {
+        int ml = ty * BMT + wm * MTW * 16 + i * 16 + (lane & 15);
+        ml = ml < n ? ml : n - 1;
+        xrow[i] = h_in + (size_t)pairs[base + ml] * MOE_D;
+    }
+    fv8 acc[MTW][NTW];
+    acc_zero(acc);
+    int brow[NTW];
+#pragma unroll
+    for (int j = 0; j < NTW; ++j) brow[j] = (wn * NTW + j) * 16;
+    gemm_mainloop_gguf_bk<FMT, MTW, NTW, BN_W, BK, true, float>(wr, nb, nsb, xrow, ws, sraw, acc, brow, true, last_row, 1.0f);
+    const float ds = layer.dn_scale ? layer.dn_scale[e] : 1.0f;
+#pragma unroll
+    for (int i = 0; i < MTW; ++i)
+#pragma unroll
+        for (int j = 0; j < NTW; ++j)
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int c = bx * BN_W + (wn * NTW + j) * 16 + acc_n(r, lane);
+                const int ml = ty * BMT + wm * MTW * 16 + i * 16 + acc_m(r, lane);
+                if (ml < n) {
+                    const int pid = pairs[base + ml];
+                    pair_out[(size_t)pid * MOE_D + c] = hy4_fmul_rn(topk_w[pid], hy4_fmul_rn(acc[i][j][r], ds));
+                }
+            }
+}
+
+template <int FMT, int WM, int MTW, int WN, int NTW>
+__global__ void __launch_bounds__(256) k_moe_gguf_dn_wmma(GgufMoeLayerDev layer, const float* __restrict__ h_in,
+                                                           const float* __restrict__ topk_w,
+                                                           const int* __restrict__ cnt, const int* __restrict__ off,
+                                                           const int* __restrict__ pairs, const int* __restrict__ wl_e,
+                                                           const int* __restrict__ wl_ty, const int* __restrict__ wcnt_p,
+                                                           float* __restrict__ pair_out) {
+    if ((int)blockIdx.y >= *wcnt_p) return;
+    const int e = wl_e[blockIdx.y];
+    const int ty = wl_ty ? wl_ty[blockIdx.y] : 0;
+    const int n = cnt[e];
+    if (n <= 0) return;
+    constexpr int BN_W = WN * NTW * 16;
+    constexpr int BK = 16384 / BN_W;
+    constexpr int NW = gguf_stage_words<FMT>();
+    __shared__ __attribute__((aligned(16))) half_t ws[BN_W * (BK + 8)];
+    __shared__ __attribute__((aligned(16))) uint32_t sraw[256 * NW];
+    gguf_dn_wmma_body<FMT, WM, MTW, WN, NTW>(layer, e, blockIdx.x, ty, n, off[e], pairs, h_in, topk_w, pair_out, ws, sraw);
+}
+
+template <int WM, int MTW>
+inline void launch_gguf_gu_wmma(hipStream_t s, int fmt, GgufMoeLayerDev layer, const __half* z, const MoeWs& w,
+                                const int* wl_e, const int* wl_ty, const int* wcnt_p, int gy) {
+    if (gy <= 0) return;
+    constexpr int BNG = (8 / WM) * 16;
+    dim3 grid(MOE_D / BNG, gy, 1), block(256);
+#define HY4_GGUF_GU_WMMA_CASE(F) case F: hipLaunchKernelGGL((k_moe_gguf_gu_wmma<F, WM, MTW>), grid, block, 0, s, layer, z, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.y); break
+    switch (fmt) {
+        HY4_GGUF_GU_WMMA_CASE(FMT_Q4_0);
+        HY4_GGUF_GU_WMMA_CASE(FMT_Q8_0);
+        HY4_GGUF_GU_WMMA_CASE(FMT_ROCMFP4_FAST);
+        HY4_GGUF_GU_WMMA_CASE(FMT_Q8_0_ROCMFPX);
+        default: break;
+    }
+#undef HY4_GGUF_GU_WMMA_CASE
+}
+
+template <int WM, int MTW, int WN, int NTW>
+inline void launch_gguf_dn_wmma(hipStream_t s, int fmt, GgufMoeLayerDev layer, const float* h_in, const float* topk_w,
+                                const MoeWs& w, const int* wl_e, const int* wl_ty, const int* wcnt_p, int gy, float* pair_out) {
+    if (gy <= 0) return;
+    constexpr int BN_W = WN * NTW * 16;
+    dim3 grid(MOE_D / BN_W, gy, 1), block(256);
+#define HY4_GGUF_DN_WMMA_CASE(F) case F: hipLaunchKernelGGL((k_moe_gguf_dn_wmma<F, WM, MTW, WN, NTW>), grid, block, 0, s, layer, h_in, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, pair_out); break
+    switch (fmt) {
+        HY4_GGUF_DN_WMMA_CASE(FMT_Q4_0);
+        HY4_GGUF_DN_WMMA_CASE(FMT_Q8_0);
+        HY4_GGUF_DN_WMMA_CASE(FMT_ROCMFP4_FAST);
+        HY4_GGUF_DN_WMMA_CASE(FMT_Q8_0_ROCMFPX);
+        default: break;
+    }
+#undef HY4_GGUF_DN_WMMA_CASE
+}
+
+#endif
+
 }  // namespace skd
 
 inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const __half* z,
@@ -2734,11 +2951,12 @@ inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const 
         }
         return;
     }
-    // M > 1 (DFly2 verify & prefill): size chunk_cap from allocated ws_max_m capacity so M <= 8 on moe_ws_dec(16)
-    // (and M <= 256 on prefill) runs in ONE chunk with zero extra workspace growth (pair_out aliases h2: half -> float = 2:1).
+    // M > 1 (DFly2 verify & prefill): pair_out aliases h2 (half -> float = 2:1), so chunk_cap = alloc_m / 2 fits
+    // the existing moe_ws_bytes(alloc_m) workspace with ZERO extra VRAM bytes (Tc=8192 -> 4096-token chunks -> 2 sweeps,
+    // down from 32 with the removed 256-token clamp). M <= 8 on moe_ws_dec(16) still runs in one chunk.
     // eb <= MOE_E (512), MOE_D / 4 == 384, and (MOE_D + 255) / 256 <= 12 (R3-safe for any M).
     const int half_cap = alloc_m / 2;
-    const int chunk_cap = (half_cap < 1 ? 1 : (half_cap < 256 ? half_cap : 256));
+    const int chunk_cap = (half_cap < 1 ? 1 : half_cap);
     for (int m0 = 0; m0 < M; m0 += chunk_cap) {
         const int cm = (M - m0) < chunk_cap ? (M - m0) : chunk_cap;
         const int cP = cm * MOE_TOPK;
@@ -2747,14 +2965,49 @@ inline void moe_experts_gguf(hipStream_t s, const GgufMoeLayerDev& layer, const 
         const int32_t* idx_c = topk_idx + (size_t)m0 * MOE_TOPK;
         const float* w_c = topk_w + (size_t)m0 * MOE_TOPK;
         float* out_c = z_out + (size_t)m0 * MOE_D;
-        hipLaunchKernelGGL(skd::k_moe_gguf_route, dim3(1), dim3(512), 0, s, idx_c, cP, w.cnt, w.off, w.pairs, w.active, w.nact);
-        if (all_fp4) {
-            hipLaunchKernelGGL((skd::k_moe_fp4_gu_1row_grouped<4>), dim3(eb, MOE_D / 4), dim3(128), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
-            hipLaunchKernelGGL((skd::k_moe_fp4_dn_1row_grouped<4>), dim3(eb, MOE_D / 4), dim3(128), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out);
-        } else {
-            hipLaunchKernelGGL(skd::k_moe_gguf_gu_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y);
-            hipLaunchKernelGGL(skd::k_moe_gguf_dn_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out);
+        hipLaunchKernelGGL(skd::k_moe_gguf_route, dim3(1), dim3(512), 0, s, idx_c, cP, w.cnt, w.off, w.pairs, w.active, w.nact,
+                           w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
+        bool wmma = false;
+        int max_n = 0;
+#if HY4_MMA && !HY4_CUDA
+        const bool gu_ok = (layer.fmt_gate == layer.fmt_up && is_gguf_wmma_fmt(layer.fmt_gate));
+        const bool dn_ok = is_gguf_wmma_fmt(layer.fmt_down);
+        if (cm >= 32 && gu_ok && dn_ok && !hy4_is_rdna2()) {
+            wmma = true;
+            max_n = 16;  // existing grouped kernels handle only experts with cnt <= 16; WMMA handles cnt > 16
         }
+#endif
+        (void)max_n;
+        if (all_fp4) {
+            hipLaunchKernelGGL((skd::k_moe_fp4_gu_1row_grouped<4>), dim3(eb, MOE_D / 4), dim3(128), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y, max_n);
+        } else {
+            hipLaunchKernelGGL(skd::k_moe_gguf_gu_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, z_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.y, max_n);
+        }
+#if HY4_MMA && !HY4_CUDA
+        if (wmma) {
+            const int g32 = cP / 17 < MOE_E ? cP / 17 : MOE_E;
+            const int g64 = cP / 33 < MOE_E ? cP / 33 : MOE_E;
+            const int g128 = moe_max128(cP);
+            skd::launch_gguf_gu_wmma<2, 1>(s, layer.fmt_gate, layer, z_c, w, w.wl32, nullptr, w.wcnt + 1, g32);
+            skd::launch_gguf_gu_wmma<4, 1>(s, layer.fmt_gate, layer, z_c, w, w.wl64, nullptr, w.wcnt + 2, g64);
+            skd::launch_gguf_gu_wmma<4, 2>(s, layer.fmt_gate, layer, z_c, w, w.wl128_e, w.wl128_ty, w.wcnt + 3, g128);
+        }
+#endif
+        if (all_fp4) {
+            hipLaunchKernelGGL((skd::k_moe_fp4_dn_1row_grouped<4>), dim3(eb, MOE_D / 4), dim3(128), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out, max_n);
+        } else {
+            hipLaunchKernelGGL(skd::k_moe_gguf_dn_grouped, dim3(eb, MOE_D / 8), dim3(256), 0, s, layer, w.y, w_c, w.cnt, w.off, w.pairs, w.active, w.nact, w.pair_out, max_n);
+        }
+#if HY4_MMA && !HY4_CUDA
+        if (wmma) {
+            const int g32 = cP / 17 < MOE_E ? cP / 17 : MOE_E;
+            const int g64 = cP / 33 < MOE_E ? cP / 33 : MOE_E;
+            const int g128 = moe_max128(cP);
+            skd::launch_gguf_dn_wmma<2, 1, 4, 1>(s, layer.fmt_down, layer, w.y, w_c, w, w.wl32, nullptr, w.wcnt + 1, g32, w.pair_out);
+            skd::launch_gguf_dn_wmma<2, 2, 4, 1>(s, layer.fmt_down, layer, w.y, w_c, w, w.wl64, nullptr, w.wcnt + 2, g64, w.pair_out);
+            skd::launch_gguf_dn_wmma<4, 2, 2, 2>(s, layer.fmt_down, layer, w.y, w_c, w, w.wl128_e, w.wl128_ty, w.wcnt + 3, g128, w.pair_out);
+        }
+#endif
         hipLaunchKernelGGL(skd::k_moe_gguf_reduce_pairs, dim3(cm, (MOE_D + 255) / 256), dim3(256), 0, s, w.pair_out, idx_c, out_c, cm);
     }
 }
