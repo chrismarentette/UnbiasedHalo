@@ -59,6 +59,7 @@ struct Options {
     bool vision_only = false;         // (tests) load the vision tower alone: encode_image() and nothing else
     std::string head_vocab;           // --head-vocab FILE: headerless sorted LE int32 subset of output head rows
     bool head_vocab_fallback = false; // --head-vocab-fallback: keep full head resident beside compact subset
+    int active_slots = 1;             // --batch / --slots N: concurrent decode slots (1 or 2; 0 new env switches)
     bool verbose = false;
 };
 
@@ -178,6 +179,14 @@ public:
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
+
+    /// Concurrent decode slot management (--batch / --slots 1..2; single stream round-robin, 0-ULP).
+    int active_slots() const;
+    int current_slot() const;
+    bool select_slot(int slot);
+    /// Freeze expert-cache swaps and store zc_tab flips while >= 2 slots co-decode (or admitting beside an active slot).
+    void set_co_decode(bool frozen);
+    bool co_decode() const;
 
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;
