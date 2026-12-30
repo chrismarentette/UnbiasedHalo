@@ -42,7 +42,7 @@ All 7 commits on `mistral5` after the pin:
 | `80ca635e1` | model : add Mistral NemoChonk Nano and Flash support (#35028) | **ADOPT (same pin bump)** | Upstream landing of the NemoChonk arch; the fork branch diverged from PR 35028 mid-flight, so this adds the **Flash** variant the pin lacks plus the final `mtmd` model registration (the vision graph the pin's "no nemochonk vision map" note complains about). ENGINE: `strata-nemochonk` server + mmproj. |
 | `6a56d78b9` | chat : respect string tool arguments in the autoparser analysis (#34927) | **ADOPT** | `common/chat-diff-analyzer.cpp` fix for tool arguments kept as strings — our fork already curates this exact file family (the qwen3-coder heals `fb1f8b692`); NemoChonk tool-calls ride the same analysis. ENGINE: front end submodule. |
 | `3c7ab9acc` | ci : fix workspace ownership after HIP quality check (#34975) | **SKIP** | ggml-org CI runner plumbing (`chown /__w` workaround); this fork ships no GitHub workflows. |
-| `e1c548b6b` | mtmd : use BF16 accumulation in the pixtral graph (#34436) | **SKIP** | Pixtral projector only; no Pixtral path in this fork (CUDA/Metal subtrees removed, mtmd backport is Inkling-scoped). |
+| `e1c548b6b` | mtmd : use BF16 accumulation in the pixtral graph (#34436) | **SKIP (reference only)** | Upstream's mtmd Pixtral graph; this fork's NemoChonk lane carries native Pixtral encoder source in-tree (`third_party/strata-nemochonk/src/nemochonk/nc_mmproj.hpp`) with the HTTP `--mmproj` path wired, so no mtmd Pixtral path is needed for wiring (live encode/quality/HIP parity remains unverified). Keep as optional quality reference (BF16 accumulation). See §1 status update. |
 | `f6caa9ecb` | model : read EXAONE 4 sliding window from GGUF (#35037) | **SKIP** | Unrelated architecture. |
 | `38edfd25b` | codeowners : refresh teams and maintainer PRs link (#35033) | **SKIP** | Meta file. |
 
@@ -53,6 +53,17 @@ ships `mmproj-BF16.gguf` 3.38 GB / `mmproj-F16` 3.34 GB) and (b) prefix reuse wi
 against cold replay before removing the NEMOCHONK.md disable. The in-tree fused decode patch
 (`src/nemochonk/gdp.cu` wrapping the pinned `gated_delta_net.cu`) must be re-checked against the
 replay changes — both touch the same op.
+
+**Status update (2026-12-30, card 4f01d6):** the pin-era "no nemochonk vision map" note is **stale
+for this fork as a wiring claim**: `third_party/strata-nemochonk` carries native Pixtral encoder
+source in-tree (`src/nemochonk/nc_mmproj.hpp`) and the HTTP `--mmproj` / `image_url` path is wired
+(`strata-nemochonk-pr --help`/strings expose `--mmproj`), so no mtmd vision-map registration is
+needed for the path to exist. That flag/strings evidence proves wiring only: no live Pixtral
+encode, quality, or HIP parity receipt exists yet (97c285 audit; MODEL-FILES.md row says the same),
+and the MTP drafter remains unverified (§5). The HTTP server now counts Pixtral image tokens in
+`usage.prompt_tokens` (`9a48c0a36`, merge `40dc12894`, 4f01d6), verified by host tests; vision
+output itself is still unverified on live hardware. The pin bump remains for the Flash variant,
+built-in MTP/replay and upstream mtmd registration, not for the vision path to exist.
 
 **Review-r1 addendum:** two NemoChonk follow-ups landed on upstream `master` *after* the `mistral5`
 sync cutoff and are therefore **not** in the pin-bump range (verified: `3ea58b123`, `67c5ad3dd` are
@@ -207,7 +218,7 @@ We track a moving upstream we deliberately froze; these are the changes inside t
 | Upstream commit | What | Verdict |
 | --- | --- | --- |
 | `8c8fad577` + `2798a703d` + `8f555baad` | **DeepSeek-V4.1-Flash-1214 cleanroom engine unified across CUDA, AMD HIP, Metal, SYCL**, product-integrated (control/serve/CLI/Docker/docs) | **ADOPT — strategic.** The 1214 gap (§5) has an upstream answer with a HIP path already. 0.5.1 scope decision for the operator: re-import `src/dsv41` from v0.2.40 (big diff, our fork's HIP fixes may already be upstream) or stay on 1017 and defer. Either way DEEPSEEK41.md must say "1214 supported upstream, not in this fork yet". |
-| `3c23c5407`, `0d4f9a5e8`, `a1831f60a` | dsv41 **vision**: `--mmproj` + `DsPictures.build()` + `has_vision()`, official `image_token_id 129264` fix, CPU vision fallback | **ADOPT with 1214 re-import** — closes the dsv41 mmproj gap (§5) from upstream; our front end would feed image blocks as it does for Inkling. |
+| `3c23c5407`, `0d4f9a5e8`, `a1831f60a` | dsv41 **vision**: `--mmproj` + `DsPictures.build()` + `has_vision()`, official `image_token_id 129264` fix, CPU vision fallback | **ADOPT with 1214 re-import** — closes the dsv41 mmproj gap (§5) from upstream. **Done in this fork (card 9a21a2, merge `1aa8bbae8`):** front end `--mmproj` (`mtmd` `deepseek41v`, backported PR #31086) sends `SVE1` rows into `strata-dsv41`; see DEEPSEEK41.md and §5 row below. |
 | `a46032afc` | dsv41 HIP: `cublasGemmAlgo_t` → `hipblasGemmAlgo_t` in `hip_extra.h` | **PORT** — a HIP-compat fix in the exact header we vendored (`include/strata/dsv41/hip_extra.h`); needed for any re-import anyway. |
 | `d8443d695`, `849d11331` | Pascal `__grid_constant__` drop; Metal/SYCL p2p stub + CUDART guard | SKIP (platform guards we do not need on HIP; revisit at re-import). |
 | `3504e40c0`, `f83057469`, `508f1cfb1`, `5e70083d2` | Strata's **cleanroom NemoChonk engine**: GGUF IQ/K-quant loader + kernels + **DMTP-5 (spec decode) + Vision**, GSQ-RCO multi-arch CUDA + SIMD CPU experts, Xe2/AVX2 lanes | **TRACK → new card.** This is a second path to NemoChonk (native in Strata's engine family) that bypasses the pinned eauchs server entirely; its DMTP-5 parity suite (`5e70083d2` "100 % residency-invariant DMTP-5 parity") is the acceptance model any 0.5.x nemochonk-native port should copy. |
@@ -251,15 +262,17 @@ HIP port candidate list (what has to move, in build order):
  tuned for a dedicated 24 GiB RTX card. Strix UMA has no host/device wall — the preset should
  become `fit` with a Strix preset (`CHONK_ARCH_strix`), and the expert-cache-preset doc gets a
  121 GiB-UMA row. Cross-check against the §2e `--moe-cache-fit` rules.
-5. **Vision/MTP**: after the §1 pin bump, test `mmproj-BF16.gguf` (3.38 GB) on HIP and the
- `mtp-...-Q8_0` drafter (3.53 GB); both are "unverified" per `docs/NEMOCHONK.md` even on CUDA.
+5. **Vision/MTP**: test `mmproj-BF16.gguf` (3.38 GB) on HIP — the native Pixtral encoder source
+ (`nc_mmproj.hpp`) and HTTP `--mmproj` path are in-tree/wired, but live encode/quality/HIP parity
+ remains unverified and needs that test (no pin bump needed for the path to exist, §1 status
+ update); the `mtp-...-Q8_0` drafter (3.53 GB) is still "unverified" per `docs/NEMOCHONK.md` even on CUDA.
 
 ## 5. Gap table: card claim vs verified state
 
 | Card claim | Live state |
 | --- | --- |
 | "strata-nemochonk = CPU/CUDA-variant TODAY" | True (merge `0ed6e86`, `halo-window/4157a4`); CPU and CUDA SM86/89/120 + Metal targets only. |
-| "nemochonk has no vision map (mmproj-BF16 unusable)" | True at pin `ea376968`; fixed by post-pin `80ca635e1` upstream registration → §1 ADOPT. |
+| "nemochonk has no vision map (mmproj-BF16 unusable)" | **Stale for this fork as wiring:** true of the pinned `ea376968` mtmd graph, but in-tree native Pixtral encoder source `third_party/strata-nemochonk/src/nemochonk/nc_mmproj.hpp` and the HTTP `--mmproj`/`image_url` path exist (`--mmproj` in live binary only proves wiring). Live Pixtral encode/quality/HIP parity is still unverified (97c285 audit). 4f01d6 (`9a48c0a36`) image-token accounting is host-test verified; vision output is not. Upstream `80ca635e1` registration is not required for the in-tree path. |
 | "MTP draft path unverified" | Confirmed (`docs/NEMOCHONK.md` "vision, MTP … remain unverified"); unsloth ships the Q8_0 MTP drafter (§6). |
 | dsv41 mmapped experts / Engram streaming | In-tree engine streams Engram from NVMe (`DS4_STORE_ZC*` knobs); the staged-upload (§2d) and oversized-prefetch (§2e) fixes are the upstream twins. |
 | dsv41 vision | **Updated 2026-12-30 (card 9a21a2):** the tag was stale — `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` ships `mmproj-BF16.gguf` (972,208,288 B, sha256 `22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346`) and upstream llama.cpp PR #31086 adds `deepseek41v` (mtmd image preprocessor + reading-order block, no `v.token_embd.img_pad`). Backported the mtmd hunks in the llama.cpp fork pin (`d6fa78b`) and wired the front end `--mmproj` + SVE1 rows into `strata-dsv41`. |
@@ -288,7 +301,7 @@ HIP port candidate list (what has to move, in build order):
 | reasoning effort | `low` / `high` (default) / `max`, set per request | template kwarg; server has v15 template pinned already |
 | context | 1,048,576 tokens max | our lane pins 8,192 — document the ceiling, keep default |
 | quant choice | UD-Q4_K_XL 53.4 GB (KLD 0.0016, keeps MXFP4 experts lossless) is the sweet spot; UD-Q8_K_XL lossless 58 GB | both fit Strix UMA easily |
-| vision | `mmproj-BF16.gguf` 3.38 GB / `mmproj-F16` 3.34 GB | needs §1 pin bump |
+| vision | `mmproj-BF16.gguf` 3.38 GB / `mmproj-F16` 3.34 GB | native Pixtral encoder source `nc_mmproj.hpp` + HTTP `--mmproj` wired in-tree; live encode/quality/HIP parity unverified. Pin bump not needed for the vision path to exist, only for upstream mtmd/Flash/MTP (§1) |
 | MTP spec-decode | `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` 3.53 GB (BF16 5.11 GB); Mistral reference uses 3-token MTP | vLLM fork serves `num_speculative_tokens: 3` |
 | template parity | ggml template matches `mistral_common` 255/301; unslothai's fork template fixes reach **301/301** | **ADOPT**: port their template-heal set from `unslothai/llama.cpp pin-nemochonk` into our minja/template lane (joins the `dict()` heal family); cross-check `--jinja` path for `reasoning_effort` + tool-call JSON re-serialization |
 
@@ -323,7 +336,7 @@ a partial view of the then-git-unreachable `WINDOW-1217+`; that window is now cl
 ## 7. v0.5.1 ADOPT set (defines release scope)
 
 **Must-land (model support):**
-1. `third_party/nemochonk` pin bump `ea376968 → c6d7b7c1b` (§1) + gdp patch re-check + mmproj/MTP/prefix-reuse verification matrix on the pinned server (CUDA box or CPU placement on the small local lane — never beside the resident brain). **Watch (§2f):** built-in MTP `3ea58b123` + recurrent-rollback `67c5ad3dd` land on master *after* the sync cutoff — supersede-check the rollback pair and take MTP with the next `mistral5` sync; carry unsloth `38eddb318` until then.
+1. `third_party/nemochonk` pin bump `ea376968 → c6d7b7c1b` (§1) + gdp patch re-check + mmproj/MTP/prefix-reuse verification matrix on the pinned server (CUDA box or CPU placement on the small local lane — never beside the resident brain). The vision path exists in-tree (native Pixtral source `nc_mmproj.hpp` + wired HTTP `--mmproj`, §1 status update) but live encode/quality/HIP parity is unverified; the matrix covers that and MTP. **Watch (§2f):** built-in MTP `3ea58b123` + recurrent-rollback `67c5ad3dd` land on master *after* the sync cutoff — supersede-check the rollback pair and take MTP with the next `mistral5` sync; carry unsloth `38eddb318` until then.
 2. Front-end submodule forward-merge carrying native `deepseek41` (`74bca3950` + `a07421535` + graph deps `e412c6f46`/`4783b1145`) with the DSML-heal + minja-heal branches re-based on top; gate = existing dsv41 smoke (`tools/dsv41/smoke.py` names Paris) + parser test-suite unchanged (§2a). Conflict surfaces to catalog at bump time now include `b8cf501a3` (create_memory refactor) and `af0cdb0a1` (pre-tokenizer regex engine) — §2f.
 3. `58e38bdf6` iGPU lazy-mode fix + `6a56d78b9` autoparser string-args fix (both tiny front-end adopts) + `25dc00738` cpp-httplib 0.72.0 vendor bump through the security-vendor audit flow (§2f).
 4. Template/minja batch: the jinja-parity fixes listed in `scratch/9492ff/nemo-mine/lanes3.txt` that touch features our shipped templates use, re-based under our `dict()` heal, **plus** the unslothai 301/301 NemoChonk template set (§6), **plus** the review-r1 window trio `1e64a02f0`/`87a9305f0`/`f9e6c2572` with the pre-tokenizer suite re-run (§6 addendum).
