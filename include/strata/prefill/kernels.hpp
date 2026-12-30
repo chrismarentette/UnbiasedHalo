@@ -99,6 +99,15 @@ void scatter_rows_f32(const float* src, const int32_t* rows, float* dst, int64_t
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd = nullptr);
+#ifdef STRATA_COMBINE_NORM_FUSE
+/// Opt-in exact fusion (compile-time STRATA_COMBINE_NORM_FUSE): moe_combine followed by gr_write_norm_rs in one
+/// launch.  Bitwise the two kernels: the same per-element expert sum order, the same thread-to-element mapping and
+/// block_sum order for each (t, c) row scale, and the same norm/activation-image arithmetic.
+void moe_combine_norm_rs(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                         float* R, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs,
+                         uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0,
+                         bool f16img = false, const float* row_sd = nullptr);
+#endif
 /// --peer-device's prompt share as sums: bo[t, :] = (sum over the k with slot[t, k] < rows_local of w[t, k] *
 /// D[slot[t, k], :], in k order) + peer[t, :] + shared[t, :] * sigmoid(sg[t]).  `peer` (the peer's per-token sums)
 /// may be mapped host memory.

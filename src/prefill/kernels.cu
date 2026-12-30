@@ -2018,6 +2018,69 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
     bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
 }
 
+#ifdef STRATA_COMBINE_NORM_FUSE
+// Opt-in exact fusion (compile-time STRATA_COMBINE_NORM_FUSE): moe_combine + gr_write_norm_rs in one launch, one
+// block per token.  Bitwise the two kernels: the expert sum keeps moe_combine_kernel's k order and fmaf, and each
+// stream c's row scale keeps gr_write_norm_rs_kernel's thread-to-element mapping (256 threads, stride 256) and
+// block_sum order.  The bo row is computed once and reused by all HC streams instead of being written and read HC
+// times.
+__global__ void __launch_bounds__(256) moe_combine_norm_rs_kernel(
+    const float* __restrict__ Dm, const int32_t* __restrict__ slot, const float* __restrict__ w,
+    const float* __restrict__ shared, const float* __restrict__ sg, float* __restrict__ R,
+    const float* __restrict__ inj, int64_t inj_ld, const float* __restrict__ wn, float eps,
+    float* __restrict__ rs_out, uint16_t* __restrict__ xn16, uint16_t* __restrict__ xn16_lo, int64_t ldx,
+    int f16img, const float* __restrict__ row_sd) {
+    __shared__ float sh[32];
+    const int64_t t = blockIdx.x;
+    const float g = sigm(sg[t]);
+    float sc[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) sc[c] = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    float v[HC][GRW_PER];
+    float ss[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) ss[c] = 0.0f;
+    int k = 0;
+#pragma unroll
+    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < KU; ++j) {
+            const int64_t r = slot[t * KU + j];
+            const float x = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];
+            s = fmaf(w[t * KU + j], x, s);
+        }
+        const float bo = s + shared[t * N + d] * g;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const int64_t j = t * D + c * N + d;
+            const float x = fmaf(bo, sc[c], R[j]);
+            R[j] = x;
+            v[c][k] = x;
+            ss[c] += x * x;
+        }
+    }
+    float rs[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        rs[c] = rsqrtf(block_sum(ss[c], sh) / (float) N + eps);
+        if (threadIdx.x == 0) rs_out[t * HC + c] = rs[c];
+    }
+    k = 0;
+#pragma unroll
+    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const float x = v[c][k] * rs[c] * wn[c * N + d];
+            const uint16_t h = act16(x);
+            const int64_t xo = t * ldx + (int64_t) c * N;
+            xn16[xo + d] = f16img ? bf_to_hf_conv(h) : h;
+            if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
+        }
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- QSA helpers
 __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
     __shared__ float sh[32];
@@ -2798,6 +2861,18 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
     check("moe_combine");
 }
+#ifdef STRATA_COMBINE_NORM_FUSE
+void moe_combine_norm_rs(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                         float* R, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs,
+                         uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img,
+                         const float* row_sd) {
+    if (T <= 0) return;
+    moe_combine_norm_rs_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        Dm, slot, w, shared, sg, R, inj, inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D,
+        f16img ? 1 : 0, row_sd);
+    check("moe_combine_norm_rs");
+}
+#endif
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;
     rms_rows_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, w, cols, ld, eps);
