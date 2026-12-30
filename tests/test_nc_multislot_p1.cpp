@@ -8,6 +8,7 @@
 //   -DSTRATA_NEGCTL_NC_ALIAS_SLOT1_SSM
 //   -DSTRATA_NEGCTL_NC_ALIAS_DSA_KCACHE
 //   -DSTRATA_NEGCTL_NC_GLOBAL_MTP_POS
+//   -DSTRATA_NEGCTL_NC_HTTP_DROP_IMAGE_TOKENS (4f01d6 vision prompt accounting)
 #include "nc_multislot.hpp"
 
 #include <algorithm>
@@ -48,6 +49,7 @@ using strata::nemochonk::nc_check_slot_isolation_ptrs;
 using strata::nemochonk::nc_format_props_json;
 using strata::nemochonk::nc_format_slots_json;
 using strata::nemochonk::nc_hash_slot_state_sha256;
+using strata::nemochonk::nc_http_effective_prompt_tokens;
 using strata::nemochonk::nc_select_sticky_slot;
 using strata::nemochonk::nc_sha256_hex;
 using strata::nemochonk::nc_slot_mtp_pos_get;
@@ -429,6 +431,13 @@ void test_http_json_and_sticky_slots() {
     check(nc_select_sticky_slot(stoks, ticks, p_b, 5, false) == 1, "sticky_picks_slot1");
     check(nc_select_sticky_slot(stoks, ticks, p_new, 3, false) == 0, "sticky_lru_picks_slot0");
     check(nc_select_sticky_slot(stoks, ticks, p_b, 5, true) == 0, "sticky_image_skips_prefix");
+
+    // HTTP usage accounting (4f01d6): image embeddings + one [IMG_END] per image add to prompt_tokens.
+    check(nc_http_effective_prompt_tokens(15, 0, 0) == 15, "http_prompt_tokens_text_only");
+    check(nc_http_effective_prompt_tokens(15, 4, 1) == 20, "http_prompt_tokens_single_image");
+    check(nc_http_effective_prompt_tokens(15, 100, 1) == 116, "http_prompt_tokens_large_image");
+    check(nc_http_effective_prompt_tokens(15, 4, 2) == 21, "http_prompt_tokens_two_images");
+    check(nc_http_effective_prompt_tokens(15, 0, 1) == 16, "http_prompt_tokens_img_end_only");
 }
 
 std::string slurp(const std::string& path) {
@@ -462,6 +471,10 @@ void test_source_wiring_integrity() {
           "http_dropped_gen_mu_phase2");
     check(http_hpp.find("nc_format_props_json") != std::string::npos, "http_props_uses_formatter");
     check(http_hpp.find("nc_format_slots_json") != std::string::npos, "http_slots_uses_formatter");
+    check(http_hpp.find("nc_http_effective_prompt_tokens(") != std::string::npos,
+          "http_usage_uses_effective_prompt_tokens");
+    check(http_hpp.find("const int pp_total_n = effective_prompt_tokens;") != std::string::npos,
+          "http_usage_reports_effective_prompt_tokens");
     check(main_cpp.find("\"--batch\"") != std::string::npos, "main_has_batch_flag");
     check(main_cpp.find("\"--check-batch\"") != std::string::npos, "main_has_check_batch_flag");
     // Zero new STRATA_* env reads in nc_multislot.hpp or nc_http_server.hpp.

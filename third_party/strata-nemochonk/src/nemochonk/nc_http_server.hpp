@@ -1013,6 +1013,10 @@ inline int run_openai_http_server(NcEngine& eng,
         if (max_tokens > room) max_tokens = room;
 
         const bool has_images = !image_urls.empty() && eng.has_mmproj();
+        // Image embeddings + their [IMG_END] tokens are forwarded outside prompt_ids; track them for
+        // usage/timings/telemetry accounting (see nc_http_effective_prompt_tokens).
+        int image_embed_tokens = 0;
+        int image_count = 0;
         // Phase 2 concurrent slot allocator (global gen lock dropped): grab an idle slot matching the longest
         // prefix (or LRU among idle slots); return HTTP 503 immediately when all slots are busy.
         const int active_sid = telem.slot_alloc.try_acquire(
@@ -1133,8 +1137,12 @@ inline int run_openai_http_server(NcEngine& eng,
                     if (!img_ok) break;
                     std::vector<uint16_t> img_bf16;
                     int img_toks = 0;
-                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
-                             eng.forward_embeddings_bf16_slot(active_sid, img_bf16.data(), img_toks, false, nullptr, nullptr, err);
+                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err);
+                    if (img_ok) {
+                        image_embed_tokens += img_toks;
+                        ++image_count;
+                        img_ok = eng.forward_embeddings_bf16_slot(active_sid, img_bf16.data(), img_toks, false, nullptr, nullptr, err);
+                    }
                     if (img_ok) {
                         const int img_end_id = 13; // [IMG_END]
                         img_ok = eng.forward_tokens_slot(active_sid, &img_end_id, 1, false, nullptr, nullptr, err);
@@ -1159,10 +1167,14 @@ inline int run_openai_http_server(NcEngine& eng,
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
         eng.set_prefill_progress_cb_slot(active_sid, nullptr, nullptr);
-        stelem.n_prompt_done.store((int)prompt_ids.size(), std::memory_order_relaxed);
+        const int effective_prompt_tokens = nc_http_effective_prompt_tokens(
+            (int)prompt_ids.size(), image_embed_tokens, image_count);
+        stelem.n_prompt.store(effective_prompt_tokens, std::memory_order_relaxed);
+        stelem.n_prompt_done.store(effective_prompt_tokens, std::memory_order_relaxed);
         stelem.kv_used.store(eng.slot_cur_pos(active_sid), std::memory_order_relaxed);
-        if (delta_n > pp_cb_ctx.reported_toks) {
-            const int rem = delta_n - pp_cb_ctx.reported_toks;
+        const int effective_delta_n = effective_prompt_tokens - cache_n;
+        if (effective_delta_n > pp_cb_ctx.reported_toks) {
+            const int rem = effective_delta_n - pp_cb_ctx.reported_toks;
             telem.prompt_tokens_total.fetch_add((uint64_t)rem, std::memory_order_relaxed);
             telem.prompt_us_total.fetch_add((uint64_t)std::max(1.0, pp_ms * 1000.0), std::memory_order_relaxed);
         }
@@ -1440,8 +1452,8 @@ inline int run_openai_http_server(NcEngine& eng,
             eng.save_prefix_checkpoint_slot(active_sid, /*pinned=*/false);
         }
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
-        const int pp_total_n = (int)prompt_ids.size();
-        const int pp_n = delta_n;
+        const int pp_total_n = effective_prompt_tokens;
+        const int pp_n = effective_delta_n;
         const int pred_n = std::max(0, gen_cnt - 1);
         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
