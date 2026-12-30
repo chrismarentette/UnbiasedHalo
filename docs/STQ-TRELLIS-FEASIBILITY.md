@@ -1,5 +1,7 @@
 # STQ-Trellis on gfx1151: feasibility and Wave32 VALU micro-design (halo-opt-4)
 
+> **Update 2026-12-30 (ctmar GO; documentation-veracity):** The 2026-12-18 recommendation below (defer Wave32 trellis kernel; 'if ever built') is superseded for the EXL3 path by the active EXL3 converter/loader/Wave32 kernel project (cards 1ab8e6/dd955f/54aa90/270c54/0405f2/16cab6/dc1438/54b412; host pack/loader/kernel parity merged; W1 LFM3 quant running; W2/W3 node2 device gates pending). This document remains the 2026-12-18 feasibility/ROI reference; do not claim device/perf parity until W2/W3 receipts land.
+
 Read-only design/ROI audit, 2026-12-18. Card: "Evaluate Basalt STQ-Trellis (PAIR1 /
 experts.layout v8, 2.5-3.0 bpw routed experts + dense_i8/head_i8/hc_fp8) on RDNA 3.5 Wave32
 VALU vs UD-Q4_K_XL (Flash-Next) and UD-IQ3_XXS (Qwen4-35B-A3B); estimate net bandwidth
