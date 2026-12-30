@@ -677,12 +677,16 @@ struct strata_context_impl {
     void launch(server_task && task) {
         std::lock_guard<std::mutex> io(engine_io_mtx);
         int bslot = -1;
+        strata_frontend::SlotSelection batch_sel;
         if (batch_mode()) {
             const std::vector<int32_t> prompt_ids = task.tokens.has_mtmd
                 ? std::vector<int32_t>{}
                 : task.tokens.get_text_tokens();
             std::lock_guard<std::mutex> mlk(multislot_mtx);
-            bslot = multislot_router.select_free_slot_for_prompt(prompt_ids);
+            // Donor-aware admission: reuse the free slot with the longest exact cached prompt prefix
+            // (fewest uncached tokens), and carry active-sibling donor metadata when it shares one.
+            batch_sel = multislot_router.pick_slot_for_tokens(prompt_ids);
+            bslot = batch_sel.slot;
         }
         if (batch_mode() && bslot < 0) {
             queue_tasks.defer(std::move(task));
@@ -822,7 +826,9 @@ struct strata_context_impl {
             telemetry.engine_slot_held          = 0;
             telemetry.engine_slot_prompt_n      = 0;
         }
-        SRV_INF("task %d: %s prompt=%d n_predict=%d bslot=%d\n", t.id, header.c_str(), n_prompt, s.n_predict, bslot);
+        SRV_INF("task %d: %s prompt=%d n_predict=%d bslot=%d cached_prefix=%zu active_donor=%d donor_prefix=%zu\n",
+                t.id, header.c_str(), n_prompt, s.n_predict, bslot,
+                batch_sel.cached_prefix_len, batch_sel.active_donor_slot, batch_sel.active_donor_prefix_len);
 
         if (t.params.stream) {
             // the HTTP side sends the 200 and the stream headers on this, before the first token
