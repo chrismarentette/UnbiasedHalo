@@ -142,6 +142,7 @@ struct NcLinearWeight {
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
     bool           q6k_packed = false;    // true when raw stores planar [P1 | P2 | P3] Q6_K (210 B/sb)
+    int            q6k_plane_rows = 0;    // full allocated N used for nc_q6k_plane_layout when q6k_packed
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
@@ -167,13 +168,16 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
                               int M, int K, cudaStream_t stream);
 
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
-                        int64_t total_elems, cudaStream_t stream, bool q6k_packed = false);
+                        int64_t total_elems, cudaStream_t stream, bool q6k_packed = false,
+                        int64_t q6k_plane_sb = 0);
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
-                       int64_t total_elems, cudaStream_t stream, bool q6k_packed = false);
+                       int64_t total_elems, cudaStream_t stream, bool q6k_packed = false,
+                       int64_t q6k_plane_sb = 0);
 
 void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
-                       int64_t total_elems, cudaStream_t stream, bool q6k_packed = false);
+                       int64_t total_elems, cudaStream_t stream, bool q6k_packed = false,
+                       int64_t q6k_plane_sb = 0);
 
 void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,

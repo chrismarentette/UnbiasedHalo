@@ -2046,9 +2046,13 @@ struct NcEngine::Impl {
         const size_t nbytes = (size_t)(total_elems >> 8) * NC_Q6K_SB_BYTES;
         std::string rerr;
         uint8_t* dst = g.dev_alloc<uint8_t>(nbytes, rerr);
-        if (!dst) return false;
+        if (!dst) {
+            (void)cudaGetLastError();  // clear sticky OOM error on graceful fallback
+            return false;
+        }
         nc_repack_q6k_to_planes(buf, dst, total_elems, g.stream);
         if (cudaStreamSynchronize(g.stream) != cudaSuccess) {
+            (void)cudaGetLastError();
             g.dev_free(dst);
             return false;
         }
@@ -2111,6 +2115,7 @@ struct NcEngine::Impl {
         NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), nb, cudaMemcpyHostToDevice));
         if (qt == NcQuantType::Q6_K) {
             out.q6k_packed = try_repack_q6k_gpu(g, out.raw, N, K);
+            out.q6k_plane_rows = out.q6k_packed ? N : 0;
         }
         if (nc_qtype_is_kquant(qt)) kquant_linear_count++;
         if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
@@ -2166,6 +2171,7 @@ struct NcEngine::Impl {
             NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), total_b, cudaMemcpyHostToDevice));
             if (qt == NcQuantType::Q6_K) {
                 out.q6k_packed = try_repack_q6k_gpu(g, out.raw, total_N, K);
+                out.q6k_plane_rows = out.q6k_packed ? total_N : 0;
             }
             if (nc_qtype_is_kquant(qt)) kquant_linear_count += (int)items.size();
             g.max_deq_elems = std::max(g.max_deq_elems, (size_t)total_N * (size_t)K);
@@ -2619,6 +2625,7 @@ struct NcEngine::Impl {
             const size_t tmp_bytes = std::max(want_w1 ? m.eb.raw_w1 : 0u, want_w2 ? m.eb.raw_w2 : 0u);
             uint8_t* d_tmp = nullptr;
             if (cudaMalloc(&d_tmp, tmp_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();  // clear sticky OOM error on graceful fallback
                 // Clean fallback: leave VRAM slots in legacy Q6_K format.
                 return true;
             }
@@ -4587,9 +4594,11 @@ static bool gather_linear_tier(const NcLinearWeight& src, const int32_t* d_ids, 
         nc_gather_rows_bytes(src.raw + src_lay.p3_off, d_ids, row_offset,
                              dst.raw + dst_lay.p3_off, n_rows, (size_t)nsb_row * NC_Q6K_P3_BYTES, stream);
         dst.q6k_packed = true;
+        dst.q6k_plane_rows = n_rows;
     } else {
         nc_gather_rows_bytes(src.raw, d_ids, row_offset, dst.raw, n_rows, rb, stream);
         dst.q6k_packed = false;
+        dst.q6k_plane_rows = 0;
     }
     return true;
 }
@@ -6056,6 +6065,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     w.raw = dst;
                     w.qtype = tgt;
                     w.q6k_packed = (tgt == NcQuantType::Q6_K) ? impl_->try_repack_q6k_gpu(g, w.raw, w.N, w.K) : false;
+                    w.q6k_plane_rows = w.q6k_packed ? w.N : 0;
                     b_before += old_b;
                     b_after  += new_b;
                     rep_cnt++;
@@ -6155,6 +6165,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         g.output_w_tail.qtype = qt_lm_tail;
                         g.output_w_tail.q6k_packed = (qt_lm_tail == NcQuantType::Q6_K)
                             ? impl_->try_repack_q6k_gpu(g, g.output_w_tail.raw, tail_n, K) : false;
+                        g.output_w_tail.q6k_plane_rows = g.output_w_tail.q6k_packed ? tail_n : 0;
                         g.output_w_head_n     = head_n;
                         b_before += old_b;
                         b_after  += head_b + tail_b;

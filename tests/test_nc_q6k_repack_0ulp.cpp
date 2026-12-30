@@ -74,6 +74,7 @@ enum class NegCtlMode {
     FlipP1,
     FlipP2,
     FlipP3,
+    TruncatedSlice,
 };
 
 static int run_parity_case(const char* name, size_t n_rows, size_t nsb_row,
@@ -190,8 +191,10 @@ int main(int argc, char** argv) {
             negctl = NegCtlMode::FlipP2;
         } else if (std::strcmp(argv[1], "--negctl-p3") == 0) {
             negctl = NegCtlMode::FlipP3;
+        } else if (std::strcmp(argv[1], "--negctl-slice") == 0) {
+            negctl = NegCtlMode::TruncatedSlice;
         } else {
-            std::fprintf(stderr, "Usage: %s [--negctl-p1|--negctl-p2|--negctl-p3]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--negctl-p1|--negctl-p2|--negctl-p3|--negctl-slice]\n", argv[0]);
             return 2;
         }
     }
@@ -264,6 +267,77 @@ int main(int argc, char** argv) {
         }
         if (run_parity_case("stride_16x3", kRows, kNsbRow, src, NegCtlMode::None, rng, total_checks) != 0) {
             return 1;
+        }
+    }
+
+    // Case 4: Prefix-slice (truncated N < plane_rows) mirroring draft_out_w = gl_shared.output_w;
+    // draft_out_w.N = env_draft_v. Using plane_rows for nc_q6k_plane_layout MUST match legacy;
+    // using truncated N instead (TruncatedSlice negctl) reads P2/P3 from inside P1 and MUST fail.
+    {
+        constexpr size_t kAllocRows = 64, kSliceRows = 16, kNsbRow = 4;
+        constexpr size_t kAllocSb = kAllocRows * kNsbRow;
+        std::vector<uint8_t> src(kAllocSb * NC_Q6K_SB_BYTES);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)(xorshift32(rng) & 0xFFu);
+        for (size_t sb = 0; sb < kAllocSb; ++sb) {
+            uint16_t h = (uint16_t)(xorshift32(rng) & 0x7BFFu);
+            if ((h & 0x7C00u) == 0x7C00u) h &= 0x7BFFu;
+            std::memcpy(src.data() + sb * NC_Q6K_SB_BYTES + 208u, &h, sizeof(h));
+        }
+        const NcQ6kPlaneLayout alloc_lay = nc_q6k_plane_layout((int64_t)kAllocSb);
+        std::vector<uint8_t> packed(alloc_lay.total_bytes(), 0u);
+        nc_q6k_repack_planes_host(src.data(),
+                                  packed.data() + alloc_lay.p1_off,
+                                  packed.data() + alloc_lay.p2_off,
+                                  packed.data() + alloc_lay.p3_off,
+                                  kAllocSb);
+        const size_t read_rows = kSliceRows;
+        const NcQ6kPlaneLayout read_lay = (negctl == NegCtlMode::TruncatedSlice)
+            ? nc_q6k_plane_layout((int64_t)(read_rows * kNsbRow))
+            : alloc_lay;
+        const uint8_t* p1 = packed.data() + read_lay.p1_off;
+        const uint8_t* p2 = packed.data() + read_lay.p2_off;
+        const uint8_t* p3 = packed.data() + read_lay.p3_off;
+        for (size_t row = 0; row < read_rows; ++row) {
+            for (size_t col = 0; col < kNsbRow; ++col) {
+                const size_t sb = row * kNsbRow + col;
+                const uint8_t* legacy = src.data() + sb * NC_Q6K_SB_BYTES;
+                const float d_ref = f16_to_f32((uint16_t)(legacy[208] | (legacy[209] << 8)));
+                for (int u = 0; u < 16; ++u) {
+                    int qv[4], sc[4];
+                    uint16_t d_bits = 0;
+                    nc_q6k_decode_packed_lane(p1, p2, p3, sb, u, qv, sc, d_bits);
+                    if (f32_to_bits(f16_to_f32(d_bits)) != f32_to_bits(d_ref)) {
+                        std::fprintf(stderr, "FAIL prefix_slice d mismatch row=%zu col=%zu u=%d\n", row, col, u);
+                        return 1;
+                    }
+                    int n = 0, up = 0, sub = 0, sc_idx = 0;
+                    nc_q6k_lane_coords(u, n, up, sub, sc_idx);
+                    (void)sub; (void)sc_idx;
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t word = (uint32_t)qv[k];
+                        for (int b = 0; b < 4; ++b) {
+                            const int q_got = (int)(int8_t)((word >> (8 * b)) & 0xFFu);
+                            const int elem = 128 * n + 4 * up + 32 * k + b;
+                            const int l = elem & 31;
+                            const int is = l >> 4;
+                            const int n_idx = elem >> 7;
+                            const int grp = (elem >> 5) & 3;
+                            const uint8_t ql = legacy[(grp & 1) * 32 + l + n_idx * 64];
+                            const uint8_t qh = legacy[128 + n_idx * 32 + l];
+                            const int q_ref = (int)(((grp >= 2) ? (ql >> 4) : (ql & 0xFu)) | (((qh >> (2 * grp)) & 3u) << 4)) - 32;
+                            const int8_t sc_ref = (int8_t)legacy[192 + n_idx * 8 + is + 2 * grp];
+                            const float y_got = d_ref * (float)(sc[k] * q_got);
+                            const float y_ref = d_ref * (float)(sc_ref * q_ref);
+                            ++total_checks;
+                            if (f32_to_bits(y_got) != f32_to_bits(y_ref)) {
+                                std::fprintf(stderr, "FAIL prefix_slice elem mismatch row=%zu col=%zu u=%d k=%d b=%d\n",
+                                             row, col, u, k, b);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
