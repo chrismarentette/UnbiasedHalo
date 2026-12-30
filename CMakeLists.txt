@@ -2998,6 +2998,17 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(ds4_multislot_test PRIVATE Threads::Threads)
   add_test(NAME ds4_multislot_test COMMAND ds4_multislot_test)
   set_tests_properties(ds4_multislot_test PROPERTIES TIMEOUT 60)
+  # canonical --serve wire protocol (include/strata/serve_proto.hpp): header-only formatter/validator
+  # round-tripped through the real frontend/engine.hpp parser, plus strict --batch + BGEN ERR guard.
+  # Planted negative controls (each MUST fail RED rc=1):
+  #   -DSTRATA_NEGCTL_PROTO_SWAP_DRAFT, -DSTRATA_NEGCTL_PROTO_NEWLINE_INJECT,
+  #   -DSTRATA_NEGCTL_PROTO_TRAILING_BADM, -DSTRATA_NEGCTL_PROTO_LOOSE_BATCH
+  add_executable(test_unify_serve_proto tests/test_unify_serve_proto.cpp)
+  target_include_directories(test_unify_serve_proto PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+  target_compile_features(test_unify_serve_proto PRIVATE cxx_std_20)
+  add_test(NAME test_unify_serve_proto COMMAND test_unify_serve_proto)
+  set_tests_properties(test_unify_serve_proto PROPERTIES TIMEOUT 60)
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
