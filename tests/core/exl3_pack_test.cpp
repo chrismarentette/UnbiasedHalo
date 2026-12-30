@@ -230,6 +230,18 @@ void test_ring_codec() {
     }
     CHECK(xp::ring_words_per_row(3, 160) == 1 + 160 * 3 / 16);
     CHECK(xp::ring_words_per_row(3, 100) == 0);   // 300 % 16 != 0
+    // negctl P2-2: dim*K % 16 != 0 must fail closed (no row_words OOB write/read)
+    {
+        const int K = 1, dim = 17;
+        CHECK(xp::ring_words_per_row(K, dim) == 0);
+        std::vector<uint16_t> states((size_t) dim, 0xffffu);
+        std::vector<uint16_t> row(2, 0xbeefu);   // heap row; old bug wrote row[2]
+        xp::pack_ring_states(K, dim, states.data(), 0x3c00u, row.data());
+        CHECK(row[0] == 0xbeefu && row[1] == 0xbeefu);
+        std::vector<uint16_t> got((size_t) dim, 0xaaaau);
+        xp::unpack_ring_states(K, dim, row.data(), got.data());
+        for (uint16_t v : got) CHECK(v == 0xaaaau);
+    }
 }
 
 void test_matrix_codec() {
@@ -665,6 +677,65 @@ void test_container() {
         replace_once(m2, "\"rows\":4", "\"rows\":1");
         auto bad_ng = rewrite_manifest(good, m2);
         expect_open_fail(bad_ng, "ngram int32-max dim overflow");
+    }
+    {
+        // P2-1: crafted ngram dim=INT64_MAX K=8 must fail closed before signed overflow
+        // (traps under -O0 UBSan if dim*K is computed before validating dim/K).
+        std::string man = manifest_of(good);
+        const std::string nname = "\"name\":\"model.layers.1.ple.ple_embedding.ngram_embedding\"";
+        size_t at = man.find(nname);
+        CHECK(at != std::string::npos);
+        size_t obj_start = at;
+        int bdepth = 0;
+        while (obj_start > 0) {
+            --obj_start;
+            if (man[obj_start] == '}') ++bdepth;
+            else if (man[obj_start] == '{') {
+                if (bdepth == 0) break;
+                --bdepth;
+            }
+        }
+        CHECK(man[obj_start] == '{');
+        size_t obj_end = obj_start;
+        int depth = 0;
+        do {
+            if (man[obj_end] == '{') ++depth;
+            else if (man[obj_end] == '}') --depth;
+            ++obj_end;
+        } while (obj_end < man.size() && depth > 0);
+        auto replace_field = [&](const std::string& key, const std::string& val) {
+            size_t pos = man.find("\"" + key + "\":", obj_start);
+            CHECK(pos != std::string::npos && pos < obj_end);
+            pos += key.size() + 3;
+            size_t end = pos;
+            while (end < obj_end && man[end] != ',' && man[end] != '}') ++end;
+            const size_t old_len = end - pos;
+            man.replace(pos, old_len, val);
+            obj_end += val.size() - old_len;
+        };
+        replace_field("dim", "9223372036854775807");
+        replace_field("K", "8");
+        auto bad_ngmax = rewrite_manifest(good, man);
+        expect_open_fail(bad_ngmax, "ngram dim=INT64_MAX K=8 overflow");
+    }
+    {
+        // P3-1 parity: model_config must be a JSON object (or null)
+        std::string man = manifest_of(good);
+        const std::string key = "\"model_config\":";
+        size_t mc = man.find(key);
+        CHECK(mc != std::string::npos);
+        size_t vstart = mc + key.size();
+        CHECK(vstart < man.size() && man[vstart] == '{');
+        int depth = 0;
+        size_t vend = vstart;
+        do {
+            if (man[vend] == '{') ++depth;
+            else if (man[vend] == '}') --depth;
+            ++vend;
+        } while (vend < man.size() && depth > 0);
+        man.replace(vstart, vend - vstart, "\"not-an-object\"");
+        auto bad_mc = rewrite_manifest(good, man);
+        expect_open_fail(bad_mc, "model_config non-object");
     }
     // ---- writer negctls: duplicate tensor names and unsafe/duplicate aux names must fail
     {

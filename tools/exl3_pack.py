@@ -904,7 +904,9 @@ class PackFile:
                  _is_int(self.manifest.get("version")) and
                  self.manifest.get("version") == FORMAT_VERSION,
                  "manifest: format/version mismatch")
-        self.model_config = self.manifest.get("model_config")
+        mc = self.manifest.get("model_config")
+        _require(mc is None or isinstance(mc, dict), "manifest: model_config is not an object")
+        self.model_config = mc
         self.tensors: dict[str, dict] = {}
         self.matrices: dict[str, dict] = {}
         self.dense: dict[str, dict] = {}

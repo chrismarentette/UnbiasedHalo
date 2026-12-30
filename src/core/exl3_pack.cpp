@@ -817,8 +817,10 @@ int ring_words_per_row(int K, int dim) {
 
 void unpack_ring_states(int K, int dim, const uint16_t* row_words, uint16_t* states) {
     if (K < 1 || K > 8 || dim <= 0 || !row_words || !states) return;
+    const int64_t dk = (int64_t) dim * (int64_t) K;
+    if (dk % 16 != 0) return;
     const uint16_t* stream = row_words + 1;
-    const int64_t words64 = ((int64_t) dim * (int64_t) K) / 16;
+    const int64_t words64 = dk / 16;
     if (words64 <= 0 || words64 > 2147483647LL) return;
     const int64_t words = words64;
     for (int64_t i = 0; i < (int64_t) dim; ++i) {
@@ -839,7 +841,9 @@ void unpack_ring_states(int K, int dim, const uint16_t* row_words, uint16_t* sta
 
 void pack_ring_states(int K, int dim, const uint16_t* states, uint16_t scale_f16_bits, uint16_t* row_words) {
     if (K < 1 || K > 8 || dim <= 0 || !states || !row_words) return;
-    const int64_t words64 = ((int64_t) dim * (int64_t) K) / 16;
+    const int64_t dk = (int64_t) dim * (int64_t) K;
+    if (dk % 16 != 0) return;   // fail closed: row_words layout requires dim*K % 16 == 0
+    const int64_t words64 = dk / 16;
     if (words64 <= 0 || words64 > 2147483647LL) return;
     const int64_t words = words64;
     row_words[0] = scale_f16_bits;
@@ -1333,20 +1337,24 @@ bool PackReader::open(const std::string& path, std::string& err) {
                 err = pfx + err;
                 return false;
             }
-            const int64_t dk = (int64_t) dim * (int64_t) K;
             if (!i32_pos(rows) || !i32_pos(dim) || !i32_nonneg(K) || K < 1 || K > 8 ||
-                !i32_nonneg(k2) || k2 != 2 * K || dk % 16 != 0 || !i32_pos(row_words) ||
+                !i32_nonneg(k2) || k2 != 2 * K || !i32_pos(row_words) ||
                 !i32_pos(num_heads) || row_off < 0 || row_bytes < 0 || hb_off < 0 || hb_bytes < 0 ||
                 ho_off < 0 || ho_bytes < 0 || hv_off < 0 || hv_bytes < 0 || lm_off < 0 || lm_bytes < 0) {
                 err = pfx + "bad ngram shape/K";
                 return false;
             }
-            const int64_t expect_row_words = 1 + dk / 16;
-            if (expect_row_words > kMaxI32 || row_words != expect_row_words) {
+            uint64_t dk = 0;
+            if (!mul_u64((uint64_t) dim, (uint64_t) K, dk) || dk % 16 != 0) {
+                err = pfx + "bad ngram shape/K";
+                return false;
+            }
+            const uint64_t expect_row_words = 1 + dk / 16;
+            if (expect_row_words > (uint64_t) kMaxI32 || (uint64_t) row_words != expect_row_words) {
                 err = pfx + "row_words mismatch";
                 return false;
             }
-            if (row_bytes != (int64_t) 2 * (int64_t) row_words) {
+            if ((uint64_t) row_bytes != 2u * (uint64_t) row_words) {
                 err = pfx + "row_bytes mismatch";
                 return false;
             }

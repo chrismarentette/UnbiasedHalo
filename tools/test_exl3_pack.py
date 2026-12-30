@@ -741,6 +741,11 @@ class ConverterTests(unittest.TestCase):
         ng["row_bytes"] = 536870912
         ng["rows"] = 1
         expect_fail(m, "ngram int32-max dim")
+        # P3-1 parity: model_config must be object or null like C++ PackReader
+        for bad_cfg in ("not-an-object", [1, 2], 123, True, False):
+            m = clone()
+            m["model_config"] = bad_cfg
+            expect_fail(m, f"model_config non-object {bad_cfg!r}")
 
     def test_writer_negctls_python(self):
         rng = np.random.default_rng(33)
