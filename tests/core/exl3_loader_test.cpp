@@ -366,6 +366,17 @@ int main(int argc, char** argv) {
               "CLI parser refuses missing value");
 
         // ---- family hooks
+        {
+            int hcb = -1, hk2 = -1;
+            check(exl3_type_id(0, 3) == 0 && exl3_type_id(1, 5) == 0 && exl3_type_id(0, 7) == 0 &&
+                      exl3_type_id(2, 3) == static_cast<uint16_t>(kExl3TypeBase | (2 << 5) | 3) &&
+                      exl3_type_id(2, 8) == static_cast<uint16_t>(kExl3TypeBase | (2 << 5) | 8) &&
+                      exl3_parse_type_id(static_cast<uint16_t>(kExl3TypeBase | 3), hcb, hk2) == false &&
+                      exl3_parse_type_id(static_cast<uint16_t>(kExl3TypeBase | (1 << 5) | 5), hcb, hk2) == false &&
+                      exl3_parse_type_id(static_cast<uint16_t>(kExl3TypeBase | (2 << 5) | 3), hcb, hk2) &&
+                      hcb == 2 && hk2 == 3,
+                  "half-step type helpers require mul1 (cb=2) and round-trip valid mul1 tags");
+        }
         const Exl3FamilyHooks* lfm = exl3_family_hooks("lfm3");
         const Exl3FamilyHooks* qfn = exl3_family_hooks("qwen4exp");
         check(lfm && lfm->implemented && exl3_family_refusal("lfm3").empty(), "lfm3 family hook implemented");
@@ -752,6 +763,42 @@ int main(int argc, char** argv) {
                   "selection auto-detects canonical single-file EXL3 pack" +
                       (sel_ok ? std::string() : ": " + err));
 
+            // canonical family-empty override validation + single-read content propagation
+            const fs::path garbage_cfg = tmp.path / "canonical-garbage-config.json";
+            const fs::path garbage_tok = tmp.path / "canonical-garbage-tokenizer.json";
+            write_text(garbage_cfg, "not json {{{");
+            write_text(garbage_tok, "garbage tok");
+            std::string gcfg, gtok, gerr;
+            check(!resolve_exl3_assets(cp, garbage_cfg.string(), "", gcfg, gtok, gerr) &&
+                      gerr.find("JSON byte") != std::string::npos,
+                  "canonical family-empty garbage config override refused by resolve_exl3_assets");
+            check(!resolve_exl3_assets(cp, "", garbage_tok.string(), gcfg, gtok, gerr) &&
+                      gerr.find("JSON byte") != std::string::npos,
+                  "canonical family-empty garbage tokenizer override refused by resolve_exl3_assets");
+            Exl3SelectRequest greq;
+            greq.cli.pack = fixture.string();
+            greq.cli.config = garbage_cfg.string();
+            Exl3Selection gsel;
+            check(!select_model_source(greq, gsel, gerr),
+                  "selection refuses canonical family-empty garbage config override");
+            greq.cli.config.clear();
+            greq.cli.tokenizer = garbage_tok.string();
+            check(!select_model_source(greq, gsel, gerr),
+                  "selection refuses canonical family-empty garbage tokenizer override");
+            const fs::path good_cfg_override = tmp.path / "canonical-override-config.json";
+            const fs::path good_tok_override = tmp.path / "canonical-override-tokenizer.json";
+            write_text(good_cfg_override, kValidConfig);
+            write_text(good_tok_override, kValidTokenizer);
+            greq.cli.config = good_cfg_override.string();
+            greq.cli.tokenizer = good_tok_override.string();
+            Exl3Selection osel;
+            const bool ov_ok = select_model_source(greq, osel, gerr);
+            check(ov_ok && osel.config_path == fs::absolute(good_cfg_override).lexically_normal().string() &&
+                      osel.tokenizer_path == fs::absolute(good_tok_override).lexically_normal().string() &&
+                      osel.config_json == kValidConfig && osel.tokenizer_json == kValidTokenizer,
+                  "canonical valid overrides propagate validated content without duplicate reread" +
+                      (ov_ok ? std::string() : ": " + gerr));
+
             // canonical family positive: model_config model_type lfm3 + BPE tokenizer aux
             const fs::path lfm_pack = tmp.path / "canonical-lfm3.exl3pack";
             write_canonical_pack(
@@ -915,6 +962,14 @@ int main(int argc, char** argv) {
             }
             neg_pack("c-bad-bias", mut_man("\"bias_bytes\":512", "\"bias_bytes\":510"),
                      "canonical bias_bytes != 2*n refused", "bias_bytes != 2*n");
+            neg_pack("c-ngram-dim-overflow", mut_man("\"dim\":160", "\"dim\":9223372036854775807"),
+                     "canonical ngram INT64_MAX dim overflow refused", "bad ngram shape/K");
+            neg_pack("c-manifest-align", mut_hdr64(24, t_rd64(good, 24) + 4),
+                     "canonical manifest_offset 8-byte misalignment refused",
+                     "manifest/tables offset not 8-byte aligned");
+            neg_pack("c-tables-align", mut_hdr64(40, t_rd64(good, 40) + 4),
+                     "canonical tables_offset 8-byte misalignment refused",
+                     "manifest/tables offset not 8-byte aligned");
             neg_pack("c-bad-dense-dtype", mut_man("\"dtype\":\"F16\"", "\"dtype\":\"F32\""),
                      "canonical dense shape*dtype mismatch refused", "shape*dtype size");
             neg_pack("c-bad-ngram-codebook", mut_man("\"hash\":{\"codebook\":\"mul1\"", "\"hash\":{\"codebook\":\"mcg\""),

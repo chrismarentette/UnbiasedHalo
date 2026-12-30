@@ -64,8 +64,10 @@ inline bool exl3_valid_k2(int k2) {
     return k2 >= 2 && k2 <= 16 && (k2 % 2 == 0);
 }
 inline double exl3_K_of_k2(int k2) { return k2 / 2.0; }
+inline bool exl3_half_step_k2(int k2) { return k2 == 3 || k2 == 5 || k2 == 7; }
 inline uint16_t exl3_type_id(int cb, int k2) {
     if (cb < 0 || cb > 2 || !exl3_valid_k2(k2)) return 0;
+    if (exl3_half_step_k2(k2) && cb != 2) return 0;  // half-steps require mul1 (cb=2)
     return static_cast<uint16_t>(kExl3TypeBase | (static_cast<uint16_t>(cb) << 5) | static_cast<uint16_t>(k2));
 }
 inline bool exl3_parse_type_id(uint16_t type_id, int& cb, int& k2) {
@@ -73,6 +75,7 @@ inline bool exl3_parse_type_id(uint16_t type_id, int& cb, int& k2) {
     const int c = (type_id >> 5) & 3;
     const int k = type_id & 31;
     if (c > 2 || !exl3_valid_k2(k)) return false;
+    if (exl3_half_step_k2(k) && c != 2) return false;  // half-steps require mul1 (cb=2)
     if ((type_id & ~static_cast<uint16_t>(kExl3TypeBase | (3 << 5) | 31)) != 0) return false;
     cb = c;
     k2 = k;

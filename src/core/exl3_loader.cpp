@@ -1162,15 +1162,19 @@ bool load_canonical_pack(const fs::path& canonical_path, Exl3Pack& out, std::str
         err = "pack: bad data_offset";
         return false;
     }
+    if (manifest_offset < kExl3CanonicalHeaderBytes || tables_offset < kExl3CanonicalHeaderBytes) {
+        err = "pack: section overlaps header";
+        return false;
+    }
+    if ((manifest_offset % 8u) != 0 || (tables_offset % 8u) != 0) {
+        err = "pack: manifest/tables offset not 8-byte aligned";
+        return false;
+    }
     if (!canonical_range(manifest_offset, manifest_bytes, kExl3CanonicalHeaderBytes, file_bytes, false, "manifest",
                          err))
         return false;
     if (!canonical_range(tables_offset, tables_bytes, kExl3CanonicalHeaderBytes, file_bytes, false, "tables", err))
         return false;
-    if (manifest_offset < kExl3CanonicalHeaderBytes || tables_offset < kExl3CanonicalHeaderBytes) {
-        err = "pack: section overlaps header";
-        return false;
-    }
     if (manifest_bytes && tables_bytes) {
         uint64_t m_end = 0, t_end = 0;
         if (add_u64(manifest_offset, manifest_bytes, m_end) && add_u64(tables_offset, tables_bytes, t_end) &&
@@ -1470,20 +1474,25 @@ bool load_canonical_pack(const fs::path& canonical_path, Exl3Pack& out, std::str
                 !canon_j_int(t, "placement", po, pfx, err) ||
                 !canon_j_bool(t, "swappable", swappable, pfx, err))
                 return false;
-            const int64_t dk = dim * K;
             if (!canon_i32_pos(rows) || !canon_i32_pos(dim) || !canon_i32_nonneg(K) || K < 1 || K > 8 ||
-                !canon_i32_nonneg(k2) || k2 != 2 * K || dk % 16 != 0 || !canon_i32_pos(row_words) ||
+                !canon_i32_nonneg(k2) || k2 != 2 * K || !canon_i32_pos(row_words) ||
                 !canon_i32_pos(num_heads) || row_off < 0 || row_bytes < 0 || hb_off < 0 || hb_bytes < 0 ||
                 ho_off < 0 || ho_bytes < 0 || hv_off < 0 || hv_bytes < 0 || lm_off < 0 || lm_bytes < 0) {
                 err = pfx + "bad ngram shape/K";
                 return false;
             }
-            const int64_t expect_row_words = 1 + dk / 16;
-            if (expect_row_words > std::numeric_limits<int32_t>::max() || row_words != expect_row_words) {
+            uint64_t dk = 0;
+            if (!mul_u64(static_cast<uint64_t>(dim), static_cast<uint64_t>(K), dk) || dk % 16 != 0) {
+                err = pfx + "bad ngram shape/K";
+                return false;
+            }
+            const uint64_t expect_row_words = 1 + dk / 16;
+            if (expect_row_words > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+                static_cast<uint64_t>(row_words) != expect_row_words) {
                 err = pfx + "row_words mismatch";
                 return false;
             }
-            if (row_bytes != 2 * row_words) {
+            if (static_cast<uint64_t>(row_bytes) != 2u * static_cast<uint64_t>(row_words)) {
                 err = pfx + "row_bytes mismatch";
                 return false;
             }
@@ -2222,10 +2231,15 @@ bool load_exl3_pack(const std::string& path, Exl3Pack& out, std::string& err) {
     return true;
 }
 
-bool resolve_exl3_assets(const Exl3Pack& pack, const std::string& config_override,
-                         const std::string& tokenizer_override, std::string& config_out,
-                         std::string& tokenizer_out, std::string& err) {
+namespace {
+
+bool resolve_exl3_assets_impl(const Exl3Pack& pack, const std::string& config_override,
+                              const std::string& tokenizer_override, std::string& config_out,
+                              std::string& tokenizer_out, std::string& config_json_out,
+                              std::string& tokenizer_json_out, std::string& err) {
     err.clear();
+    config_json_out.clear();
+    tokenizer_json_out.clear();
     std::error_code ec;
     auto normalize = [&](const std::string& p) { return fs::absolute(fs::path(p)).lexically_normal(); };
     Exl3Pack view = pack;
@@ -2308,6 +2322,13 @@ bool resolve_exl3_assets(const Exl3Pack& pack, const std::string& config_overrid
         tokenizer_out = tokenizer.string();
     }
 
+    if (canonical) {
+        // Validate config/tokenizer JSON for ALL canonical packs, including overrides on family-less packs.
+        if (!validate_metadata_json_object(view.config_json, view.config_source, err)) return false;
+        if (!validate_metadata_json_object(view.tokenizer_json, view.tokenizer_source, err)) return false;
+        config_json_out = view.config_json;
+        tokenizer_json_out = view.tokenizer_json;
+    }
     if (view.manifest.family.empty()) {
         // Canonical packs without a declared family/model_type are structurally validated only (no family hook).
         if (!canonical) {
@@ -2322,7 +2343,21 @@ bool resolve_exl3_assets(const Exl3Pack& pack, const std::string& config_overrid
         return false;
     }
     if (!hook->validate(view, err)) return false;
+    if (!canonical) {
+        if (view.config_embedded) config_json_out = view.config_json;
+        if (view.tokenizer_embedded) tokenizer_json_out = view.tokenizer_json;
+    }
     return true;
+}
+
+}  // namespace
+
+bool resolve_exl3_assets(const Exl3Pack& pack, const std::string& config_override,
+                         const std::string& tokenizer_override, std::string& config_out,
+                         std::string& tokenizer_out, std::string& err) {
+    std::string config_json, tokenizer_json;
+    return resolve_exl3_assets_impl(pack, config_override, tokenizer_override, config_out, tokenizer_out,
+                                    config_json, tokenizer_json, err);
 }
 
 // ---- CLI / env selection ------------------------------------------------------------------------------------
@@ -2499,7 +2534,9 @@ bool select_model_source(const Exl3SelectRequest& req, Exl3Selection& out, std::
         Exl3Pack pack_obj;
         if (!load_exl3_pack(source_path, pack_obj, err)) return false;
         std::string cfg, tok;
-        if (!resolve_exl3_assets(pack_obj, config, tokenizer, cfg, tok, err)) return false;
+        if (!resolve_exl3_assets_impl(pack_obj, config, tokenizer, cfg, tok, out.config_json,
+                                      out.tokenizer_json, err))
+            return false;
         out.format = ModelSourceFormat::Exl3Pack;
         out.pack_schema = pack_obj.schema;
         out.pack_path = pack_obj.pack_path;
@@ -2509,17 +2546,6 @@ bool select_model_source(const Exl3SelectRequest& req, Exl3Selection& out, std::
         out.family = pack_obj.manifest.family;
         out.config_path = cfg;
         out.tokenizer_path = tok;
-        out.config_json = pack_obj.config_json;
-        out.tokenizer_json = pack_obj.tokenizer_json;
-        if (!config.empty() && !cfg.empty()) {
-            if (!read_text_file(fs::path(cfg), out.config_json, err)) return false;
-        }
-        if (!tokenizer.empty() && !tok.empty()) {
-            fs::path tpath(tok);
-            std::error_code ec;
-            if (fs::is_directory(tpath, ec)) tpath = tpath / "tokenizer.json";
-            if (!read_text_file(tpath, out.tokenizer_json, err)) return false;
-        }
         out.exl3_validated = true;
         return true;
     }

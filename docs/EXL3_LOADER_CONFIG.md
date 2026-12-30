@@ -1,7 +1,7 @@
 # EXL3 loader & config surface (cards `16cab6` + `54b412`, workstream f)
 
 Status: **host-side loader/config boundary reconciled with the canonical full EXL3 pack v1 schema
-(`feat/dd955f-exl3-packfmt` @ `7decf201a`, `docs/EXL3_PACK_FORMAT.md`) on `feat/54b412-exl3-loader-v2`
+(`feat/dd955f-exl3-packfmt` @ `4469d7e75`, `docs/EXL3_PACK_FORMAT.md`) on `feat/54b412-exl3-loader-v2`
 off `main` `e0f4abfa4`. CPU-only synthetic + canonical-fixture tests pass; no engine decode integration,
 no GPU/device test, no model/weight download.**
 
@@ -20,7 +20,7 @@ Owned files in this workstream:
 | `include/strata/exl3_loader.hpp` | public contract: schema tag, canonical header/type constants, canonical descriptors, legacy descriptors, family hooks, CLI/env selection API |
 | `src/core/exl3_loader.cpp` | fail-closed canonical single-file parser/validator + legacy directory adapter + selection implementation (strict small JSON reader, no external deps) |
 | `tests/core/exl3_loader_test.cpp` | synthetic legacy-pack positive tests/negctls + canonical packfmt fixture cross-check + canonical builder negctls; `--check PACK` CLI mode |
-| `tests/data/exl3/synthetic.exl3pack` | canonical packfmt fixture cross-check copy (identical blob from packfmt @ `7decf201a`, sha256 `0b64f132a1332f96fd5ee239e8c48749e602c734771e15da6e86b041c37ba5ce`) |
+| `tests/data/exl3/synthetic.exl3pack` | canonical packfmt fixture cross-check copy (identical blob from packfmt @ `4469d7e75`, sha256 `0b64f132a1332f96fd5ee239e8c48749e602c734771e15da6e86b041c37ba5ce`) |
 | `CMakeLists.txt` | registers `exl3_loader_test` under `STRATA_BUILD_TESTS` (unchanged by 54b412) |
 | `docs/EXL3_LOADER_CONFIG.md` | this contract/design/evidence record |
 
@@ -48,16 +48,17 @@ read**.
 | 12 | 4 | header_bytes | exactly `80` |
 | 16 | 4 | flags | exactly `0` |
 | 20 | 4 | reserved0 | exactly `0` |
-| 24 | 8 | manifest_offset | `>= 80`, range inside file |
+| 24 | 8 | manifest_offset | `>= 80`, 8-byte aligned, range inside file |
 | 32 | 8 | manifest_bytes | `<= 64 MiB` loader metadata cap, range inside file |
-| 40 | 8 | tables_offset | `>= 80`, range inside file |
+| 40 | 8 | tables_offset | `>= 80`, 8-byte aligned, range inside file |
 | 48 | 8 | tables_bytes | range inside file |
 | 56 | 8 | data_offset | `>= 80`, `<= file_bytes`, exact multiple of `alignment` |
 | 64 | 8 | file_bytes | must equal actual file size |
 | 72 | 4 | alignment | power of two in `[16, 1 MiB]` |
 | 76 | 4 | reserved1 | exactly `0` |
 
-Manifest and tables sections must not overlap (when both non-empty). No range arithmetic may wrap
+Manifest and tables section starts must be 8-byte aligned (`PackWriter` emits 8-byte aligned
+tables/manifest; readers enforce it) and must not overlap (when both non-empty). No range arithmetic may wrap
 uint64. EOF/size is taken from the same open `ifstream` used for the header, manifest, table records
 and embedded sidecar reads (TOCTOU-safe single-handle validation).
 
@@ -89,7 +90,9 @@ after `data_offset`):
   `signs_bytes==groups*256*2`; row span `rows*row_bytes` and signs range in bounds.
 - `exl3_ngram_table`: `rows,dim,K,k2,row_words,row_offset,row_bytes,num_heads`,
   `head_bias_offset/bytes`, `head_offsets_offset/bytes`, `head_vocab_sizes_offset/bytes`,
-  `layer_multipliers_offset/bytes`, `placement`, optional `swappable` default true. `dim*K % 16 == 0`,
+  `layer_multipliers_offset/bytes`, `placement`, optional `swappable` default true. Shape/K fields
+  are range-checked **before** computing `dim*K`, then `dim*K` is multiplied with checked uint64
+  arithmetic (`dim*K % 16 == 0`), matching packfmt r4;
   `row_words==1+dim*K/16`, `row_bytes==2*row_words`, `head_bias_bytes==num_heads*dim*2`,
   `head_offsets/vocab_sizes_bytes==num_heads*8`, `layer_multipliers_bytes % 8 == 0`; all aux and row
   ranges in bounds. Optional `hash` must be an object; if its `codebook` field is present it must be
@@ -140,8 +143,9 @@ checks, and explicit family refusal before payload validation.
 
 - `Exl3PackSchema { LegacyDirectoryV1, CanonicalSingleFileV1 }`; `Exl3Pack::schema` is always set.
 - Canonical constants: `kExl3CanonicalMagic`, `kExl3CanonicalHeaderBytes=80`, alignment/type/embed
-  constants; inline helpers `exl3_valid_k2`, `exl3_K_of_k2`, `exl3_type_id`, `exl3_parse_type_id`,
-  `exl3_canonical_matrix_bytes`.
+  constants; inline helpers `exl3_valid_k2`, `exl3_K_of_k2`, `exl3_half_step_k2`, `exl3_type_id`,
+  `exl3_parse_type_id`, `exl3_canonical_matrix_bytes`. `exl3_type_id`/`exl3_parse_type_id` enforce
+  the half-step rule (`k2` 3/5/7 requires `cb=2` mul1), consistent with the manifest/expert loaders.
 - Canonical descriptors on `Exl3Pack`: `matrices` (`Exl3MatrixDesc`), `dense` (`Exl3DenseDesc`),
   `embeddings` (`Exl3EmbeddingDesc` with `Exl3EmbeddingKind`), `expert_layouts`
   (`Exl3ExpertLayoutDesc` with `Exl3ExpertRecord`/`Exl3ExpertRole`), `aux_files`
@@ -154,6 +158,8 @@ checks, and explicit family refusal before payload validation.
 - `resolve_exl3_assets(pack, config_override, tokenizer_override, ...)`: CLI/env overrides replace
   embedded/pack assets for either schema; without overrides canonical returns empty path outputs
   (content is embedded in `Exl3Pack`/`Exl3Selection` json fields) while legacy returns resolved paths.
+  Canonical config/tokenizer overrides are always validated as JSON objects, including on
+  family-less packs; selection propagates the single validated read (no duplicate reread/TOCTOU gap).
 - `Exl3Selection` adds `pack_schema`, `pack_path`, `config_json`, `tokenizer_json`; `model_path` is
   the canonical pack file for canonical schema and the pack root for legacy.
 
@@ -225,33 +231,42 @@ unchanged by 54b412).
 | anything else | — | — | refused with explicit "unsupported EXL3 model family (architecture '...')" naming known hooks |
 
 Adding a family later means adding a hook (`implemented=true` + validator) and tests; no silent
-fallback exists. Family refusal happens before payload-file/payload validation so a `qwen4exp` pack
-fails with the explicit not-implemented error rather than a config mismatch. Canonical packs that
-declare no family/model_type skip family-specific validation only after full structural validation.
+fallback exists. Refusal order differs by schema: the legacy directory adapter refuses an
+unknown/`qwen4exp` family before container payload validation; a canonical single-file pack is
+structurally validated first (header, manifest, descriptors, aux config/tokenizer JSON objects),
+then its derived/declared family is refused before any family-specific config validation, so a
+`qwen4exp` pack fails with the explicit not-implemented error rather than a config mismatch.
+Canonical packs that declare no family/model_type skip family-specific validation only after full
+structural validation and still require valid JSON-object config/tokenizer sidecars.
 
 ## 7. Verification evidence (node3, host-only)
 
 Executed in this worktree (no GPU, no downloads, no model weights):
 
 - `g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude tests/core/exl3_loader_test.cpp src/core/exl3_loader.cpp -o /tmp/exl3_loader_test && /tmp/exl3_loader_test`
-  -> `ALL PASSED` (123 checks).
+  -> `ALL PASSED` (132 checks).
 - `/tmp/exl3_loader_test --check tests/data/exl3/synthetic.exl3pack`
   -> `EXL3 pack OK: ... schema=canonical family= exl3_tensors=4 dense_tensors=1 embeddings=2 expert_layouts=1 aux_files=3 exl3_bytes=49152 dense_bytes=512`.
-- Canonical fixture cross-check (`tests/data/exl3/synthetic.exl3pack`, packfmt @ `7decf201a`):
+- Canonical fixture cross-check (`tests/data/exl3/synthetic.exl3pack`, packfmt @ `4469d7e75`):
   loads via direct single-file path, auto-detection and `--check`; asserts 4 matrices
   (including half-step k2=3 mul1, mcg K3, mul1 K4 with 512-byte bias), 1 dense F16, token embedding
   (K2, 8x256, signs 512), ngram table (K2, 16x160, 4 heads, mul1 hash codec), v8 expert layout
   (2 mixed-rate experts: gu K3/down K2 and gu K4/down K1.5), embedded config/tokenizer/raw manifest.
   Canonical negctls cover bad magic, truncation, version/header_bytes/flags/reserved/alignment/
-  file_bytes/data_offset, manifest/tables overlap, manifest below header, malformed JSON, wrong
-  format/version, invalid k2=9, half-step non-mul1 cb, type_id mismatch, bias_bytes mismatch,
+  file_bytes/data_offset, manifest/tables 8-byte misalignment, manifest/tables overlap, manifest
+  below header, malformed JSON, wrong format/version, invalid k2=9, half-step non-mul1 cb, type_id
+  mismatch, ngram `dim=INT64_MAX, K=8` overflow (UBSan -O0 adversarial), bias_bytes mismatch,
   dense shape*dtype mismatch, ngram non-mul1 hash codebook, duplicate names, unknown kind, unsafe
   aux traversal, duplicate aux, expert table outside tables section, invalid expert type tag,
   non-zero expert flags/reserved, plus canonical LFM3 config/tokenizer positive, aux config
-  fallback, qwen4exp refusal, unknown declared family refusal, and missing config/tokenizer aux.
+  fallback, qwen4exp refusal, unknown declared family refusal, missing config/tokenizer aux,
+  family-empty garbage config/tokenizer override refusal (resolve + selection), valid canonical
+  override content propagation, and half-step type-helper tests.
 - Legacy adapter tests from 16cab6 remain in full (valid pack, asset overrides, CLI/env precedence,
   auto-detection, family hooks + 40+ manifest/container/path/symlink/JSON-depth/64 MiB-cap negctls).
 - `python3 tools/check_switches.py .` -> `PASS: 852 registered switches == 852 literal env reads, ceiling 852 ... 25 dynamic-name read sites not gated`.
+- UBSan (`-fsanitize=undefined -fno-sanitize-recover=undefined`, `-O1` and adversarial ngram-overflow
+  probe under `-O0`) passes; the adversarial `dim=INT64_MAX, K=8` manifest is refused fail-closed.
 - No `cmake` full build or GPU/device test was run (card policy: node3 light code/unit tests only).
 
 ## 8. Explicitly not done / blockers
