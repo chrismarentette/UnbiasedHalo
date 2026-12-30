@@ -2144,6 +2144,28 @@ void mla_vup_dec(hipStream_t s, int fmt, const void* kv_b, const __half* ctx, co
 
 namespace {
 
+// Helper: load 8 int8 quants + UE4M3/FP16 scale from a 32-elem Q8 block using 4 lanes/block (coalesced uint32 reads)
+// into 4 packed half2 words (exact for v_dot2_f32_f16 / h2_dot_f32).
+__device__ __forceinline__ void mla_q8_unpack8_h2(int fmt, const uint8_t* blk, int sub, uint32_t (&wp)[4], float& d) {
+    uint32_t u0, u1;
+    if (fmt == HY4_FMT_Q8_0_ROCMFPX) {
+        d = ue4m3_to_f32_rocmfpx(blk[32]);
+        memcpy(&u0, blk + sub * 8, 4);
+        memcpy(&u1, blk + sub * 8 + 4, 4);
+    } else {
+        d = fp16_to_f32_hy4(hy4_ld_u16_le(blk));
+        memcpy(&u0, blk + 2 + sub * 8, 4);
+        memcpy(&u1, blk + 2 + sub * 8 + 4, 4);
+    }
+    const uint32_t x0 = u0 ^ 0x80808080u;
+    const uint32_t x1 = u1 ^ 0x80808080u;
+    const uint32_t mag = h2_splat(1152.0f);
+    wp[0] = h2_sub(0x64006400u | (x0 & 0xFFu) | ((x0 & 0xFF00u) << 8), mag);
+    wp[1] = h2_sub(0x64006400u | ((x0 >> 16) & 0xFFu) | ((x0 >> 8) & 0xFF0000u), mag);
+    wp[2] = h2_sub(0x64006400u | (x1 & 0xFFu) | ((x1 & 0xFF00u) << 8), mag);
+    wp[3] = h2_sub(0x64006400u | ((x1 >> 16) & 0xFFu) | ((x1 >> 8) & 0xFF0000u), mag);
+}
+
 // Helper: load 8 int8 quants + UE4M3/FP16 scale from a 32-elem Q8 block using 4 lanes/block (coalesced uint32 reads).
 __device__ __forceinline__ void mla_q8_unpack8(int fmt, const uint8_t* blk, int sub, float (&w)[8], float& d) {
     uint32_t u0, u1;
@@ -2207,12 +2229,23 @@ __global__ void __launch_bounds__(256) k_prep_q_dec_gguf_mt(int fmt, const uint8
                     float w[8], d = 0.0f;
                     mla_q8_unpack8(fmt, blk, sub, w, d);
                     const int base_i = (ib_lane << 5) + sub * 8;
-                    for (int mm = 0; mm < mcnt; ++mm) {
-                        const float* qblk = q_b + ((size_t)(m0 + mm) * NH + h) * MLA_QHEAD + base_i;
-                        float bsum = 0.0f;
+                    if (mcnt == MT) {
 #pragma unroll
-                        for (int j = 0; j < 8; ++j) bsum += w[j] * qblk[j];
-                        sum[mm] += d * bsum;
+                        for (int mm = 0; mm < MT; ++mm) {
+                            const float* qblk = q_b + ((size_t)(m0 + mm) * NH + h) * MLA_QHEAD + base_i;
+                            float bsum = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) bsum += w[j] * qblk[j];
+                            sum[mm] += d * bsum;
+                        }
+                    } else {
+                        for (int mm = 0; mm < mcnt; ++mm) {
+                            const float* qblk = q_b + ((size_t)(m0 + mm) * NH + h) * MLA_QHEAD + base_i;
+                            float bsum = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) bsum += w[j] * qblk[j];
+                            sum[mm] += d * bsum;
+                        }
                     }
                 }
                 mla_wave_barrier();
@@ -2288,16 +2321,51 @@ __global__ void __launch_bounds__(256) k_vup_dec_gguf_mt(int fmt, const uint8_t*
             for (int q = lane; q < n4; q += 32) d4[q] = r4[q];
             mla_wave_barrier();
             const uint8_t* rbase = reinterpret_cast<const uint8_t*>(sv[wave]) + mis;
+            const bool c_aligned = (((uintptr_t)ctx & 15u) == 0u);
             for (int ib = ib_lane; ib < (MLA_KV_LORA >> 5); ib += 8) {
-                float w[8], d = 0.0f;
-                mla_q8_unpack8(fmt, rbase + (size_t)ib * (size_t)bb, sub, w, d);
+                uint32_t wp[4];
+                float d = 0.0f;
+                mla_q8_unpack8_h2(fmt, rbase + (size_t)ib * (size_t)bb, sub, wp, d);
                 const int base_c = (ib << 5) + sub * 8;
-                for (int mm = 0; mm < mcnt; ++mm) {
-                    const __half* cblk = ctx + ((size_t)(m0 + mm) * NH + h) * MLA_KV_LORA + base_c;
-                    float bsum = 0.0f;
+                if (mcnt == MT) {
 #pragma unroll
-                    for (int k = 0; k < 8; ++k) bsum += w[k] * __half2float(cblk[k]);
-                    sum[mm] += d * bsum;
+                    for (int mm = 0; mm < MT; ++mm) {
+                        const __half* cblk = ctx + ((size_t)(m0 + mm) * NH + h) * MLA_KV_LORA + base_c;
+                        uint4 xv;
+                        if (c_aligned) {
+                            xv = *reinterpret_cast<const uint4*>(cblk);
+                        } else {
+                            uint16_t h8[8];
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) h8[k] = __half_as_ushort(cblk[k]);
+                            xv = make_uint4((uint32_t)h8[0] | ((uint32_t)h8[1] << 16), (uint32_t)h8[2] | ((uint32_t)h8[3] << 16),
+                                            (uint32_t)h8[4] | ((uint32_t)h8[5] << 16), (uint32_t)h8[6] | ((uint32_t)h8[7] << 16));
+                        }
+                        float p = h2_dot_f32(wp[0], xv.x, 0.f);
+                        p = h2_dot_f32(wp[1], xv.y, p);
+                        p = h2_dot_f32(wp[2], xv.z, p);
+                        p = h2_dot_f32(wp[3], xv.w, p);
+                        sum[mm] += d * p;
+                    }
+                } else {
+                    for (int mm = 0; mm < mcnt; ++mm) {
+                        const __half* cblk = ctx + ((size_t)(m0 + mm) * NH + h) * MLA_KV_LORA + base_c;
+                        uint4 xv;
+                        if (c_aligned) {
+                            xv = *reinterpret_cast<const uint4*>(cblk);
+                        } else {
+                            uint16_t h8[8];
+#pragma unroll
+                            for (int k = 0; k < 8; ++k) h8[k] = __half_as_ushort(cblk[k]);
+                            xv = make_uint4((uint32_t)h8[0] | ((uint32_t)h8[1] << 16), (uint32_t)h8[2] | ((uint32_t)h8[3] << 16),
+                                            (uint32_t)h8[4] | ((uint32_t)h8[5] << 16), (uint32_t)h8[6] | ((uint32_t)h8[7] << 16));
+                        }
+                        float p = h2_dot_f32(wp[0], xv.x, 0.f);
+                        p = h2_dot_f32(wp[1], xv.y, p);
+                        p = h2_dot_f32(wp[2], xv.z, p);
+                        p = h2_dot_f32(wp[3], xv.w, p);
+                        sum[mm] += d * p;
+                    }
                 }
             }
             mla_wave_barrier();
@@ -2340,12 +2408,14 @@ __global__ void __launch_bounds__(256) k_vup_dec_gguf_mt(int fmt, const uint8_t*
 void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* k_b, float k_scale, const float* q_b, __half* qa, int M, int NH, int p0, float theta, TreePos tp, const int* p0_dev, const TreePos* tp_dev) {
     if (M <= 1) hipLaunchKernelGGL((k_prep_q_dec_gguf_mt<1>), dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
     else if (M <= 4) hipLaunchKernelGGL((k_prep_q_dec_gguf_mt<4>), dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
+    else if (M <= 6) hipLaunchKernelGGL((k_prep_q_dec_gguf_mt<6>), dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
     else hipLaunchKernelGGL((k_prep_q_dec_gguf_mt<8>), dim3(NH, MLA_KV_LORA / 8), dim3(256), 0, s, fmt, (const uint8_t*)k_b, k_scale, q_b, qa, M, NH, p0, theta, tp, p0_dev, tp_dev);
 }
 
 void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* v_b, float v_scale, const __half* ctx, const float* gate, __half* o, int M, int NH) {
     if (M <= 1) hipLaunchKernelGGL((k_vup_dec_gguf_mt<1>), dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
     else if (M <= 4) hipLaunchKernelGGL((k_vup_dec_gguf_mt<4>), dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
+    else if (M <= 6) hipLaunchKernelGGL((k_vup_dec_gguf_mt<6>), dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
     else hipLaunchKernelGGL((k_vup_dec_gguf_mt<8>), dim3(NH, MLA_VHEAD / 8), dim3(256), 0, s, fmt, (const uint8_t*)v_b, v_scale, ctx, gate, o, M, NH);
 }
 

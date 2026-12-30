@@ -197,6 +197,11 @@ HY4_GGUF_HD uint32_t hy4_ld_u32_le(const uint8_t* p) {
 
 // IEEE-754 binary16 -> binary32 (exact for normals, subnormals, zero, inf, NaN)
 HY4_GGUF_HD float fp16_to_f32_hy4(uint16_t h) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<float>(__builtin_bit_cast(_Float16, h));
+#elif defined(__CUDA_ARCH__)
+    return __half2float(__ushort_as_half(h));
+#else
     const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu;
     uint32_t man = h & 0x3FFu;
@@ -219,6 +224,7 @@ HY4_GGUF_HD float fp16_to_f32_hy4(uint16_t h) {
         bits = sign | ((exp + 112u) << 23) | (man << 13);
     }
     return hy4_u32_as_f32(bits);
+#endif
 }
 
 // IEEE-754 bfloat16 -> binary32
@@ -236,22 +242,16 @@ HY4_GGUF_HD bool rocmfpx_scale_is_valid_hy4(uint8_t e) {
 //   exp >  0 -> (8 + man) * 2^(exp - 11) == IEEE-754 ((exp + 119) << 23) | (man << 20)
 //   e > 0x7E -> 0.0f
 HY4_GGUF_HD float ue4m3_to_f32_rocmfpx(uint8_t e) {
-    if (e > 0x7Eu) return 0.0f;
     const uint32_t exp = (uint32_t)((e >> 3) & 0x0Fu);
     const uint32_t man = (uint32_t)(e & 0x07u);
-    if (exp == 0u) {
 #ifdef STRATA_NEGCTL_HY4_GGUF_BAD_SCALE
-        return (float)man * (1.0f / 512.0f);
+    const float sub = (float)man * (1.0f / 512.0f);
+    const float nrm = hy4_u32_as_f32(((exp + 120u) << 23) | (man << 20));
 #else
-        return (float)man * (1.0f / 1024.0f);
+    const float sub = (float)man * (1.0f / 1024.0f);
+    const float nrm = hy4_u32_as_f32(((exp + 119u) << 23) | (man << 20));
 #endif
-    }
-#ifdef STRATA_NEGCTL_HY4_GGUF_BAD_SCALE
-    const uint32_t bits = ((exp + 120u) << 23) | (man << 20);
-#else
-    const uint32_t bits = ((exp + 119u) << 23) | (man << 20);
-#endif
-    return hy4_u32_as_f32(bits);
+    return (e <= 0x7Eu) ? ((exp == 0u) ? sub : nrm) : 0.0f;
 }
 
 // Exact ROCmFP4 Codebook10: [0, 1, 2, 3, 4, 6, 8, 10, 0, -1, -2, -3, -4, -6, -8, -10]
