@@ -1,10 +1,10 @@
-// src/poly/qwen35.hpp - Qwen3.5 and Qwen3.6 with routed experts (llama.cpp architecture "qwen35moe"), and the models
-// trained from them.
+// src/poly/qwen35.hpp - Qwen3.5 and Qwen3.6 with routed experts (llama.cpp architecture "qwen35moe"), the models
+// trained from them, and dense Qwen3.8-27B (llama.cpp architecture "qwen35").
 //
 // One residual stream.  Three layers in four have a recurrent attention, the gated delta net; the fourth has
 // attention over the keys and values of every token so far, with a rotary embedding and a gate on its output.
-// Every layer's FFN is routed experts with a gated shared one.  One more block after the model's, with the plain
-// attention, guesses a token ahead.
+// A qwen35moe layer's FFN is routed experts with a gated shared one; a dense qwen35 layer's is a SwiGLU MLP
+// (ffn_gate/ffn_up/ffn_down).  One more block after the model's, with the plain attention, guesses a token ahead.
 #pragma once
 
 #include "engine.hpp"
@@ -35,6 +35,7 @@ protected:
     int streams() const override { return 1; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
+    void draft_step(int32_t token, int i) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
@@ -65,9 +66,11 @@ private:
         int8_t*   v_codes  = nullptr;
         uint16_t* v_scales = nullptr;
         Dev sh_gate_inp;   ///< the shared expert's gate
+        Dev ffn_gate, ffn_up, ffn_down;   ///< the dense FFN (n_expert_ == 0)
     };
 
     void gdn(Block& B, int n);
+    void dense_mlp(const Block& B, int il, int n);
     void attn(Block& B, int64_t pos, int n);
     void attn_rows(Block& B, int n);
     void attn_store(Block& B, int64_t pos, int n);

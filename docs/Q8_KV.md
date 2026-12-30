@@ -117,7 +117,7 @@ The three run configs (`strata-tiel.json`, `strata-ornith.json` and `strata-occa
 - `glm5next` / GLM 5.3 Flash (`dsa_attend`): its attention is not the one this cache quantizes, so `--kv q8_0`
   is not offered for it.
 - **Gemma 4 is out of v1.** `--kv q8_0` with a `gemma4` file is rejected cleanly at load
-  (`--kv q8_0 is only supported for qwen35moe models in v1; this is a 'gemma4' model`), not run.
+  (`--kv q8_0 is only supported for qwen35moe and qwen35 models in v1; this is a 'gemma4' model`), not run.
 - ROCm/HIP: the same kernels, measured below on an AMD card (it was rejected on HIP until that was done).
 - The default path stays byte-identical to the last release.
 

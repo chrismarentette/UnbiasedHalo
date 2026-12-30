@@ -1,5 +1,5 @@
-// src/poly/qwen35.cpp - the layers of Qwen3.5 and Qwen3.6 with routed experts.  The reference for the math is
-// llama.cpp's qwen35moe graph.
+// src/poly/qwen35.cpp - the layers of Qwen3.5 and Qwen3.6 with routed experts (qwen35moe) and dense Qwen3.8-27B
+// (qwen35).  The reference for the math is llama.cpp's qwen35moe / qwen35 graphs.
 #include "qwen35.hpp"
 
 #include "runtime.hpp"
@@ -41,6 +41,11 @@ void Qwen35::load_geometry() {
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
     };
+    // a dense model's FFN width; a MoE model keeps n_ff_ = 0 and uses the expert widths from load_shape()
+    if (n_expert_ == 0) {
+        n_ff_ = shape_i("feed_forward_length");
+        need(n_ff_ > 0, "bad feed_forward_length");
+    }
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
@@ -113,6 +118,12 @@ void Qwen35::load_layer(int il) {
         B.k_norm = f32("attn_k_norm.weight", head_dim_);
         B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
         ++n_attn_;
+    }
+    if (n_expert_ == 0) {
+        B.ffn_gate = mat("ffn_gate.weight", n_embd_, n_ff_);
+        B.ffn_up = mat("ffn_up.weight", n_embd_, n_ff_);
+        B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
+        return;
     }
     load_moe(il);
     B.sh_gate_inp = f32("ffn_gate_inp_shexp.weight", n_embd_);
@@ -450,7 +461,16 @@ void Qwen35::attn_rows(Block& B, int n) {
     lin(B.wo, att_, ao_, n);
 }
 
-// A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
+// The dense layer's SwiGLU MLP from the normed and quantized input in xn_/xq_, into fo_.
+void Qwen35::dense_mlp(const Block& B, int il, int n) {
+    lin(B.ffn_gate, xn_, g_, n, xq_);
+    lin(B.ffn_up, xn_, u_, n, xq_);
+    swiglu_clamp(g_, u_, h_, n * n_ff_, clamp_exp_[(size_t) il], st_);
+    lin(B.ffn_down, h_, fo_, n);
+}
+
+// A layer from its input to its router's copy (a dense layer: to its end).  A prompt batch's MoE (moe_rows) does its
+// own routing.
 void Qwen35::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
@@ -464,7 +484,13 @@ void Qwen35::layer_head(Layer& L, int il, int n) {
     rms_norm(r_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     dbg("ffn_in", il, xn_, n_embd_);
-    if (!batched(L, n)) moe_router(L, n);
+    if (!L.moe) {
+        dense_mlp(B, il, n);
+        dbg("ffn", il, fo_, n_embd_);
+        axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+    } else if (!batched(L, n)) {
+        moe_router(L, n);
+    }
 }
 
 void Qwen35::layer_tail(Layer&, int, int n) { axpy(fo_, 1.f, r_, n * n_embd_, true, st_); }
@@ -510,8 +536,31 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 }
 
-// The draft block is one more attention layer.
+// The draft block is one more attention layer.  A dense model's block has a dense FFN; a MoE model's uses the
+// engine's draft_step() with its router, shared expert and routed experts.
 void Qwen35::block_attend(int64_t pos, int n) { attn(blocks_[(size_t) n_layer_], pos, n); }
 void Qwen35::block_rows(int64_t pos, int n) { attn_store(blocks_[(size_t) n_layer_], pos, n); }
+
+void Qwen35::draft_step(int32_t token, int i) {
+    if (n_expert_ > 0) {
+        Engine::draft_step(token, i);
+        return;
+    }
+    Layer& L = layers_[(size_t) n_layer_];
+    const Block& B = blocks_[(size_t) n_layer_];
+    float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
+    float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
+    block_attend(pos_ + i, 1);
+    axpy(ao_, 1.f, x, n_embd_, true, st_);
+    rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, 1, rms_eps_, st_);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    dense_mlp(B, n_layer_, 1);
+    axpy(fo_, 1.f, x, n_embd_, true, st_);
+    rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
+    Dev head = output_;   // the matrix's first rows are the common tokens'
+    head.n_out = draft_rows();
+    lin(head, own, logits_, 1);
+    finish_logits(logits_, 1);
+}
 
 }  // namespace strata::poly
