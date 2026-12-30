@@ -3493,9 +3493,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && fused::native_supported(mmq_gt, mmq_dt);
                     const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
-                    // K-quant FP16-activation pair (F16+FUSED_KQ): use the saturated FP16 H buffer (m.Hh, as the
-                    // MMQ/FP16 fallback path already allocates) and skip the int8 activation quantization; when m.Hh
-                    // is absent (STRATA_MMQ_KQ=1 builds) the existing int8-activation kernels run instead.
+                    // K-quant FP16-activation pair (F16+FUSED_KQ): exact-baseline FP32 weight decode, FP16 activation
+                    // (mixed_h) and saturated FP16 H in m.Hh (taken by moe_f16_kq.cu's F16A=true kernels), skipping
+                    // the int8 activation quantization.  m.Hh exists only when mp.fallback is set (STRATA_PREFILL_MMQ=0,
+                    // or any layer does not fit MMQ); when every layer goes MMQ (STRATA_MMQ_KQ=1 with all layers fitting)
+                    // mp.fallback is false, m.Hh is null, and these layers keep the existing int8-activation kernels.
                     const bool f16_act_nat = fused_nat && m.Hh != nullptr && fused::native_f16_act(mmq_gt, mmq_dt);
                     // #583 / #954: the fused layout's GU/H/Xq hold the grouping tables and the int8 rows, sized for
                     // stream_all_min() - 1 tokens of MMQ's rows, so a layer that takes MMQ or the FP16 path at the FULL
@@ -3527,6 +3529,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             said = true;
                             std::fprintf(stderr, "strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, "
                                                  "#136)\n");
+                        }
+                        if (static bool said_f16a = false; f16_act_nat && !said_f16a) {
+                            said_f16a = true;
+                            std::fprintf(stderr, "strata: prompt experts F16A active: FP16 activation/H + exact baseline "
+                                                 "FP32 K-quant weight decode (STRATA_PF_F16=1, STRATA_PF_FUSED_KQ=1)\n");
                         }
                         pt.mark(kPfGather, cs);
                         // the layer's input to int8 once per token; the rows of each expert from the router's ids

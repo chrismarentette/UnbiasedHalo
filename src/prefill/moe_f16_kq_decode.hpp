@@ -12,6 +12,7 @@
 // Planted negative controls:
 //   -DSTRATA_NEGCTL_KQ_DECODE_BAD_Q5K_MIN   flips the high bit of Q5_K's 6-bit minimum decode
 //   -DSTRATA_NEGCTL_KQ_DECODE_BAD_Q6K_SCALE swaps the two 16-value scales of a Q6_K 32-value sub-block
+//   -DSTRATA_NEGCTL_KQ_F16A_PRE_ROUND        pre-rounds the FP32 weight-decode scale to FP16 (the old half2 bug)
 #pragma once
 
 #include <cstdint>
@@ -35,6 +36,32 @@ STRATA_KQ_HD inline uint32_t gather_bit(uint32_t w, int s) { return (((w >> s) &
 
 // Bits 0-3 of `bits` to bit 4 of each byte.
 STRATA_KQ_HD inline uint32_t spread_high_bits(uint32_t bits) { return ((bits * 0x00204081U) & 0x01010101U) << 4U; }
+
+// Exact baseline FP16 weight decode for the FP16-activation pair (F16A): the same FP32 expressions as
+// src/kernels/cuda/iq_kernels.cu's dq_q4_k / dq_q5_k / dq_q5_1 / dq_q6_k, converted to FP16 once (round to
+// nearest even) exactly as the baseline dequantize pass converts them.  The old fused half2 path pre-rounded
+// d1 / m1 to FP16 and evaluated q*d1 - m1 in half2, leaving ~3.5e-4 element relRMS weight-decode difference.
+//   Q4_K / Q5_K: d1 = d*sc, m1 = dmin*m;  w = d1 * (float)code - m1
+//   Q5_1:        d, m are the block's FP16 halves;  w = (float)code * d + m
+//   Q6_K:        dsc = d * sc (per 16-value half);  w = dsc * (float)(code - 32)
+STRATA_KQ_HD inline float kq_weight_f32(float d1, float m1, uint32_t code) {
+#ifdef STRATA_NEGCTL_KQ_F16A_PRE_ROUND
+    d1 = __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, d1) & ~0x1FFFu);
+#endif
+    return d1 * (float) code - m1;
+}
+STRATA_KQ_HD inline float q51_weight_f32(float d, float m, uint32_t code) {
+#ifdef STRATA_NEGCTL_KQ_F16A_PRE_ROUND
+    d = __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, d) & ~0x1FFFu);
+#endif
+    return (float) code * d + m;
+}
+STRATA_KQ_HD inline float q6k_weight_f32(float dsc, uint32_t code) {
+#ifdef STRATA_NEGCTL_KQ_F16A_PRE_ROUND
+    dsc = __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, dsc) & ~0x1FFFu);
+#endif
+    return dsc * (float) ((int) code - 32);
+}
 
 // Q5_K sub-block `j` (0..7): the 6-bit scale `sc` and minimum `mn` from the 12 scale bytes (header bytes 4..15).
 STRATA_KQ_HD inline void q5k_scale_min(int j, uint32_t hx, uint32_t hy, uint32_t hz, uint32_t hw, uint32_t& sc, uint32_t& mn) {

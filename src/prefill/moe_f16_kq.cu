@@ -10,8 +10,11 @@
 //     fields and two int8 scales per 32-value sub-block are decoded per stage (moe_f16_kq_decode.hpp's helpers).
 //   - the FP16-activation pair (F16A=true, native_f16_act): when both products are K-quant kernels, the activation
 //     (mixed_h) and the intermediate H are staged as the saturated FP16 the baseline FP16 prompt path uses
-//     (ActStage16 / gu_epilogue_f16), removing the fused path's int8 activation/H quantization; the old int8 path
-//     stays for mixed-format pairs (e.g. Q4_K gate/up with Q8_0 down) and STRATA_MMQ_KQ builds.
+//     (ActStage16 / gu_epilogue_f16), removing the fused path's int8 activation/H quantization, and each weight is
+//     decoded with the baseline FP32 dequant formula and one RN FP16 conversion (codes_to_halves_exact* /
+//     moe_f16_kq_decode.hpp's kq/q51/q6k_weight_f32); the WMMA reduction runs K ascending in 16-value steps, the
+//     same order as the baseline strata_pf_gemm_f16 kernel.  The old int8 path stays for mixed-format pairs (e.g.
+//     Q4_K gate/up with Q8_0 down) and MMQ-fallback cases where the caller supplies no FP16 H buffer.
 // The output differs from native_w11_kernel's (F16 weights instead of int8 sub-blocks), like STRATA_PF_FUSED_KQ's
 // does from the MMQ path.
 //
@@ -75,6 +78,39 @@ __device__ __forceinline__ void codes_to_halves(uint32_t codes, __half2 magic, _
     hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 #else
     (void) codes; (void) magic; (void) scale2; (void) bias2; lo = hi = __half2{};
+#endif
+}
+
+// F16A: exact baseline FP32 weight decode -> one RN FP16 conversion per weight (moe_f16_kq_decode.hpp's
+// kq_weight_f32 / q51_weight_f32 / q6k_weight_f32; same byte order as codes_to_halves: b0,b1 -> lo, b2,b3 -> hi).
+__device__ __forceinline__ void codes_to_halves_exact(uint32_t codes, float d1, float m1, __half2& lo, __half2& hi) {
+#if STRATA_F16_DEVICE
+    lo = __floats2half2_rn(decode::kq_weight_f32(d1, m1, codes & 0xFFu),
+                           decode::kq_weight_f32(d1, m1, (codes >> 8) & 0xFFu));
+    hi = __floats2half2_rn(decode::kq_weight_f32(d1, m1, (codes >> 16) & 0xFFu),
+                           decode::kq_weight_f32(d1, m1, codes >> 24));
+#else
+    (void) codes; (void) d1; (void) m1; lo = hi = __half2{};
+#endif
+}
+__device__ __forceinline__ void codes_to_halves_q51_exact(uint32_t codes, float d, float m, __half2& lo, __half2& hi) {
+#if STRATA_F16_DEVICE
+    lo = __floats2half2_rn(decode::q51_weight_f32(d, m, codes & 0xFFu),
+                           decode::q51_weight_f32(d, m, (codes >> 8) & 0xFFu));
+    hi = __floats2half2_rn(decode::q51_weight_f32(d, m, (codes >> 16) & 0xFFu),
+                           decode::q51_weight_f32(d, m, codes >> 24));
+#else
+    (void) codes; (void) d; (void) m; lo = hi = __half2{};
+#endif
+}
+__device__ __forceinline__ void codes_to_halves_q6k_exact(uint32_t codes, float dsc, __half2& lo, __half2& hi) {
+#if STRATA_F16_DEVICE
+    lo = __floats2half2_rn(decode::q6k_weight_f32(dsc, codes & 0xFFu),
+                           decode::q6k_weight_f32(dsc, (codes >> 8) & 0xFFu));
+    hi = __floats2half2_rn(decode::q6k_weight_f32(dsc, (codes >> 16) & 0xFFu),
+                           decode::q6k_weight_f32(dsc, codes >> 24));
+#else
+    (void) codes; (void) dsc; lo = hi = __half2{};
 #endif
 }
 
@@ -163,7 +199,7 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
     // block; the activations.  The epilogue reuses the front.
     constexpr int CODE_BYTES = ROWS * 2 * 16;
     constexpr int HIGH_BYTES = Q5K ? 2 * ROWS * 4 : 0;
-    constexpr int SCALE_BYTES = 2 * ROWS * 4;
+    constexpr int SCALE_BYTES = F16A ? 2 * ROWS * 8 : 2 * ROWS * 4;   // F16A: float2 (d1, m1) exact baseline decode
     constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(GU_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
@@ -176,7 +212,7 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
     const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
     const int f_c = tid & 1;   // this thread's chunk (and K block) of its weight row
     const auto swizzle = [](int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); };
-    const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+    [[maybe_unused]] const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
 
     int fb, e, row0, nrows;
     if (!work_item<BN, GU_NFB>(b, ts, tiles, off, blockIdx.x, fb, e, row0, nrows)) return;
@@ -241,7 +277,10 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
         decode::q5k_scale_min(sb32, f_header.x, f_header.y, f_header.z, f_header.w, sc, mn);
         const __half2 dm = __builtin_bit_cast(__half2, f_header.x);
         const float scale = __low2float(dm) * (float) sc, offset = __high2float(dm) * (float) mn;
-        s_scale[f_c * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
+        if constexpr (F16A)
+            reinterpret_cast<float2*>(s_scale)[f_c * ROWS + row] = make_float2(scale, offset);
+        else
+            s_scale[f_c * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
         as.commit(s_act);
     };
 
@@ -254,8 +293,14 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
         const uint4 raw0 = s_codes[swizzle(row, 0)], raw1 = s_codes[swizzle(row, 1)];
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
-            const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
-            const __half2 scale2 = __low2half2(sb), bias2 = __high2half2(sb);
+            [[maybe_unused]] __half2 scale2{}, bias2{};
+            [[maybe_unused]] float2 sm{};
+            if constexpr (F16A)
+                sm = reinterpret_cast<const float2*>(s_scale)[kb * ROWS + row];
+            else {
+                const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
+                scale2 = __low2half2(sb); bias2 = __high2half2(sb);
+            }
             // elements 0-15 of K block 2s + kb are the low (kb = 0) or high (kb = 1) nibbles of chunk 0, 16-31 of chunk 1
             const unsigned shift = 4U * (unsigned) kb;
             const uint32_t words[8] = {raw0.x, raw0.y, raw0.z, raw0.w, raw1.x, raw1.y, raw1.z, raw1.w};
@@ -265,7 +310,8 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
             for (int i = 0; i < 8; ++i) {
                 uint32_t nib = (words[i] >> shift) & 0x0F0F0F0FU;
                 if constexpr (Q5K) nib |= spread_high_bits((hb >> (4 * i)) & 0xFU);
-                codes_to_halves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+                if constexpr (F16A) codes_to_halves_exact(nib, sm.x, sm.y, h[2 * i], h[2 * i + 1]);
+                else codes_to_halves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
             }
             v16h a_lo, a_hi;
             __builtin_memcpy(&a_lo, &h[0], 32);
@@ -298,7 +344,8 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
                                                        const uint8_t* __restrict__ h, float* __restrict__ dm) {
 #if STRATA_F16_DEVICE
     using AS = typename ActSel<F16A, BN>::type;
-    constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4, SCALE_BYTES = 2 * ROWS * 4;
+    constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4;
+    constexpr int SCALE_BYTES = F16A ? 2 * ROWS * 8 : 2 * ROWS * 4;   // F16A: float2 (d, m) exact baseline decode
     constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
@@ -311,7 +358,7 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
     const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
     const int f_c = tid & 1;   // this thread's K block of its weight row
     const auto swizzle = [](int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); };
-    const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+    [[maybe_unused]] const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
 
     int fb, e, row0, nrows;
     if (!work_item<BN, D_NFB>(b, ts, tiles, off, blockIdx.x, fb, e, row0, nrows)) return;
@@ -337,7 +384,12 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
         const int row = tid >> 1;
         s_codes[swizzle(row, f_c)] = f_codes;
         s_high[f_c * ROWS + row] = f_high;
-        s_scale[f_c * ROWS + row] = f_dm;   // the half2 (d, m): w = q d + m
+        if constexpr (F16A) {
+            const __half2 dm = __builtin_bit_cast(__half2, f_dm);
+            reinterpret_cast<float2*>(s_scale)[f_c * ROWS + row] = make_float2(__low2float(dm), __high2float(dm));
+        } else {
+            s_scale[f_c * ROWS + row] = f_dm;   // the half2 (d, m): w = q d + m
+        }
         as.commit(s_act);
     };
     v8f acc[BN / 16];
@@ -348,8 +400,14 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
         const uint4 raw[2] = {s_codes[swizzle(row, 0)], s_codes[swizzle(row, 1)]};
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
-            const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
-            const __half2 scale2 = __low2half2(sb), bias2 = __high2half2(sb);
+            [[maybe_unused]] __half2 scale2{}, bias2{};
+            [[maybe_unused]] float2 dm{};
+            if constexpr (F16A)
+                dm = reinterpret_cast<const float2*>(s_scale)[kb * ROWS + row];
+            else {
+                const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
+                scale2 = __low2half2(sb); bias2 = __high2half2(sb);
+            }
             // elements 0-15 are the low nibbles of the 16 code bytes, 16-31 the high, plus bit j of the high-bit word
             const uint32_t words[4] = {raw[kb].x, raw[kb].y, raw[kb].z, raw[kb].w};
             const uint32_t hb = s_high[kb * ROWS + row];
@@ -358,8 +416,13 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
             for (int i = 0; i < 4; ++i) {
                 const uint32_t lo = (words[i] & 0x0F0F0F0FU) | spread_high_bits((hb >> (4 * i)) & 0xFU);
                 const uint32_t hi = ((words[i] >> 4U) & 0x0F0F0F0FU) | spread_high_bits((hb >> (16 + 4 * i)) & 0xFU);
-                codes_to_halves(lo, magic, scale2, bias2, hh[2 * i], hh[2 * i + 1]);
-                codes_to_halves(hi, magic, scale2, bias2, hh[8 + 2 * i], hh[8 + 2 * i + 1]);
+                if constexpr (F16A) {
+                    codes_to_halves_q51_exact(lo, dm.x, dm.y, hh[2 * i], hh[2 * i + 1]);
+                    codes_to_halves_q51_exact(hi, dm.x, dm.y, hh[8 + 2 * i], hh[8 + 2 * i + 1]);
+                } else {
+                    codes_to_halves(lo, magic, scale2, bias2, hh[2 * i], hh[2 * i + 1]);
+                    codes_to_halves(hi, magic, scale2, bias2, hh[8 + 2 * i], hh[8 + 2 * i + 1]);
+                }
             }
             v16h a_lo, a_hi;
             __builtin_memcpy(&a_lo, &hh[0], 32);
@@ -392,7 +455,8 @@ __global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const 
 #if STRATA_F16_DEVICE
     using AS = typename ActSel<F16A, BN>::type;
     constexpr int BLOCK_CHUNKS = 11, CODE_CHUNK = 3;
-    constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4, SCALE_BYTES = 2 * ROWS * 4;
+    constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4;
+    constexpr int SCALE_BYTES = F16A ? 2 * ROWS * 8 : 2 * ROWS * 4;   // F16A: float2 (d1, m1) exact baseline decode
     constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
@@ -405,7 +469,7 @@ __global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const 
     const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
     const int f_c = tid & 1;
     const auto swizzle = [](int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); };
-    const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+    [[maybe_unused]] const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
 
     int fb, e, row0, nrows;
     if (!work_item<BN, D_NFB>(b, ts, tiles, off, blockIdx.x, fb, e, row0, nrows)) return;
@@ -462,7 +526,10 @@ __global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const 
         decode::q5k_scale_min(f_sb32, f_header.x, f_header.y, f_header.z, f_header.w, sc, mn);
         const __half2 dm = __builtin_bit_cast(__half2, f_header.x);
         const float scale = __low2float(dm) * (float) sc, offset = __high2float(dm) * (float) mn;
-        s_scale[f_c * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
+        if constexpr (F16A)
+            reinterpret_cast<float2*>(s_scale)[f_c * ROWS + row] = make_float2(scale, offset);
+        else
+            s_scale[f_c * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(scale, -offset));
         as.commit(s_act);
     };
     v8f acc[BN / 16];
@@ -473,8 +540,14 @@ __global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const 
         const uint4 raw0 = s_codes[swizzle(row, 0)], raw1 = s_codes[swizzle(row, 1)];
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
-            const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
-            const __half2 scale2 = __low2half2(sb), bias2 = __high2half2(sb);
+            [[maybe_unused]] __half2 scale2{}, bias2{};
+            [[maybe_unused]] float2 sm{};
+            if constexpr (F16A)
+                sm = reinterpret_cast<const float2*>(s_scale)[kb * ROWS + row];
+            else {
+                const __half2 sb = __builtin_bit_cast(__half2, s_scale[kb * ROWS + row]);
+                scale2 = __low2half2(sb); bias2 = __high2half2(sb);
+            }
             const unsigned shift = 4U * (unsigned) kb;
             const uint32_t words[8] = {raw0.x, raw0.y, raw0.z, raw0.w, raw1.x, raw1.y, raw1.z, raw1.w};
             const uint32_t hb = s_high[kb * ROWS + row];
@@ -483,7 +556,8 @@ __global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const 
             for (int i = 0; i < 8; ++i) {
                 uint32_t nib = (words[i] >> shift) & 0x0F0F0F0FU;
                 nib |= spread_high_bits((hb >> (4 * i)) & 0xFU);
-                codes_to_halves(nib, magic, scale2, bias2, hh[2 * i], hh[2 * i + 1]);
+                if constexpr (F16A) codes_to_halves_exact(nib, sm.x, sm.y, hh[2 * i], hh[2 * i + 1]);
+                else codes_to_halves(nib, magic, scale2, bias2, hh[2 * i], hh[2 * i + 1]);
             }
             v16h a_lo, a_hi;
             __builtin_memcpy(&a_lo, &hh[0], 32);
@@ -524,7 +598,9 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
                                                            const uint8_t* __restrict__ h, float* __restrict__ dm) {
 #if STRATA_F16_DEVICE
     using AS = typename ActSel<F16A, BN>::type;
-    constexpr int CODE_BYTES = ROWS * 4 * 16, QH_BYTES = ROWS * 2 * 16, SCALE_BYTES = 2 * ROWS * 2 * 4;
+    constexpr int CODE_BYTES = ROWS * 4 * 16, QH_BYTES = ROWS * 2 * 16;
+    // F16A: float2 (d*sc0, d*sc1) per (kb, row) - the same 2 x ROWS x 8 bytes as the old two half2 words
+    constexpr int SCALE_BYTES = 2 * ROWS * 2 * 4;
     constexpr int STAGE_BYTES = CODE_BYTES + QH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
@@ -536,7 +612,7 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
 
     const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
     const int f_c = tid & 1;
-    const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+    [[maybe_unused]] const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
 
     int fb, e, row0, nrows;
     if (!work_item<BN, D_NFB>(b, ts, tiles, off, blockIdx.x, fb, e, row0, nrows)) return;
@@ -546,7 +622,8 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
 
     const uint8_t* f_ptr = b.blob[e - b.e0] + geo.down_off + (size_t) (fb * ROWS + (tid >> 1)) * geo.d_row;
     uint4 f_ql0 = make_uint4(0u, 0u, 0u, 0u), f_ql1 = make_uint4(0u, 0u, 0u, 0u), f_qh_chunk = make_uint4(0u, 0u, 0u, 0u);
-    uint32_t f_sc[2] = {0u, 0u};
+    [[maybe_unused]] uint32_t f_sc[2] = {0u, 0u};
+    [[maybe_unused]] float f_scf[2] = {0.0f, 0.0f};
     AS as;
     if constexpr (F16A) as.init(h, (size_t) kF16FF * 2, srow, tid);
     else as.init(h, H_LD, srow, tid);
@@ -564,8 +641,11 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
         const int8_t sc0 = (int8_t) bp[192 + decode::q6k_down_scale_index(t, f_c, 0)];
         const int8_t sc1 = (int8_t) bp[192 + decode::q6k_down_scale_index(t, f_c, 1)];
         const float s0 = d * (float) sc0, s1 = d * (float) sc1;
-        f_sc[0] = __builtin_bit_cast(uint32_t, __floats2half2_rn(s0, -32.0f * s0));
-        f_sc[1] = __builtin_bit_cast(uint32_t, __floats2half2_rn(s1, -32.0f * s1));
+        f_scf[0] = s0; f_scf[1] = s1;
+        if constexpr (!F16A) {
+            f_sc[0] = __builtin_bit_cast(uint32_t, __floats2half2_rn(s0, -32.0f * s0));
+            f_sc[1] = __builtin_bit_cast(uint32_t, __floats2half2_rn(s1, -32.0f * s1));
+        }
         as.fetch(s);
     };
     const auto commit_stage = [&]() {
@@ -573,8 +653,12 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
         s_codes[row * 4 + f_c * 2 + 0] = f_ql0;
         s_codes[row * 4 + f_c * 2 + 1] = f_ql1;
         s_qh[row * 2 + f_c] = f_qh_chunk;
-        s_scale[(f_c * ROWS + row) * 2 + 0] = f_sc[0];
-        s_scale[(f_c * ROWS + row) * 2 + 1] = f_sc[1];
+        if constexpr (F16A)
+            reinterpret_cast<float2*>(s_scale)[f_c * ROWS + row] = make_float2(f_scf[0], f_scf[1]);
+        else {
+            s_scale[(f_c * ROWS + row) * 2 + 0] = f_sc[0];
+            s_scale[(f_c * ROWS + row) * 2 + 1] = f_sc[1];
+        }
         as.commit(s_act);
     };
     v8f acc[BN / 16];
@@ -590,10 +674,16 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
         for (int kb = 0; kb < 2; ++kb) {
             const uint4 r0 = s_codes[row * 4 + kb * 2 + 0], r1 = s_codes[row * 4 + kb * 2 + 1];
             const uint32_t qlw[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
-            const __half2 sb0 = __builtin_bit_cast(__half2, s_scale[(kb * ROWS + row) * 2 + 0]);
-            const __half2 sb1 = __builtin_bit_cast(__half2, s_scale[(kb * ROWS + row) * 2 + 1]);
-            const __half2 scale0 = __low2half2(sb0), bias0 = __high2half2(sb0);
-            const __half2 scale1 = __low2half2(sb1), bias1 = __high2half2(sb1);
+            [[maybe_unused]] __half2 scale0{}, bias0{}, scale1{}, bias1{};
+            [[maybe_unused]] float2 dsc{};
+            if constexpr (F16A)
+                dsc = reinterpret_cast<const float2*>(s_scale)[kb * ROWS + row];
+            else {
+                const __half2 sb0 = __builtin_bit_cast(__half2, s_scale[(kb * ROWS + row) * 2 + 0]);
+                const __half2 sb1 = __builtin_bit_cast(__half2, s_scale[(kb * ROWS + row) * 2 + 1]);
+                scale0 = __low2half2(sb0); bias0 = __high2half2(sb0);
+                scale1 = __low2half2(sb1); bias1 = __high2half2(sb1);
+            }
             const int field_shift = decode::q6k_down_field_shift(t, kb);
             __half2 hh[16];
 #pragma unroll
@@ -601,7 +691,10 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
                 const uint32_t nib = (qlw[i] >> nib_shift) & 0x0F0F0F0FU;
                 const uint32_t high = ((qhw[i] >> field_shift) & 0x03030303U) << 4U;
                 const uint32_t codes = nib | high;
-                codes_to_halves(codes, magic, i < 4 ? scale0 : scale1, i < 4 ? bias0 : bias1, hh[2 * i], hh[2 * i + 1]);
+                if constexpr (F16A)
+                    codes_to_halves_q6k_exact(codes, i < 4 ? dsc.x : dsc.y, hh[2 * i], hh[2 * i + 1]);
+                else
+                    codes_to_halves(codes, magic, i < 4 ? scale0 : scale1, i < 4 ? bias0 : bias1, hh[2 * i], hh[2 * i + 1]);
             }
             v16h a_lo, a_hi;
             __builtin_memcpy(&a_lo, &hh[0], 32);
