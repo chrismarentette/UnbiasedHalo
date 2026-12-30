@@ -36,6 +36,9 @@ inline VisionMarkers vision_markers_for_arch(std::string_view arch) {
     if (arch == "inkling2" || arch == "inkling2_loop") {
         return { "<|unused_200054|>", {}, {} };
     }
+    if (arch == "deepseek41") {
+        return { "<｜deepseek_image｜>", {}, {} };
+    }
     return { "<|image_pad|>", {}, {} };
 }
 
@@ -79,6 +82,25 @@ inline void gemma4_chat_template_rewrite(std::string & tmpl) {
         "{{- (item['text'] if item['type'] == 'media_marker' else '\\n\\n<|image|>\\n\\n') -}}");
     vision_replace_all(tmpl, "{{- '<|image|>' -}}",
         "{{- (item['text'] if item['type'] == 'media_marker' else '<|image|>') -}}");
+}
+
+// DeepSeek-V4.1 chat template hook: the server turns an image content part into a media_marker part whose text is the
+// opaque request marker; the template must emit that text once (not the literal <｜deepseek_image｜>),
+// so mtmd can find the marker and expand it into the picture's token block.
+inline void deepseek41_chat_template_rewrite(std::string & tmpl) {
+    if (tmpl.find("deepseek_image") == std::string::npos) {
+        return;
+    }
+    vision_replace_all(tmpl, "b.type in [\"image\", \"image_url\"]",
+                       "b.type in [\"image\", \"image_url\", \"media_marker\"]");
+    vision_replace_all(tmpl, "s.type in [\"image\", \"image_url\"]",
+                       "s.type in [\"image\", \"image_url\", \"media_marker\"]");
+    vision_replace_all(tmpl, "jt.parts = jt.parts + [IMG]",
+                       "jt.parts = jt.parts + [(b.text if b.type == 'media_marker' else IMG)]");
+    vision_replace_all(tmpl, "up.parts = up.parts + [IMG]",
+                       "up.parts = up.parts + [(b.text if b.type == 'media_marker' else IMG)]");
+    vision_replace_all(tmpl, "sub.parts = sub.parts + [IMG]",
+                       "sub.parts = sub.parts + [(s.text if s.type == 'media_marker' else IMG)]");
 }
 
 } // namespace strata_frontend

@@ -262,7 +262,7 @@ HIP port candidate list (what has to move, in build order):
 | "nemochonk has no vision map (mmproj-BF16 unusable)" | True at pin `ea376968`; fixed by post-pin `80ca635e1` upstream registration → §1 ADOPT. |
 | "MTP draft path unverified" | Confirmed (`docs/NEMOCHONK.md` "vision, MTP … remain unverified"); unsloth ships the Q8_0 MTP drafter (§6). |
 | dsv41 mmapped experts / Engram streaming | In-tree engine streams Engram from NVMe (`DS4_STORE_ZC*` knobs); the staged-upload (§2d) and oversized-prefetch (§2e) fixes are the upstream twins. |
-| dsv41 vision | The unsloth GGUF ships **no mmproj** for either 1017 or 1214 despite the image-text-to-text tag; upstream mtmd has no `deepseek41` projector either → nothing to adopt, monitor upstream. |
+| dsv41 vision | **Updated 2026-12-30 (card 9a21a2):** the tag was stale — `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` ships `mmproj-BF16.gguf` (972,208,288 B, sha256 `22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346`) and upstream llama.cpp PR #31086 adds `deepseek41v` (mtmd image preprocessor + reading-order block, no `v.token_embd.img_pad`). Backported the mtmd hunks in the llama.cpp fork pin (`d6fa78b`) and wired the front end `--mmproj` + SVE1 rows into `strata-dsv41`. |
 | 1214 model revision | **Unsloth doc updated 2026-12-14: DeepSeek-V4.1-Flash-1214 is out** (Terminal-Bench 4.1 39.2 → 61.1). In-tree engine + docs are 1017-only, and unsloth warns **1017 drafters must stay paired with 1017 weights**. 1214 support = new card (drafter + template `encoding.py` reference, no jinja template shipped upstream). |
 
 ## 6. Recommended configs from unsloth docs / model cards (adopt into docs + presets)

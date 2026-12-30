@@ -22,6 +22,7 @@ drafter is Unsloth's.
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-0000{1..4}-of-00004.gguf` | 155.2 GB | the model at 2.25 bpw |
 | `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` | 110.6 GB | the 4-bit Engram table, one file for all three sets; a few rows are read from it for every token, so it lives on NVMe |
 | `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` `DSpark/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` | 8.0 GB | the DSpark drafter |
+| `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` `mmproj-BF16.gguf` | 0.97 GB | the DeepSeek-V4.1 vision tower (`clip.projector_type deepseek41v`; 32 blocks, patch 14, merge 3, output 5120) |
 | `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` `UD-Q8_K_XL/...-00001-of-00009.gguf` | 5.8 MB | metadata only: `pack_gguf.py --engram-meta` reads the Engram tensor shapes from it (its first shard is the header and nothing else) |
 
 2.00 bpw: 138 + 111 + 8 = 257 GB on the disk the engine reads from. Upstream's quality numbers for the sets, from
@@ -45,6 +46,7 @@ python3 tools/dsv41/pack_gguf.py --model /mnt/ds4/dsv41/IQ2_XXS \
   --engram-meta /mnt/ds4/dsv41/meta/DeepSeek-V4.1-Flash-1017-UD-Q8_K_XL-00001-of-00009.gguf \
   --dspark-gguf /mnt/ds4/dsv41/dspark/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf \
   --dspark-noise-token 128799 --dspark-markov-rank 256 \
+  --mmproj /home/ctmar/models/deepseek-v4.1-flash-1214-UD-IQ1_S/mmproj-BF16.gguf \
   --out /mnt/ds4/dsv41/IQ2_XXS/maya-ds4
 cp data/dsv41/profile-2.00.bin /mnt/ds4/dsv41/IQ2_XXS/maya-ds4/expert-profile.bin   # profile-2.25.bin for IQ2_XS
 build/bin/strata-dsv41 --pack /mnt/ds4/dsv41/IQ2_XXS/maya-ds4 --pack-info             # every file present
@@ -61,6 +63,7 @@ build/bin/unbiased-strata --engine build/bin/strata-dsv41 \
   -m /mnt/ds4/dsv41/IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf \
   --host 0.0.0.0 --port 11434 --alias deepseek-v4.1-flash-1017-ista-iq2_xxs --sse-ping-interval 10 \
   --chat-template-file data/dsv41/chat_template-ista-1017.jinja --temp 1.0 --top-p 1.0 --min-p 0.0 --top-k 64 \
+  --mmproj /home/ctmar/models/deepseek-v4.1-flash-1214-UD-IQ1_S/mmproj-BF16.gguf \
   -- --pack /mnt/ds4/dsv41/IQ2_XXS/maya-ds4 --max-context 131072 --dspark auto --gpus 0
 ```
 
@@ -79,8 +82,14 @@ build/bin/unbiased-strata --engine build/bin/strata-dsv41 \
   (`<｜DSML｜ calls>` ... `<｜DSML｜ invoke name="...">`); the front end parses them with llama.cpp's
   `common/parsers/deepseek.cpp`, which carries PR 30817's V4.1 hunks ([UPSTREAM.md](../UPSTREAM.md)), and emits OpenAI
   `tool_calls`. The front end caps `top_k` at 64 (USTRAT-5); DeepSeek's recommended `top_k 0` is not reachable.
-- Not in this engine version: several requests at once and pictures (both ignored with a warning). The engine's `STAT` and
-  `NOTE` lines are ignored by the front end.
+- Pictures: the front end (`--mmproj mmproj-BF16.gguf`) encodes each picture on the CPU with llama.cpp's mtmd
+  (`deepseek41v`, a backport of upstream PR #31086 in the pinned llama.cpp fork) and sends `SVE1` F32 rows with the
+  prompt's `<｜deepseek_image｜>` runs (`image_pad=129264`). The engine converts those rows to BF16 directly and
+  applies the `bias_vl` routing at the image-token positions; the built-in CUDA/HIP tower is loaded lazily only for
+  the offline `DSI1`/`--images`/`--encode-image` path, so text-only startup allocates no tower VRAM. The chat
+  template emits the request's media marker once per image (the `deepseek41_chat_template_rewrite` hook).
+- Not in this engine version: several requests at once (ignored with a warning). The engine's `STAT` and `NOTE`
+  lines are ignored by the front end.
 
 ## Where it goes
 

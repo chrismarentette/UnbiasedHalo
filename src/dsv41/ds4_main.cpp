@@ -23,6 +23,7 @@
 #include "ds4_multislot.hpp"
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_sve1.hpp"
 #include "ds4_slotmeta.hpp"
 
 #include <algorithm>
@@ -258,6 +259,7 @@ struct Pic {
     uint64_t hash = 0;
     size_t len = 0;   // the span (0: not known yet)
     std::vector<uint8_t> rgb;
+    std::shared_ptr<const std::vector<uint16_t>> pre;   // SVE1: the encoder's BF16 rows, already projected
 };
 
 // GENI's file: int32 'DSI1', int32 count, then per picture int64 start, int32 width, int32 height and its
@@ -293,6 +295,35 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
     return ok;
 }
 
+// SVE1 (strata-vision records, as the front-end writes them): int32 'SVE1', rows, nx, ny, width, then rows*width
+// float32 values per picture, in prompt order.  The rows are the projector's output already: the engine takes them
+// straight to its BF16 image rows (no tower encode, no tower VRAM).
+static bool file_is_sve1(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    char magic[4] = {};
+    const bool ok = std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "SVE1", 4) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+bool read_sve1_pics(const std::string& path, const std::vector<int>& ids, int img_tok, int dim, std::vector<Pic>& v,
+                    std::string& err) {
+    std::vector<strata::ds4::sve1::Record> recs;
+    if (!strata::ds4::sve1::read(path, dim, recs, err)) return false;
+    std::vector<std::pair<int64_t, size_t>> spans;
+    if (!strata::ds4::sve1::map(ids, img_tok, recs, spans, err)) return false;
+    for (size_t k = 0; k < recs.size(); ++k) {
+        Pic p;
+        p.start = spans[k].first;
+        p.len = spans[k].second;
+        p.hash = recs[k].hash;
+        p.pre = std::make_shared<const std::vector<uint16_t>>(std::move(recs[k].rows));
+        v.push_back(std::move(p));
+    }
+    return true;
+}
+
 // the encoded spans, the latest few (a conversation sends its pictures with every turn)
 struct SpanCache {
     std::deque<std::pair<uint64_t, std::shared_ptr<const std::vector<uint16_t>>>> q;
@@ -304,6 +335,7 @@ struct SpanCache {
                 q.emplace_front(p.hash, r);
                 return r;
             }
+        if (p.pre) return p.pre;
         auto rows = std::make_shared<std::vector<uint16_t>>();
         if (!m.encode_image(p.rgb.data(), p.width, p.height, *rows, err)) return nullptr;
         q.emplace_front(p.hash, rows);
@@ -848,11 +880,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::vector<Pic> pics;
         {
             std::string e;
-            if (geni && img_tok < 0) e = "this engine has no vision tower, so it cannot read pictures";
-            else if (geni && read_pics(r.file, pics, e))
-                for (const Pic& q : pics)
-                    if (q.start < 0 || (size_t) q.start >= r.ids.size() || r.ids[(size_t) q.start] != img_tok)
-                        e = "a picture's span does not start at an image token of the prompt";
+            if (geni && img_tok < 0) e = "this engine has no vision, so it cannot read pictures";
+            else if (geni) {
+                if (file_is_sve1(r.file)) {
+                    read_sve1_pics(r.file, r.ids, img_tok, (int) m.dim(), pics, e);
+                } else if (read_pics(r.file, pics, e)) {
+                    for (const Pic& q : pics)
+                        if (q.start < 0 || (size_t) q.start >= r.ids.size() || r.ids[(size_t) q.start] != img_tok)
+                            e = "a picture's span does not start at an image token of the prompt";
+                }
+            }
             if (!e.empty()) {
                 std::printf("ERR %s\n", e.c_str());
                 std::fflush(stdout);
@@ -1549,6 +1586,7 @@ int main(int argc, char** argv) {
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();
     o.vision_only = !enc_rgb.empty();
+    o.vision_eager = !enc_rgb.empty() || !images.empty();
     strata::ds4::Model m;
     std::string err;
     if (!m.load(o, err)) {

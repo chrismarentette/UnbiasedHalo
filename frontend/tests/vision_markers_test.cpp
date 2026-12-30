@@ -19,6 +19,7 @@
 using strata_frontend::append_picture_rows;
 using strata_frontend::gemma4_chat_template_rewrite;
 using strata_frontend::vision_markers_for_arch;
+using strata_frontend::deepseek41_chat_template_rewrite;
 
 static int g_fails = 0;
 
@@ -52,6 +53,9 @@ int main() {
         const auto ink = vision_markers_for_arch("inkling2_loop");
         CHECK(ink.pad == "<|unused_200054|>" && ink.before.empty() && ink.after.empty(),
               "inkling keeps <|unused_200054|> and adds no boundaries");
+        const auto ds = vision_markers_for_arch("deepseek41");
+        CHECK(ds.pad == "<｜deepseek_image｜>" && ds.before.empty() && ds.after.empty(),
+              "deepseek41 uses <｜deepseek_image｜> with no boundary tokens");
         const auto other = vision_markers_for_arch("unknown");
         CHECK(other.pad == "<|image_pad|>" && other.before.empty() && other.after.empty(),
               "unknown architectures keep the default <|image_pad|>");
@@ -112,6 +116,32 @@ int main() {
         const std::string before = other;
         gemma4_chat_template_rewrite(other);
         CHECK(other == before, "non-gemma4 template is untouched");
+    }
+
+    // 4. DeepSeek-V4.1 template hook: image parts arrive as media_marker, must pass the marker text through.
+    {
+        std::string tmpl =
+            "{%- macro joined_text(blocks) -%}\n"
+            "        {%- elif b.type in [\"image\", \"image_url\"] -%}\n"
+            "            {%- set jt.parts = jt.parts + [IMG] -%}\n"
+            "{%- endmacro -%}\n"
+            "            {%- elif b.type in [\"image\", \"image_url\"] -%}\n"
+            "                {%- set up.parts = up.parts + [IMG] -%}\n"
+            "                        {%- elif s.type in [\"image\", \"image_url\"] -%}{%- set sub.parts = sub.parts + [IMG] -%}\n"
+            "{%- set IMG = \"<｜deepseek_image｜>\" -%}\n";
+        deepseek41_chat_template_rewrite(tmpl);
+        CHECK(tmpl.find("b.type in [\"image\", \"image_url\", \"media_marker\"]") != std::string::npos,
+              "deepseek41 rewrite accepts media_marker in b branches");
+        CHECK(tmpl.find("s.type in [\"image\", \"image_url\", \"media_marker\"]") != std::string::npos,
+              "deepseek41 rewrite accepts media_marker in s branches");
+        CHECK(tmpl.find("jt.parts = jt.parts + [(b.text if b.type == 'media_marker' else IMG)]") != std::string::npos &&
+              tmpl.find("up.parts = up.parts + [(b.text if b.type == 'media_marker' else IMG)]") != std::string::npos &&
+              tmpl.find("sub.parts = sub.parts + [(s.text if s.type == 'media_marker' else IMG)]") != std::string::npos,
+              "deepseek41 rewrite passes the media marker text through");
+        std::string other = "{%- if part.type == 'text' -%}{{ part.text }}{%- endif -%}";
+        const std::string before = other;
+        deepseek41_chat_template_rewrite(other);
+        CHECK(other == before, "non-deepseek41 template is untouched");
     }
 
 #ifdef VISION_MARKERS_NEGCTL_BAD_PAD
