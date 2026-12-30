@@ -334,6 +334,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(q8_inline_gate_test tests/core/q8_inline_gate_test.cpp)
   target_include_directories(q8_inline_gate_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
   add_test(NAME q8_inline_gate_test COMMAND q8_inline_gate_test)
+  # 6189c2: the Q5_K/Q6_K host decode math shared by moe_f16_kq.cu's gfx11 down kernels against ggml's dequant
+  # (header-only, no GPU, no ggml link; planted negctls STRATA_NEGCTL_KQ_DECODE_BAD_*)
+  add_executable(moe_f16_kq_decode_test tests/core/moe_f16_kq_decode_test.cpp)
+  target_include_directories(moe_f16_kq_decode_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+  add_test(NAME moe_f16_kq_decode_test COMMAND moe_f16_kq_decode_test)
   # unbiased-halo:796487: the pure-host fused norm+RoPE 0-ULP fold and enable policy behind #783 on gfx1151
   # (include/strata/kernels/native_rope_policy.hpp, no GPU, no CUDA/HIP runtime - header-only, zero shadow copies)
   add_executable(native_rope_policy_test tests/kernels/native_rope_policy_test.cpp)

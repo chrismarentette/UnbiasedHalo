@@ -21,7 +21,7 @@ bool covers(int gu_type);
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
              int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s);
 
-/// The down type has a kernel here (Q5_1).
+/// The down type has a kernel here (Q5_1; Q5_K / Q6_K when the compiled n_ff is a multiple of 256).
 bool covers_down(int d_type);
 /// Down for the same experts and tiles: H (int8, `h`) to the routed rows' FP32 outputs in `dm`.
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
