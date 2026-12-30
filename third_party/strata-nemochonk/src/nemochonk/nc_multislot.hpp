@@ -961,6 +961,20 @@ inline int nc_select_sticky_slot(const std::vector<std::vector<int>>& slot_token
     return lru;
 }
 
+// HTTP vision-path prompt accounting: image embeddings are forwarded directly into the KV/forward
+// stream (with one terminating [IMG_END] token per image) and never appear in prompt_ids, so the
+// reported prompt_tokens must add them on top of the encoded text prompt length.
+// Planted negative control (compile-time only): -DSTRATA_NEGCTL_NC_HTTP_DROP_IMAGE_TOKENS
+inline int nc_http_effective_prompt_tokens(int text_prompt_tokens, int image_embed_tokens, int image_count) {
+#ifdef STRATA_NEGCTL_NC_HTTP_DROP_IMAGE_TOKENS
+    (void)image_embed_tokens;
+    (void)image_count;
+    return text_prompt_tokens;
+#else
+    return text_prompt_tokens + std::max(0, image_embed_tokens) + std::max(0, image_count);
+#endif
+}
+
 inline std::string nc_format_props_json(int max_ctx, int total_slots, const std::string& escaped_model_id) {
     const int eff_slots = std::max(1, total_slots);
     std::ostringstream oss;
