@@ -1740,6 +1740,13 @@ struct strata_context_impl {
             s.stats.n_prompt_processed = (uint64_t) std::max<long long>(0, d.prompt_n - (long long) s.stats.n_prompt_cached);
             s.stats.n_draft_tokens     = (uint64_t) d.draft_offered;
             s.stats.n_draft_accepted   = (uint64_t) d.draft_accepted;
+            // strata-hy4's solo DONE carries the exact verify-step count as field 9 (card c78201); the other
+            // engines' field 9 is engine-specific tail data (strata-poly's expert-cache hits, ...), so only
+            // hy4's is consumed here. Without field 9 the per-request fallback in send_final_response still
+            // counts one verify step per request that drafted.
+            if (engine_is_hy4 && d.has_verify_steps) {
+                s.stats.n_draft_verif_steps = (uint64_t) std::max<long long>(0, d.verify_steps);
+            }
         } else {
             if (d.draft_offered > 0 || d.draft_accepted > 0) {
                 s.stats.n_draft_tokens      += (uint64_t) std::max<long long>(0, d.draft_offered);

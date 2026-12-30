@@ -71,10 +71,10 @@ struct EngineLine {
     // src/ik2/ik2_main.cu's pick, mirrored to /slots).  A scorecard {...} JSON line rides the engine's stderr,
     // which is this process's stderr: the front end passes it through by not touching it (docs/BACKENDS.md).
     long long slot = -1, slot_n = 0, slot_held = 0, slot_prompt_n = 0;
-    // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> [<drafts_accepted> <drafts_offered> <reused> ...]
+    // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> [<drafts_accepted> <drafts_offered> <reused> [<verify_steps>]]
     // BDONE <slot> <produced> <finish> <decode_ms> [<drafts_accepted> <drafts_offered> <verify_steps>]
     long long produced = 0, prompt_n = 0, draft_accepted = 0, draft_offered = 0, reused = 0, verify_steps = 0;
-    bool has_verify_steps = false;
+    bool has_verify_steps = false;   // BDONE field 7, or solo DONE field 9 (strata-hy4, card c78201)
     double prompt_ms = 0, decode_ms = 0;
     std::string finish;   // stop | length | cancel | nonfinite
     std::string message;  // ERR text
@@ -425,11 +425,16 @@ private:
             out.token = (int32_t) std::atoi(line.c_str() + 2);
         } else if (line.rfind("DONE ", 0) == 0) {
             char finish[32] = {0};
-            // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused> ...
-            const int got = std::sscanf(line.c_str(), "DONE %lld %lld %lf %lf %31s %lld %lld %lld", &out.produced, &out.prompt_n,
-                                        &out.prompt_ms, &out.decode_ms, finish, &out.draft_accepted, &out.draft_offered, &out.reused);
+            // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused> [<verify_steps>]
+            // strata-hy4 appends field 9 (verify_steps, card c78201); other engines' fields past 8 are
+            // engine-specific tails (strata-poly's expert stats, ...) that nothing here reads. has_verify_steps
+            // says whether field 9 rode along, so a legacy 8-field DONE parses exactly as before.
+            const int got = std::sscanf(line.c_str(), "DONE %lld %lld %lf %lf %31s %lld %lld %lld %lld", &out.produced, &out.prompt_n,
+                                        &out.prompt_ms, &out.decode_ms, finish, &out.draft_accepted, &out.draft_offered, &out.reused,
+                                        &out.verify_steps);
             out.kind   = EngineLine::DONE;
             out.finish = got >= 5 ? finish : "stop";
+            out.has_verify_steps = got >= 9;
         } else if (line.rfind("PP ", 0) == 0) {
             out.kind = EngineLine::PP;
             double pp_ms = 0.0, pp_tps = 0.0;
