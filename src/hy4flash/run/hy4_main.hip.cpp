@@ -67,10 +67,19 @@ static int print_info(const std::string& file, const std::string& vision) {
                    d.rope_layout.c_str(), d.mtp_fusion.c_str());
             return 0;
         }
-        printf("arch=hy4flash format=gguf layers=%d hidden=%d vocab=%d experts=%d eos=%d shards=%zu tensors=%zu engram_table=%s\n",
+        // `--info MODEL --vision SHARD` checks the shard on the GGUF path too (the .strata path does the same below)
+        int images = 1;
+        if (!vision.empty()) {
+            VisionShardInfo vi;
+            std::string verr;
+            images = vision_probe(vision, vi, verr) ? 1 : 0;
+            if (!images) fprintf(stderr, "vision shard: %s\n", verr.c_str());
+        }
+        printf("arch=hy4flash format=gguf layers=%d hidden=%d vocab=%d experts=%d eos=%d shards=%zu tensors=%zu engram_table=%s images=%d image_pad=%d image_max_pixels=%d\n",
                gx.cfg.n_layers, gx.cfg.hidden, gx.cfg.vocab, gx.cfg.n_experts, gx.cfg.eos,
                gx.shard_paths.size(), gx.tensors.size(),
-               gx.has_engram_table ? "inline_q4_0" : "none");
+               gx.has_engram_table ? "inline_q4_0" : "none",
+               images, VitCfg().image_token, (int)VitCfg().max_pixels);
         return 0;
     }
     strata::artifact::StrataFileReader rd;
