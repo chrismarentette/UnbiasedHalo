@@ -91,7 +91,8 @@ class ExlamaV3Backend:
                     continue
                 lp = torch.log_softmax(block, dim=-1)
                 vals, idx = torch.topk(lp, k=topk, dim=-1)
-                target_t = torch.tensor([ids[p + 1] for p in range(p0, p1)], dtype=torch.long)
+                # forward() returns GPU logits (exl3_logits calls .cpu() afterwards); gather indices must be on lp's device
+                target_t = torch.tensor([ids[p + 1] for p in range(p0, p1)], dtype=torch.long, device=lp.device)
                 tlp = lp.gather(1, target_t[:, None])[:, 0]
                 for j, pos in enumerate(range(p0, p1)):
                     tv = vals[j].cpu().tolist()

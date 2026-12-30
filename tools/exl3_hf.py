@@ -78,8 +78,6 @@ def hf_tensor_spec(t) -> dict:
     want = t.expected_bytes()
     if want is None:
         raise EmitError(f"{t.name}: no expected bytes")
-    if want != int(1):
-        pass
     n_elems = 1
     for d in hf_shape:
         n_elems *= d
@@ -207,7 +205,7 @@ def emit_hf(gguf: pathlib.Path, out: pathlib.Path, verify: bool = False, emit_we
         "source_gguf": {"path": str(gguf), "size": gguf.stat().st_size, "data_start": g.data_start},
         "tensor_count": len(specs),
         "tensors": specs,
-        "dense_rule": [s["gguf"] for s in specs if s["hf"].endswith("attn_gate.weight")],
+        "dense_rule": [s["gguf"] for s in specs if s["hf"].endswith("self_attn.gate_proj.weight")],
         "unverified_names": [s["gguf"] for s in specs if not s["verified_convention"]],
         "exllamav3_upstream": probe.get("exllamav3_upstream"),
         "status": "GGUF-derived HF dir; tensor names/config keys verified against ExLlamaV3 v1.7.6 Lfm3ForCausalLM "
@@ -275,6 +273,7 @@ def validate_hf(gguf: pathlib.Path, hf_dir: pathlib.Path, verify_hashes: bool = 
         extra = sorted(set(st.tensors) - set(by_hf))[:5]
         issues.append(f"tensor name set differs: missing {missing}, extra {extra}")
     checked = 0
+    hashed = 0
     hash_mismatches = []
     with open(gguf, "rb") as src:
         for hn, s in by_hf.items():
@@ -292,6 +291,8 @@ def validate_hf(gguf: pathlib.Path, hf_dir: pathlib.Path, verify_hashes: bool = 
                     h_out.update(chunk)
                 if h_src != h_out.hexdigest():
                     hash_mismatches.append(hn)
+                else:
+                    hashed += 1
             checked += 1
     if hash_mismatches:
         issues.append(f"{len(hash_mismatches)} tensor byte hashes differ from GGUF source (first: {hash_mismatches[:3]})")
@@ -342,8 +343,11 @@ def validate_hf(gguf: pathlib.Path, hf_dir: pathlib.Path, verify_hashes: bool = 
     except (OSError, ValueError, KeyError) as e:
         issues.append(f"tokenizer.json: {e}")
         tok_engine = "unavailable"
-    return {"ok": not issues, "issues": issues, "checked_tensors": checked,
-            "hashes_verified": verify_hashes and checked == len(specs), "tokenizer_check": tok_engine,
+    hashes_ok = bool(verify_hashes and checked == len(specs) and hashed == len(specs) and not hash_mismatches)
+    return {"ok": not issues, "issues": issues, "checked_tensors": checked, "hashed_tensors": hashed,
+            "hash_mismatch_count": len(hash_mismatches),
+            "hash_mismatches": hash_mismatches[:10],
+            "hashes_verified": hashes_ok, "tokenizer_check": tok_engine,
             "safetensors_metadata": st.metadata}
 
 

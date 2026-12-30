@@ -89,6 +89,12 @@ class BootstrapProbeTest(unittest.TestCase):
         self.assertEqual(cfg["norm_eps"], 1e-5)
         self.assertEqual(cfg["rope_parameters"]["sliding_attention"], {"rope_theta": 10000.0, "rope_type": "default"})
         self.assertNotIn("_status", cfg)
+        # metadata-only emit report: dense rule lists all 11 self_attn.gate_proj matrices (not empty)
+        with tempfile.TemporaryDirectory() as td:
+            rep = H.emit_hf(GGUF, pathlib.Path(td), verify=False, emit_weights=False)
+            self.assertEqual(len(rep["dense_rule"]), 11)
+            self.assertTrue(all(x.endswith("attn_gate.weight") for x in rep["dense_rule"]))
+            self.assertEqual(rep["exllamav3_upstream"]["commit"], "ae654789ee8e6d836c6f9ff9f9fec0200454c850")
 
     def test_reference_decoder_round_trips_identity_scales(self):
         rng = np.random.default_rng(0)

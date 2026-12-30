@@ -249,25 +249,30 @@ def compare_runs(ref_path: pathlib.Path, run_path: pathlib.Path) -> dict:
 
 
 def evaluate_p1(metrics: dict, mode: str) -> dict:
+    """Threshold checks are ALWAYS evaluated; `ok` reports actual threshold outcome for every mode.
+    `enforced` is true only in primary mode (the 4.0bpw gate); descriptive/ladder report outcomes without
+    failing the compare exit code, but the artifacts gate still requires a primary enforced P1 pass."""
     checks = {
-        "mean_kl": {"value": metrics["mean_kl"], "max": P1_GATES["mean_kl_max"],
-                    "ok": metrics["mean_kl"] is not None and metrics["mean_kl"] <= P1_GATES["mean_kl_max"]},
-        "top1_agreement": {"value": metrics["top1_agreement"], "min": P1_GATES["top1_min"],
-                           "ok": metrics["top1_agreement"] is not None
+        "mean_kl": {"value": metrics.get("mean_kl"), "max": P1_GATES["mean_kl_max"],
+                    "ok": metrics.get("mean_kl") is not None
+                    and metrics["mean_kl"] <= P1_GATES["mean_kl_max"]},
+        "top1_agreement": {"value": metrics.get("top1_agreement"), "min": P1_GATES["top1_min"],
+                           "ok": metrics.get("top1_agreement") is not None
                            and metrics["top1_agreement"] >= P1_GATES["top1_min"]},
-        "ppl_ratio": {"value": metrics["ppl_ratio"], "max": P1_GATES["ppl_ratio_max"],
-                      "ok": metrics["ppl_ratio"] is not None
+        "ppl_ratio": {"value": metrics.get("ppl_ratio"), "max": P1_GATES["ppl_ratio_max"],
+                      "ok": metrics.get("ppl_ratio") is not None
                       and metrics["ppl_ratio"] <= P1_GATES["ppl_ratio_max"]},
     }
     enforced = mode == "primary"
-    return {"mode": mode, "enforced": enforced, "checks": checks,
-            "ok": (all(c["ok"] for c in checks.values()) if enforced else True)}
+    thresholds_ok = all(c["ok"] for c in checks.values())
+    return {"mode": mode, "enforced": enforced, "checks": checks, "ok": thresholds_ok}
 
 
 def cmd_compare(a) -> int:
     rep = compare_runs(pathlib.Path(a.ref), pathlib.Path(a.run))
     rep["mode"] = a.mode
     m = rep["metrics"]
+    full_ruler = rep["positions_total"] == EXPECTED_POSITIONS and rep["target_mismatch"] == 0 and not rep["issues"]
     gates = {
         "P0_finite_and_complete": {
             "finite_all": bool(rep["finite_all"]),
@@ -276,7 +281,7 @@ def cmd_compare(a) -> int:
             "full_ruler_complete": rep["positions_total"] == EXPECTED_POSITIONS,
             "target_mismatch_zero": rep["target_mismatch"] == 0,
             "no_issues": not rep["issues"],
-            "ok": bool(rep["finite_all"] and rep["target_mismatch"] == 0 and not rep["issues"]),
+            "ok": bool(rep["finite_all"] and full_ruler),
         },
         "P1_quality": evaluate_p1(m, a.mode),
     }
@@ -317,48 +322,140 @@ def evaluate_artifacts(d: pathlib.Path) -> dict:
     if hv is None:
         gates["G0b_hf_byte_match"] = {"ok": False, "reason": "hf_validate.json missing"}
     else:
+        hashed = hv.get("hashed_tensors", hv.get("checked_tensors"))
+        mism = hv.get("hash_mismatches", hv.get("hash_mismatch_count", 0))
+        okb = bool(hv.get("ok") is True and hv.get("hashes_verified") is True
+                   and hv.get("checked_tensors") == 287 and hashed == 287
+                   and not hv.get("issues") and not mism)
         gates["G0b_hf_byte_match"] = {
-            "ok": bool(hv.get("ok") and hv.get("hashes_verified") and hv.get("checked_tensors") == 287),
-            "ok_field": hv.get("ok"), "hashes_verified": hv.get("hashes_verified"),
-            "checked_tensors": hv.get("checked_tensors"), "issues": hv.get("issues"),
+            "ok": okb, "ok_field": hv.get("ok"), "hashes_verified": hv.get("hashes_verified"),
+            "checked_tensors": hv.get("checked_tensors"), "hashed_tensors": hashed,
+            "hash_mismatches": mism, "issues": hv.get("issues"),
             "tokenizer_check": hv.get("tokenizer_check"),
         }
     par = _load_json(d / "parity.json")
     if par is None:
         gates["G0c_internal_decoder_parity"] = {"ok": False, "reason": "parity.json missing"}
     else:
+        rows_ok = bool(par.get("rows")) and all(r.get("ok") is True for r in par.get("rows", []))
         gates["G0c_internal_decoder_parity"] = {
-            "ok": bool(par.get("ok") and par.get("negctl", {}).get("ok")),
+            "ok": bool(par.get("ok") is True and par.get("negctl", {}).get("ok") is True and rows_ok),
             "tier": par.get("tier"), "scope": par.get("scope"),
             "rows": len(par.get("rows", [])), "negctl": par.get("negctl"),
         }
     comp = _load_json(d / "compare.json")
     if comp is None:
         gates["P0_P1_compare"] = {"ok": False, "reason": "compare.json missing"}
+        gates["P0_finite_and_complete"] = {"ok": False, "reason": "compare.json missing"}
+        gates["P1_quality"] = {"ok": False, "reason": "compare.json missing"}
     else:
-        cg = comp.get("gates", {})
-        p0 = cg.get("P0_finite_and_complete", {})
-        p1 = cg.get("P1_quality", {})
-        gates["P0_finite_and_complete"] = p0
-        gates["P1_quality"] = p1
+        cg = comp.get("gates", {}) if isinstance(comp.get("gates"), dict) else {}
+        p0 = cg.get("P0_finite_and_complete", {}) if isinstance(cg.get("P0_finite_and_complete"), dict) else {}
+        p1 = cg.get("P1_quality", {}) if isinstance(cg.get("P1_quality"), dict) else {}
+        metrics = comp.get("metrics", {}) if isinstance(comp.get("metrics"), dict) else {}
+        # Recompute P0 from raw compare fields, not trusting stored p0.ok alone
+        p0_re_ok = bool(comp.get("positions_total") == EXPECTED_POSITIONS
+                        and comp.get("positions_total", 0) == EXPECTED_POSITIONS
+                        and comp.get("finite_all") is True
+                        and comp.get("target_mismatch") == 0
+                        and not comp.get("issues"))
+        gates["P0_finite_and_complete"] = {
+            "ok": bool(p0.get("ok") is True and p0_re_ok),
+            "recomputed_ok": p0_re_ok, "stored_ok": p0.get("ok"),
+            "positions_total": comp.get("positions_total"),
+            "expected_positions": EXPECTED_POSITIONS,
+            "finite_all": comp.get("finite_all"), "target_mismatch": comp.get("target_mismatch"),
+            "issues": comp.get("issues"),
+        }
+        # Recompute P1 thresholds from raw metrics; artifacts gate requires primary mode + enforced + pass
+        p1_re = evaluate_p1(metrics, "primary")
+        p1_ok = bool(p1.get("mode") == "primary" and p1.get("enforced") is True
+                     and p1.get("ok") is True and p1_re.get("ok") is True
+                     and p1_re.get("enforced") is True)
+        gates["P1_quality"] = {
+            "ok": p1_ok, "recomputed": p1_re, "stored_mode": p1.get("mode"),
+            "stored_enforced": p1.get("enforced"), "stored_ok": p1.get("ok"),
+            "metrics": {k: metrics.get(k) for k in ("mean_kl", "top1_agreement", "ppl_ratio")},
+        }
     rel = _load_json(d / "reload.json")
-    if rel is not None:
-        rm = rel.get("metrics", {})
-        mk = rm.get("mean_kl")
-        ok = bool(mk is not None and mk <= RELOAD_KL_MAX and rm.get("top1_agreement") == 1.0
-                  and rm.get("finite_all"))
-        gates["P0_reload_determinism"] = {"ok": ok, "note": "optional artifact present", "metrics": rm}
+    if rel is None:
+        gates["P0_reload_determinism"] = {"ok": False, "reason": "reload.json missing (run tools/exl3_ruler.py reload)"}
     else:
-        gates["P0_reload_determinism"] = {"ok": None, "note": "reload.json not provided (optional)"}
+        rm = rel.get("metrics", {}) if isinstance(rel.get("metrics"), dict) else {}
+        mk = rm.get("mean_kl")
+        ml = rm.get("max_logp_delta")
+        ok = bool(rel.get("ok") is True and rm.get("positions", 0) > 0 and rm.get("finite_all") is True
+                  and mk is not None and mk <= RELOAD_KL_MAX
+                  and rm.get("top1_agreement") == 1.0
+                  and ml is not None and ml <= RELOAD_KL_MAX)
+        gates["P0_reload_determinism"] = {"ok": ok, "stored_ok": rel.get("ok"), "metrics": rm}
     required = ["G0a_source_lossless", "G0b_hf_byte_match", "G0c_internal_decoder_parity",
-                "P0_finite_and_complete", "P1_quality"]
+                "P0_finite_and_complete", "P1_quality", "P0_reload_determinism"]
     failed = [k for k in required if not gates.get(k, {}).get("ok")]
-    if gates.get("P0_reload_determinism", {}).get("ok") is False:
-        failed.append("P0_reload_determinism")
     return {"ok": not failed, "failed": failed, "gates": gates,
             "note": "G0c is internal UH CPU kernel vs numpy reference (not ExLlamaV3 external); "
-                    "P1 is provisional 4.0bpw-vs-BF16 gate, no external-pack parity claim"}
+                    "P1 is provisional 4.0bpw-vs-BF16 gate, no external-pack parity claim; "
+                    "P0 includes full 4995-position ruler completeness and reload determinism"}
 
+def compare_reload_rows(rows_a: list[dict], rows_b: list[dict]) -> dict:
+    """Exact/tolerance determinism check for two fresh loads scored on the same probe positions."""
+    ka = {(r["seg"], int(r["i"])): r for r in rows_a}
+    kb = {(r["seg"], int(r["i"])): r for r in rows_b}
+    keys = sorted(set(ka) | set(kb))
+    finite_all = bool(keys) and all(ka.get(k, {}).get("finite") and kb.get(k, {}).get("finite") for k in keys)
+    if not finite_all or any(k not in ka or k not in kb for k in keys):
+        return {"ok": False, "positions": len(keys), "finite_all": False,
+                "top1_agreement": None, "mean_kl": None, "max_logp_delta": None,
+                "reason": "missing or non-finite positions"}
+    agree = sum(1 for k in keys if int(ka[k]["argmax"]) == int(kb[k]["argmax"]))
+    deltas = [abs(float(ka[k]["target_logp"]) - float(kb[k]["target_logp"])) for k in keys]
+    m = _metrics_for(keys, ka, kb)
+    return {"ok": bool(m["finite_all"] and m["top1_agreement"] == 1.0
+                       and m["mean_kl"] is not None and m["mean_kl"] <= RELOAD_KL_MAX
+                       and max(deltas) <= RELOAD_KL_MAX),
+            "positions": len(keys), "finite_all": m["finite_all"],
+            "top1_agreement": agree / len(keys), "mean_kl": m["mean_kl"],
+            "max_logp_delta": max(deltas), "ppl_ratio": m["ppl_ratio"]}
+
+
+def cmd_reload(a) -> int:
+    ids_path = pathlib.Path(a.ids)
+    payload = json.loads(ids_path.read_text())
+    seg = next((s for s in payload["segments"] if not a.segment or s["name"] == a.segment), None)
+    if seg is None:
+        raise RulerError(f"segment {a.segment!r} not in ids")
+    ids = list(seg["ids"][:min(len(seg["ids"]), a.positions + 1)])
+    npos = len(ids) - 1
+    if a.dry_run:
+        print(json.dumps({"dry_run": True, "model": a.model, "segment": seg["name"],
+                          "ids": ids, "positions": npos, "out": a.out,
+                          "note": "loads model twice in fresh processes/calls and compares; requires G1 venv"}, indent=2))
+        return 0
+    if a.backend != "exllamav3":
+        raise RulerError("reload supports backend exllamav3 in CLI")
+    import exl3_backends as B
+
+    def _run_once():
+        try:
+            be = B.ExlamaV3Backend(a.model, device=a.device, attn_mode=a.attn_mode, chunk_rows=a.chunk_rows)
+        except B.BackendError as e:
+            raise RulerError(str(e)) from None
+        try:
+            return list(be.score_segment(seg["name"], ids, topk=TOPK))
+        finally:
+            be.unload()
+
+    rows_a = _run_once()
+    rows_b = _run_once()
+    res = compare_reload_rows(rows_a, rows_b)
+    res.update({"ref": "load1", "run": "load2", "model": a.model, "segment": seg["name"],
+                "ids_sha256": _sha256_file(ids_path), "created_utc":
+                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    out = pathlib.Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(res, indent=2) + "\n")
+    print(json.dumps(res, indent=2))
+    return 0 if res["ok"] else 1
 
 def cmd_gates(a) -> int:
     rep = evaluate_artifacts(pathlib.Path(a.dir))
@@ -392,6 +489,18 @@ def main() -> int:
     g = sub.add_parser("gates")
     g.add_argument("--dir", required=True)
     g.set_defaults(fn=cmd_gates)
+    r = sub.add_parser("reload")
+    r.add_argument("--backend", default="exllamav3")
+    r.add_argument("--model", required=True)
+    r.add_argument("--ids", default=str(DEFAULT_IDS))
+    r.add_argument("--segment", default="code")
+    r.add_argument("--positions", type=int, default=64)
+    r.add_argument("--out", required=True)
+    r.add_argument("--device", default="cuda:0")
+    r.add_argument("--attn-mode", default="flash_attn_nc")
+    r.add_argument("--chunk-rows", type=int, default=8)
+    r.add_argument("--dry-run", action="store_true")
+    r.set_defaults(fn=cmd_reload)
     a = ap.parse_args()
     try:
         return a.fn(a)
