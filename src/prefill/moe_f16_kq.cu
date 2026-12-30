@@ -1,13 +1,17 @@
 // src/prefill/moe_f16_kq.cu - see moe_f16_kq.hpp.  gfx11 only (opt-in STRATA_PF_F16=1 with STRATA_PF_FUSED_KQ=1).
 //
-// gufo's routed-expert kernels for the K-quants, on Strata's tables, int8 activations and H (the work item, the
-// activation staging and the epilogues are moe_f16_common.cuh's):
+// gufo's routed-expert kernels for the K-quants, on Strata's tables (the work item, the WMMA and the down epilogue
+// are moe_f16_common.cuh's):
 //   - gate/up (Q4_K, Q5_K): the weight codes stay packed in LDS (one 32-byte nibble group per row and stage) and
 //     each wave turns its own 16 rows into F16 right after the LDS read: w = q * (d sc) - dmin m as one packed FMA;
 //   - down (Q5_1): a K block's 16 code bytes and its high-bit word in LDS, w = q d + m per wave.
 //   - down (Q5_K, Q6_K): UD-Q4_K_XL's Q5_K / Q6_K downs (q4_lite geometry, K = n_ff a multiple of 256): Q5_K
 //     shares the gate/up header/qh/qs decode (same 6-bit scale/min, 5th bit plane); Q6_K's two ql halves, qh 2-bit
 //     fields and two int8 scales per 32-value sub-block are decoded per stage (moe_f16_kq_decode.hpp's helpers).
+//   - the FP16-activation pair (F16A=true, native_f16_act): when both products are K-quant kernels, the activation
+//     (mixed_h) and the intermediate H are staged as the saturated FP16 the baseline FP16 prompt path uses
+//     (ActStage16 / gu_epilogue_f16), removing the fused path's int8 activation/H quantization; the old int8 path
+//     stays for mixed-format pairs (e.g. Q4_K gate/up with Q8_0 down) and STRATA_MMQ_KQ builds.
 // The output differs from native_w11_kernel's (F16 weights instead of int8 sub-blocks), like STRATA_PF_FUSED_KQ's
 // does from the MMQ path.
 //
@@ -74,13 +78,84 @@ __device__ __forceinline__ void codes_to_halves(uint32_t codes, __half2 magic, _
 #endif
 }
 
+// Saturated F16 store for the FP16-activation path's H: the same conversion as kernels.cu's hf_sat (finite
+// values clamp to +-65504, NaN stays NaN) so the down product sees the baseline FP16 path's H values.
+__device__ __forceinline__ uint16_t f16_sat(float f) {
+    return __half_as_ushort(__float2half_rn(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)));
+}
+
+// Direct FP16 activation (or H) staging for the quality-preserving variant (F16A): BN rows x 8 chunks of 8 halves
+// per 64-value stage, read straight from the row-major F16 source into the same LDS layout ActStage builds.  The
+// source row stride is a multiple of 16 bytes (kF16N*2 / kF16FF*2), and the base is 256-byte aligned.
+template <int BN> struct ActStage16 {
+    static constexpr int FETCH = BN * 8 / THREADS, STRIDE = BN + 1, BYTES = 2 * 4 * STRIDE * 16;
+    const uint8_t* rowptr[FETCH];
+    int chunk[FETCH], slot[FETCH];
+    uint4 frag[FETCH];
+    __device__ __forceinline__ void init(const uint8_t* base, size_t ld, const int* rows, int tid) {
+#pragma unroll
+        for (int i = 0; i < FETCH; ++i) {
+            const int id = tid + i * THREADS, t = id >> 3, c = id & 7;
+            rowptr[i] = rows[t] >= 0 ? base + (size_t) rows[t] * ld : nullptr;
+            chunk[i] = c;
+            slot[i] = decode::f16_act_slot(c, t, STRIDE);
+        }
+    }
+    __device__ __forceinline__ void fetch(int s) {
+#pragma unroll
+        for (int i = 0; i < FETCH; ++i)
+            frag[i] = rowptr[i] != nullptr
+                          ? *reinterpret_cast<const uint4*>(rowptr[i] + decode::f16_act_row_offset(s, chunk[i]))
+                          : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __device__ __forceinline__ void commit(uint4* s_act) const {
+#pragma unroll
+        for (int i = 0; i < FETCH; ++i) s_act[slot[i]] = frag[i];
+    }
+};
+template <bool F16A, int BN> struct ActSel { using type = ActStage<BN>; };
+template <int BN> struct ActSel<true, BN> { using type = ActStage16<BN>; };
+
+// FP16-activation gate/up epilogue: SwiGLU and saturated F16 H (row-major [routed row][kF16FF]) for the next stage.
+template <int BN>
+__device__ __forceinline__ void gu_epilogue_f16(const v8f (&acc)[BN / 16], uint8_t* lds, int tid, int live_tiles, int nrows,
+                                                int row0, int fb, uint16_t* __restrict__ out) {
+    const int wave = tid >> 5, lane = tid & 31, sub_lane = lane & 15, half_id = lane >> 4;
+    float* base = reinterpret_cast<float*>(lds);
+    float* scratch = base + wave * GU_EPI_PLANE;
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) {
+        if (j >= live_tiles) break;   // uniform
+#pragma unroll
+        for (int l = 0; l < 8; ++l) scratch[sub_lane * GU_EPI_STRIDE + 2 * l + half_id] = acc[j][l];
+        __syncthreads();
+        if (tid < 32) {
+            const int t = tid >> 1, hh = tid & 1, r = j * 16 + t;
+            if (r < nrows) {
+                uint16_t* o = out + (size_t) (row0 + r) * kF16FF + (size_t) fb * 64 + 32 * hh;
+#pragma unroll
+                for (int f = 0; f < 32; ++f) {
+                    const int ft = 32 * hh + f;
+                    const int idx = (ft >> 4) * GU_EPI_PLANE + t * GU_EPI_STRIDE + (ft & 15);
+                    const float gt = base[idx], up = base[idx + 4 * GU_EPI_PLANE];
+                    o[f] = f16_sat(gt / (1.0f + __expf(-gt)) * up);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Gate/up (Q4_K / Q5_K): code rows 0..63 are the item's gate rows, 64..127 its up rows; a thread pair per row.
-template <int WT, int BN>
+// F16A=false keeps the int8-activation/H path native_w11_kernel uses; F16A=true stages the row-major FP16
+// activation (mixed_h) directly and writes saturated FP16 H for the FP16-activation down kernels.
+template <int WT, int BN, bool F16A>
 __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
                                                           const int2* __restrict__ tiles, const int32_t* __restrict__ off,
                                                           const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
                                                           uint8_t* __restrict__ out) {
 #if STRATA_F16_DEVICE
+    using AS = typename ActSel<F16A, BN>::type;
     constexpr bool Q5K = WT == T_Q5_K;
     constexpr int BLOCK_CHUNKS = Q5K ? 11 : 9;   // 16-byte chunks per 256-value block
     constexpr int CODE_CHUNK = Q5K ? 3 : 1;      // the first chunk of qs
@@ -89,7 +164,7 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
     constexpr int CODE_BYTES = ROWS * 2 * 16;
     constexpr int HIGH_BYTES = Q5K ? 2 * ROWS * 4 : 0;
     constexpr int SCALE_BYTES = 2 * ROWS * 4;
-    constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
+    constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(GU_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
     __shared__ int srow[BN];
@@ -115,8 +190,9 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
     uint4 code_cache[4];   // the block's four nibble groups, this thread's chunk of each
     uint32_t f_high = 0;
     int f_sb32 = 0;
-    ActStage<BN> as;
-    as.init(act, GU_ACT_LD, srow, tid);   // the tokens' activation rows
+    AS as;
+    if constexpr (F16A) as.init(act, (size_t) kF16N * 2, srow, tid);   // FP16 mixed_h rows (token stride)
+    else as.init(act, GU_ACT_LD, srow, tid);                            // the int8 activation rows
 
     const auto fetch_stage = [&](int s) {
         const int kb0 = 2 * s;
@@ -206,7 +282,8 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
         compute_stage();
         __syncthreads();
     }
-    gu_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, out);
+    if constexpr (F16A) gu_epilogue_f16<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, reinterpret_cast<uint16_t*>(out));
+    else gu_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, out);
 #else
     (void) b; (void) geo; (void) ts; (void) tiles; (void) off; (void) act; (void) src; (void) out;
     __builtin_trap();
@@ -215,13 +292,14 @@ __global__ void __launch_bounds__(THREADS) gate_up_kernel(const Batch b, const N
 
 // Q5_1 down: 128 of the 2560 output rows against a tile's (or pair's) H rows, K = 640 in 10 stages; the routed rows'
 // FP32 outputs in `dm` (native_w11_kernel<T_Q5_1, false>'s).
-template <int BN>
+template <int BN, bool F16A>
 __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
                                                        const int2* __restrict__ tiles, const int32_t* __restrict__ off,
                                                        const uint8_t* __restrict__ h, float* __restrict__ dm) {
 #if STRATA_F16_DEVICE
+    using AS = typename ActSel<F16A, BN>::type;
     constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4, SCALE_BYTES = 2 * ROWS * 4;
-    constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
+    constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
     __shared__ int srow[BN];
@@ -244,8 +322,9 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
     const uint2* f_ptr = reinterpret_cast<const uint2*>(b.blob[e - b.e0] + geo.down_off + (size_t) (fb * ROWS + (tid >> 1)) * geo.d_row);
     uint4 f_codes;
     uint32_t f_high = 0, f_dm = 0;
-    ActStage<BN> as;
-    as.init(h, H_LD, srow, tid);
+    AS as;
+    if constexpr (F16A) as.init(h, (size_t) kF16FF * 2, srow, tid);   // FP16 H rows (routed-row stride)
+    else as.init(h, H_LD, srow, tid);                                 // int8 H blocks
     const auto fetch_stage = [&](int s) {
         const uint2* words = f_ptr + (2 * s + f_c) * 3;   // block_q5_1: {d, m}, qh, qs[16]
         const uint2 w0 = words[0], w1 = words[1], w2 = words[2];
@@ -306,14 +385,15 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
 // Q5_K down: the same header/qh/qs decode as the Q5_K gate/up kernel (BLOCK_CHUNKS 11, qh chunks 1-2, qs from
 // chunk 3), 128 output rows per item, stages of 64 values (two 32-value sub-blocks).  n_ff must be a multiple of
 // 256 (checked by covers_down); q4_lite's 512 is two blocks, eight stages.
-template <int BN>
+template <int BN, bool F16A>
 __global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
                                                            const int2* __restrict__ tiles, const int32_t* __restrict__ off,
                                                            const uint8_t* __restrict__ h, float* __restrict__ dm) {
 #if STRATA_F16_DEVICE
+    using AS = typename ActSel<F16A, BN>::type;
     constexpr int BLOCK_CHUNKS = 11, CODE_CHUNK = 3;
     constexpr int CODE_BYTES = ROWS * 2 * 16, HIGH_BYTES = 2 * ROWS * 4, SCALE_BYTES = 2 * ROWS * 4;
-    constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
+    constexpr int STAGE_BYTES = CODE_BYTES + HIGH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
     __shared__ int srow[BN];
@@ -338,8 +418,9 @@ __global__ void __launch_bounds__(THREADS) down_q5k_kernel(const Batch b, const 
     uint4 code_cache[4];
     uint32_t f_high = 0;
     int f_sb32 = 0;
-    ActStage<BN> as;
-    as.init(h, H_LD, srow, tid);
+    AS as;
+    if constexpr (F16A) as.init(h, (size_t) kF16FF * 2, srow, tid);
+    else as.init(h, H_LD, srow, tid);
     const auto fetch_stage = [&](int s) {
         const int kb0 = 2 * s;
         const uint4* blk = reinterpret_cast<const uint4*>(f_ptr) + (kb0 / 8) * BLOCK_CHUNKS;
@@ -437,13 +518,14 @@ __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) { return ld16u(p) | 
 // share the ql/qh half and differ only in nibble/2-bit field selection, so they reload only on even t.  Each 32-value
 // sub-block has two int8 scales (first and second 16 values) folded into half2 (d*sc, -32*d*sc) for the code
 // conversion; q6k_down_* helpers are shared with the host decode test.
-template <int BN>
+template <int BN, bool F16A>
 __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
                                                            const int2* __restrict__ tiles, const int32_t* __restrict__ off,
                                                            const uint8_t* __restrict__ h, float* __restrict__ dm) {
 #if STRATA_F16_DEVICE
+    using AS = typename ActSel<F16A, BN>::type;
     constexpr int CODE_BYTES = ROWS * 4 * 16, QH_BYTES = ROWS * 2 * 16, SCALE_BYTES = 2 * ROWS * 2 * 4;
-    constexpr int STAGE_BYTES = CODE_BYTES + QH_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
+    constexpr int STAGE_BYTES = CODE_BYTES + QH_BYTES + SCALE_BYTES + AS::BYTES;
     static_assert(D_EPI_BYTES <= STAGE_BYTES, "the epilogue fits the stage");
     __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
     __shared__ int srow[BN];
@@ -465,8 +547,9 @@ __global__ void __launch_bounds__(THREADS) down_q6k_kernel(const Batch b, const 
     const uint8_t* f_ptr = b.blob[e - b.e0] + geo.down_off + (size_t) (fb * ROWS + (tid >> 1)) * geo.d_row;
     uint4 f_ql0 = make_uint4(0u, 0u, 0u, 0u), f_ql1 = make_uint4(0u, 0u, 0u, 0u), f_qh_chunk = make_uint4(0u, 0u, 0u, 0u);
     uint32_t f_sc[2] = {0u, 0u};
-    ActStage<BN> as;
-    as.init(h, H_LD, srow, tid);
+    AS as;
+    if constexpr (F16A) as.init(h, (size_t) kF16FF * 2, srow, tid);
+    else as.init(h, H_LD, srow, tid);
     const auto fetch_stage = [&](int s) {
         const int blk = s / 4, t = s % 4;
         const uint8_t* bp = f_ptr + (size_t) blk * 210;
@@ -553,34 +636,47 @@ bool covers_down(int d_type) {
 }
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
-             int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s) {
+             int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s,
+             bool f16_act) {
     // one block per work item, the grid the batch's bound (gufo's launch: the hardware balances the blocks; the items
     // of a tile are consecutive, so they meet its activations in L2)
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * GU_NFB);
     const bool q5k = g.gu_type == T_Q5_K;
+#define STRATA_KQ_GU(WT, BN)                                                                                         \
+    do {                                                                                                             \
+        if (f16_act) gate_up_kernel<WT, BN, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);    \
+        else gate_up_kernel<WT, BN, false><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);           \
+    } while (0)
     if (pick_bn(n, n_expert) == 2 * kTileRows) {
-        if (q5k) gate_up_kernel<T_Q5_K, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
-        else gate_up_kernel<T_Q4_K, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
+        if (q5k) STRATA_KQ_GU(T_Q5_K, 2 * kTileRows);
+        else STRATA_KQ_GU(T_Q4_K, 2 * kTileRows);
     } else {
-        if (q5k) gate_up_kernel<T_Q5_K, kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
-        else gate_up_kernel<T_Q4_K, kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
+        if (q5k) STRATA_KQ_GU(T_Q5_K, kTileRows);
+        else STRATA_KQ_GU(T_Q4_K, kTileRows);
     }
+#undef STRATA_KQ_GU
 }
 
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
-          int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s) {
+          int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s, bool f16_act) {
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * D_NFB);
     const bool wide = pick_bn(n, n_expert) == 2 * kTileRows;
+#define STRATA_KQ_DN(K, BN)                                                                        \
+    do {                                                                                           \
+        if (f16_act) K<BN, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);            \
+        else K<BN, false><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);                   \
+    } while (0)
     if (g.d_type == T_Q5_1) {
-        if (wide) down_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-        else down_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+        if (wide) STRATA_KQ_DN(down_kernel, 2 * kTileRows);
+        else STRATA_KQ_DN(down_kernel, kTileRows);
     } else if (g.d_type == T_Q5_K) {
-        if (wide) down_q5k_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-        else down_q5k_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+        if (wide) STRATA_KQ_DN(down_q5k_kernel, 2 * kTileRows);
+        else STRATA_KQ_DN(down_q5k_kernel, kTileRows);
     } else {
-        if (wide) down_q6k_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
-        else down_q6k_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
+        if (wide) STRATA_KQ_DN(down_q6k_kernel, 2 * kTileRows);
+        else STRATA_KQ_DN(down_q6k_kernel, kTileRows);
     }
+#undef STRATA_KQ_DN
 }
 
 }  // namespace strata::prefill::fused::f16kq
