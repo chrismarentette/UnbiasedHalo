@@ -71,4 +71,17 @@ STRATA_KQ_HD inline int q6k_down_scale_index(int local_stage, int kb, int half16
     return idx;
 }
 
+// FP16-activation stage addressing (moe_f16_kq.cu's ActStage16): a row holds F16 values, 64 per stage
+// (128 bytes); each 16-byte chunk c carries values c*8..c*8+7 of the stage.  The staged LDS tile is
+// [chunk][row] with stride (BN + 1) uint4 slots, the same layout ActStage builds for the int8 path.
+// Planted negative control: swaps adjacent 16-byte chunks within a stage.
+STRATA_KQ_HD inline int f16_act_row_offset(int stage, int chunk) {
+    int c = chunk;
+#ifdef STRATA_NEGCTL_KQ_F16_ACT_BAD_STAGE
+    c ^= 1;
+#endif
+    return stage * 128 + c * 16;
+}
+STRATA_KQ_HD inline int f16_act_slot(int chunk, int row, int stride) { return chunk * stride + row; }
+
 }  // namespace strata::prefill::fused::f16kq::decode

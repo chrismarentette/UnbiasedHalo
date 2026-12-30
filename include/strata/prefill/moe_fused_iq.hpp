@@ -10,6 +10,9 @@
 //
 // Covered: gate/up IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS; down Q2_0, IQ4_NL - every layer of the IQ2_XS,
 // IQ3_XXS and IQ3_S packs but the IQ1_M ones (which MMQ does not cover either).  Other layers keep MMQ.
+// STRATA_PF_F16=1 (+ STRATA_PF_FUSED_KQ=1 for K-quants) runs covered formats on F16 weights; for a K-quant
+// gate/up + K-quant down pair the caller can pass row-major FP16 activation/H (native_f16_act) so the batch
+// keeps the baseline FP16 activation precision instead of int8 activations.
 #pragma once
 
 #include "strata/prefill/moe_fused.hpp"
@@ -29,14 +32,22 @@ struct NativeGeom {
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
 bool native_supported(int gu_type, int d_type);
 
+/// True when this device takes the K-quant FP16-activation/FP16-H prompt pair: gfx11, STRATA_PF_F16=1 with
+/// STRATA_PF_FUSED_KQ=1, K-quant gate/up and a moe_f16_kq down (Q5_1 / Q5_K / Q6_K).  The caller passes the
+/// row-major FP16 activation (mixed_h) and FP16 H buffers to experts_native; the default keeps the int8 path.
+bool native_f16_act(int gu_type, int d_type);
+
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 
 /// experts() for native blobs: b.blob[e - e0] is the native blob of expert e (gate at 0, up at g.up_off, down at
 /// g.down_off; 2-byte aligned).  `xa` from quantize_act_native; H in `ha` (act_bytes(n, 640)); down into `dm` at the
 /// rows of `group`.  `dm` 16-byte aligned (gfx12 stores float4; checked there - the prompt path's buffers are 256-aligned
-/// through Alloc's 256-byte takes from a 256-aligned cache slot or cudaMalloc).
+/// through Alloc's 256-byte takes from a 256-aligned cache slot or cudaMalloc).  When native_f16_act(g.gu_type,
+/// g.d_type) and both are non-null, `xa_f16` (row-major FP16 activation, mixed_h) and `ha_f16` (row-major FP16 H,
+/// stride kF16FF*2 bytes) take the FP16-activation K-quant kernels instead of the int8 ones.
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream);
+                    const int32_t* src, void* ha, float* dm, void* stream, const void* xa_f16 = nullptr,
+                    void* ha_f16 = nullptr);
 
 }  // namespace strata::prefill::fused

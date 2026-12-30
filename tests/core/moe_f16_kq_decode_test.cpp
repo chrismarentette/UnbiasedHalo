@@ -276,6 +276,31 @@ int main() {
         kernel_q6_K(b6, got6.data());
         compare_one("Q6_K", blk, want6, got6);
     }
+    // Direct-FP16 activation stage layout (moe_f16_kq.cu ActStage16): reconstruct each 64-value stage through the
+    // shared row-offset/slot helpers for BN=64 and BN=128 and compare with the row-major F16 source.
+    for (int BN : {64, 128}) {
+        const int kStride = BN + 1;
+        constexpr int kStages = 4;
+        const int ld = kStages * 128;   // bytes per row (F=512 -> 1024)
+        std::vector<uint8_t> base((size_t) BN * ld);
+        for (int r = 0; r < BN; ++r)
+            for (int i = 0; i < ld; ++i) base[(size_t) r * ld + i] = (uint8_t) ((r * 37 + i * 13 + 5) & 0xFF);
+        for (int s = 0; s < kStages; ++s) {
+            std::vector<uint8_t> tile((size_t) 8 * kStride * 16, 0);
+            for (int r = 0; r < BN; ++r)
+                for (int c = 0; c < 8; ++c) {
+                    const uint8_t* src = base.data() + (size_t) r * ld + dec::f16_act_row_offset(s, c);
+                    uint8_t* dst = tile.data() + (size_t) dec::f16_act_slot(c, r, kStride) * 16;
+                    std::memcpy(dst, src, 16);
+                }
+            for (int r = 0; r < BN; ++r)
+                for (int c = 0; c < 8; ++c) {
+                    const uint8_t* got = tile.data() + (size_t) dec::f16_act_slot(c, r, kStride) * 16;
+                    const uint8_t* want = base.data() + (size_t) r * ld + (size_t) s * 128 + c * 16;
+                    CHECK(std::memcmp(got, want, 16) == 0, "F16 act stage BN=%d s=%d row=%d chunk=%d layout mismatch", BN, s, r, c);
+                }
+        }
+    }
     std::printf("moe_f16_kq_decode_test: %d Q5_K + %d Q6_K blocks, failures %d %s\n", kBlocks, kBlocks, g_fail,
                 g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;

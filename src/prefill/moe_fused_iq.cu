@@ -1418,6 +1418,17 @@ bool native_supported(int gu_type, int d_type) {
     return requested() || d.w12;
 }
 
+bool native_f16_act(int gu_type, int d_type) {
+#if defined(__HIPCC__)
+    const DevInfo& d = dev_info();
+    return d.ok && !d.w12 && f16::requested() && kq_on() && f16kq::covers(gu_type) &&
+           f16kq::covers_down(d_type) && d_covered_on(d_type, d);
+#else
+    (void) gu_type; (void) d_type;
+    return false;
+#endif
+}
+
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
     const int64_t nblk = rows * (cols / 64);
@@ -1426,7 +1437,7 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 }
 
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream) {
+                    const int32_t* src, void* ha, float* dm, void* stream, const void* xa_f16, void* ha_f16) {
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
     if (!d.ok || !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d)) {
@@ -1459,6 +1470,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
+        // FP16-activation K-quant pair: the caller supplies mixed_h and the FP16 H buffer; otherwise the int8 path.
+        const bool f16_act = xa_f16 != nullptr && ha_f16 != nullptr && native_f16_act(g.gu_type, g.d_type);
+        const uint8_t* act_gu = f16_act ? (const uint8_t*) xa_f16 : xa8;
+        uint8_t* out_gu = f16_act ? (uint8_t*) ha_f16 : ha8;
+        const uint8_t* h_dn = f16_act ? (const uint8_t*) ha_f16 : ha8;
 #define STRATA_NW_GU(T) do { if constexpr (nw_capped(T)) { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
         // STRATA_PF_F16=1: gfx11's F16 matrix cores - the K-quants' kernels (moe_f16_kq.cu) and native_f16_kernel for
         // f16_gu / f16_d (gfx12's WMMA layout differs, so it keeps the int8 kernels)
@@ -1469,7 +1485,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (f16_wide) native_f16_kernel<T, GU, 2 * kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
     else native_f16_kernel<T, GU, kTileRows><<<grid_f, f16::THREADS, 0, s>>>(b, g, tb, ACT, src, OUT, DM); \
 } while (0)
-        if (f16 && f16kq::covers(g.gu_type)) f16kq::gate_up(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, xa8, src, ha8, s);
+        if (f16 && f16kq::covers(g.gu_type))
+            f16kq::gate_up(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, act_gu, src, out_gu, s, f16_act);
         else if (f16 && f16_gu(g.gu_type)) {
 #define STRATA_F16_GU(T) STRATA_F16_LAUNCH(T, true, f16::GU_NFB, xa8, ha8, nullptr)
             switch (g.gu_type) {
@@ -1494,7 +1511,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
 #undef STRATA_NW_GU
 #define STRATA_NW_D(T) do { if constexpr (nw_capped(T)) { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
-        if (f16 && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s);
+        if (f16 && f16kq::covers_down(g.d_type))
+            f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, h_dn, dm, s, f16_act);
         else if (f16 && f16_d(g.d_type)) {
             if (g.d_type == T_Q2_0) STRATA_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
             else if (g.d_type == T_Q8_0) STRATA_F16_LAUNCH(T_Q8_0, false, f16::D_NFB, ha8, nullptr, dm);

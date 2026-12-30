@@ -409,6 +409,33 @@ void reference_part(const Pair& p, cudaStream_t s) {
     const Err e2 = compare(y_f, frow, ref2, pair, (size_t) rows);
     std::printf("  fused vs the int8-rounded model (same activation / H rounding, double sums): rel RMS %.3e  worst %.3e\n",
                 e2.rms, e2.worst);
+    // a8a787: the FP16-activation/FP16-H pair (STRATA_PF_F16=1 + STRATA_PF_FUSED_KQ=1) reads mixed_h and writes Hh;
+    // compare against the same FP32 reference: it should remove the int8 activation/H error (ef above).
+    if (fused::native_f16_act((int) p.gu, (int) p.d)) {
+        std::vector<ggml_fp16_t> xh(x.size());
+        for (size_t i = 0; i < x.size(); ++i) xh[i] = ggml_fp32_to_fp16(x[i]);
+        Dev xh_dev(xh.size() * sizeof(ggml_fp16_t)), hf16_dev((size_t) rows * FF * sizeof(ggml_fp16_t));
+        ck(cudaMemcpy(xh_dev.p, xh.data(), xh.size() * sizeof(ggml_fp16_t), cudaMemcpyHostToDevice), "xh");
+        ck(cudaMemsetAsync(fb.dm.p, 0xff, (size_t) rows * N * 4, s), "sentinel16");
+        const fused::NativeGeom ng = geo.native(p);
+        const int cuts[4] = {0, 1, 20, E};
+        for (size_t c = 0; c + 1 < 4; ++c) {
+            for (int e0 = cuts[c]; e0 < cuts[c + 1]; e0 += fused::kMaxBatch) {
+                fused::Batch bt;
+                bt.e0 = e0;
+                bt.e1 = std::min(cuts[c + 1], e0 + fused::kMaxBatch);
+                for (int e = bt.e0; e < bt.e1; ++e) bt.blob[e - bt.e0] = blob[(size_t) e];
+                fused::experts_native(bt, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), fb.ha.p,
+                                      fb.dm.as<float>(), s, xh_dev.p, hf16_dev.p);
+            }
+        }
+        ck(cudaStreamSynchronize(s), "sync16");
+        const std::vector<float> y16 = download(fb.dm, (size_t) rows * N);
+        const Err e16 = compare(y16, frow, ref, pair, (size_t) rows);
+        std::printf("  F16A (FP16 activation/H) vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", e16.rms, e16.worst);
+        if (e16.rms > 4e-3 || e16.worst > 3e-2)
+            throw std::runtime_error(std::string(p.name) + ": the FP16-activation path differs from the reference");
+    }
     // STRATA_PF_F16=1: H's int8 rounding meets values a few F16 ulps from the int8 model's (f16_on); the FP32 reference
     // checks below stay as they are
     if (e2.rms > (f16_on() ? 5e-3 : 2e-3) || e2.worst > 3e-2)
