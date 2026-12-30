@@ -151,7 +151,9 @@ inline bool force_pageable() {
 // device duplicate sit on the SAME LPDDR5X behind one coherent interconnect: the copy costs a full DRAM read+write
 // per chunk (up to 320 MiB at T=16k) AND the duplicate's 160 MiB of GTT for nothing.  hipHostMalloc(Mapped|Coherent)
 // lets the kernels read the host rows directly (the same shape as gufo's zero-copy ple_emb, executor.cpp:795-805).
-// HIP only: on a discrete part the uncached read-once stream over PCIe is slower than the pinned upload.
+// HIP only: on a discrete part the uncached read-once stream over PCIe is slower than the pinned upload, so the
+// window is taken only when the active device reports integrated (coherent UMA; the same property generate.cpp's
+// integrated_uma_no_link() uses).  A failed property query fails closed to the pinned+copy path.
 inline bool ple_zerocopy_wanted() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
@@ -160,6 +162,17 @@ inline bool ple_zerocopy_wanted() {
     }();
     return on;
 #else
+    return false;
+#endif
+}
+inline bool ple_zero_uma(int device) {
+#if defined(STRATA_USE_HIP)
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, device) == cudaSuccess && p.integrated != 0) return true;
+    (void) cudaGetLastError();
+    return false;
+#else
+    (void) device;
     return false;
 #endif
 }
@@ -1403,7 +1416,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     // halo-opt-6 rank 2: on a coherent UMA part, try the zero-copy window first (both buffers or neither); on any
     // failure the pinned+copy path below runs exactly as before.  STRATA_PLE_ZEROCOPY=0 forces the old path.
-    if (!m.ple_zerocopy && !m.ple_emb_host[0] && !m.ple_emb_host[1] && !force_pageable() && ple_zerocopy_wanted()) {
+    if (!m.ple_zerocopy && !m.ple_emb_host[0] && !m.ple_emb_host[1] && !force_pageable() && ple_zerocopy_wanted() &&
+        ple_zero_uma(m.device)) {
         bool ok_zc = true;
         for (int b = 0; b < 2 && ok_zc; ++b) {
             void* h = nullptr;
