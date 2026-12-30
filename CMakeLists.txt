@@ -2922,6 +2922,11 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
     set_tests_properties(gguf_vocab_test PROPERTIES TIMEOUT 60)
   endif()
 
+  # Hy4 vision request helpers (frontend/hy4_images.hpp): --vision scan for both GGUF and .strata starts, strict
+  # base64/data-URL decoding, URL-scheme rejection. Pure host test, no model/GPU (card 9e9dbd).
+  add_executable(hy4_images_test EXCLUDE_FROM_ALL frontend/tests/hy4_images_test.cpp)
+  target_include_directories(hy4_images_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+  target_compile_features(hy4_images_test PRIVATE cxx_std_20)
   add_executable(hy4_sampling_test EXCLUDE_FROM_ALL frontend/tests/hy4_sampling_test.cpp)
   target_compile_features(hy4_sampling_test PRIVATE cxx_std_17)
   add_executable(literals_test EXCLUDE_FROM_ALL frontend/tests/literals_test.cpp)

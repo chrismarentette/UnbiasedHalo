@@ -8,6 +8,7 @@
 #include "engine.hpp"
 #include "gguf_vocab.hpp"
 #include "hy4_vocab.hpp"
+#include "hy4_images.hpp"
 #include "inkling.hpp"
 #include "literals.hpp"
 #include "request_guards.hpp"
@@ -224,72 +225,15 @@ std::string pct_encode_hy4_path(const std::string & s) {
     return out;
 }
 
-// Hy4-Flash's chat template wraps a picture as these three special tokens (ids 120118, 120120, 120119);
-// the engine expands the single pad token to the picture's run of pads after reading GEN image=<file>.
-std::string hy4_image_tokens_text() {
-    return "<\xEF\xBD\x9Chy_image\xE2\x96\x81" "start:opensource\xEF\xBD\x9C>"
-           "<\xEF\xBD\x9Chy_image\xE2\x96\x81" "pad:opensource\xEF\xBD\x9C>"
-           "<\xEF\xBD\x9Chy_image\xE2\x96\x81" "end:opensource\xEF\xBD\x9C>";
-}
-
-raw_buffer hy4_base64_decode(const std::string & in) {
-    static const std::string chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    auto val = [&](char c) -> int {
-        const size_t p = chars.find(c);
-        return p == std::string::npos ? -1 : (int) p;
-    };
-    raw_buffer out;
-    int buf = 0, bits = 0;
-    for (char c : in) {
-        if (c == '=') break;
-        const int v = val(c);
-        if (v < 0) {
-            if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
-            break;
-        }
-        buf = (buf << 6) | v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back((uint8_t) ((buf >> bits) & 0xFF));
-        }
+// Unlinks Hy4 picture temp files unless ownership was moved elsewhere (post failure/exception path).
+struct Hy4TempGuard {
+    std::vector<std::string> paths;
+    bool armed = false;
+    ~Hy4TempGuard() {
+        if (!armed) return;
+        for (const auto & p : paths) ::unlink(p.c_str());
     }
-    return out;
-}
-
-bool hy4_decode_image_url(const std::string & url, const std::string & media_path, raw_buffer & out, std::string & err) {
-    if (url.rfind("data:", 0) == 0) {
-        const size_t comma = url.find(',');
-        if (comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos) {
-            err = "Hy4 image data URL must be base64 encoded";
-            return false;
-        }
-        out = hy4_base64_decode(url.substr(comma + 1));
-    } else if (url.rfind("file://", 0) == 0) {
-        if (media_path.empty()) {
-            err = "file:// images need --media-path";
-            return false;
-        }
-        const std::string rel = url.substr(7);
-        if (!fs_validate_filename(rel, true)) {
-            err = "image path is not allowed: " + rel;
-            return false;
-        }
-        std::ifstream f(media_path + rel, std::ios::binary);
-        if (!f) {
-            err = "cannot open image file: " + rel;
-            return false;
-        }
-        out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    } else {
-        out = hy4_base64_decode(url);
-    }
-    if (out.empty()) {
-        err = "cannot decode Hy4 image data";
-        return false;
-    }
-    return true;
-}
+};
 
 } // namespace
 
@@ -342,6 +286,20 @@ struct strata_context_impl {
     bool                     hy4_vision = false; // Hy4 engine started with --vision SHARD: GEN image=<path>
     std::mutex               hy4_images_mtx;
     std::map<size_t, std::vector<std::string>> hy4_images_by_id; // task id -> temp image files
+
+    // Unlink any staged Hy4 picture files for a task that never reached its slot (post failure/cancel/shutdown).
+    void cleanup_hy4_images(size_t id_task) {
+        std::vector<std::string> paths;
+        {
+            std::lock_guard<std::mutex> lk(hy4_images_mtx);
+            auto it = hy4_images_by_id.find(id_task);
+            if (it != hy4_images_by_id.end()) {
+                paths = std::move(it->second);
+                hy4_images_by_id.erase(it);
+            }
+        }
+        for (const auto & p : paths) ::unlink(p.c_str());
+    }
 
     long long                n_ctx = 0;
     std::atomic<bool>        stopping{false};
@@ -547,6 +505,8 @@ struct strata_context_impl {
                 return true;
 
             case SERVER_TASK_TYPE_CANCEL: {
+                // A queued task cancelled before launch never reached a Slot, so drop any staged Hy4 files here.
+                cleanup_hy4_images((size_t) task.id_target);
                 if (batch_mode()) {
                     Slot * bs = find_batch_slot_by_task(task.id_target);
                     if (bs != nullptr) {
@@ -1218,11 +1178,13 @@ struct strata_context_impl {
                     return false;
                 }
                 raw_buffer data;
-                if (!hy4_decode_image_url(url, params.media_path, data, err)) {
+                if (!strata_frontend::hy4_decode_image_url(
+                        url, params.media_path, data, err,
+                        [](const std::string & rel, bool allow) { return fs_validate_filename(rel, allow); })) {
                     return false;
                 }
                 files.push_back(std::move(data));
-                part = json {{"type", "text"}, {"text", hy4_image_tokens_text()}};
+                part = json {{"type", "text"}, {"text", strata_frontend::hy4_image_tokens_text()}};
             }
         }
         return true;
@@ -1856,6 +1818,13 @@ struct strata_context_impl {
         }
     }
 
+    bool prompt_n_matches(const server_task & t, const Slot & s, long long prompt_n) const {
+        if (prompt_n == (long long) t.n_tokens()) return true;
+        // A Hy4 picture prompt carries one pad token per picture and the engine expands it to the picture's rows
+        // in its DONE count. Accept only a larger count; anything smaller is still a mismatch.
+        return engine_is_hy4 && !s.hy4_image_paths.empty() && prompt_n >= (long long) t.n_tokens();
+    }
+
     // Real BGEN wire protocol: T -> DONE -> BADM <slot> <0|1>.
     // Record DONE metadata and defer finalization vs batch-decode handoff until BADM arrives.
     void on_bgen_done(Slot & s, const EngineLine & d) {
@@ -1877,7 +1846,7 @@ struct strata_context_impl {
                     s.bslot, t.id, d.decode_ms, d.produced, tg_ms_tok, tg_tps);
         }
 
-        if (d.prompt_n != (long long) t.n_tokens() && !(engine_is_hy4 && !s.hy4_image_paths.empty())) {
+        if (!prompt_n_matches(t, s, d.prompt_n)) {
             SRV_ERR("task %d: engine prompt size mismatch: sent %d, engine reports %lld; refusing the response\n",
                     t.id, t.n_tokens(), d.prompt_n);
             if (!s.cancelled) {
@@ -1945,7 +1914,7 @@ struct strata_context_impl {
 
             // A Hy4 picture prompt carries one pad token per picture before the engine expands it to the
             // picture's rows; the engine DONE reports the expanded count, so the mismatch is expected there.
-            if (d.prompt_n != (long long) t.n_tokens() && !(engine_is_hy4 && !s.hy4_image_paths.empty())) {
+            if (!prompt_n_matches(t, s, d.prompt_n)) {
                 // the engine answered for another prompt: never pass that off as this request's reply
                 SRV_ERR("task %d: engine prompt size mismatch: sent %d, engine reports %lld; refusing the response\n", t.id, t.n_tokens(), d.prompt_n);
                 if (!s.cancelled) {
@@ -2289,7 +2258,8 @@ struct strata_context_impl {
             pos = span.second;
         }
         special_segment(prompt.substr(pos));
-        if (next_file != files.size()) {
+        // Hy4 pictures use GEN image=<path>, not mtmd media markers (mctx is null there): nothing to account for.
+        if (mctx != nullptr && next_file != files.size()) {
             throw std::invalid_argument("the prompt has fewer media markers than files");
         }
         return out;
@@ -2314,7 +2284,10 @@ struct strata_context_impl {
 
             std::vector<server_tokens> inputs;
             if (!plain.empty() && prompt.is_string()) {
-                inputs.push_back(tokenize_prompt(prompt.get<std::string>(), plain, files));
+                // Hy4 image buffers travel in GEN image=<path>, not through mtmd marker accounting.
+                static const std::vector<raw_buffer> no_mtmd_files;
+                inputs.push_back(tokenize_prompt(prompt.get<std::string>(), plain,
+                                                 engine_is_hy4 ? no_mtmd_files : files));
             } else if (res_type != TASK_RESPONSE_TYPE_NONE && mctx != nullptr) {
                 inputs.push_back(process_mtmd_prompt(mctx, prompt.get<std::string>(), files, init_opt));
             } else {
@@ -2393,19 +2366,28 @@ struct strata_context_impl {
 
             if (engine_is_hy4 && hy4_vision && !files.empty()) {
                 std::string ferr;
-                auto paths = write_hy4_image_files(files, ferr);
-                if (paths.size() != files.size()) {
+                Hy4TempGuard guard;
+                guard.paths = write_hy4_image_files(files, ferr);
+                if (guard.paths.size() != files.size()) {
                     throw std::runtime_error(ferr.empty() ? "cannot stage Hy4 pictures" : ferr);
                 }
+                guard.armed = true;
                 {
                     std::lock_guard<std::mutex> lk(hy4_images_mtx);
-                    hy4_images_by_id[task.id] = std::move(paths);
+                    hy4_images_by_id[task.id] = guard.paths;
                 }
+                guard.armed = false; // the map now owns the files
             }
 
+            const int hy4_task_id = task.id;
             std::vector<server_task> tasks;
             tasks.push_back(std::move(task));
-            rd.post_tasks(std::move(tasks));
+            try {
+                rd.post_tasks(std::move(tasks));
+            } catch (...) {
+                if (engine_is_hy4) cleanup_hy4_images((size_t) hy4_task_id);
+                throw;
+            }
         } catch (const std::exception & e) {
             res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -2568,7 +2550,7 @@ bool strata_context::start_engine(const common_params & params, const std::strin
 
     const std::filesystem::path checkpoint(params.model.path);
     const bool is_pack = checkpoint.extension() == ".strata";
-    impl->engine_is_hy4 = is_pack || engine_exe.find("strata-hy4") != std::string::npos;
+    impl->engine_is_hy4 = strata_frontend::hy4_engine_is_hy4(engine_exe, params.model.path);
     std::vector<std::string> argv;
     argv.push_back(engine_exe);
     argv.push_back("--serve");
@@ -2604,13 +2586,12 @@ bool strata_context::start_engine(const common_params & params, const std::strin
         if (!has_model) {
             argv.insert(argv.end(), {"--model", checkpoint.string()});
         }
-        // Hy4 reads pictures from its own Vision shard (protocol 1.6b GEN image=<file>), not from a frontend
-        // mmproj; images are enabled only when the engine is started with --vision FILE.
-        for (size_t i = 0; i + 1 < engine_args.size(); ++i) {
-            if (engine_args[i] == "--vision" && !engine_args[i + 1].empty() && engine_args[i + 1].rfind("--", 0) != 0) {
-                impl->hy4_vision = true;
-            }
-        }
+    }
+    // Hy4 reads pictures from its own Vision shard (protocol 1.6b GEN image=<file>), not from a frontend
+    // mmproj; images are enabled only when the engine is started with --vision FILE. Scan every Hy4 start:
+    // both a .strata pack (-m model.strata -- --vision shard) and a GGUF/native checkpoint take this path.
+    if (impl->engine_is_hy4) {
+        impl->hy4_vision = strata_frontend::hy4_vision_requested(engine_args);
     }
     for (const auto & a : engine_args) {
         argv.push_back(a);
@@ -2683,6 +2664,9 @@ bool strata_context::load(common_params & params, std::string & err) {
         I.model = load_gguf_vocab_only(params.model.path, mparams, kv_err, &arch_is_hy4);
         if (I.model != nullptr && arch_is_hy4) {
             I.engine_is_hy4 = true;
+            if (!I.hy4_vision) {
+                I.hy4_vision = strata_frontend::hy4_vision_requested(I.engine_args);
+            }
             if (!apply_hy4_defaults()) {
                 llama_model_free(I.model);
                 I.model = nullptr;
