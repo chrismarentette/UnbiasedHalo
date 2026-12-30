@@ -2974,6 +2974,24 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   target_compile_features(picture_cache_test PRIVATE cxx_std_20)
   find_package(Threads REQUIRED)
   target_link_libraries(picture_cache_test PRIVATE Threads::Threads)
+  # Gemma 4 vision marker policy + boundary-row wrapping (card 816e15): pure host logic plus the real llama.cpp
+  # Gemma 4 vocabulary (token ids 255999 / 258880 / 258882).  Planted negative controls (each MUST fail RED rc=1):
+  #   -DVISION_MARKERS_NEGCTL_BAD_PAD, -DVISION_MARKERS_NEGCTL_DROP_BOUNDARY
+  add_executable(vision_markers_test frontend/tests/vision_markers_test.cpp)
+  target_include_directories(vision_markers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+  target_compile_features(vision_markers_test PRIVATE cxx_std_20)
+  add_executable(vision_markers_vocab_test frontend/tests/vision_markers_vocab_test.cpp)
+  target_include_directories(vision_markers_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frontend)
+  target_compile_definitions(vision_markers_vocab_test PRIVATE
+                             STRATA_GEMMA4_VOCAB_MODEL="${STRATA_GGML_DIR}/models/ggml-vocab-gemma-4.gguf")
+  target_link_libraries(vision_markers_vocab_test PRIVATE llama)
+  target_compile_features(vision_markers_vocab_test PRIVATE cxx_std_20)
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME vision_markers_test COMMAND vision_markers_test)
+    set_tests_properties(vision_markers_test PROPERTIES TIMEOUT 60)
+    add_test(NAME vision_markers_vocab_test COMMAND vision_markers_vocab_test)
+    set_tests_properties(vision_markers_vocab_test PROPERTIES TIMEOUT 60)
+  endif()
 endif()
 
 if(STRATA_BUILD_TESTS)
