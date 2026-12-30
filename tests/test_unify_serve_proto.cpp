@@ -120,6 +120,39 @@ static void test_solo_done_legacy_and_hy4() {
     }
 }
 
+static void test_dsv41_done_and_engine_info() {
+    // strata-dsv41 solo DONE wire: 10 fields after DONE, field 9 = verify_steps, field 10 = 0.
+    const std::string line = "DONE 5 100 12.3 45.6 length 4 7 2 3 0";
+    EngineLine d;
+    std::string err;
+    const bool ok = parse_via_engine(line, d, err);
+    CHECK(ok, ("parse ds4 10-field DONE: " + err).c_str());
+    if (ok) {
+        CHECK(d.kind == EngineLine::DONE, "ds4 10-field DONE kind");
+        CHECK(d.produced == 5 && d.prompt_n == 100, "ds4 produced/prompt");
+        CHECK(d.draft_accepted == 4 && d.draft_offered == 7, "ds4 draft counters");
+        CHECK(d.reused == 2, "ds4 reused stays field 8");
+        CHECK(d.has_verify_steps && d.verify_steps == 3, "ds4 verify_steps is field 9, field 10 ignored");
+    }
+    // INFO engine_kind=ds4 is what strata_context.cpp maps to engine_is_dsv41 / "strata-dsv41".
+    {
+        Engine e;
+        ::setenv("SERVE_PROTO_TEST_INFO", "INFO engine_kind=ds4", 1);
+        std::string serr;
+        const bool started = e.start("/bin/sh", {"/bin/sh", "-c",
+                                                 "printf '%s\nREADY 4096 stop\n' \"$SERVE_PROTO_TEST_INFO\""}, serr);
+        const bool ready = started && e.wait_ready(serr, 10);
+        ::unsetenv("SERVE_PROTO_TEST_INFO");
+        CHECK(ready, ("ds4 engine INFO parsed: " + serr).c_str());
+        if (ready) {
+            const auto & info = e.info();
+            const auto it = info.find("engine_kind");
+            CHECK(it != info.end() && it->second == "ds4", "INFO engine_kind=ds4 lands in Engine::info()");
+        }
+        e.quit();
+    }
+}
+
 static void test_batch_bdone_bt_badm() {
     {
         const Line l = strata::serve_proto::format_bdone(1, 7, "length", 12.5, 2, 5, 4);
@@ -304,6 +337,7 @@ int main() {
     // The scripted engine exits after its line; ignore SIGPIPE on quit() writes to the closed pipe.
     std::signal(SIGPIPE, SIG_IGN);
     test_solo_done_legacy_and_hy4();
+    test_dsv41_done_and_engine_info();
     test_batch_bdone_bt_badm();
     test_pp_token_resume_info_ready();
     test_err_sanitization();
