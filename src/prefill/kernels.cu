@@ -2647,6 +2647,34 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
     check("gather_rows16");
 }
 namespace {
+__global__ void scatter_rows16_kernel(const uint16_t* __restrict__ src, const int32_t* __restrict__ rows,
+                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t per = width / 8;
+    if (i >= n * per) return;
+    const int64_t r = i / per, j = i % per;
+    reinterpret_cast<uint4*>(dst + (size_t) rows[r] * width)[j] = reinterpret_cast<const uint4*>(src)[r * per + j];
+}
+__global__ void scatter_rows_f32_kernel(const float* __restrict__ src, const int32_t* __restrict__ rows,
+                                        float* __restrict__ dst, int64_t n, int64_t width) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t per = width / 4;
+    if (i >= n * per) return;
+    const int64_t r = i / per, j = i % per;
+    reinterpret_cast<uint4*>(dst + (size_t) rows[r] * width)[j] = reinterpret_cast<const uint4*>(src)[r * per + j];
+}
+}  // namespace
+void scatter_rows16(const uint16_t* src, const int32_t* rows, uint16_t* dst, int64_t n, int64_t width, void* stream) {
+    if (n <= 0) return;
+    scatter_rows16_kernel<<<blocks_for(n * (width / 8)), 256, 0, (cudaStream_t) stream>>>(src, rows, dst, n, width);
+    check("scatter_rows16");
+}
+void scatter_rows_f32(const float* src, const int32_t* rows, float* dst, int64_t n, int64_t width, void* stream) {
+    if (n <= 0) return;
+    scatter_rows_f32_kernel<<<blocks_for(n * (width / 4)), 256, 0, (cudaStream_t) stream>>>(src, rows, dst, n, width);
+    check("scatter_rows_f32");
+}
+namespace {
 __global__ void moe_combine_peer_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                         const float* __restrict__ w, const float* __restrict__ shared,
                                         const float* __restrict__ sg, const float* __restrict__ peer, int64_t rows_local,

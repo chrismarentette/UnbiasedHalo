@@ -936,6 +936,15 @@ struct Prefill::Impl {
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+    // F16A small-expert hybrid (a6c73e): the group tables' off[] copied back per MoE layer so experts with fewer
+    // than 64 routed rows can be re-run through the baseline dequant + Gemm::f16 (hipBLASLt) path.  Pinned so the
+    // copy can be queued ahead of the F16A kernels and waited for only after they are enqueued.
+    int32_t* f16_off_host = nullptr;
+    cudaEvent_t f16_off_ev = nullptr;
+    // mapped pinned host/device alias for the F16A fallback's ids/slot/maps when group's mapped buffer is unavailable
+    int32_t* f16_map_host = nullptr;
+    int32_t* f16_map_dev = nullptr;
+    size_t f16_map_n = 0;
     // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
     // pool's per-token activations and jobs.
@@ -982,6 +991,7 @@ struct Prefill::Impl {
     // this layout's GU, H and Xq are the fused path's (moe_bufs' `fused`), so a layer that runs MMQ or the FP16 path may
     // only write stream_all_min() - 1 of its rows into them; fused_layout() keeps the two in step (#583, #954)
     bool fused_bufs = false;
+    size_t gu_floats = 0;                    // capacity of m.GU in floats (F16A small-expert fallback scratch after the tables)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies (step 4)
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
     bool stage_live[RING_MAX] = {};
@@ -1099,6 +1109,9 @@ void Prefill::release() {
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
+    if (impl_->f16_off_ev) cudaEventDestroy(impl_->f16_off_ev);
+    if (impl_->f16_off_host) cudaFreeHost(impl_->f16_off_host);
+    if (impl_->f16_map_host) cudaFreeHost(impl_->f16_map_host);
     impl_->steps_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
@@ -1354,6 +1367,17 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.steps_host.resize(T * strata::kernels::kStepCount);
     m.steps_up.init(T * strata::kernels::kStepCount);
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
+    if (!m.f16_off_host && !force_pageable()) {
+        if (cudaHostAlloc((void**) &m.f16_off_host, (size_t) (m.g->n_expert + 1) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+            cudaEventCreateWithFlags(&m.f16_off_ev, cudaEventDisableTiming) == cudaSuccess) {
+        } else {
+            cudaGetLastError();
+            if (m.f16_off_ev) cudaEventDestroy(m.f16_off_ev);
+            if (m.f16_off_host) cudaFreeHost(m.f16_off_host);
+            m.f16_off_ev = nullptr;
+            m.f16_off_host = nullptr;
+        }
+    }
     {
         const size_t need = 3 * T * K + (size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2));
         const char* gc = std::getenv("STRATA_GROUP_COPY");
@@ -1510,6 +1534,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MmqPlan& mp = mmq_plan();
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
+        m.gu_floats = mb.gu;
         m.Hh = mp.fallback ? c.take<uint16_t>(T * K * F, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<float>(T * F, ok); m.sup = c.take<float>(T * F, ok); m.sh_h = c.take<uint16_t>(T * F, ok);
@@ -3541,9 +3566,133 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (fused_nat && !f16_act_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         else if (!fused_nat) fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        // F16A small-expert hybrid (a6c73e): baseline Gemm::f16 sends experts with <64 routed rows
+                        // to hipBLASLt (strata_pf_gemm_f16 refuses T < 64), whose 16-row-tile rounding differs from
+                        // the WMMA F16A path (rows 0-31 happen to match WMMA; rows >=32 do not).  F16A matches
+                        // baseline WMMA bitwise from 64 rows up, so <64-row experts are re-run through the exact
+                        // baseline dequant + Gemm::f16 path in the baseline host-grouping row order (pairs in
+                        // increasing (token, rank) order: the hipBLASLt result depends on the within-expert row).
+                        constexpr int64_t kBaselineWmmaMinT = 64;
+                        // hipBLASLt's T<64 path is bitwise the WMMA result on rows 0-31 and differs only in rows >=32
+                        // (aecbee layer0 probe: differing rows all had within-expert index >=32), so only experts
+                        // with 33..63 routed rows need the fallback; <=32-row experts already match baseline.
+                        constexpr int64_t kHipblasltWmmaMatchT = 32;
+                        const int32_t* f16_off_dev = reinterpret_cast<const int32_t*>(m.GU) + m.g->n_expert;
+                        static bool said_f16a_small = false;
                         // launches over the experts in id order, each at most kMaxBatch experts of which at most a
                         // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
                         // the routing did not pick has no tiles; its ring slot is given back with its batch.
+                        const int32_t* f16_off_h = nullptr;
+                        float* f16_gu_tmp = nullptr;
+                        uint16_t* f16_hh_tmp = nullptr;
+                        float* f16_dm_tmp = nullptr;
+                        int32_t* f16_tok_map = nullptr;
+                        int32_t* f16_dest_map = nullptr;
+                        std::vector<int32_t> f16_small_start;
+                        bool f16_setup_done = false;
+                        int32_t* f16_map_h = nullptr;
+                        int32_t* f16_map_d = nullptr;
+                        const int32_t E_f16 = (int32_t) m.g->n_expert;
+                        const size_t TK_f16 = (size_t) T * K;
+                        if (f16_act_nat) {
+                            // mapped pinned host/device alias: group tables' mapped buffer when available, else a lazy one
+                            f16_map_h = m.grp_host;
+                            f16_map_d = m.grp_dev;
+                            size_t map_cap = m.grp_host ? m.grp_n : 0;
+                            if (!f16_map_h || !f16_map_d || map_cap < 2 * TK_f16) {
+                                if (!m.f16_map_host || m.f16_map_n < 2 * TK_f16) {
+                                    size_t need = std::max<size_t>(2 * (size_t) m.T_max * K + 16, 2 * TK_f16 + 16);
+                                    void *h = nullptr, *d = nullptr;
+                                    if (cudaHostAlloc(&h, need * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess ||
+                                        cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+                                        cudaGetLastError();
+                                        if (h) cudaFreeHost(h);
+                                        err = "prefill: the F16A small-expert map buffer";
+                                        return false;
+                                    }
+                                    if (m.f16_map_host) cudaFreeHost(m.f16_map_host);
+                                    m.f16_map_host = (int32_t*) h; m.f16_map_dev = (int32_t*) d; m.f16_map_n = need;
+                                }
+                                f16_map_h = m.f16_map_host; f16_map_d = m.f16_map_dev;
+                            }
+                            // queue off[] + ids + slot[] to host now (before the first F16A batch launch) so the event
+                            // completes right after group() while the F16A kernels run; the host never stalls the GPU
+                            if (m.f16_off_host && m.f16_off_ev) {
+                                cudaMemcpyAsync(m.f16_off_host, f16_off_dev, (size_t) (E_f16 + 1) * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, m.cs);
+                                cudaMemcpyAsync(f16_map_h, m.ids, TK_f16 * sizeof(int32_t), cudaMemcpyDeviceToHost, m.cs);
+                                cudaMemcpyAsync(f16_map_h + TK_f16, m.slot_dev, TK_f16 * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, m.cs);
+                                cudaEventRecord(m.f16_off_ev, m.cs);
+                            }
+                        }
+                        auto f16_setup = [&]() -> bool {
+                            // wait only for the off/id/slot copies; the F16A batches are already queued on m.cs
+                            if (m.f16_off_host && m.f16_off_ev) {
+                                if (cudaEventSynchronize(m.f16_off_ev) != cudaSuccess) (void) cudaGetLastError();
+                                f16_off_h = m.f16_off_host;
+                            } else {
+                                if (cudaMemcpy(m.off.data(), f16_off_dev, (size_t) (E_f16 + 1) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(f16_map_h, m.ids, TK_f16 * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(f16_map_h + TK_f16, m.slot_dev, TK_f16 * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    err = "prefill: the F16A small-expert tables' download failed";
+                                    return false;
+                                }
+                                f16_off_h = m.off.data();
+                            }
+                            // scratch past the grouping tables (still read by later F16A batches in this layer)
+                            const size_t gu_off = (fused::group_bytes((int64_t) T * K, E_f16) + 255) & ~(size_t) 255;
+                            uint8_t* sp = reinterpret_cast<uint8_t*> (m.GU) + gu_off;
+                            const uint8_t* sp_end = reinterpret_cast<const uint8_t*> (m.GU) + m.gu_floats * sizeof(float);
+                            auto carve_tmp = [&](size_t bytes) -> void* {
+                                sp = reinterpret_cast<uint8_t*> (((uintptr_t) sp + 255) & ~(uintptr_t) 255);
+                                uint8_t* r = sp;
+                                sp += bytes;
+                                return r;
+                            };
+                            f16_gu_tmp = (float*) carve_tmp((size_t) (kBaselineWmmaMinT - 1) * GU * sizeof(float));
+                            f16_hh_tmp = (uint16_t*) carve_tmp((size_t) (kBaselineWmmaMinT - 1) * F * sizeof(uint16_t));
+                            f16_dm_tmp = (float*) carve_tmp((size_t) (kBaselineWmmaMinT - 1) * N * sizeof(float));
+                            if (sp > sp_end) {
+                                err = "prefill: F16A small-expert fallback has no GU scratch";
+                                return false;
+                            }
+                            // baseline host-grouping row order: within an expert, pairs in increasing i (token,rank)
+                            f16_small_start.assign((size_t) E_f16 + 1, -1);
+                            int32_t sum_small = 0;
+                            for (int32_t e = 0; e < E_f16; ++e) {
+                                const int64_t ne = f16_off_h[e + 1] - f16_off_h[e];
+                                if (ne > kHipblasltWmmaMatchT && ne < kBaselineWmmaMinT) {
+                                    f16_small_start[e] = sum_small; sum_small += (int32_t) ne;
+                                }
+                            }
+                            f16_small_start[E_f16] = sum_small;
+                            if ((size_t) 2 * sum_small > 2 * TK_f16) {
+                                err = "prefill: F16A small-expert map overflow";
+                                return false;
+                            }
+                            if (sum_small > 0) {
+                                std::vector<int32_t> tok((size_t) sum_small), dstrow((size_t) sum_small);
+                                std::vector<int32_t> cur((size_t) E_f16, 0);
+                                const int32_t* ids_h = f16_map_h;
+                                const int32_t* slot_h = f16_map_h + TK_f16;
+                                for (size_t i = 0; i < TK_f16; ++i) {
+                                    const int32_t e = ids_h[i];
+                                    if (e < 0 || e >= E_f16 || f16_small_start[(size_t) e] < 0) continue;
+                                    const int32_t p = f16_small_start[(size_t) e] + cur[(size_t) e]++;
+                                    tok[(size_t) p] = (int32_t) (i / (size_t) K);
+                                    dstrow[(size_t) p] = slot_h[i];
+                                }
+                                std::memcpy(f16_map_h, tok.data(), (size_t) sum_small * sizeof(int32_t));
+                                std::memcpy(f16_map_h + sum_small, dstrow.data(), (size_t) sum_small * sizeof(int32_t));
+                                f16_tok_map = f16_map_d;
+                                f16_dest_map = f16_map_d + sum_small;
+                            }
+                            return true;
+                        };
                         const size_t per = (size_t) std::max(1, m.ring / 3);
                         size_t k = seq_start[sidx];
                         const size_t kend = seq_start[sidx + 1];
@@ -3580,6 +3729,49 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                       f16_act_nat ? (void*) m.Hh : nullptr);
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                            }
+                            if (f16_act_nat) {
+                                if (!f16_setup_done) {
+                                    if (!f16_setup()) return false;
+                                    f16_setup_done = true;
+                                }
+                                // baseline Gemm::f16 (hipBLASLt below 64 rows) for this batch's small experts, queued
+                                // after the batch's F16A kernels but before its ring slots are released
+                                const auto& f = lay.fmt[(size_t) l];
+                                for (int32_t e = b.e0; e < b.e1; ++e) {
+                                    const int64_t o0 = f16_off_h[e], ne = f16_off_h[e + 1] - o0;
+                                    if (ne <= kHipblasltWmmaMatchT || ne >= kBaselineWmmaMinT) continue;
+                                    const uint8_t* const blob = b.blob[e - b.e0];
+                                    if (blob == nullptr) { err = "prefill: F16A small expert has no device blob"; return false; }
+                                    const int32_t st = f16_small_start[(size_t) e];
+                                    if (st < 0) continue;
+                                    const int32_t* const tok = f16_tok_map + st;
+                                    const int32_t* const dstrow = f16_dest_map + st;
+                                    gather_rows16(m.mixed_h, tok, m.Xs + o0 * N, ne, N, m.cs);
+                                    if (lay.native) {
+                                        strata::kernels::iq_dequant_gu_f16(f.gu_type, blob, blob + f.up_off, f.n_ff, f.n_embd,
+                                                                           m.dq_gu[0], m.cs,
+                                                                           f.tail_off ? (const float*) (blob + f.tail_off) : nullptr);
+                                        strata::kernels::iq_dequant_f16(f.d_type, blob + f.down_off, f.n_embd * f.n_ff,
+                                                                        m.dq_d[0], m.cs,
+                                                                        f.tail_off ? (const float*) (blob + f.tail_off) + 2 : nullptr);
+                                    } else {
+                                        blob_dequant_f16(blob, m.dq_gu[0], m.dq_d[0], m.cs);
+                                    }
+                                    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[0], f16_gu_tmp, ne, GU, N);
+                                    swiglu_interleaved(f16_gu_tmp, f16_hh_tmp, ne, m.cs);
+                                    m.gemm.f16(f16_hh_tmp, m.dq_d[0], f16_dm_tmp, ne, N, F);
+                                    scatter_rows16(f16_hh_tmp, dstrow, m.Hh, ne, F, m.cs);
+                                    scatter_rows_f32(f16_dm_tmp, dstrow, m.Dm, ne, N, m.cs);
+                                    if (!said_f16a_small) {
+                                        said_f16a_small = true;
+                                        std::fprintf(stderr, "strata: prompt experts F16A small-expert hybrid active: %lld..%lld-row "
+                                                             "experts use the baseline dequant + Gemm::f16 (hipBLASLt) fallback "
+                                                             "(<=%lld rows already match baseline WMMA bitwise)\n",
+                                                     (long long) kHipblasltWmmaMatchT + 1, (long long) kBaselineWmmaMinT - 1,
+                                                     (long long) kHipblasltWmmaMatchT);
+                                    }
+                                }
                             }
                             for (size_t kk = k0; kk < k; ++kk) {
                                 cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
