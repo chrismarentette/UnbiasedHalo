@@ -179,6 +179,19 @@ static std::FILE* g_round_log = nullptr;
 static std::string g_round_tag;
 static std::vector<float> g_round_conf;
 static int g_round_nd = 0;
+static long long g_round_pos = 0;
+
+// DS4_ROUND_LOG: one tab-separated line per speculative round:
+//   tag  kept  accepted  pos  ndrafts  conf_0 ... conf_{ndrafts-1}
+// kept = drafts that passed the confidence floor and were verified (0 when none were); accepted = drafts the trunk kept;
+// pos = context position of the token the round decodes after; ndrafts = drafts the drafter produced (kept or not); the
+// confidences are the drafter's sigmoid scores for ALL ndrafts, so a threshold sweep can re-cut the same log.
+static void log_round(int keep, int acc) {
+    if (g_round_log == nullptr) return;
+    std::fprintf(g_round_log, "%s\t%d\t%d\t%lld\t%d", g_round_tag.c_str(), keep, acc, g_round_pos, g_round_nd);
+    for (int i = 0; i < g_round_nd; ++i) std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
+    std::fprintf(g_round_log, "\n");
+}
 
 // The drafts' cut on the product of their confidences (DeepInfer's cumulative rule): a draft is verified while the chance
 // that it and every draft before it are kept stays at least this - a long window whose later drafts are likely lost is
@@ -200,12 +213,14 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
            int& accepted, std::string& err, float cum_min = -1.0f) {
     out.clear();
     offered = accepted = 0;
+    const long long pos0 = m.pos();
     if (spec && room > 1 && m.draft_block() > 0) {
         std::vector<int> drafts;
         std::vector<float> conf;
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter)) return false;
         g_round_conf = conf;
         g_round_nd = (int) drafts.size();
+        g_round_pos = pos0;
         int keep = 0;
         if (cum_min < 0) cum_min = dspark_cum_default();
         float cum = 1.0f;
@@ -216,11 +231,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
             if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
-            if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences
-                std::fprintf(g_round_log, "%s\t%d\t%d", g_round_tag.c_str(), keep, acc);
-                for (int i = 0; i < keep; ++i) std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
-                std::fprintf(g_round_log, "\n");
-            }
+            log_round(keep, acc);
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
             out.push_back(next);
@@ -228,6 +239,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             accepted = acc;
             return true;
         }
+        log_round(0, 0);   // the floor cut every draft: the round is a plain step (cool)
     }
     if (!m.step(tok, true, err)) return false;
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
@@ -245,6 +257,7 @@ struct Req {
                             // tools): the state at N is kept as a checkpoint, so another agent behind the same start
                             // goes back to it instead of reading it again
     float cum = -1.0f;      // dspark_cum=F: the cut on the product of the confidences (-1: the engine's, dspark_cum_default)
+    std::string tag;        // DS4_ROUND_LOG request tag (req<N>p<prompt tokens>)
     strata::ds4::hv::Mode head_mode = strata::ds4::hv::Mode::Auto;   // head_vocab=auto|subset|full
     bool head_mode_bad = false;
     std::string file;   // GENI: the pictures
@@ -391,9 +404,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                          "BGEN/BGENI <slot> ...; BSTOP <slot>; BYIELD; STOP, QUIT\n");
     Lines in;
     in.start();
+    if (const char* f = std::getenv("DS4_ROUND_LOG")) g_round_log = std::fopen(f, "wb");
     std::string line;
     unsigned long long counter = 0;
     long long hv_full_reqs = 0;
+    long long req_seq = 0;
     const int n_slots = std::clamp(m.active_slots(), 1, strata::ds4::ms::kMaxActiveSlots);
     strata::ds4::ms::RoundRobinSched sched(n_slots);
     std::array<std::vector<Pic>, strata::ds4::ms::kMaxActiveSlots> held_slots;
@@ -759,6 +774,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int off = 0, acc = 0;
             std::string err;
             const bool try_spec = (bs.req.spec < 0 ? spec : bs.req.spec != 0) && !bs.cool;
+            g_round_tag = bs.req.tag;
             if (!round(m, bs.tok, room, try_spec, bs.req.conf >= 0 ? bs.req.conf : conf_min,
                        bs.req.temperature, bs.req.top_p, bs.req.top_k, bs.req.min_p, bs.req.seed,
                        bs.counter, bs.got, off, acc, err, bs.req.cum)) {
@@ -852,6 +868,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fflush(stdout);
             return true;
         }
+        r.tag = "req" + std::to_string(++req_seq) + "p" + std::to_string(r.ids.size());
         {
             std::string h_err, h_why;
             bool use_sub = false, promoted = false;
@@ -1043,7 +1060,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         long long produced = 0;
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
-        long long d_off = 0, d_acc = 0;
+        long long d_off = 0, d_acc = 0, verify_steps = 0;
         bool cool = false;
         unsigned long long req_counter = is_bgen ? 0ULL : counter;
         int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, req_counter++);
@@ -1130,6 +1147,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
+                g_round_tag = r.tag;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
                            off, acc, err, r.cum)) {
@@ -1139,6 +1157,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 d_off += off;
                 d_acc += acc;
+                if (off > 0) ++verify_steps;
                 cool = try_spec && off == 0;
                 std::reverse(got.begin(), got.end());
             }
@@ -1149,8 +1168,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         //  the checkpoint at this prompt's end)
         stat_line();
         const double t2 = now_ms();
-        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", produced, r.ids.size(), t1 - t0, t2 - t1, finish,
-                    d_acc, d_off, from);
+        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld 0\n", produced, r.ids.size(), t1 - t0, t2 - t1,
+                    finish, d_acc, d_off, from, verify_steps);
         std::fflush(stdout);
         const auto& s = m.stats();
         std::fprintf(stderr,
@@ -1160,8 +1179,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0,
                      s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
-        if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
-                                    per_position(s_dec, s).c_str());
+        if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept in %lld verified rounds; %s\n",
+                                    d_acc, d_off, verify_steps, per_position(s_dec, s).c_str());
+        if (g_round_log != nullptr) std::fflush(g_round_log);
         m.save_profile();
         return true;
     };

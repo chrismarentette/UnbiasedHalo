@@ -285,6 +285,7 @@ struct strata_context_impl {
     bool                     engine_is_poly = false;
     bool                     engine_is_hy4 = false;
     bool                     engine_is_ik2 = false;
+    bool                     engine_is_dsv41 = false;
     bool                     hy4_vision = false; // Hy4 engine started with --vision SHARD: GEN image=<path>
     std::mutex               hy4_images_mtx;
     std::map<size_t, std::vector<std::string>> hy4_images_by_id; // task id -> temp image files
@@ -461,6 +462,7 @@ struct strata_context_impl {
     const char * engine_name() const {
         if (engine_is_hy4) return "strata-hy4";
         if (engine_is_ik2) return "strata-ik2";
+        if (engine_is_dsv41) return "strata-dsv41";
         return engine_is_poly ? "strata-poly" : "strata";
     }
 
@@ -1961,7 +1963,8 @@ struct strata_context_impl {
             // engines' field 9 is engine-specific tail data (strata-poly's expert-cache hits, ...), so only
             // hy4's is consumed here. Without field 9 the per-request fallback in send_final_response still
             // counts one verify step per request that drafted.
-            if (engine_is_hy4 && d.has_verify_steps) {
+            // strata-dsv41 also appends verify_steps as field 9 now (DSpark round telemetry), same slot as hy4.
+            if ((engine_is_hy4 || engine_is_dsv41) && d.has_verify_steps) {
                 s.stats.n_draft_verif_steps = (uint64_t) std::max<long long>(0, d.verify_steps);
             }
         } else {
@@ -2826,6 +2829,7 @@ bool strata_context::load(common_params & params, std::string & err) {
     }
     const auto & info = I.engine.info();
     I.engine_is_ik2 = info.count("engine_kind") && info.at("engine_kind") == "ik2";
+    I.engine_is_dsv41 = info.count("engine_kind") && info.at("engine_kind") == "ds4";
     if (I.engine_is_hy4 && I.hy4_vision) {
         auto it = info.find("images");
         if (it == info.end() || it->second != "1") {

@@ -202,6 +202,31 @@ footgun, not a crash).
 
 
 
+## DSpark acceptance telemetry (`DS4_ROUND_LOG`)
+
+Set `DS4_ROUND_LOG=/path/rounds.tsv` on the engine (works in `--serve` and CLI/spec-eval runs). Every speculative round emits
+one tab-separated line:
+
+```
+tag  kept  accepted  pos  ndrafts  conf_0 ... conf_{ndrafts-1}
+```
+
+`kept` = drafts that passed the confidence floor and were verified (`0` when the floor cut every draft and the round
+fell back to a plain step), `accepted` = drafts the trunk kept, `pos` = context position the round decodes after,
+`ndrafts` = drafts the drafter produced, and the trailing columns are the drafter's sigmoid confidences for **all**
+`ndrafts` (kept or not), so confidence-threshold sweeps can be re-cut from the same log. In `--serve`, `tag` is
+`req<N>p<prompt tokens>`. The solo `DONE` line's 9th field carries `verify_steps` (verified rounds) for dsv41, and the
+front end credits those to per-step draft metrics instead of the one-per-request fallback.
+
+Summarize a log and engine stderr (host-only, no GPU):
+
+```
+python3 tools/dsv41/dspark_rounds.py --round-log rounds.tsv --engine-stderr engine.err --json summary.json
+```
+
+It reports overall acceptance, per-position kept/reached, the confidence distribution and position-0 calibration,
+and acceptance bucketed by context position and request tag. Tests: `python3 tools/test_dspark_rounds.py`.
+
 ## Tests
 
 - `make test` (the front end against the fake engine) passes unchanged with the engine built in.
