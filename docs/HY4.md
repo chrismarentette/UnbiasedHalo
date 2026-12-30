@@ -23,7 +23,21 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application
     -d '{"model":"hy4","messages":[{"role":"user","content":"What is 2 plus 2?"}],"reasoning_effort":"none","temperature":0,"max_tokens":32}'
 ```
 
-Use `--engram /path/to/Hy4-Flash-Engram-Q8.strata` after the separator if the table is elsewhere. `--draft auto` enables the embedded DFly2 drafter when it can initialize. `--draft off` selects plain decode. The optional vision shard and HTTP image input require a different engine protocol from the fork’s existing image projector adapter.
+Use `--engram /path/to/Hy4-Flash-Engram-Q8.strata` after the separator if the table is elsewhere. `--draft auto` enables the embedded DFly2 drafter when it can initialize. `--draft off` selects plain decode.
+
+### Vision (pictures)
+
+Hy4-Flash reads pictures through its own Vision shard and the engine-side protocol 1.6b, not through a front-end `--mmproj` (the front end refuses `--mmproj` for Hy4). Build `Hy4-Flash-Vision.strata` from the model's `mmproj-Hy4-flash-bf16.gguf` and pass it to the engine as `--vision /path/to/Hy4-Flash-Vision.strata` after the separator:
+
+```sh
+python3 tools/vision/hy4_vision_pack.py \
+    --mmproj /models/Hy4-flash-ROCmFPX/mmproj-Hy4-flash-bf16.gguf \
+    --out /models/Hy4-flash-ROCmFPX/Hy4-Flash-Vision.strata
+```
+
+The converter is deterministic and writes the profile-3 Vision shard the engine probes (441 tensors: 166 F16, 275 F32; 934,088,294 bytes, sha256 `9699a709e93fdfc0fc0ea26146d4dbda5336e0d4012628255a2b2d4bac7e2475`). It casts the clip BF16/F32 weights the kernels read as `__half` to F16, keeps norms/biases/image_newline F32, and prepends the class row the ViT position table expects. Validate with `strata-hy4 --info <shard>` and `strata-hy4 --info <model.gguf> --vision <shard>` (prints `images=1 ... image_pad=120120`).
+
+At startup the engine only probes the shard manifest. The 0.93 GB shard is loaded to the GPU lazily on the first request carrying a picture, and a picture request reclaims tail vcache space; text-only requests never load it and see the unchanged text path. With `--vision`, the front end advertises `image` input, turns each OpenAI `image_url` part into the Hy4 template's `<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>` tokens, stages the decoded picture bytes in a per-request temp file and sends `GEN ... image=<path> ... <ids>`. The engine decodes/resizes the file, expands the single pad to the picture's rows (`(H/32)*(W/32+1)`) and encodes them. Supported image sources are `data:image/...;base64,...`, `file://` paths under `--media-path`, and bare base64; other URL schemes (including `http://`/`https://`) and malformed base64 are rejected with a 400 error. The vision scan runs for every Hy4 start, both a `.strata` pack (`-m model.strata -- --vision shard`) and a GGUF/native checkpoint.
 
 ### Serving SQ-64 on a 4090 and A6000
 

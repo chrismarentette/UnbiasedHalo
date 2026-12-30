@@ -16,6 +16,7 @@ Environment variables choose the answers, so one script covers the cases:
   FAKE_DIE_AFTER  if set, exit 3 after emitting this many tokens of the first request
   FAKE_NO_STOP    if set, READY without "stop": STOP is ignored and the request runs to its end
   FAKE_PROMPT_N   if set, lie about the prompt size in DONE (mismatch test)
+  FAKE_PROMPT_EXPAND_ROWS  if set, add this many rows to DONE's prompt count for a GEN line with image= (Hy4 vision)
   FAKE_INFO       extra INFO fields appended to the INFO line (e.g. head_vocab=4 head_vocab_fallback=1)
   FAKE_GEN_LOG    if set, append every valid GEN header line to this file (frontend tests inspect the forwarding)
   FAKE_VRAM_ERR     if set, answer VRAM with "ERR <text>" (the /v1/vram refusal test)
@@ -288,6 +289,8 @@ while True:
     max_new = int(parts[1])
     prompt = [int(x) for x in parts[-1].split(",") if x]
     prompt_n = len(prompt)
+    if env("FAKE_PROMPT_EXPAND_ROWS") and any(w.startswith("image=") for w in parts[2:]):
+        prompt_n += int(env("FAKE_PROMPT_EXPAND_ROWS"))
     if env("FAKE_ERR"):
         say("ERR " + env("FAKE_ERR"))
         continue
