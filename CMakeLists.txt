@@ -432,6 +432,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_sparse_logits_test src/poly/sparse_logits_test.cpp)
   target_include_directories(poly_sparse_logits_test PRIVATE src/poly)
   add_test(NAME poly_sparse_logits_test COMMAND poly_sparse_logits_test)
+  # unbiased-halo:2f7891: host-only dense qwen35 dispatch / optional expert metadata / q8 policy / dense FFN oracle
+  # (include/strata/poly/qwen35_dense.hpp; no GPU, no model file, no CUDA/HIP runtime)
+  add_executable(qwen35_dense_poly_test tests/core/qwen35_dense_poly_test.cpp)
+  target_include_directories(qwen35_dense_poly_test PRIVATE include)
+  add_test(NAME qwen35_dense_poly_test COMMAND qwen35_dense_poly_test)
+  set_tests_properties(qwen35_dense_poly_test PROPERTIES TIMEOUT 60)
   # STRATA_HOST_GAP's host-gap accounting: the env toggles, per-stage accumulation, the idempotent GapTimer stop,
   # the report cadence and the accumulator reset (host-only: no GPU, no model, no CUDA runtime)
   add_executable(host_gap_test tests/core/host_gap_test.cpp)

@@ -10,6 +10,7 @@
 #include "qwen35.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/poly/qwen35_dense.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "ggml.h"
@@ -905,26 +906,43 @@ void Engine::load_shape() {
     const TensorInfo* te = gg_->find("token_embd.weight");
     n_vocab_ = vocab ? (int) vocab->u : te && te->shape.size() == 2 ? (int) te->shape[1] : 0;
     rms_eps_ = shape_f("attention.layer_norm_rms_epsilon");
-    n_expert_ = shape_i("expert_count");
-    n_used_ = shape_i("expert_used_count");
-    n_ff_exp_ = shape_i("expert_feed_forward_length");
-    const MetaValue* shexp = meta_in(*gg_, "expert_shared_feed_forward_length");
-    n_ff_shexp_ = shexp ? (int) shexp->u : n_ff_exp_;
+    auto opt = [&](const char* key) {
+        const MetaValue* v = meta_in(*gg_, key);
+        return qwen35_dense::OptionalInt{v != nullptr, v ? (long long) v->u : 0};
+    };
+    const qwen35_dense::OptionalInt exp_count = opt("expert_count"), exp_used = opt("expert_used_count"),
+                                      exp_ff = opt("expert_feed_forward_length"),
+                                      exp_shexp = opt("expert_shared_feed_forward_length");
+    qwen35_dense::ExpertShape exp_shape;
+    std::string exp_err;
+    if (!qwen35_dense::resolve_expert_shape(exp_count, exp_used, exp_ff, exp_shexp, kMaxUsed, exp_shape, exp_err))
+        throw std::runtime_error("unsupported model: " + exp_err);
+    n_expert_ = exp_shape.n_expert;
+    n_used_ = exp_shape.n_used;
+    n_ff_exp_ = exp_shape.n_ff_exp;
+    n_ff_shexp_ = exp_shape.n_ff_shexp;
 
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
     };
     need(n_layer_ > 0 && n_embd_ > 0 && n_embd_ % 32 == 0 && n_vocab_ > 0, "bad block_count or embedding_length");
-    need(n_used_ >= 1 && n_used_ <= kMaxUsed && n_used_ <= n_expert_, "bad expert_used_count");
 
     // a block from another file must be this model's: a pruned model's has fewer experts to choose among
     if (block_ && block_ != gg_.get()) {
-        const TensorInfo* gate = tensor(n_layer_, "ffn_gate_inp.weight");
-        if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
-            (int64_t) gate->shape[1] != n_expert_)
-            throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's router is " +
-                                     (gate ? shape_of(*gate) : std::string("missing")) + ", the model's layers have [" +
-                                     std::to_string(n_embd_) + ", " + std::to_string(n_expert_) + "]");
+        if (n_expert_ > 0) {
+            const TensorInfo* gate = tensor(n_layer_, "ffn_gate_inp.weight");
+            if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
+                (int64_t) gate->shape[1] != n_expert_)
+                throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's router is " +
+                                         (gate ? shape_of(*gate) : std::string("missing")) + ", the model's layers have [" +
+                                         std::to_string(n_embd_) + ", " + std::to_string(n_expert_) + "]");
+        } else {
+            const TensorInfo* gate = tensor(n_layer_, "ffn_gate.weight");
+            if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_)
+                throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's dense FFN is " +
+                                         (gate ? shape_of(*gate) : std::string("missing")) + ", the model's width is " +
+                                         std::to_string(n_embd_));
+        }
     }
 }
 
@@ -932,6 +950,7 @@ void Engine::load_shape() {
 // stay; fill_expert_cache() copies the ones VRAM has room for.  A file may keep an expert's gate and up in one
 // tensor, the gate's rows first.
 void Engine::load_moe(int il, bool shared) {
+    if (n_expert_ == 0) throw std::logic_error("load_moe: this model has no routed experts");
     Layer& L = layers_[(size_t) il];
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
     L.moe = true;
@@ -986,14 +1005,18 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const Shards file(o.model);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
-    if (o.kv_format == KvFmt::kQ8_0 && name != "qwen35moe")
-        throw std::runtime_error("--kv q8_0 is only supported for qwen35moe models in v1; this is a '" + name + "' model");
+    if (o.kv_format == KvFmt::kQ8_0 && !qwen35_dense::kv_q8_supported(name))
+        throw std::runtime_error("--kv q8_0 is only supported for qwen35moe and qwen35 models in v1; this is a '" + name +
+                                 "' model");
     const auto make = [&]() -> std::unique_ptr<Engine> {
-        if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
-        if (name == "qwen35moe") return std::make_unique<Qwen35>();
-        if (name == "gemma4") return std::make_unique<Gemma4>();
-        if (name == "deepseek4") return std::make_unique<DeepSeek4>();
-        if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
+        switch (qwen35_dense::arch_of(name)) {
+        case qwen35_dense::Arch::kGlm5Next: return std::make_unique<Glm5Next>();
+        case qwen35_dense::Arch::kQwen35: return std::make_unique<Qwen35>();
+        case qwen35_dense::Arch::kGemma4: return std::make_unique<Gemma4>();
+        case qwen35_dense::Arch::kDeepSeek4: return std::make_unique<DeepSeek4>();
+        case qwen35_dense::Arch::kLfm2Moe: return std::make_unique<Lfm2Moe>();
+        case qwen35_dense::Arch::kUnknown: break;
+        }
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
     int cards = 1, devices = 1;
@@ -1703,7 +1726,7 @@ void Engine::load(const Options& o) {
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     alloc();
-    if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
+    if (!opt_.profile.empty() && n_expert_ > 0) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     fill_expert_cache();
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
@@ -1758,7 +1781,7 @@ void Engine::load(const Options& o) {
         }
         workers_ = std::make_shared<Workers>(threads);
     }
-    route_tmp_.assign((size_t) workers_->threads() * 2 * n_expert_, 0.f);
+    route_tmp_.assign(n_expert_ > 0 ? (size_t) workers_->threads() * 2 * n_expert_ : 0, 0.f);
     start_swaps();
     reset();
     // nothing is read from the files when every expert is in VRAM
@@ -1794,7 +1817,7 @@ void Engine::shared_scratch() {
     u_ = fbuf(ff);
     h_ = fbuf(ff);
     d_ = fbuf((size_t) kSumRows * n_embd_);   // the routed experts of a few tokens, until they are added up
-    rl_ = fbuf(n * n_expert_);
+    rl_ = n_expert_ > 0 ? fbuf(n * n_expert_) : nullptr;
     logits_ = fbuf((size_t) n_vocab_);
     if (rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
     if (mmq_) {
@@ -1886,7 +1909,7 @@ void Engine::alloc() {
     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
-    h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
+    h_rl_ = n_expert_ > 0 ? (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory") : nullptr;
     h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory");
     h_cpu_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory");
     h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
@@ -1944,7 +1967,7 @@ void Engine::alloc() {
 }
 
 void Engine::save_profile() const {
-    if (opt_.profile.empty()) return;
+    if (opt_.profile.empty() || n_expert_ == 0) return;
     const std::string tmp = opt_.profile + ".tmp";
     // every card's engine counts its own layers' experts, and the last one's profile has the draft block's too
     const Engine* last = this;
@@ -3110,9 +3133,11 @@ void Engine::shift_rows(ptrdiff_t by) {
     r_ += by * streams() * e;
     xn_ += by * e;
     fo_ += by * e;
-    rl_ += by * n_expert_;
+    if (n_expert_ > 0) {
+        rl_ += by * n_expert_;
+        h_rl_ += by * n_expert_;
+    }
     xq_ = (uint8_t*) xq_ + by * (ptrdiff_t) kernels::native_q8_1_bytes(n_embd_);
-    h_rl_ += by * n_expert_;
     h_x_ += by * e;
     h_cpu_ += by * e;
     at_ += by * 2;

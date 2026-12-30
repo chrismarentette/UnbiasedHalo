@@ -2570,8 +2570,9 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
                   float scale, void* stream, int window, int ring, bool whole, Kvq8 kq8, Kvq8 vq8, uint16_t* kwork,
                   uint16_t* vwork, size_t work_halves) {
     const int per = n_head / kv_heads, width = kv_heads * dim;
-    // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 (a q8 cache is load-restricted
-    // to qwen35moe's head_dim 128, so it never reaches here); guard explicitly so it is provably not taken for q8.
+    // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 (the q8 cache is used by
+    // qwen35/qwen35moe, whose head_dim is 128 or 256, so it never reaches here); guard explicitly so it is provably
+    // not taken for q8.
     if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && kq8.codes == nullptr && vq8.codes == nullptr &&
         tensor_cores()) {
         attn_flash64_kernel<<<dim3(grid(rows, FLASH_TOKENS), kv_heads), 4 * WARP, 0, cs(stream)>>>(
