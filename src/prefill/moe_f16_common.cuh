@@ -154,6 +154,8 @@ template <int BN> struct ActStage {
 };
 
 /// Two F16 WMMAs (K 32) of a wave's 16 weight rows against each live 16-row tile of the staged activations.
+/// The K reduction is ascending (16-value steps, 0..K), the same WMMA order as the baseline prompt GEMM
+/// (pfg kernel / kernel_bk64 in src/prefill/wmma_gemm.cu).
 template <int BN>
 __device__ __forceinline__ void mma_tiles(v8f (&acc)[BN / 16], v16h a_lo, v16h a_hi, const uint4* s_act, int kb, int sub_lane,
                                           int live_tiles) {

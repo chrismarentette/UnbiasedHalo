@@ -93,6 +93,9 @@ void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
+/// Scatter rows: dst[rows[r], :] = src[r, :] (n rows of `width` BF16 / FP32).
+void scatter_rows16(const uint16_t* src, const int32_t* rows, uint16_t* dst, int64_t n, int64_t width, void* stream);
+void scatter_rows_f32(const float* src, const int32_t* rows, float* dst, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd = nullptr);
