@@ -1,10 +1,14 @@
-"""tools/qwen35/parity.py - NEW-MODELS-PLAN.md T1's exit gate for Qwen3.6-35B-A3B: strata-q36ref against llama.cpp
+"""tools/qwen35/parity.py - informational cross-engine parity report for Qwen3.6-35B-A3B: strata-q36ref against llama.cpp
 (tools/qwen35/q36_llama_dump.cpp) on the same GGUF, the same box and the same token ids.
 
 For each prompt (parity_prompts.json, ChatML with thinking off): llama.cpp tokenizes it and runs it (the reference
 ids, layer outputs and greedy tokens); strata-q36ref runs the same ids.  Reported per prompt: the greedy tokens that
 agree (of --n), the first divergence with both engines' top-1/top-2 logit margins (a near tie is a margin < 0.05), and
 the per-layer hidden-state error max over positions of ||strata - llama|| / ||llama||.
+
+Policy (2026-12-30): cross-engine exact greedy token parity is INFORMATIONAL only (this script always returns 0
+after reporting); output-quality gates are KLD/top-1 non-degradation vs the baseline arm (see kl.py /
+tools/quality_gate.py and docs/CHECKPOINT_GATE.md), while same-engine determinism remains a hard requirement.
 
     python tools/qwen35/parity.py --ref BIN --dump BIN --model GGUF --out DIR [--n 64] [--ngl 99] [--lock "flock ..."]
 """

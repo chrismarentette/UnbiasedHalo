@@ -22,5 +22,7 @@ for i, ids in enumerate(load_prompts(a.prompts)):
     dec = done.split()
     print("p%02d %d tok  %.1f tok/s  %s" % (i, len(toks), len(toks) / max(1e-9, wall - (ttft or 0)), done[:70]), flush=True)
     res.append(toks)
-json.dump({"args": a.args, "tokens": res}, open(a.out, "w"))
+# Keep the existing "tokens"/"args" schema and add engine identity so q36_cmp_gate can
+# distinguish same-engine determinism (hard gate) from cross-engine parity (informational).
+json.dump({"args": a.args, "tokens": res, "engine": {"exe": a.exe, "args": a.args}}, open(a.out, "w"))
 eng.close()

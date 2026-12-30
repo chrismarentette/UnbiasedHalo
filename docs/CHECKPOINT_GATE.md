@@ -11,6 +11,25 @@ This protocol is mandatory for `mgr-halo`, orchestrators, and worker agents.
 3. **Defer technical avenues only:** Never permanently kill potential ROI. Park deferred items with clear re-open gates and evaluate Areas of Interest (AOIs) by time-vs-payoff.
 4. **High ROI first:** Focus effort on the highest expected ROI first. Park failed explorations at the bottom of the barrel unless patch-mining reawakens them or ethics/focus changes.
 
+## Policy: Output-Quality & Parity Gate (operator directive 2026-12-30)
+
+Applies to every model/quant/engine go-live and promotion gate (including the Qwen4 `UD-Q4_K_XL` gate criteria from cards 869763 / cef5c5 and the follow-up a8a787 long prompt-path check):
+
+1. **Cross-engine exact greedy token parity is INFORMATIONAL, never a standalone pass/fail gate.** Report it with the first divergence index and — when the result JSON carries it — the top-2 logprob margin at the divergence (and flag margins at or below the near-tie threshold, default `0.5` nats). A greedy-token divergence between different engines/kernels is expected from FP rounding and near-tie flips; it must not fail or block a gate by itself.
+2. **Output quality is gated by KLD / top-1 non-degradation vs the baseline arm.** Candidate mean KLD must not exceed baseline mean KLD and candidate top-1 agreement must not drop below baseline top-1, overall and on every matching per-prompt/per-segment entry (strict defaults; no default relaxation). KLD/top-1 gates are never weakened or waived, and **no KLD-degrading option may be enabled by default** (the a8a787 long prompt-path KLD non-degradation requirement stays strict; `STRATA_*` option arms remain opt-in until their KLD gate passes).
+3. **Same-engine determinism remains a hard requirement.** Repeated runs of the same engine with identical config must produce identical greedy tokens; missing determinism evidence fails closed.
+4. **Gate evidence alignment (869763 / cef5c5):** the Qwen4 `UD-Q4_K_XL` gate passed prefill/decode perf + KLD `0.01977` / top-1 `95.90%`; its greedy `1/4` exact-token result failed only because of near-tie flips and is recorded as informational, not a quality failure. Perf gates (ABBA significance, no regression beyond policy) remain separate hard gates.
+
+The host-side evaluator is [`tools/quality_gate.py`](../tools/quality_gate.py) (stdlib Python 3). It consumes existing result JSON schemas backward-compatibly (869763 `gate-summary.json` `kld`/`greedy_token_parity`, kld-greedy `kld_overall`, and new `quality`/`baseline`/`same_engine_determinism`/`cross_engine_greedy_parity` schemas):
+
+```bash
+python3 tools/quality_gate.py <candidate-results.json> --baseline <baseline-results.json> --out gate-report.json
+python3 tools/quality_gate.py --selftest
+python3 -m unittest tools.test_quality_gate -v
+```
+
+`tools/qwen35/q36_cmp_gate.py` follows the same split: cross-engine mismatches are informational (exit 0, reporting first divergence and margins when present); same-engine determinism (`--mode same-engine`, or `--mode auto` with identical non-empty engine metadata) fails on mismatch. `tools/qwen35/q36_batch_gate.py` keeps same-engine solo-vs-batch/waves/long determinism hard and treats `--golden` cross-engine comparison as informational. `bench/v060/PREREG-W1a.md`'s T=0 canary remains a same-engine prod-binary reproducibility check, not a cross-engine exact-token gate.
+
 ## Build-Cap Invariant (`node3`)
 
 All C++ builds run capped on `node3` — never on `node1` (~14 GiB RAM) or live-serving `node2`:
@@ -126,6 +145,8 @@ Sequence and fail-closed guarantees:
 ```bash
 python3 tools/checkpoint_gate.py --selftest
 python3 -m unittest tests/test_checkpoint_gate.py -v
+python3 tools/quality_gate.py --selftest
+python3 -m unittest tools.test_quality_gate -v
 ```
 
 `tests/test_checkpoint_gate.py` runs strictly inside isolated temporary git repositories and covers happy paths plus planted-failure negative controls for dirty trees, drifted submodule pins, failing switch/doc gates, ELF spill failures (CPU and GPU-boundary), T=0 canary SHA-256 mismatch auto-rollback, `+0.6%` low-improvement-floor classification, `-3.0%` perf regression auto-rollback, residency floors, build-cap enforcement, and manifest tamper detection.
