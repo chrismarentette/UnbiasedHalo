@@ -9,6 +9,7 @@
 // native_mmvq and MMQ.  All of them quantize their input to 8 bits, so none is exact; the test fails when one is
 // far from the reference.  A model in several files: give the file that holds the tensors to check.
 #include "cpu_experts.hpp"
+#include "expert_layout.hpp"
 #include "mmq.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -75,22 +76,17 @@ int main(int argc, char** argv) {
         GgufFile g(argv[1]);
         const float limit = 10.f;
 
-        // the first layer of every (gate/up type, down type) pair; the experts' shape says the rest
-        std::map<std::pair<uint32_t, uint32_t>, int> layers;
-        int n_embd = 0, n_ff = 0, n_expert = 0;
-        for (const TensorInfo& tg : g.tensors()) {
-            const size_t at = tg.name.find(".ffn_gate_exps.weight");
-            if (at == std::string::npos || tg.shape.size() != 3) continue;
-            const std::string b = tg.name.substr(0, at);
-            const TensorInfo* tu = g.find(b + ".ffn_up_exps.weight");
-            const TensorInfo* td = g.find(b + ".ffn_down_exps.weight");
-            if (!tu || !td || tu->type != tg.type) continue;
-            n_embd = (int) tg.shape[0];
-            n_ff = (int) tg.shape[1];
-            n_expert = (int) tg.shape[2];
-            layers.emplace(std::make_pair(tg.type, td->type), std::stoi(b.substr(4)));
-        }
+        // the first layer of every (gate/up type, down type) pair; the experts' shape says the rest.
+        // Both separate ffn_gate_exps/ffn_up_exps and combined ffn_gate_up_exps (Gemma-4) layouts are accepted.
+        std::vector<poly::ExpertTensorRef> refs;
+        refs.reserve(g.tensors().size());
+        for (const TensorInfo& t : g.tensors()) refs.push_back({t.name, t.type, t.shape});
+        const std::vector<poly::ExpertLayout> layers = poly::find_expert_layouts(refs);
         if (layers.empty()) throw std::runtime_error("the GGUF has no routed experts");
+        const int n_embd = layers.front().n_embd, n_ff = layers.front().n_ff, n_expert = layers.front().n_expert;
+        for (const poly::ExpertLayout& L : layers)
+            if (L.n_embd != n_embd || L.n_ff != n_ff || L.n_expert != n_expert)
+                throw std::runtime_error("routed experts differ in shape between layers");
 
         // a residual-like input: mostly small, a few large values
         std::mt19937 rng(1234);
@@ -117,22 +113,30 @@ int main(int argc, char** argv) {
 
         poly::Workers workers(8);
         bool ok = true;
-        for (const auto& [types, il] : layers) {
-            const std::string b = "blk." + std::to_string(il) + ".";
-            const TensorInfo& tg = *g.find(b + "ffn_gate_exps.weight");
-            const TensorInfo& tu = *g.find(b + "ffn_up_exps.weight");
+        for (const poly::ExpertLayout& L : layers) {
+            const int il = L.il;
+            const std::string b = L.block + ".";
+            const TensorInfo& tg = *g.find(L.combined ? b + "ffn_gate_up_exps.weight" : b + "ffn_gate_exps.weight");
+            const TensorInfo* tu = L.combined ? nullptr : g.find(b + "ffn_up_exps.weight");
             const TensorInfo& td = *g.find(b + "ffn_down_exps.weight");
-            const size_t gu_bytes = tensor_payload_bytes(tg) / (size_t) n_expert,
-                         d_bytes = tensor_payload_bytes(td) / (size_t) n_expert;
+            // Gate and up rows of one expert sit back to back in the combined layout (gate first), as
+            // Engine::load_moe reads them.
+            const size_t gu_bytes = tensor_payload_bytes(tg) / (size_t) n_expert;
+            const size_t gu_half = gu_bytes / (L.combined ? 2 : 1);
+            const size_t d_bytes = tensor_payload_bytes(td) / (size_t) n_expert;
             std::string err;
             if (!poly::cpu_expert_types_ok((int) tg.type, (int) td.type, n_embd, n_ff, err)) throw std::runtime_error(err);
             const bool gpu = kernels::native_mmvq_supported((int) tg.type) && kernels::native_mmvq_supported((int) td.type);
+            std::printf("blk.%d routed experts: %s, gate/up %s, down %s, [%d, %d, %d]\n", il,
+                        L.combined ? "combined ffn_gate_up_exps" : "separate ffn_gate_exps/ffn_up_exps",
+                        tg.type_name(), td.type_name(), n_embd, n_ff, n_expert);
             uint8_t* d_w = nullptr;
-            ck(cudaMalloc(&d_w, 2 * gu_bytes + d_bytes + 256));
+            ck(cudaMalloc(&d_w, 2 * gu_half + d_bytes + 256));
 
             for (int e : {0, n_expert / 2, n_expert - 1}) {
-                const uint8_t* gate = g.tensor_data(tg) + (size_t) e * gu_bytes;
-                const uint8_t* up = g.tensor_data(tu) + (size_t) e * gu_bytes;
+                const uint8_t* gu = g.tensor_data(tg) + (size_t) e * gu_bytes;
+                const uint8_t* gate = gu;
+                const uint8_t* up = L.combined ? gu + gu_half : g.tensor_data(*tu) + (size_t) e * gu_half;
                 const uint8_t* down = g.tensor_data(td) + (size_t) e * d_bytes;
 
                 const std::vector<double> gv = matvec(dequant(tg.type, gate, n_embd, n_ff), xd, n_embd, n_ff);
@@ -151,13 +155,13 @@ int main(int argc, char** argv) {
                 const double e_cpu = rel_error(cpu.data(), want);
                 double e_gpu = 0.0;
                 if (gpu) {
-                    ck(cudaMemcpy(d_w, gate, gu_bytes, cudaMemcpyHostToDevice));
-                    ck(cudaMemcpy(d_w + gu_bytes, up, gu_bytes, cudaMemcpyHostToDevice));
-                    ck(cudaMemcpy(d_w + 2 * gu_bytes, down, d_bytes, cudaMemcpyHostToDevice));
+                    ck(cudaMemcpy(d_w, gate, gu_half, cudaMemcpyHostToDevice));
+                    ck(cudaMemcpy(d_w + gu_half, up, gu_half, cudaMemcpyHostToDevice));
+                    ck(cudaMemcpy(d_w + 2 * gu_half, down, d_bytes, cudaMemcpyHostToDevice));
                     kernels::native_mmvq((int) tg.type, d_w, d_xq, d_gu, n_embd, 2 * n_ff, 1, st);
                     poly::swiglu_clamp(d_gu, d_gu + n_ff, d_h, n_ff, limit, st);
                     kernels::native_quantize_q8_1(d_h, d_hq, n_ff, 1, st);
-                    kernels::native_mmvq((int) td.type, d_w + 2 * gu_bytes, d_hq, d_out, n_ff, n_embd, 1, st);
+                    kernels::native_mmvq((int) td.type, d_w + 2 * gu_half, d_hq, d_out, n_ff, n_embd, 1, st);
                     ck(cudaMemcpyAsync(dev.data(), d_out, (size_t) n_embd * 4, cudaMemcpyDeviceToHost, st));
                     ck(cudaStreamSynchronize(st));
                     e_gpu = rel_error(dev.data(), want);
@@ -172,7 +176,7 @@ int main(int argc, char** argv) {
                         gu.w[j] = d_w;
                         gu.x[j] = d_xq;
                         gu.y[j] = d_gu + (size_t) j * 2 * n_ff;
-                        dn.w[j] = d_w + 2 * gu_bytes;
+                        dn.w[j] = d_w + 2 * gu_half;
                         dn.x[j] = (const uint8_t*) d_hq + (size_t) j * hq_bytes;
                         dn.y[j] = d_out + (size_t) j * n_embd;
                     }
@@ -200,10 +204,13 @@ int main(int argc, char** argv) {
             ck(cudaFree(d_w));
         }
 
-        // Every kind of matrix: a type and a shape, a routed expert's being a matrix each.  The weights sit before
-        // a megabyte of 0xFF bytes, which a product that reads past its matrix turns into NaN.
+        // Every kind of matrix: a type and a shape, a routed expert's being a matrix each.  The engine keeps kTail
+        // zero bytes behind every matrix, because MMQ's tiles read up to a 256-column step past a row that ends
+        // inside one (src/poly/runtime.hpp kTail, src/poly/mmq.cu Mmq::fits); only past that zero tail sit a
+        // megabyte of 0xFF bytes, which a product that reads beyond the engine contract turns into NaN.
         constexpr int kBatch = 40;
-        constexpr size_t kTail = size_t(1) << 20;
+        constexpr size_t kZeroTail = 256;
+        constexpr size_t kSentinel = size_t(1) << 20;
         std::map<std::tuple<uint32_t, uint64_t, uint64_t>, const TensorInfo*> kinds;
         for (const TensorInfo& t : g.tensors())
             if ((t.shape.size() == 2 || t.shape.size() == 3) && kernels::native_mmvq_supported((int) t.type))
@@ -240,8 +247,9 @@ int main(int argc, char** argv) {
             float *d_xb, *d_y;
             void *d_q, *d_mq;
             const size_t token = kernels::native_q8_1_bytes(n_in);
-            ck(cudaMalloc(&d_w, bytes + kTail));
-            ck(cudaMemset(d_w + bytes, 0xFF, kTail));
+            ck(cudaMalloc(&d_w, bytes + kZeroTail + kSentinel));
+            ck(cudaMemset(d_w + bytes, 0, kZeroTail));
+            ck(cudaMemset(d_w + bytes + kZeroTail, 0xFF, kSentinel));
             ck(cudaMemcpy(d_w, w, bytes, cudaMemcpyHostToDevice));
             ck(cudaMalloc(&d_xb, xb.size() * 4));
             ck(cudaMalloc(&d_y, (size_t) kBatch * n_out * 4));
