@@ -113,12 +113,14 @@ applies to CUDA or to another AMD architecture.
 
 These are faster on gfx1151 and **round differently** from the default path (a different summation order or a half-precision
 intermediate), so they are opt-in and the maintainers gate them with KL against the default (`STRATA_PF_SWITCH_MIN_T=4096` keeps
-the short prompts on the default numerics, since these pay on long ones). The maintainers' fast configuration sets all of
-them:
+the short prompts on the default numerics, since these pay on long ones). `STRATA_HC_UPMIX` on gfx11 now follows hipBLASLt
+solution 1177's K-order (`include/strata/prefill/hc_upmix_order.hpp`) and `prefill.cpp` only takes it when the tuning table
+makes the default bf16 projection pick 1177 (`Gemm::bf16_upmix_exact`), so a different table falls back instead of changing
+bits. The maintainers' fast configuration sets all of them:
 
 ```sh
 export STRATA_PF_FUSED=1        # the prompt experts on the matrix cores (IQ2 / IQ3 / IQ4_XS gate/up, Q2_0 / IQ4_NL / Q8_0 down)
-export STRATA_HC_UPMIX=1        # the hyper-connection up projection with its epilogue
+export STRATA_HC_UPMIX=1        # the hyper-connection up projection with its epilogue (on gfx11 this reproduces hipBLASLt solution 1177's K order and is skipped unless the loaded table picks 1177; otherwise it keeps the default pair's bits)
 export STRATA_PA_FAST=1         # the prompt attention with single FP16 q and p
 export STRATA_HIP_WMMA=1        # the prompt attention on matrix cores
 export STRATA_SELECT_WMMA=1     # the block scorer on matrix cores

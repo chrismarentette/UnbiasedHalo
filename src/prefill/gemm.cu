@@ -858,6 +858,23 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
 #endif
 }
 
+bool Gemm::bf16_upmix_exact(int64_t T, int64_t N, int64_t K) const {
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    // STRATA_HC_UPMIX's fused gfx11 kernel follows hipBLASLt solution 1177's K order.  Only take it when the
+    // loaded tuning table would actually make the default bf16 product pick that solution; otherwise the
+    // default pair (another solution or hipBLAS) keeps its own rounding and the caller falls back to it.
+    static const bool wmma_on = [] {
+        const char* v = std::getenv("STRATA_WMMA_GEMM");
+        return v && v[0] != 0 && v[0] != '0';
+    }();
+    if (wmma_on || !hipblaslt_state_ || T <= 0 || N <= 0 || K <= 0) return false;
+    return hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f) == 1177;
+#else
+    (void) T; (void) N; (void) K;
+    return true;   // CUDA's fused kernel has its own cuBLAS-order contract (gr_upmix_parity)
+#endif
+}
+
 #if defined(__HIPCC__)
 // ---- RDNA2 (gfx103x): the prompt path's GEMMs as FP32 SGEMMs ------------------------------------------------------
 // The GEMMs here take 16-bit inputs (FP16 or BF16) and write FP32 (rocBLAS's "HS" / "BS" types).  The rocBLAS the engine

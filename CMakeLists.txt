@@ -715,6 +715,13 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME hc_pad_policy_test COMMAND hc_pad_policy_test ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
   set_tests_properties(hc_pad_policy_test PROPERTIES TIMEOUT 60)
 
+  # 81f05f: exact gfx11 HC up-mix K order (hipBLASLt solution 1177 stagger) header-only host test
+  add_executable(hc_upmix_order_test tests/prefill/hc_upmix_order_test.cpp)
+  target_include_directories(hc_upmix_order_test PRIVATE include)
+  add_test(NAME hc_upmix_order_test COMMAND hc_upmix_order_test
+           ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/kernels.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+  set_tests_properties(hc_upmix_order_test PROPERTIES TIMEOUT 60)
+
   # id:ccd4df: per-granule hipMemSetAccess for Linux ROCm 7.x VMM (Strata@eea30acc)
   add_executable(vmm_access_test tests/core/vmm_access_test.cpp)
   target_include_directories(vmm_access_test PRIVATE include)

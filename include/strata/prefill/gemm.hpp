@@ -46,6 +46,10 @@ public:
     /// solution 1176 / 1177 bit for bit; false (nothing launched) unless hipBLASLt would take one of those for this
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
+    /// S23 (STRATA_HC_UPMIX): whether the default bf16() product for (T, N, K) uses hipBLASLt solution 1177, whose
+    /// K order gr_upmix reproduces bit for bit.  False on HIP when another solution (or hipBLAS fallback) would run;
+    /// true on CUDA (its fused kernel has a separate cuBLAS-order parity contract).
+    bool bf16_upmix_exact(int64_t T, int64_t N, int64_t K) const;
 
     /// Y = X . W^T with both in FP16 (bits).
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
