@@ -19,6 +19,7 @@
 #include "hy4_gpu_model.hip.h"
 #include "hy4_indexer.hip.h"
 #include "hy4_kernels.hip.h"
+#include "hy4_prefix_rollback.h"
 #include "hy4_vision.hip.h"  // HY4-VISION hook: image rows + 3D rope (all hooks below are no-ops while Runner::vis is null)
 #include "mla_attn.hip.h"
 #include "skhy4.hip.h"
@@ -2423,6 +2424,135 @@ public:
         if (need > max_ctx + 8) return false;
         if (!kv_is_host && need > kv_alloc_pos) kv_grow_to(need);
         return need <= slots_sparse;
+    }
+
+    // ---- prefix rollback snapshots (host-only, 0 persistent VRAM): SWA ring rows [pos-window, pos-1] of every
+    // sliding-window layer + the partial-indexer ivg tail (pos % kpool rows) of every sparse layer.  Sparse-layer
+    // MLA KV is append-only by physical position so no copy is needed; pooled IndexPool groups are write-once
+    // append-only and remain valid below pos (the group straddling pos is re-pooled when the new prefill completes
+    // it using the restored ivg tail).  Bounded to psnap::kMaxSnapshots entries (see hy4_prefix_rollback.h).
+    struct PrefixSnapPayload {
+        std::vector<uint8_t> swa, idx;
+    };
+    bool prefix_snap_on = false;
+    std::vector<psnap::Meta> prefix_snap_meta_;
+    std::vector<PrefixSnapPayload> prefix_snap_payload_;
+
+    psnap::Layout prefix_snap_layout() const {
+        psnap::Layout L;
+        L.ring = ring;
+        L.window = c.window;
+        L.kpool = c.kpool > 0 ? c.kpool : 4;
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (c.is_swa[il]) ++L.swa_layers;
+            else ++L.sparse_layers;
+        }
+        return L;
+    }
+    const std::vector<psnap::Meta>& prefix_snap_metas() const { return prefix_snap_meta_; }
+    void prefix_snap_set_enabled(bool on) { prefix_snap_on = on; }
+    void prefix_snap_clear() {
+        psnap::clear_all(prefix_snap_meta_);
+        for (PrefixSnapPayload& p : prefix_snap_payload_) {
+            std::vector<uint8_t>().swap(p.swa);
+            std::vector<uint8_t>().swap(p.idx);
+        }
+    }
+    void prefix_snap_invalidate_after(int keep_max_pos) { psnap::invalidate_after(prefix_snap_meta_, keep_max_pos); }
+
+    bool prefix_snapshot_save(int pos, bool prompt_end) {
+        if (!prefix_snap_on || pos <= 0) return false;
+        if ((int)prefix_snap_meta_.size() < psnap::kMaxSnapshots) prefix_snap_meta_.resize((size_t)psnap::kMaxSnapshots);
+        const int ex = psnap::find_pos(prefix_snap_meta_, pos);
+        if (ex >= 0) {
+            if (prompt_end) prefix_snap_meta_[(size_t)ex].prompt_end = true;
+            return true;
+        }
+        const psnap::Layout L = prefix_snap_layout();
+        if (!L.valid()) return false;
+        const int slot = psnap::plan_add_slot(prefix_snap_meta_, pos, prompt_end, psnap::kMaxSnapshots);
+        if (slot < 0) return false;
+        if ((int)prefix_snap_payload_.size() <= slot) prefix_snap_payload_.resize((size_t)slot + 1);
+        PrefixSnapPayload& pl = prefix_snap_payload_[(size_t)slot];
+        pl.swa.resize(L.swa_bytes(pos));
+        pl.idx.resize(L.idx_bytes(pos));
+        HCK(hipStreamSynchronize(st));
+        const int count = L.swa_count(pos);
+        const int first = pos - count;
+        psnap::Seg segs[2];
+        const int ns = psnap::ring_segments(first, count, ring, segs);
+        size_t off = 0;
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (!c.is_swa[il]) continue;
+            for (int s = 0; s < ns; ++s) {
+                const size_t bytes = (size_t)segs[s].count * (size_t)psnap::kSwaRowBytes;
+                HCK(hipMemcpy(pl.swa.data() + off, kcache[(size_t)il] + (size_t)segs[s].slot * MLA_ROW, bytes, hipMemcpyDeviceToHost));
+                off += bytes;
+            }
+        }
+        off = 0;
+        const int tail = L.idx_tail_count(pos);
+        if (tail > 0) {
+            const int base = pos - tail;
+            const size_t bytes = (size_t)tail * (size_t)psnap::kIdxRowBytes;
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (c.is_swa[il]) continue;
+                HCK(hipMemcpy(pl.idx.data() + off, ivg[(size_t)il] + (size_t)base * 256, bytes, hipMemcpyDeviceToHost));
+                off += bytes;
+            }
+        }
+        return true;
+    }
+
+    bool prefix_snapshot_restore(int slot) {
+        if (slot < 0 || slot >= (int)prefix_snap_meta_.size() || slot >= (int)prefix_snap_payload_.size()) return false;
+        const psnap::Meta m = prefix_snap_meta_[(size_t)slot];
+        if (!psnap::valid(m) || m.pos <= 0) return false;
+        const psnap::Layout L = prefix_snap_layout();
+        if (!L.valid()) return false;
+        const PrefixSnapPayload& pl = prefix_snap_payload_[(size_t)slot];
+        if (pl.swa.size() != L.swa_bytes(m.pos) || pl.idx.size() != L.idx_bytes(m.pos)) return false;
+        HCK(hipStreamSynchronize(st));
+        const int count = L.swa_count(m.pos);
+        const int first = m.pos - count;
+        psnap::Seg segs[2];
+        const int ns = psnap::ring_segments(first, count, ring, segs);
+        size_t off = 0;
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (!c.is_swa[il]) continue;
+            for (int s = 0; s < ns; ++s) {
+                const size_t bytes = (size_t)segs[s].count * (size_t)psnap::kSwaRowBytes;
+                HCK(hipMemcpy(kcache[(size_t)il] + (size_t)segs[s].slot * MLA_ROW, pl.swa.data() + off, bytes, hipMemcpyHostToDevice));
+                off += bytes;
+            }
+        }
+        off = 0;
+        const int tail = L.idx_tail_count(m.pos);
+        if (tail > 0) {
+            const int base = m.pos - tail;
+            const size_t bytes = (size_t)tail * (size_t)psnap::kIdxRowBytes;
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (c.is_swa[il]) continue;
+                HCK(hipMemcpy(ivg[(size_t)il] + (size_t)base * 256, pl.idx.data() + off, bytes, hipMemcpyHostToDevice));
+                off += bytes;
+            }
+        }
+        // Everything beyond the restored boundary belongs to the discarded sequence; DFly2 letterbox state is
+        // rebuilt by the prefill of the delta (zero persistent draft KV).
+        psnap::invalidate_after(prefix_snap_meta_, m.pos);
+        cap_p0 = -1;
+        cap_rows = 0;
+        return true;
+    }
+
+    // Capture periodic anchors crossed by a completed chunk [p0, p1].  Any boundary S inside (p0, p1] is still
+    // readable after the chunk because the SWA ring holds >= window + Tc rows (the chunk is <= Tc).
+    void prefix_snap_after_chunk(int p0, int p1, bool skip_prompt_end, int prompt_end_pos) {
+        if (!prefix_snap_on || p1 <= p0) return;
+        for (int s = psnap::next_periodic_after(p0, psnap::kPeriodTokens); s <= p1; s += psnap::kPeriodTokens) {
+            if (skip_prompt_end && s == prompt_end_pos) continue;
+            if (s <= max_ctx) prefix_snapshot_save(s, false);
+        }
     }
     // Commit accepted tree path `path[0..n_accepted]` (path[0] == 0, length cnt = n_accepted + 1, topological order path[k] >= k):
     // compacts KV rows + IndexPool ivg when a side branch was accepted, builds completed IndexPool groups for [p0, p0+cnt),

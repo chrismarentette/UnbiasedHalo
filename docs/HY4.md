@@ -143,3 +143,18 @@ build-frontend/bin/unbiased-strata --engine build-hy4/bin/strata-hy4 \
 ```
 
 No extra `llama-swap` aliases are required.
+
+### Prefix reuse and partial-prefix rollback (`--session-reuse 1`)
+
+With `--session-reuse 1`, `strata-hy4` keeps the resident KV prefix between requests. An exact prompt extension emits `RESUME <held>` and prefills only the new suffix. The engine also handles a prompt whose longest common prefix (LCP) with the resident sequence is shorter than the held token count. This happens in multi-turn chat when the template or client strips a trailing reasoning block from the previous assistant turn: the next prompt is shorter and diverges at the assistant-turn boundary instead of extending the held tokens.
+
+The engine keeps bounded, host-only snapshots (zero persistent VRAM bytes) at the end of prefill (the turn boundary just before decode starts) and every 4096 tokens during prefill and decode (both plain and DFly2 speculative paths). Each snapshot stores only the state that is not append-only by position:
+
+- the last `window` sliding-window MLA ring rows of every sliding-window layer, and
+- the partial IndexPool `ivg` tail (`pos % kpool` rows, 0 to 3, of every sparse layer).
+
+Sparse-layer MLA KV is append-only by physical position, and completed IndexPool groups are append-only by group, so rolling back to `pos` needs no bulk KV copy; the group that straddles `pos` is re-pooled from the restored tail when the new prefill completes it. DFly2 and DFly2-B6 have no persistent draft KV, and their short capture state is rebuilt by the delta prefill. For the Hy4 layout (30 sliding-window layers, 12 sparse layers, window 512, pool ratio 4) a snapshot is at most 17,713,152 bytes (~16.9 MiB); eight snapshots cap host memory at 141,705,216 bytes (~135.1 MiB), released on exit, with no change to the GPU context or expert-cache reserve.
+
+On a shorter or shifted prompt the engine computes the token LCP, selects the highest valid snapshot at or before that LCP (and strictly before the new prompt length), restores the SWA and IndexPool bytes, invalidates snapshots past the restore point, emits `RESUME <snapshot_pos>`, and prefills only the remaining delta. Restored state is bit-exact with a cold prefill of the same prompt. If the LCP precedes every valid snapshot, if session reuse is off, for image requests, or if snapshot validation fails, the request falls back to a cold reset (`start = 0`) rather than reusing stale state.
+
+`--reasoning-preserve` works with both paths: keeping historical reasoning makes prompts append cleanly and hits exact-append `RESUME`, while stripping the trailing reasoning block is recovered by the prompt-end snapshot at the assistant-turn boundary, saving the full prior history and prefilling only the retained delta.
