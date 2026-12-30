@@ -7250,15 +7250,22 @@ struct Model::Impl {
         auto up = [&](void* dst, const void* src, size_t b) {
             return cudaMemcpyAsync(dst, src, b, cudaMemcpyHostToDevice, d.st) == cudaSuccess;
         };
+        auto fill = [&](void* p, size_t b) { return cudaMemsetAsync(p, 0xA5, b, d.st) == cudaSuccess; };
+        // Every output buffer must be pre-filled: hc=4 writes only the meaningful lanes (post[0..3] of 8,
+        // comb[0..15] of 64), so an unfilled tail is uninitialised device memory in each allocation and the
+        // bitwise compare below reports a bogus post/comb mismatch.  (pre/pre_copy already had this fill;
+        // post/comb/x/q/qd were missed, which is the prod DS4_HC_MSN self-check false positive.)
         if (!up(dh, h_h.data(), h_h.size() * 4) || !up(dfn, h_fn.data(), h_fn.size() * 4) ||
             !up(dmix, h_mix.data(), h_mix.size() * 4) || !up(dsc, h_sc.data(), h_sc.size() * 4) ||
             !up(dba, h_ba.data(), h_ba.size() * 4) || !up(dw, h_w.data(), h_w.size() * 4) ||
             cudaMemsetAsync(r_mx, 0, (size_t) T * 32 * 4, d.st) != cudaSuccess ||
             cudaMemsetAsync(f_mx, 0, (size_t) T * 32 * 4, d.st) != cudaSuccess ||
-            cudaMemsetAsync(r_pre, 0xA5, (size_t) T * 8 * 4, d.st) != cudaSuccess ||
-            cudaMemsetAsync(f_pre, 0xA5, (size_t) T * 8 * 4, d.st) != cudaSuccess ||
-            cudaMemsetAsync(r_pc, 0xA5, (size_t) T * 8 * 4, d.st) != cudaSuccess ||
-            cudaMemsetAsync(f_pc, 0xA5, (size_t) T * 8 * 4, d.st) != cudaSuccess ||
+            !fill(r_pre, (size_t) T * 8 * 4) || !fill(f_pre, (size_t) T * 8 * 4) ||
+            !fill(r_post, (size_t) T * 8 * 4) || !fill(f_post, (size_t) T * 8 * 4) ||
+            !fill(r_comb, (size_t) T * 64 * 4) || !fill(f_comb, (size_t) T * 64 * 4) ||
+            !fill(r_pc, (size_t) T * 8 * 4) || !fill(f_pc, (size_t) T * 8 * 4) ||
+            !fill(r_x, n_x * 4) || !fill(f_x, n_x * 4) ||
+            (q8 && (!fill(r_q, n_x) || !fill(f_q, n_x) || !fill(r_qd, n_qd * 4) || !fill(f_qd, n_qd * 4))) ||
             cudaMemsetAsync(d.hc_cnt, 0, (size_t) kWin * sizeof(unsigned), d.st) != cudaSuccess) {
             err = "hc_msn_check upload/memset failed";
             cleanup();

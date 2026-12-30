@@ -2860,6 +2860,12 @@ if(STRATA_BUILD_DSV41 AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRAT
   target_include_directories(ds4_attn_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                              ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41 ${_strata_gpu_include_directories})
   target_link_libraries(ds4_attn_wmma_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
+  # low-footprint GPU unit harness for the DS4_HC_MSN self-check contract: synthetic hc=4 buffers, no model weights
+  set_source_files_properties(tests/dsv41/hc_msn_selfcheck_test.cpp PROPERTIES LANGUAGE ${_ds4_test_lang})
+  add_executable(ds4_hc_msn_gpu_test tests/dsv41/hc_msn_selfcheck_test.cpp src/dsv41/ds4_kernels.cu)
+  target_include_directories(ds4_hc_msn_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41 ${_strata_gpu_include_directories})
+  target_link_libraries(ds4_hc_msn_gpu_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
   # DS4_SKIP_UNPICKED and DS4_READAHEAD_PICKED policy and parity simulation (ds4_skip_unpicked.hpp): no GPU, no model
   add_executable(ds4_skip_unpicked_test tests/dsv41/skip_unpicked_test.cpp)
   target_include_directories(ds4_skip_unpicked_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
@@ -2878,7 +2884,7 @@ if(STRATA_BUILD_DSV41 AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRAT
   target_link_libraries(ds4_index_tc_test PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
   endif()   # (closes the HIP gate for the DS4_INDEX_TC tests; endif dropped in the Maya indexer merge)
   if(STRATA_ENABLE_HIP)
-    foreach(_t strata_dsv41_kernels strata-dsv41 ds4_tq_test ds4_iq_test ds4_attn_wmma_test ds4_index_tc_test)
+    foreach(_t strata_dsv41_kernels strata-dsv41 ds4_tq_test ds4_iq_test ds4_attn_wmma_test ds4_hc_msn_gpu_test ds4_index_tc_test)
       target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/dsv41/hip_extra.h>")
     endforeach()
   endif()
@@ -3087,6 +3093,15 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(ds4_multislot_test PRIVATE Threads::Threads)
   add_test(NAME ds4_multislot_test COMMAND ds4_multislot_test)
   set_tests_properties(ds4_multislot_test PROPERTIES TIMEOUT 60)
+  # dsv41 DS4_HC_MSN load-time self-check contract (tests/dsv41/ds4_hc_msn_selfcheck_test.cpp): host-only, no GPU,
+  # no model - reproduces the unfilled post/comb tail false positive, validates the fix + planted wrong-value
+  # controls, and source-checks hc_msn_check_one().  Negctls: -DSTRATA_NEGCTL_DS4_HC_MSN_{UNFILLED,SKIP_CMP,SRC_FILL}.
+  add_executable(ds4_hc_msn_selfcheck_test tests/dsv41/ds4_hc_msn_selfcheck_test.cpp)
+  target_include_directories(ds4_hc_msn_selfcheck_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
+  target_compile_definitions(ds4_hc_msn_selfcheck_test PRIVATE DS4_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41")
+  target_compile_features(ds4_hc_msn_selfcheck_test PRIVATE cxx_std_17)
+  add_test(NAME ds4_hc_msn_selfcheck_test COMMAND ds4_hc_msn_selfcheck_test)
+  set_tests_properties(ds4_hc_msn_selfcheck_test PROPERTIES TIMEOUT 60)
   # canonical --serve wire protocol (include/strata/serve_proto.hpp): header-only formatter/validator
   # round-tripped through the real frontend/engine.hpp parser, plus strict --batch + BGEN ERR guard.
   # Planted negative controls (each MUST fail RED rc=1):
