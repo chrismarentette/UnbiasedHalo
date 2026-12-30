@@ -12,9 +12,11 @@ positions 0..998 predict tokens 1..999 per segment, the same convention as tools
           (renormalized; a token run does not list gets run's 64th logp), PPL under ref and run, PPL ratio.
           P1 gate (primary mode): mean KL <= 0.08, top-1 >= 90%, PPL ratio <= 1.03. Ladder/descriptive: report only.
           Refuses mixed rulers (ids sha256 / target mismatch).
+  reload  --model DIR --out reload.json
+          Two fresh in-process model loads on a 64-position frozen probe; writes nested metrics; P0 reload artifact.
   gates   --dir ARTIFACT_DIR
-          Evaluates G0a (probe.json), G0b (hf_validate.json), G0c (parity.json), P0/P1 (compare.json, optional
-          reload.json). Writes gates.json and exits nonzero if any required gate fails.
+          Evaluates G0a (probe.json), G0b (hf_validate.json), G0c (parity.json), P0/P1 (compare.json) and P0 reload
+          determinism (reload.json REQUIRED, fail-closed). Writes gates.json and exits nonzero if any gate fails.
 
 No GPU/network work happens unless score is invoked on a real model in the G1/G2 environment.
 """
@@ -36,6 +38,15 @@ DEFAULT_IDS = ROOT / "data" / "quant_quality" / "v1_lfm3" / "set.ids.json"
 SEGMENTS = ["code", "docs", "english", "multilingual", "agent"]
 TOPK = 64
 EXPECTED_POSITIONS = 4995
+FROZEN_IDS_SHA256 = "0bad68ad9d77c8edf19d46b4cdc6bd4d57ea12ff875473388cf5c1d3a2df40c8"
+FROZEN_VERSION = "v1_lfm3"
+FROZEN_SOURCE_TEXT_SHA256 = {
+    "code": "771c273db1143780056f5fe02083114d305380578407095acf9ee08cacf3a10c",
+    "docs": "ccc3b5154a1e42d5f7b0722cf115cc517ff00d5694c093795f9f63e9119a47e1",
+    "english": "4672c132cf32da85dcfccf366517b56e8b1383884650e35da3a336a2a10419ef",
+    "multilingual": "36d84363d86cebed04412309d94b696d6cffb1c56af1b25411e7fb6d7dbb0e69",
+    "agent": "6fca56b41ecf5ef3b2ddec29b3d19633e2b9df18f1a21795911a00b8c7fa0206",
+}
 P1_GATES = {"mean_kl_max": 0.08, "top1_min": 0.90, "ppl_ratio_max": 1.03}
 RELOAD_KL_MAX = 1e-5
 
@@ -64,6 +75,8 @@ def score_run(backend, ids_payload: dict, ids_path: pathlib.Path, out_path: path
         "ids_file": str(ids_path),
         "ids_sha256": _sha256_file(ids_path),
         "ids_version": ids_payload.get("version"),
+        "source_set": ids_payload.get("source_set"),
+        "source_text_sha256": ids_payload.get("source_text_sha256"),
         "segments": [s["name"] for s in segs],
         "topk": topk,
         "backend": backend.info(),
@@ -217,6 +230,15 @@ def compare_runs(ref_path: pathlib.Path, run_path: pathlib.Path) -> dict:
     issues = []
     if rm.get("ids_sha256") != qm.get("ids_sha256"):
         issues.append("ids_sha256 differs between ref and run (mixed rulers refused)")
+    for label, meta in (("ref", rm), ("run", qm)):
+        if meta.get("ids_sha256") != FROZEN_IDS_SHA256:
+            issues.append(f"{label}: ids_sha256 {meta.get('ids_sha256')!r} != frozen {FROZEN_IDS_SHA256}")
+        if meta.get("ids_version") != FROZEN_VERSION:
+            issues.append(f"{label}: ids_version {meta.get('ids_version')!r} != frozen {FROZEN_VERSION}")
+        if meta.get("segments") != SEGMENTS:
+            issues.append(f"{label}: segments {meta.get('segments')!r} != frozen {SEGMENTS}")
+        if meta.get("source_text_sha256") != FROZEN_SOURCE_TEXT_SHA256:
+            issues.append(f"{label}: source_text_sha256 differs from frozen source hashes")
     if rm.get("topk") != qm.get("topk") or int(rm.get("topk", 0)) < TOPK:
         issues.append(f"topk mismatch/too small: ref {rm.get('topk')} run {qm.get('topk')}")
     short_ref = sum(1 for row in rr.values() if len(row.get("topk") or []) < TOPK)
@@ -322,16 +344,20 @@ def evaluate_artifacts(d: pathlib.Path) -> dict:
     if hv is None:
         gates["G0b_hf_byte_match"] = {"ok": False, "reason": "hf_validate.json missing"}
     else:
-        hashed = hv.get("hashed_tensors", hv.get("checked_tensors"))
-        mism = hv.get("hash_mismatches", hv.get("hash_mismatch_count", 0))
+        hashed = hv.get("hashed_tensors")   # required: no fallback (forged missing field must fail closed)
+        mism_count = hv.get("hash_mismatch_count")
+        mism_list = hv.get("hash_mismatches")
+        issues_ok = hv.get("issues") == []
         okb = bool(hv.get("ok") is True and hv.get("hashes_verified") is True
                    and hv.get("checked_tensors") == 287 and hashed == 287
-                   and not hv.get("issues") and not mism)
+                   and isinstance(mism_count, int) and mism_count == 0
+                   and isinstance(mism_list, list) and len(mism_list) == 0
+                   and issues_ok)
         gates["G0b_hf_byte_match"] = {
             "ok": okb, "ok_field": hv.get("ok"), "hashes_verified": hv.get("hashes_verified"),
             "checked_tensors": hv.get("checked_tensors"), "hashed_tensors": hashed,
-            "hash_mismatches": mism, "issues": hv.get("issues"),
-            "tokenizer_check": hv.get("tokenizer_check"),
+            "hash_mismatch_count": mism_count, "hash_mismatches_len": len(mism_list) if isinstance(mism_list, list) else None,
+            "issues": hv.get("issues"), "tokenizer_check": hv.get("tokenizer_check"),
         }
     par = _load_json(d / "parity.json")
     if par is None:
@@ -384,11 +410,14 @@ def evaluate_artifacts(d: pathlib.Path) -> dict:
         rm = rel.get("metrics", {}) if isinstance(rel.get("metrics"), dict) else {}
         mk = rm.get("mean_kl")
         ml = rm.get("max_logp_delta")
-        ok = bool(rel.get("ok") is True and rm.get("positions", 0) > 0 and rm.get("finite_all") is True
+        ok = bool(rel.get("ok") is True and rel.get("ids_sha256") == FROZEN_IDS_SHA256
+                  and rm.get("positions", 0) > 0 and rm.get("finite_all") is True
+                  and rm.get("target_mismatch") == 0
                   and mk is not None and mk <= RELOAD_KL_MAX
                   and rm.get("top1_agreement") == 1.0
                   and ml is not None and ml <= RELOAD_KL_MAX)
-        gates["P0_reload_determinism"] = {"ok": ok, "stored_ok": rel.get("ok"), "metrics": rm}
+        gates["P0_reload_determinism"] = {"ok": ok, "stored_ok": rel.get("ok"), "metrics": rm,
+                                          "ids_sha256": rel.get("ids_sha256")}
     required = ["G0a_source_lossless", "G0b_hf_byte_match", "G0c_internal_decoder_parity",
                 "P0_finite_and_complete", "P1_quality", "P0_reload_determinism"]
     failed = [k for k in required if not gates.get(k, {}).get("ok")]
@@ -396,6 +425,10 @@ def evaluate_artifacts(d: pathlib.Path) -> dict:
             "note": "G0c is internal UH CPU kernel vs numpy reference (not ExLlamaV3 external); "
                     "P1 is provisional 4.0bpw-vs-BF16 gate, no external-pack parity claim; "
                     "P0 includes full 4995-position ruler completeness and reload determinism"}
+
+def m0_finite(ka, kb, keys):
+    return bool(keys) and all(ka[k].get("finite") and kb[k].get("finite") for k in keys)
+
 
 def compare_reload_rows(rows_a: list[dict], rows_b: list[dict]) -> dict:
     """Exact/tolerance determinism check for two fresh loads scored on the same probe positions."""
@@ -407,13 +440,18 @@ def compare_reload_rows(rows_a: list[dict], rows_b: list[dict]) -> dict:
         return {"ok": False, "positions": len(keys), "finite_all": False,
                 "top1_agreement": None, "mean_kl": None, "max_logp_delta": None,
                 "reason": "missing or non-finite positions"}
+    target_mismatch = sum(1 for k in keys if int(ka[k]["target"]) != int(kb[k]["target"]))
+    if target_mismatch:
+        return {"ok": False, "positions": len(keys), "finite_all": m0_finite(ka, kb, keys),
+                "top1_agreement": None, "mean_kl": None, "max_logp_delta": None,
+                "target_mismatch": target_mismatch, "reason": "target token mismatch between loads"}
     agree = sum(1 for k in keys if int(ka[k]["argmax"]) == int(kb[k]["argmax"]))
     deltas = [abs(float(ka[k]["target_logp"]) - float(kb[k]["target_logp"])) for k in keys]
     m = _metrics_for(keys, ka, kb)
     return {"ok": bool(m["finite_all"] and m["top1_agreement"] == 1.0
                        and m["mean_kl"] is not None and m["mean_kl"] <= RELOAD_KL_MAX
                        and max(deltas) <= RELOAD_KL_MAX),
-            "positions": len(keys), "finite_all": m["finite_all"],
+            "positions": len(keys), "finite_all": m["finite_all"], "target_mismatch": 0,
             "top1_agreement": agree / len(keys), "mean_kl": m["mean_kl"],
             "max_logp_delta": max(deltas), "ppl_ratio": m["ppl_ratio"]}
 
@@ -429,7 +467,8 @@ def cmd_reload(a) -> int:
     if a.dry_run:
         print(json.dumps({"dry_run": True, "model": a.model, "segment": seg["name"],
                           "ids": ids, "positions": npos, "out": a.out,
-                          "note": "loads model twice in fresh processes/calls and compares; requires G1 venv"}, indent=2))
+                          "note": "two fresh in-process loads (fresh Model.from_config/load/unload each; not separate "
+                                  "processes); requires G1 venv"}, indent=2))
         return 0
     if a.backend != "exllamav3":
         raise RulerError("reload supports backend exllamav3 in CLI")
@@ -447,15 +486,20 @@ def cmd_reload(a) -> int:
 
     rows_a = _run_once()
     rows_b = _run_once()
-    res = compare_reload_rows(rows_a, rows_b)
-    res.update({"ref": "load1", "run": "load2", "model": a.model, "segment": seg["name"],
-                "ids_sha256": _sha256_file(ids_path), "created_utc":
-                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    metrics = compare_reload_rows(rows_a, rows_b)
+    doc = {
+        "ok": metrics["ok"],
+        "metrics": metrics,
+        "ref": "load1", "run": "load2", "model": a.model, "segment": seg["name"],
+        "loads": "two fresh in-process loads (fresh Model.from_config/load/unload each; not separate processes)",
+        "ids_sha256": _sha256_file(ids_path),
+        "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
     out = pathlib.Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(res, indent=2) + "\n")
-    print(json.dumps(res, indent=2))
-    return 0 if res["ok"] else 1
+    out.write_text(json.dumps(doc, indent=2) + "\n")
+    print(json.dumps(doc, indent=2))
+    return 0 if doc["ok"] else 1
 
 def cmd_gates(a) -> int:
     rep = evaluate_artifacts(pathlib.Path(a.dir))

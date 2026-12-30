@@ -150,6 +150,11 @@ def make_rows(n=4995, degrade=False):
     return rows
 
 
+def frozen_meta():
+    return {"type": "meta", "ids_sha256": R.FROZEN_IDS_SHA256, "ids_version": R.FROZEN_VERSION,
+            "segments": list(R.SEGMENTS), "source_text_sha256": dict(R.FROZEN_SOURCE_TEXT_SHA256), "topk": 64}
+
+
 class RulerTest(unittest.TestCase):
     def _write(self, path, meta, rows):
         with open(path, "w") as f:
@@ -161,7 +166,7 @@ class RulerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             ref_rows, run_rows = zip(*make_rows(degrade=False))
-            meta = {"type": "meta", "ids_sha256": "abc", "topk": 64}
+            meta = frozen_meta()
             self._write(td / "ref.jsonl", meta, ref_rows)
             self._write(td / "run.jsonl", meta, run_rows)
             r = R.compare_runs(td / "ref.jsonl", td / "run.jsonl")
@@ -179,7 +184,9 @@ class RulerTest(unittest.TestCase):
             self.assertGreater(rb["metrics"]["ppl_ratio"], 1.03)
             self.assertFalse(R.evaluate_p1(rb["metrics"], "primary")["ok"])
             # mixed ruler ids refused
-            self._write(td / "mix.jsonl", {"type": "meta", "ids_sha256": "other", "topk": 64}, bad_rows)
+            mix = frozen_meta()
+            mix["ids_sha256"] = "other"
+            self._write(td / "mix.jsonl", mix, bad_rows)
             rm = R.compare_runs(td / "ref.jsonl", td / "mix.jsonl")
             self.assertTrue(any("mixed rulers" in x for x in rm["issues"]))
 
@@ -213,17 +220,16 @@ class RulerTest(unittest.TestCase):
             rows = [json.loads(l) for l in (td / "run.jsonl").read_text().splitlines()]
             pos = [x for x in rows if x["type"] == "pos"]
             self.assertEqual(len(pos), 4)
-            self.assertEqual(len(pos[0]["topk"]), 64) if vocab >= 64 else None
-            # topk is min(topk, vocab) via argsort[:64] -> 16 here; compare requires topk 64, check score with vocab 64
+            self.assertEqual(len(pos[0]["topk"]), 16)   # vocab 16 < 64
             logits64 = [[(i * 3 + j) % 5 for j in range(64)] for i in range(seq)]
             be64 = B.NumpyForwardBackend(lambda ids: logits64)
-            R.score_run(be64, payload, ids_path, td / "ref.jsonl")
-            c = R.compare_runs(td / "ref.jsonl", td / "run.jsonl")
-            self.assertTrue(any("topk" in x for x in c["issues"]))
             R.score_run(be64, payload, ids_path, td / "run64.jsonl")
-            c2 = R.compare_runs(td / "ref.jsonl", td / "run64.jsonl")
-            self.assertFalse(c2["issues"])
-            self.assertLess(c2["metrics"]["mean_kl"], 1e-12)
+            pos64 = [x for x in (json.loads(l) for l in (td / "run64.jsonl").read_text().splitlines())
+                     if x["type"] == "pos"]
+            self.assertEqual(len(pos64[0]["topk"]), 64)
+            rel = R.compare_reload_rows(pos64, json.loads(json.dumps(pos64)))
+            self.assertTrue(rel["ok"])
+            self.assertLess(rel["mean_kl"], 1e-12)
 
     def test_gates_artifacts_and_negctl(self):
         with tempfile.TemporaryDirectory() as td:
@@ -233,7 +239,7 @@ class RulerTest(unittest.TestCase):
                 "file_bytes": 100, "data_start": 10, "total_tensor_bytes": 90}))
             (d / "hf_validate.json").write_text(json.dumps({
                 "ok": True, "hashes_verified": True, "checked_tensors": 287,
-                "hashed_tensors": 287, "hash_mismatch_count": 0, "issues": []}))
+                "hashed_tensors": 287, "hash_mismatch_count": 0, "hash_mismatches": [], "issues": []}))
             (d / "parity.json").write_text(json.dumps({
                 "ok": True, "tier": 1, "scope": "internal", "rows": [{"ok": True}],
                 "negctl": {"ok": True}}))
@@ -245,8 +251,9 @@ class RulerTest(unittest.TestCase):
                                                        "ppl_ratio": 1.01}, "primary")}},
                 indent=2))
             (d / "reload.json").write_text(json.dumps({
-                "ok": True, "metrics": {"positions": 64, "finite_all": True, "mean_kl": 0.0,
-                                        "top1_agreement": 1.0, "max_logp_delta": 0.0}}))
+                "ok": True, "ids_sha256": R.FROZEN_IDS_SHA256,
+                "metrics": {"positions": 64, "finite_all": True, "target_mismatch": 0, "mean_kl": 0.0,
+                            "top1_agreement": 1.0, "max_logp_delta": 0.0}}))
             r = R.evaluate_artifacts(d)
             self.assertTrue(r["ok"], r)
             # negctl: flip G0b hash flag -> fail
@@ -259,7 +266,17 @@ class RulerTest(unittest.TestCase):
             # negctl: mismatch count > 0 -> fail even if hashes_verified field forged true
             hv["hashes_verified"] = True
             hv["hash_mismatch_count"] = 1
+            hv["hash_mismatches"] = []
             (d / "hf_validate.json").write_text(json.dumps(hv))
+            self.assertFalse(R.evaluate_artifacts(d)["ok"])   # count != len(list)
+            # forged flags with missing hashed_tensors must fail (no fallback)
+            hv2 = {"ok": True, "hashes_verified": True, "checked_tensors": 287,
+                   "hash_mismatch_count": 0, "hash_mismatches": [], "issues": []}
+            (d / "hf_validate.json").write_text(json.dumps(hv2))
+            self.assertFalse(R.evaluate_artifacts(d)["ok"])
+            # forged empty mismatches + count=1 but flags true must fail
+            hv3 = dict(hv2, hashed_tensors=287, hash_mismatch_count=1)
+            (d / "hf_validate.json").write_text(json.dumps(hv3))
             self.assertFalse(R.evaluate_artifacts(d)["ok"])
 
 
@@ -282,7 +299,7 @@ class RulerTest(unittest.TestCase):
             td = pathlib.Path(td)
             subset = make_rows()[:999]
             ref_rows, run_rows = zip(*subset)
-            meta = {"type": "meta", "ids_sha256": "abc", "topk": 64}
+            meta = frozen_meta()
             self._write(td / "ref.jsonl", meta, ref_rows)
             self._write(td / "run.jsonl", meta, run_rows)
             args = argparse.Namespace(ref=str(td / "ref.jsonl"), run=str(td / "run.jsonl"),
@@ -319,13 +336,14 @@ class RulerTest(unittest.TestCase):
                 "file_bytes": 100, "data_start": 10, "total_tensor_bytes": 90}))
             (d / "hf_validate.json").write_text(json.dumps({
                 "ok": True, "hashes_verified": True, "checked_tensors": 287,
-                "hashed_tensors": 287, "hash_mismatch_count": 0, "issues": []}))
+                "hashed_tensors": 287, "hash_mismatch_count": 0, "hash_mismatches": [], "issues": []}))
             (d / "parity.json").write_text(json.dumps({
                 "ok": True, "tier": 1, "scope": "internal", "rows": [{"ok": True}],
                 "negctl": {"ok": True}}))
             (d / "reload.json").write_text(json.dumps({
-                "ok": True, "metrics": {"positions": 64, "finite_all": True, "mean_kl": 0.0,
-                                        "top1_agreement": 1.0, "max_logp_delta": 0.0}}))
+                "ok": True, "ids_sha256": R.FROZEN_IDS_SHA256,
+                "metrics": {"positions": 64, "finite_all": True, "target_mismatch": 0, "mean_kl": 0.0,
+                            "top1_agreement": 1.0, "max_logp_delta": 0.0}}))
             base_comp = {
                 "issues": [], "positions_total": 4995, "finite_all": True, "target_mismatch": 0,
                 "metrics": passing,
@@ -358,8 +376,9 @@ class RulerTest(unittest.TestCase):
             self.assertIn("P0_reload_determinism", r4["failed"])
             # failing reload fails
             (d / "reload.json").write_text(json.dumps({
-                "ok": True, "metrics": {"positions": 64, "finite_all": True, "mean_kl": 0.0,
-                                        "top1_agreement": 0.9, "max_logp_delta": 0.0}}))
+                "ok": True, "ids_sha256": R.FROZEN_IDS_SHA256,
+                "metrics": {"positions": 64, "finite_all": True, "target_mismatch": 0, "mean_kl": 0.0,
+                            "top1_agreement": 0.9, "max_logp_delta": 0.0}}))
             r5 = R.evaluate_artifacts(d)
             self.assertFalse(r5["ok"])
             self.assertIn("P0_reload_determinism", r5["failed"])
@@ -377,6 +396,71 @@ class RulerTest(unittest.TestCase):
         b = R.compare_reload_rows(rows, b_rows)
         self.assertFalse(b["ok"])
         self.assertGreater(b["max_logp_delta"], 1e-5)
+        c_rows = json.loads(json.dumps(rows))
+        c_rows[0]["target"] = 999
+        c = R.compare_reload_rows(rows, c_rows)
+        self.assertFalse(c["ok"])
+        self.assertEqual(c["target_mismatch"], 1)
+        self.assertIn("target", c["reason"])
+
+
+    def test_reload_cmd_output_consumed_by_gates_end_to_end(self):
+        import exl3_backends as BB
+        rng = np.random.default_rng(5)
+        fixed = rng.standard_normal((5, 128000)).astype(np.float32)
+
+        class FakeExlama:
+            def __init__(self, model_dir, device="cuda:0", attn_mode="flash_attn_nc", chunk_rows=8):
+                self.inner = BB.NumpyForwardBackend(lambda ids: fixed[:len(ids)])
+
+            def info(self):
+                return {"backend": "fake-exllamav3"}
+
+            def score_segment(self, seg, ids, topk=64):
+                return self.inner.score_segment(seg, ids, topk=topk)
+
+            def unload(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            out = td / "reload.json"
+            args = argparse.Namespace(backend="exllamav3", model="fake", ids=str(R.DEFAULT_IDS),
+                                      segment="code", positions=4, out=str(out), device="cuda:0",
+                                      attn_mode="flash_attn_nc", chunk_rows=8, dry_run=False)
+            orig = BB.ExlamaV3Backend
+            BB.ExlamaV3Backend = FakeExlama
+            try:
+                rc = R.cmd_reload(args)
+            finally:
+                BB.ExlamaV3Backend = orig
+            self.assertEqual(rc, 0)
+            doc = json.loads(out.read_text())
+            self.assertTrue(doc["ok"])
+            self.assertEqual(doc["ids_sha256"], R.FROZEN_IDS_SHA256)
+            self.assertIn("metrics", doc)
+            self.assertEqual(doc["metrics"]["positions"], 4)
+            # consume the actual cmd_reload file in evaluate_artifacts
+            d = td / "art"
+            d.mkdir()
+            (d / "probe.json").write_text(json.dumps({
+                "issues": [], "tensor_types": {"BF16": 154, "F32": 133},
+                "file_bytes": 100, "data_start": 10, "total_tensor_bytes": 90}))
+            (d / "hf_validate.json").write_text(json.dumps({
+                "ok": True, "hashes_verified": True, "checked_tensors": 287, "hashed_tensors": 287,
+                "hash_mismatch_count": 0, "hash_mismatches": [], "issues": []}))
+            (d / "parity.json").write_text(json.dumps({
+                "ok": True, "tier": 1, "scope": "internal", "rows": [{"ok": True}],
+                "negctl": {"ok": True}}))
+            passing = {"mean_kl": 0.02, "top1_agreement": 0.95, "ppl_ratio": 1.01}
+            (d / "compare.json").write_text(json.dumps({
+                "issues": [], "positions_total": 4995, "finite_all": True, "target_mismatch": 0,
+                "metrics": passing,
+                "gates": {"P0_finite_and_complete": {"ok": True},
+                          "P1_quality": R.evaluate_p1(passing, "primary")}}))
+            (d / "reload.json").write_text(json.dumps(doc))
+            r = R.evaluate_artifacts(d)
+            self.assertTrue(r["ok"], r)
 
     def test_reload_dry_run(self):
         with tempfile.TemporaryDirectory() as td:
