@@ -13,6 +13,7 @@
 #include "request_guards.hpp"
 #include "utf16_sanitize.hpp"
 #include "picture_cache.hpp"
+#include "vision_markers.hpp"
 
 #include "server-common.h"
 #include "server-task.h"
@@ -218,6 +219,8 @@ struct strata_context_impl {
     mtmd_helper_init_opt  init_opt{};
     int32_t               vision_width = 0;  // the projector's output width, checked against the model's embedding
     int32_t               image_pad_id = -1; // the token whose runs in the ids the engine replaces with picture rows
+    int32_t               vision_before_id = -1; // Gemma 4: <|image> before a picture's rows (mtmd already emits it)
+    int32_t               vision_after_id = -1;  // Gemma 4: <image|> after a picture's rows
     bool                  p_mmproj_gpu = false;
     strata_frontend::PictureCache pictures; // encoded rows per picture (--picture-cache N; 64 pictures, 1 GiB)
 
@@ -226,6 +229,7 @@ struct strata_context_impl {
     strata_frontend::Literals literals;
 
     bool                         inkling_chat = false;
+    bool                         gemma4_chat = false;
     bool                         qwen4_chat = false;
     server_chat_params           chat_params;
     std::map<std::string, bool>  chat_caps;
@@ -234,6 +238,7 @@ struct strata_context_impl {
     std::map<size_t, int> loop_passes_by_id;        // task id -> 1..3 (frontend-only)
     std::vector<llama_logit_bias> logit_bias_eog; // empty: the engine applies logit bias itself
 
+    std::string model_arch;
     std::string model_name;
     std::string model_path;
 
@@ -949,7 +954,7 @@ struct strata_context_impl {
 
     // The projector file and the vision encoder, on the CPU: the GPU is the engine's. Fails when the projector's
     // output width is not the model's embedding width (the wrong mmproj for this model) or the vocabulary has no
-    // <|image_pad|> token (a model family whose picture placeholders this front end does not know yet).
+    // picture placeholder token for its architecture (vision_markers.hpp).
     bool init_vision(const common_params & p, std::string & err) {
         int32_t proj_width = 0;
         std::string projector_type;
@@ -975,10 +980,10 @@ struct strata_context_impl {
             return false;
         }
         // the vocab-only model has no hparams; the embedding width comes from the GGUF's metadata
-        char arch[64] = {0}, val[32] = {0};
+        char val[32] = {0};
         int32_t want = 0;
-        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof arch) > 0 &&
-            llama_model_meta_val_str(model, (std::string(arch) + ".embedding_length").c_str(), val, sizeof val) > 0) {
+        if (!model_arch.empty() &&
+            llama_model_meta_val_str(model, (model_arch + ".embedding_length").c_str(), val, sizeof val) > 0) {
             want = std::atoi(val);
         }
         if (want <= 0) {
@@ -990,15 +995,33 @@ struct strata_context_impl {
                                 proj_width, want, p.mmproj.path.c_str());
             return false;
         }
-        const bool inkling = std::string_view(arch) == "inkling2" || std::string_view(arch) == "inkling2_loop";
+        const std::string_view arch_view = model_arch;
+        const bool inkling = arch_view == "inkling2" || arch_view == "inkling2_loop";
         if (inkling != (projector_type == "inkling2v")) {
-            err = "the vision projector type " + projector_type + " does not match the model architecture " + arch;
+            err = "the vision projector type " + projector_type + " does not match the model architecture " + model_arch;
             return false;
         }
-        const char * pad_text = inkling ? "<|unused_200054|>" : "<|image_pad|>";
-        const llama_tokens pad = common_tokenize(vocab, pad_text, false, true);
+        const strata_frontend::VisionMarkers markers = strata_frontend::vision_markers_for_arch(arch_view);
+        const llama_tokens pad = common_tokenize(vocab, std::string(markers.pad), false, true);
         if (pad.size() != 1) {
-            err = std::string("the model has no image placeholder token ") + pad_text;
+            err = "the model has no image placeholder token " + std::string(markers.pad);
+            return false;
+        }
+        auto marker_token = [&](std::string_view text, int32_t & out, const char * what) -> bool {
+            if (text.empty()) {
+                out = -1;
+                return true;
+            }
+            const llama_tokens toks = common_tokenize(vocab, std::string(text), false, true);
+            if (toks.size() != 1) {
+                err = std::string("the model has no ") + what + " token " + std::string(text);
+                return false;
+            }
+            out = toks[0];
+            return true;
+        };
+        if (!marker_token(markers.before, vision_before_id, "picture begin") ||
+            !marker_token(markers.after, vision_after_id, "picture end")) {
             return false;
         }
         if (p.mmproj_use_gpu && ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) == nullptr) {
@@ -1131,9 +1154,12 @@ struct strata_context_impl {
                 err = "short write to the pictures file";
                 return false;
             }
-            ids.insert(ids.end(), (size_t) rows->n_tok, image_pad_id);
+            const size_t next = i + (size_t) rows->n_tok;
+            const bool next_is_after = vision_after_id >= 0 && next < n && t.tokens[next] == vision_after_id;
+            strata_frontend::append_picture_rows(ids, image_pad_id, rows->n_tok,
+                                                 vision_before_id, vision_after_id, next_is_after);
             s.image_keys.push_back(strata_frontend::PictureCache::engine_key(chunk_id(ch)));
-            i += (size_t) rows->n_tok;
+            i = next;
         }
         return true;
     }
@@ -2463,6 +2489,12 @@ bool strata_context::load(common_params & params, std::string & err) {
         return false;
     }
     I.vocab      = llama_model_get_vocab(I.model);
+    {
+        char arch[64] = {0};
+        if (llama_model_meta_val_str(I.model, "general.architecture", arch, sizeof arch) > 0) {
+            I.model_arch = arch;
+        }
+    }
     I.init_literals();
     I.model_path = params.model.path;
     I.model_name = params.model_alias.empty() ? file_stem(params.model.path) : *params.model_alias.begin();
@@ -2484,6 +2516,7 @@ bool strata_context::load(common_params & params, std::string & err) {
                 ? std::string_view(embedded) : std::string_view(chat_template);
             I.inkling_chat = params.use_jinja && source.find("<|content_invoke_tool_json|>") != source.npos &&
                              source.find("<|content_thinking|>") != source.npos;
+            I.gemma4_chat = params.use_jinja && I.model_arch == "gemma4";
             I.qwen4_chat = params.use_jinja && source.find("('xhigh', 'high', 'low', 'off')") != source.npos;
             if (I.qwen4_chat) {
                 auto & defaults = params.default_template_kwargs;
@@ -2506,6 +2539,11 @@ bool strata_context::load(common_params & params, std::string & err) {
                 string_replace_all(chat_template, "part.type in (\"image\",", "part.type in (\"media_marker\", \"image\",");
                 string_replace_all(chat_template, "\"<|content_image|><|unused_200054|><|end_message|>\"",
                     "\"<|content_image|>\" ~ (part.text if part.type == 'media_marker' else '<|unused_200054|>') ~ \"<|end_message|>\"");
+            }
+            if (I.gemma4_chat) {
+                if (chat_template.empty() && embedded) chat_template = embedded;
+                // Keep the media marker in the template's image branch: mtmd wraps its rows in <|image>/<image|>.
+                strata_frontend::gemma4_chat_template_rewrite(chat_template);
             }
             chat_templates = common_chat_templates_init(I.model, chat_template);
             LOG_INF("chat template, example_format: '%s'\n",
