@@ -808,6 +808,18 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(exl3_mixed_family_guard_test PRIVATE include tests/prefill)
   add_test(NAME exl3_mixed_family_guard_test COMMAND exl3_mixed_family_guard_test)
   set_tests_properties(exl3_mixed_family_guard_test PROPERTIES TIMEOUT 120)
+  # a2b5a8: canonical QFN/qwen4exp pack loader-host/model attach (canonical expert_layouts + dense, mixed-family
+  # peer/profile/scheduled-bounds guards, host fallback/integration, fail-closed runtime/planted negctls)
+  add_executable(exl3_qfn_model_attach_test
+           tests/prefill/exl3_qfn_model_attach_test.cpp src/prefill/exl3_qfn_model_attach.cpp
+           src/prefill/exl3_dense_loader_host.cpp src/prefill/exl3_dense_callsite.cpp
+           src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_prefill_wiring.cpp
+           src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
+           src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_qfn_model_attach_test PRIVATE include tests/prefill)
+  add_test(NAME exl3_qfn_model_attach_test COMMAND exl3_qfn_model_attach_test
+           --prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+  set_tests_properties(exl3_qfn_model_attach_test PROPERTIES TIMEOUT 120)
   # e52156: production EXL3 prefill wiring (per-expert + F16A small seams, mixed-v8 peer/cache refusals, negctls)
   add_executable(exl3_prefill_wiring_test
            tests/prefill/exl3_prefill_wiring_test.cpp src/prefill/exl3_prefill_wiring.cpp
@@ -1327,7 +1339,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/prefill/exl3_prefill_wiring.cpp src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
     src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_callsite.cpp
     src/prefill/exl3_dense_loader_host.cpp src/prefill/exl3_lfm3_model_attach.cpp
-    src/core/exl3_pack.cpp)
+    src/prefill/exl3_qfn_model_attach.cpp src/core/exl3_pack.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
