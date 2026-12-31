@@ -251,3 +251,11 @@ Taskq cards cited: `8075d1`, `181a2a`, `b53fc1`, `ad9e21`, `ce963b`, `435400`, `
 Git commits cited — all 22 verified present in this repository's history at authoring time: `850e5a0`, `c7c36a9`, `948da3db`, `90a2f7d1`, `a357621b`, `ae45fffc`, `dbfb1d3`, `9bffb97`, `dd4267c`, `886925f`, `d57e7dc`, `51b7a7c`, `cc10b8e6`, `245b3c6`, `5a96a8e`, `44b8be9`, `21521db`, `0c0eb54`, `498e5b1`, `7a62ae0`, `605c918`, `3e5d850`.
 
 External/upstream SHAs cited in the body (`445d5f041`, `522d6fdd4`, `9b2d8001a`, `b19543`, `921c5acd4`, `1dc84dc52`, `196fed0bb`) belong to their upstream projects (Niko1221/Strata, mw00/project-maya, gufo-org/gufo) and are design references only — not commits of this repository. Referenced branch notes (`vmm-teardown-hardening`) are historical design context only.
+
+---
+
+## EXL3 expert-offload realpath R4 — negative baseline (`77d788`, 2026-12-31)
+
+- Measured: prefill cache `200.9114` vs staged `200.9903` tok/s (ratio `0.99961`), prefetch `200.9226` (`0.99966`); decode cache `104.6794` vs staged `101.8556` (`1.0277`), prefetch `104.7671` (`1.0286`).
+- Frozen PREREG criterion (cache/prefetch not slower than staged prefill) failed by ~0.04%; parity, 10/10 planted negctls, binaries and isolation PASS.
+- Outcome: **negative result**, no threshold change, no prefill perf claim; branch `feat/77d788-expert-offload-realpath-bench-r4` @ `03a26c202` preserved default-off/unmerged. Full note: `docs/EXL3_EXPERT_OFFLOAD_REALPATH_R4_REPORT.md`.
