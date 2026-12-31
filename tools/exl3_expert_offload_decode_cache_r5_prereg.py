@@ -553,7 +553,8 @@ def assemble_gate_receipt(gate_out, root, work, prevalidation_path):
             "setup_s": meas.get("setup_s"), "threads": meas.get("threads"),
             "load_s": meas.get("load_s"), "prefill": meas.get("prefill"),
             "decode": meas.get("decode"), "h2d_bytes": meas.get("h2d_bytes"),
-            "cache": meas.get("cache"), "comparison": meas.get("comparison"),
+            "cache": meas.get("cache"), "prefetch": meas.get("prefetch"),
+            "comparison": meas.get("comparison"),
         },
         "fail_closed_negctls": {
             "ok": bool(rt_ok and pl_ok), "all_rc1": bool(pl_ok),
@@ -586,6 +587,8 @@ def assemble_gate_receipt(gate_out, root, work, prevalidation_path):
         "outer_gpu_gate_receipt_role": OUTER_ROLE,
         "utc": now_z(),
     }
+    if not isinstance(rec.get("measure"), dict) or rec["measure"].get("prefetch") is None:
+        mg_errors.append("assembled measure block missing prefetch (gate-assembly regression)")
     try:
         vok, errs = V.validate_gate_receipt_obj(rec, check_prereg=True)
         all_errs = list(mg_errors) + ([errs] if errs else [])

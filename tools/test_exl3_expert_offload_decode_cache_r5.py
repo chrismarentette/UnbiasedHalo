@@ -297,6 +297,8 @@ class TestExpertOffloadBench(unittest.TestCase):
             lambda d: d["measure"]["prefill"]["prefetch"].update(prefetch_sync_waits=255),
             lambda d: d["measure"]["prefetch"].update(prefill_misses=3),
             lambda d: d["measure"]["prefetch"].update(used_bytes_max=25264129),
+            lambda d: d["measure"].pop("prefetch"),
+            lambda d: d["measure"]["prefetch"].update(ok=False),
             lambda d: d["parity"]["parity_block"].update(prefetch_ok=False),
             lambda d: d["parity"]["parity_block"].update(prefetch_parity_sync_waits=7),
             lambda d: d["mixed_family_guards"].update(peer_mode_allowed_uniform=False),
@@ -487,6 +489,18 @@ class TestExpertOffloadBench(unittest.TestCase):
             "expert_blobs": V.EXPECTED_BLOBS,
         }
         self.assertTrue(V.validate_measure_receipt_obj(raw_meas)[0])
+
+    def test_driver_gate_assembly_measure_includes_prefetch_regression(self):
+        # Regression: gate-runner FAIL b9fac8-20261231T125325Z; driver assemble_gate_receipt omitted the
+        # measure.prefetch block, so the fail-closed gate validator refused the aggregate receipt.
+        src = (ROOT / "tools" / "exl3_expert_offload_decode_cache_r5_prereg.py").read_text()
+        start = src.index("def assemble_gate_receipt")
+        idx = src.index('"measure": {', start)
+        block = src[idx:idx + 900]
+        self.assertIn('"prefetch": meas.get("prefetch")', block)
+        self.assertIn('"cache": meas.get("cache")', block)
+        self.assertIn('"comparison": meas.get("comparison")', block)
+        self.assertIn("assembled measure block missing prefetch", src)
 
     def test_dry_run_plan(self):
         plan = V.dry_run_plan(self.pack)

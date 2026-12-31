@@ -24,12 +24,12 @@ node3 prevalidation receipt; cold review before node2 BUILD/MEASURE.
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_expert_offload_decode_cache_r5.py` | `2aa18dedf5c0403c12820bb0d1009507a5d6ec409d26f8977e1a22e105985723` |
+| `tools/exl3_expert_offload_decode_cache_r5.py` | `8da4fec7f50b770e1a62f1ca82885f4932d6be330f0f20afc5ef7f4c26de676e` |
 | `tools/exl3_expert_offload_decode_cache_r5_probe.cu` | `445febcd1bce34dd323d6aaf521b2e0082771fcb16bb62d9eb021ffe3dd5ad82` |
 | `tools/exl3_expert_offload_decode_cache_r5_phase.py` | `91283799e75974b3041443352beaa1508e9e1295675dd1a804b1dc89a0836adb` |
-| `tools/exl3_expert_offload_decode_cache_r5_prereg.py` | `047c51243c5456e334dbe3951eeba60fc16e964afa8ef464c11bec568edce181` |
+| `tools/exl3_expert_offload_decode_cache_r5_prereg.py` | `965fe849bff054429aab1eda67a669db98055f0b3a44eafa89270e9fdd4ff9d0` |
 | `tools/exl3_expert_offload_decode_cache_r5_prevalidate.py` | `c29f6873999a31b806a4f7f13020197d9d0cf16d37fb0035d71e8a0bd79134e8` |
-| `tools/test_exl3_expert_offload_decode_cache_r5.py` | `fb2e43e2dba05cf64b62740a0aff8888c838931346a82e1327ee4ee9b56fee0b` |
+| `tools/test_exl3_expert_offload_decode_cache_r5.py` | `e54c7258815bd52a8687c9f8cf2805ef003745dd71ef153e336a25d7a877dbb0` |
 | `tools/exl3_expert_offload_realpath_r3.py` | `8c366c26d67de690a23952c8a9176e53d12e9e155c1d25a8077decd1aa3d2ddb` |
 | `tools/exl3_expert_offload_realpath_r3_probe.cu` | `9883853bffe9b29a178686a606c1e8bcfdc3bd6e38140a17f501b0da0d1f5ed2` |
 | `tools/exl3_expert_offload_realpath_r3_phase.py` | `ee7b8c8b76f37f7346ed588c212f77209219b9a59c8df5e3fbd6d01ec22c2535` |
