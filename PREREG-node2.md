@@ -17,9 +17,10 @@ gate reads the existing node2 W1 stage pack (NO downloads): primary
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_dense_lfm3_subset_probe.cpp` | `4fe82f329ae2c432ba3b58f3255948ad318c67fb299a4c9737410ed490c0a4f9` |
-| `tools/exl3_dense_lfm3_subset.py` | `d507c2a48c1686abb99eddeb10b44c6979f4dfa89eea603ef2ea29064e1a4af5` |
-| `tools/test_exl3_dense_lfm3_subset.py` | `b926ae469dc56bf1bc5a249a80f4f23eb1b7142ea6d4a0d56af924e50f82bccf` |
+| `tools/exl3_dense_lfm3_subset_probe.cpp` | `87fd915b01f9b2281934e4036535e114f6a47f8975a45a7a9d6ed4834e2d5b77` |
+| `tools/exl3_dense_lfm3_subset.py` | `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97` |
+| `tools/test_exl3_dense_lfm3_subset.py` | `70bd7a95a145add88b2096377904ceb3545a36e2458409f5837a2223bab9d159` |
+| `tools/exl3_dense_lfm3_subset_prevalidate.py` | `6c322551abfc1ca10180f2b2ee9377cebb0176f239ef5e081f01e7ea26ce01a9` |
 | `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
 | `src/prefill/exl3_dense_wiring.cpp` | `441c385e2d808fa40c4c6886b1dbd53036cdc445ab7ab736163c9fc55b81a5c2` |
 | `include/strata/prefill/exl3_dense_dispatch.hpp` | `f7b00168bcdb96eee0e91b7697530b2d8c9760866aad1b6b5ea5e11f2d4da70a` |
@@ -51,9 +52,16 @@ gate reads the existing node2 W1 stage pack (NO downloads): primary
    --pack /home/ctmar/archive/dead/20261231-reap/scratch/5d640a-path-a-prep/gate-synth/lfm3.exl3pack` -> JSON with
    `selection_probe.ok=true`; archived in card scratch.
 6. Real pack selection receipt: `python3 tools/exl3_dense_lfm3_subset.py --phase select --pack <W1_PACK> --out <work>/subset.json`.
-7. Prevalidation receipt (admission) must include: probe compile rc0; unit tests OK; switches/docs PASS; dry-run
-   selection ok; real `select` ok with `pack_sha256`, selected layers/matrices, `expert_layouts_present`; synthetic
-   full-receipt round-trip/falsy-zero checks.  `--from-existing`/incomplete compile is non-admission.
+7. Prevalidation receipt tooling: `tools/exl3_dense_lfm3_subset_prevalidate.py` (script-sha-keyed to
+   `tools/exl3_dense_lfm3_subset.py` sha `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97`; writes `<scratch>/prevalidation/<sha>.json` and
+   `~/house/receipts/prevalidation/<sha>.json`, parsed back before exit).  Lightweight node3 run already produced
+   `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97.json` (`ok=true`, `compile_mode="lightweight_node3_prevalidation"`, `admission_ready=false`,
+   `requires_probe_compile=true`; 15 checks: py_compile, 6 unit tests with zero skips using an in-test canonical
+   LFM3 fixture, switches/docs PASS, deterministic dry-run selection, select receipt, synthetic full-receipt gate
+   round-trip + falsy-zero `max_dequant_rel=0.0`, truncated/missing-field/threshold/negctl/gpu_gate-PSI negctls,
+   missing/truncated pack refusals).  **Gate admission still requires a fresh node2 BUILD-slot receipt that
+   additionally records probe compile rc0 + real W1 pack select/parity under the wrapped gpu_gate receipt**; the
+   lightweight receipt explicitly sets `admission_ready=false` and cannot admit the gate alone.
 
 ## 4. Frozen node2 parity command (host/CPU; wrap with node2-run + gpu_gate where admitted)
 

@@ -297,7 +297,7 @@ def phase_parity(a) -> int:
             svh = np.frombuffer(blob[2 * k:2 * (k + n)], dtype="<f2")
             tr = np.frombuffer(blob[2 * (k + n):], dtype="<u2").reshape(k // 16, n // 16, 8 * k2)
             ref = R.weight(tr, suh, svh)   # [k,n] float64 independent numpy reference
-            w16 = np.frombuffer(pathlib.Path(pr["w16_file"]).read_bytes(), dtype="<u2").reshape(n, k).T
+            w16 = np.frombuffer(pathlib.Path(pr["w16_file"]).read_bytes(), dtype="<f2").astype(np.float64).reshape(n, k).T
             deq = max_rel(w16, ref)
             x16 = np.frombuffer(pathlib.Path(pr["x_file"]).read_bytes(), dtype="<f2").reshape(a.rows, k)
             yref = x16.astype(np.float64) @ ref
@@ -325,21 +325,78 @@ def phase_parity(a) -> int:
     return rc
 
 
+def validate_gpu_gate_receipt(path: pathlib.Path):
+    try:
+        g = json.loads(path.read_text())
+    except Exception as e:
+        return False, f"missing/unparseable gpu_gate receipt {path}: {e}"
+    if g.get("exit_code") != 0:
+        return False, f"gpu_gate exit_code={g.get('exit_code')}"
+    if int(g.get("samples_n") or 0) < 1:
+        return False, "gpu_gate no samples"
+    psi, mem = g.get("psi_mem_avg10_max"), g.get("mem_available_min_gib")
+    if psi is None or mem is None:
+        return False, "gpu_gate missing PSI/MemAvailable"
+    if psi > 5.0:
+        return False, f"gpu_gate PSI {psi} > 5.0"
+    if mem < 2.0:
+        return False, f"gpu_gate MemAvailable {mem} < 2.0 GiB"
+    return True, "ok"
+
+
+def _hex64(v) -> bool:
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+
+
 def phase_gate(a) -> int:
     path = pathlib.Path(a.receipt) if a.receipt else pathlib.Path(a.gate_out or ".") / \
         "exl3_dense_lfm3_subset_receipt.json"
+    gate_out = pathlib.Path(a.gate_out) if a.gate_out else path.parent
     try:
         rec = json.loads(path.read_text())
     except Exception as e:
         print(f"GATE FAIL: cannot read receipt {path}: {e}", file=sys.stderr)
         return 1
-    ok = (rec.get("ok") is True and rec.get("gate") == EXPECTED_GATE and rec.get("selected_n", 0) >= 1 and
-          rec.get("max_dequant_rel", 1.0) <= DEQUANT_REL_TOL and rec.get("max_gemm_rel", 1.0) <= GEMM_REL_TOL and
-          isinstance(rec.get("probe"), dict) and rec["probe"].get("ok") is True and
-          (rec["probe"].get("negctls") or {}).get("ok") is True and
-          all(r.get("ok") and r.get("repeat_bitwise") and r.get("dequant_calls") == 1 and r.get("gemm_calls") == 1
-              for r in rec.get("rows", [])))
-    print(f"GATE {'PASS' if ok else 'FAIL'} receipt={path}")
+    errs = []
+    gg_ok, gg_msg = validate_gpu_gate_receipt(gate_out / f"{EXPECTED_GATE}--parity.json")
+    if not gg_ok:
+        errs.append(gg_msg)
+    if rec.get("ok") is not True or rec.get("gate") != EXPECTED_GATE:
+        errs.append("receipt ok/gate mismatch")
+    rows = rec.get("rows") or []
+    selected_n = rec.get("selected_n")
+    if not isinstance(selected_n, int) or selected_n < 1 or len(rows) != selected_n:
+        errs.append(f"rows count {len(rows)} != selected_n {selected_n}")
+    if not isinstance(rec.get("max_dequant_rel"), (int, float)) or rec["max_dequant_rel"] > DEQUANT_REL_TOL:
+        errs.append(f"max_dequant_rel {rec.get('max_dequant_rel')} > {DEQUANT_REL_TOL}")
+    if not isinstance(rec.get("max_gemm_rel"), (int, float)) or rec["max_gemm_rel"] > GEMM_REL_TOL:
+        errs.append(f"max_gemm_rel {rec.get('max_gemm_rel')} > {GEMM_REL_TOL}")
+    if not all(isinstance(r.get("dequant_rel"), (int, float)) and r["dequant_rel"] <= DEQUANT_REL_TOL and
+               isinstance(r.get("gemm_rel"), (int, float)) and r["gemm_rel"] <= GEMM_REL_TOL and
+               r.get("ok") and r.get("repeat_bitwise") and r.get("dequant_calls") == 1 and r.get("gemm_calls") == 1
+               for r in rows):
+        errs.append("row parity/dequant-once/repeat checks failed")
+    pr = rec.get("probe") if isinstance(rec.get("probe"), dict) else {}
+    if pr.get("ok") is not True or pr.get("failed") not in (0, None) or not (pr.get("negctls") or {}).get("ok"):
+        errs.append("probe ok/negctls not valid")
+    bf = rec.get("bf16_dense_probe")
+    if not (isinstance(bf, dict) and bf.get("bit_identical_reread") is True and _hex64(bf.get("sha256"))
+            and bf.get("name") and int(bf.get("blob_bytes") or 0) > 0):
+        errs.append("bf16_dense_probe missing/not bit-identical/sha invalid")
+    psha = rec.get("pack_sha256")
+    if not _hex64(psha):
+        errs.append("pack_sha256 missing/invalid")
+    elif a.pack and pathlib.Path(a.pack).is_file() and sha256_file(pathlib.Path(a.pack)) != psha:
+        errs.append("pack_sha256 does not match --pack")
+    elp, es = rec.get("expert_layouts_present"), rec.get("expert_set")
+    if not isinstance(elp, int) or elp < 0 or not isinstance(es, list):
+        errs.append("expert_layouts_present/expert_set missing")
+    elif elp == 0 and es:
+        errs.append("expert_set non-empty with expert_layouts_present==0")
+    elif elp > 0 and (len(es) > 4 or any(not isinstance(e, dict) or not _hex64(e.get("sha256")) for e in es)):
+        errs.append("expert_set inconsistent/invalid")
+    ok = not errs
+    print(f"GATE {'PASS' if ok else 'FAIL'} receipt={path} {'; '.join(errs)}")
     return 0 if ok else 1
 
 

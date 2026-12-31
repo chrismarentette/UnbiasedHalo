@@ -63,6 +63,7 @@ bool write_file(const std::string& path, const void* data, size_t bytes) {
 
 struct HostCtx {
     const strata::exl3load::Exl3Pack* pack = nullptr;
+    int64_t layer = -1;
     std::vector<uint8_t> blob;
     std::string blob_name;
     int64_t resolve_calls = 0, dequant_calls = 0, gemm_calls = 0;
@@ -115,8 +116,7 @@ bool probe_gemm(void* raw, const uint16_t* x, const uint16_t* w, float* y, int64
 
 bool layer_is_exl3(void* raw, int64_t l) {
     auto* c = static_cast<HostCtx*>(raw);
-    (void) l;
-    return c != nullptr;   // probe only invokes selected layers known to be EXL3 dense
+    return c && c->layer >= 0 && l == c->layer;
 }
 
 std::string role_to_wire(DenseProjectionRole r) { return dense_projection_role_name(r); }
@@ -268,14 +268,12 @@ int main(int argc, char** argv) {
         std::vector<float> y((size_t) rows * (size_t) mr.n, 0.0f);
         HostCtx ctx;
         ctx.pack = &pack;
+        ctx.layer = mr.layer;
         Exl3DensePrefillHost host;
         host.ctx = &ctx;
         host.layers = b;
         host.n_layers = 1;
-        host.layer_is_exl3_dense = [](void* raw, int64_t l) {
-            auto* c = static_cast<HostCtx*>(raw);
-            return c && l >= 0;   // single binding layer; resolve checks matching layer below via host layers
-        };
+        host.layer_is_exl3_dense = &layer_is_exl3;
         host.resolve_dense = &probe_resolve;
         host.dequant_dense_f16 = &probe_dequant;
         Exl3EngineOps ops;
@@ -363,6 +361,7 @@ int main(int argc, char** argv) {
             std::vector<uint16_t> xx((size_t) mr.k, 0x3c00), ww((size_t) mr.n * (size_t) mr.k, 0), yy((size_t) mr.n, 0.0f);
             HostCtx sctx;
             sctx.pack = &pack;
+            sctx.layer = mr.layer;
             sctx.short_blob = true;
             Exl3DensePrefillHost shost;
             shost.ctx = &sctx;
