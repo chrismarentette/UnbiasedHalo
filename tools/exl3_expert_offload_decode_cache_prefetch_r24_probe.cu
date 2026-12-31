@@ -51,7 +51,7 @@
 //   prefetch : R24 exact-equivalent multi-stream phase-aware tuned prefetch arm: same cap-3 LRU slot set + pinned host
 //              store, O(1) direct-indexed slot table on the hit path, deterministic adaptive lookahead window
 //              [2,3] (stream-primed depth-3 window [route[0..2]]; tuned adaptive epoch starts 16 within [8,32] and
-//              grows lookahead on prefetch hits / shrinks on sync misses) with ten prefetch streams (1 primary + 9 round-robin phase
+//              grows lookahead on prefetch hits / shrinks on sync misses) with eleven prefetch streams (1 primary + 10 round-robin phase
 //              lanes) and a bounded phase-boundary pair preload on the boundary's dedicated phase lane: the block-8 x 2-layer routing forms
 //              16-dispatch phases with a constant routed-expert pair; within min(lookahead, 2) dispatches of a
 //              phase boundary both incoming-phase experts are issued on that boundary's dedicated phase lane (phase_boundary_issues,

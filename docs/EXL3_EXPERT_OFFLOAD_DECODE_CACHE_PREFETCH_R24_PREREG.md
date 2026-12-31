@@ -46,7 +46,7 @@ prevalidation receipt with `compile_jobs` for node2 pack-queue; cold review befo
 | File | sha256 |
 |---|---|
 | `tools/exl3_expert_offload_decode_cache_prefetch_r24.py` | `3fae387b5f73a0f4793ab3737dd8db29c00f0dae9716de3ba18501c876b71c00` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r24_probe.cu` | `8a0579d37ed10e663037d096395f883bb04891a2746f52363a143ad6431a1251` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r24_probe.cu` | `b54701abad38ff40252f8f0b9118b4e7ddf7b0ba9faeaf5b798fb3c31798d5b9` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r24_phase.py` | `3c30b83363a349c506e9c9af2b4d5eef1e1c09cbd9e7a31dc8f87ef3d0fd382e` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r24_prereg.py` | `cc5934682fbc6afa253ebbfe9768a92a4de0324e7337425284ce73f5456e5da7` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r24_prevalidate.py` | `0683f3ee0fbd07817ef7104dc7f728dbd8666d5a691a06087cbfc4db3e55c34a` |
@@ -164,7 +164,7 @@ Honest scope note: this card does **not** add a new kernel or change precision/q
 decode-only throughput+parity MEASURE harness exercising a bounded cap-3 deterministic LRU expert-cache hit-path
 + R24 multi-stream phase-aware tuned prefetch arm on real W1 LFM3 EXL3 matrix blobs (byte-copied, no
 re-quantization).  No real weights or downloads on node3; no real-model quality claim beyond the embedded parity
-seam gates.  R24 adds a tuned multi-stream phase-aware scheduler (1 primary + 9 round-robin dedicated phase
+seam gates.  R24 adds a tuned multi-stream phase-aware scheduler (1 primary + 10 round-robin dedicated phase
 lanes) on the 16-dispatch block-8 routing phases: the
 deterministic decode exercise over cap-3 slots gives frozen `decode {hits:512, misses:0, evictions:61,
 lookups:512, prefetches:64, prefetch_hits:64, adaptive_switches:0, epoch_switches:1,
