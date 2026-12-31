@@ -459,6 +459,73 @@ class GraphReplayCachedPrefillR20Tests(unittest.TestCase):
             d["binaries"]["exl3_lfm3_graph_replay_cached_prefill_perf_r20_probe"]["sha256"] = "2" * 64
             self.assertFalse(P.validate_node2_build_obj(d, probe_sha)[0])
 
+    def test_gate_assembly_includes_graph_shape_cache_block(self):
+        import tempfile
+        sc = shape_cache_block(13, (A.DEQUANT_NODES + A.GEMM_NODES) * 13)
+        aprobe = {"ok": True, "checks": 1, "failed": 0, "error": "",
+                  "graph": {"ok": True, "multi_repeat_parity": True,
+                            "multi_repeat_rounds": A.PREFILL_REPEATS, "shape_cache": sc},
+                  "cached": cached_block(13, A.TOTAL_TOKENS), "parity": {},
+                  "selection": {"matrices": 13}, "measure": {}, "negctls": {"cases": []}}
+        with tempfile.TemporaryDirectory() as atd:
+            arec = assembled_receipt_for_probe(atd, aprobe)
+        self.assertIn("shape_cache", arec["graph"])
+        self.assertEqual(arec["graph"]["shape_cache"], sc)
+        self.assertIs(arec["graph"]["shape_cache"]["ok"], True)
+        self.assertEqual(arec["graph"]["shape_cache"]["generations"], 2)
+        missing = copy.deepcopy(aprobe)
+        missing["graph"].pop("shape_cache")
+        with tempfile.TemporaryDirectory() as atd:
+            mrec = assembled_receipt_for_probe(atd, missing)
+        self.assertIsNone(mrec["graph"].get("shape_cache"))
+
+    def test_schema_single_source_class_negative_controls(self):
+        drv = pathlib.Path(DRIVER).read_text()
+        self.assertIn("V.GATE_GRAPH_REQUIRED_FIELDS", drv)
+        self.assertIn("V.GATE_CACHED_REQUIRED_FIELDS", drv)
+        self.assertIn("V.GATE_GRAPH_NESTED_REQUIRED", drv)
+        self.assertIn("V.GATE_CACHED_NESTED_REQUIRED", drv)
+        self.assertIn("V.schema_block_missing_fields", drv)
+        g = good_receipt()
+        checked = 0
+        for k in A.GATE_GRAPH_REQUIRED_FIELDS:
+            d = copy.deepcopy(g)
+            d["graph"].pop(k, None)
+            ok, errs = A.validate_gate_receipt_obj(d)
+            self.assertFalse(ok, f"graph.{k} omission not refused")
+            self.assertTrue(any(("missing required field " + k) in e for e in errs),
+                            (k, errs))
+            checked += 1
+        for sub, fields in A.GATE_GRAPH_NESTED_REQUIRED.items():
+            for k in fields:
+                d = copy.deepcopy(g)
+                d["graph"][sub].pop(k, None)
+                ok, errs = A.validate_gate_receipt_obj(d)
+                self.assertFalse(ok, f"graph.{sub}.{k} omission not refused")
+                self.assertTrue(any(("missing required field " + k) in e for e in errs),
+                                (sub, k, errs))
+                checked += 1
+        for k in A.GATE_CACHED_REQUIRED_FIELDS:
+            d = copy.deepcopy(g)
+            d["cached"].pop(k, None)
+            ok, errs = A.validate_gate_receipt_obj(d)
+            self.assertFalse(ok, f"cached.{k} omission not refused")
+            self.assertTrue(any(("missing required field " + k) in e for e in errs),
+                            (k, errs))
+            checked += 1
+        for sub, fields in A.GATE_CACHED_NESTED_REQUIRED.items():
+            for k in fields:
+                d = copy.deepcopy(g)
+                d["cached"][sub].pop(k, None)
+                ok, errs = A.validate_gate_receipt_obj(d)
+                self.assertFalse(ok, f"cached.{sub}.{k} omission not refused")
+                self.assertTrue(any(("missing required field " + k) in e for e in errs),
+                                (sub, k, errs))
+                checked += 1
+        self.assertGreater(checked, 60)
+        self.assertTrue(A.schema_block_missing_fields(
+            {}, A.GATE_GRAPH_REQUIRED_FIELDS, A.GATE_GRAPH_NESTED_REQUIRED, "graph"))
+
     def test_phase_has_measure_and_planted(self):
         src = pathlib.Path(PHASE).read_text()
         self.assertIn("exl3_lfm3_graph_replay_cached_prefill_perf_r20_probe", src)

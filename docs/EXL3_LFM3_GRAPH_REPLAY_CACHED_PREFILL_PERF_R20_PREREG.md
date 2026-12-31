@@ -13,6 +13,22 @@ max_rel=1/bitwise FAIL), and replaced global `dctx.dequant_calls=0/gr.calls=0` r
 `capture_eager_shape` with local base/delta capture counters (causing negative -3*M=-429 replay/rehash hook
 deltas). Frozen gates/thresholds unchanged.
 
+Rework 2026-12-31 (receipt-only gate FAIL after probe rc0 ok=true checks=1061: all parity/correctness PASS,
+only validator error `graph shape_cache block missing`): fixed `assemble_gate_receipt` to copy
+`graph.shape_cache` from the raw probe into the assembled gate receipt; added gate-assembly regression tests
+(tool unittest + prevalidate) asserting graph.shape_cache propagation and missing-block refusal. Frozen
+thresholds/criteria unchanged.
+
+Rework 2026-12-31 (FC-021 SECOND HIT class fix): added class-level schema-parity catcher. Validator
+`tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` now defines the single required-field schema source
+(`GATE_GRAPH_REQUIRED_FIELDS`, `GATE_GRAPH_NESTED_REQUIRED`, `GATE_CACHED_REQUIRED_FIELDS`,
+`GATE_CACHED_NESTED_REQUIRED`, `GATE_SHAPE_CACHE_REQUIRED_FIELDS`, `schema_missing_fields`,
+`schema_block_missing_fields`); `assemble_gate_receipt` imports those tuples/helpers and fails closed if ANY
+required graph/cached (incl. nested) field is missing; validator enforces the same schema. Negative controls
+omit every required graph/cached/nested field one-by-one and assert refusal (unittest + prevalidate
+`schema_parity_class_negative_controls`, >60 cases), plus assembler-import and missing-shape_cache fail-closed
+checks. Instance fix `graph.shape_cache` copy remains. Frozen thresholds/criteria unchanged.
+
 Branch `feat/d74789-lfm3-graph-replay-cached-prefill-perf-r20` off UH main
 `a088f33eed968859fa643d708434f3ed309554c6`; worktree
 `/home/ctmar/work/wt/unbiased-halo/d74789-lfm3-graph-replay-cached-prefill-perf-r20`; scratch
@@ -41,12 +57,12 @@ overlapping output rows (no conflation). Node budget guard 4096/8192 on all 4 sh
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` | `aaefc56a7991dff84f9f5239e0da8106c8f5ebbc218668efd22614a1e0438b46` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` | `5798d4e6690efb61fdf6093b60c2191bced1e709c0154fc36d6df530e85d55b9` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_probe.cu` | `a43e73c5188eaabf1a54021880b04f3f0e612082a649182212ba5c3f1b704505` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_phase.py` | `9690c5249c7bb9353dad83b1bcbba45db56ca4f1c9877ce924ff7d51e4d63929` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prereg.py` | `0ad1d273812ca5efa26e5f467e50e7074b780fc734ed76fad664e4e166ea2024` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prevalidate.py` | `22916a05da87baeb422afb62200babf3967ef555a91303a50a9f72e9d0497f0f` |
-| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` | `fd357e50b524125c0c746a058534dccd58571e347a78d0c956b204f25796da81` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prereg.py` | `6befdba453084f06b839751d4114d1cf3f654dab8f5568dcec7e4812b48c9a57` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prevalidate.py` | `77085951dcfa4dd2455a7328aa28d08c74e744f8621122528bb24ffff3474dc5` |
+| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` | `98e33b47b1afe88bc6b746dc6c8794f334a3888e1460197e4d751be7c355542b` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |

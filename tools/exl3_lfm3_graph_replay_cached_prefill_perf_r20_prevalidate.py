@@ -432,6 +432,49 @@ def main(argv=None) -> int:
             "; ".join(bridge_err)[:200])
         gok, gerr = A.validate_gate_receipt_obj(g)
         add("receipt_roundtrip_valid", gok, "; ".join(gerr)[:200])
+        # FC-021 class-level schema-parity catcher: every required graph/cached (incl nested) field omission
+        # must fail closed; assembler must import the same validator schema source.
+        schema_cases = 0
+        schema_neg_fail = []
+        for _k in A.GATE_GRAPH_REQUIRED_FIELDS:
+            d = copy.deepcopy(g)
+            d["graph"].pop(_k, None)
+            _ok, _errs = A.validate_gate_receipt_obj(d)
+            schema_cases += 1
+            if _ok or not any(("missing required field " + _k) in e for e in _errs):
+                schema_neg_fail.append(f"graph.{_k}")
+        for _sub, _fields in A.GATE_GRAPH_NESTED_REQUIRED.items():
+            for _k in _fields:
+                d = copy.deepcopy(g)
+                d["graph"][_sub].pop(_k, None)
+                _ok, _errs = A.validate_gate_receipt_obj(d)
+                schema_cases += 1
+                if _ok or not any(("missing required field " + _k) in e for e in _errs):
+                    schema_neg_fail.append(f"graph.{_sub}.{_k}")
+        for _k in A.GATE_CACHED_REQUIRED_FIELDS:
+            d = copy.deepcopy(g)
+            d["cached"].pop(_k, None)
+            _ok, _errs = A.validate_gate_receipt_obj(d)
+            schema_cases += 1
+            if _ok or not any(("missing required field " + _k) in e for e in _errs):
+                schema_neg_fail.append(f"cached.{_k}")
+        for _sub, _fields in A.GATE_CACHED_NESTED_REQUIRED.items():
+            for _k in _fields:
+                d = copy.deepcopy(g)
+                d["cached"][_sub].pop(_k, None)
+                _ok, _errs = A.validate_gate_receipt_obj(d)
+                schema_cases += 1
+                if _ok or not any(("missing required field " + _k) in e for e in _errs):
+                    schema_neg_fail.append(f"cached.{_sub}.{_k}")
+        add("schema_parity_class_negative_controls", schema_cases > 60 and not schema_neg_fail,
+            f"cases={schema_cases} failed={len(schema_neg_fail)} {schema_neg_fail[:5]}")
+        drv_src = PREREG_DRIVER.read_text()
+        schema_src_ok = all(tok in drv_src for tok in (
+            "V.GATE_GRAPH_REQUIRED_FIELDS", "V.GATE_CACHED_REQUIRED_FIELDS",
+            "V.GATE_GRAPH_NESTED_REQUIRED", "V.GATE_CACHED_NESTED_REQUIRED",
+            "V.schema_block_missing_fields"))
+        add("schema_single_source_assembler_imports_validator", schema_src_ok,
+            "assembler imports validator required-field schema tuples + schema_block_missing_fields")
         lr = copy.deepcopy(g)
         lr["numeric_parity"].update(token_parity=False, accept_mode="logits_rel", logits_rel=1e-3)
         add("receipt_logits_rel_boundary_valid", A.validate_gate_receipt_obj(lr)[0])
@@ -757,13 +800,26 @@ def main(argv=None) -> int:
         # gate-assembly regression: assembled graph/cached dicts must carry multi_repeat fields from probe
         with tempfile.TemporaryDirectory() as atd:
             aprobe = {"ok": True, "graph": {"ok": True, "multi_repeat_parity": True,
-                       "multi_repeat_rounds": A.PREFILL_REPEATS},
+                       "multi_repeat_rounds": A.PREFILL_REPEATS,
+                       "shape_cache": shape_cache_block(M, (A.DEQUANT_NODES + A.GEMM_NODES) * M)},
                       "cached": cached_block(M, tokens), "parity": {}, "selection": {"matrices": M},
                       "measure": {}, "negctls": {"cases": []}}
             arec = assembled_receipt_for_probe(atd, aprobe)
             add("assembled_graph_multi_repeat_fields",
                 arec["graph"].get("multi_repeat_parity") is True and
                 arec["graph"].get("multi_repeat_rounds") == A.PREFILL_REPEATS)
+            add("assembled_graph_shape_cache_fields",
+                isinstance(arec["graph"].get("shape_cache"), dict) and
+                arec["graph"]["shape_cache"].get("ok") is True and
+                arec["graph"]["shape_cache"].get("generations") == 2 and
+                arec["graph"]["shape_cache"] == aprobe["graph"]["shape_cache"])
+            missp = copy.deepcopy(aprobe)
+            missp["graph"].pop("shape_cache", None)
+            mrec = assembled_receipt_for_probe(atd, missp)
+            add("assembled_missing_shape_cache_fail_closed",
+                mrec.get("ok") is False and
+                any("missing required field shape_cache" in e
+                    for e in (mrec.get("validation_errors") or [])))
             add("assembled_cached_multi_repeat_fields",
                 arec["cached"].get("multi_repeat_parity") is True and
                 arec["cached"].get("multi_repeat_rounds") == A.PREFILL_REPEATS)

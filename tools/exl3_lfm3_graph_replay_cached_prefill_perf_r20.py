@@ -162,6 +162,82 @@ BASELINE_FILES = [
     "docs/EXL3_LFM3_REALPREFILL_PARITY_PREREG.md",
     "docs/EXL3_LFM3_REALPREFILL_PERF_PREREG.md",
 ]
+# FC-021 class-level schema: single source of truth for required gate-receipt graph/cached fields.
+# Gate assembler imports these tuples and schema_missing_fields(); validator enforces them fail-closed.
+GATE_GRAPH_REQUIRED_FIELDS = (
+    "ok", "mode", "isolation_verified", "setup_s", "threads", "setup", "matrices", "elapsed_s",
+    "node_cap", "hang_guard_nodes", "chunk_target", "planned_nodes", "planned_chunks", "captured_nodes",
+    "capture_safe", "nodes_within_cap", "node_guard_ok", "graph_nodes_query_ok", "graph_instantiate_ok",
+    "pointer_stability_verified", "scheduled_blobs_ok", "eager_vs_replay_bitwise", "replay_repeat_bitwise",
+    "eager_repeat_bitwise", "replay_repeats", "multi_repeat_parity", "multi_repeat_rounds",
+    "capture_zone", "hooks", "shape_cache", "parity", "probe", "probe_negctls",
+)
+GATE_SHAPE_CACHE_REQUIRED_FIELDS = (
+    "ok", "generations", "generation", "rehash_count", "shape_lengths", "shape_count",
+    "shape_cycle_order_ok", "stale_shape_cache_refused", "cache_misses_gen1", "cache_hits_gen1",
+    "cache_misses_gen2", "cache_hits_gen2", "rehash_parity_ok", "gen1_vs_gen2_bitwise",
+    "gen1_vs_eager_bitwise", "gen2_vs_eager_bitwise", "rehash_multi_repeat_parity",
+    "rehash_multi_repeat_rounds", "planned_nodes_per_shape", "captured_nodes_per_shape",
+    "node_guard_ok_per_shape", "instantiate_ok_per_shape", "pointer_stability_ok_per_shape",
+)
+GATE_GRAPH_NESTED_REQUIRED = {
+    "capture_zone": ("host_ops_inside_capture", "capture_ops_refused_all", "capture_safe"),
+    "hooks": ("eager_dequant_calls", "eager_gemm_calls", "capture_dequant_calls", "capture_gemm_calls",
+              "replay_dequant_calls", "replay_gemm_calls", "rehash_capture_dequant_calls",
+              "rehash_capture_gemm_calls", "rehash_replay_dequant_calls", "rehash_replay_gemm_calls"),
+    "shape_cache": GATE_SHAPE_CACHE_REQUIRED_FIELDS,
+    "setup": ("threads", "setup_s", "host_pack_load_s", "device_load_s", "scheduled_blobs_resolved",
+              "scheduled_blob_bytes", "scheduled_blob_max_bytes", "prepare_zone_ok"),
+    "parity": ("matrices", "prompt_count", "prompt_lengths", "tokens", "total_tokens", "max_rel",
+               "tolerance", "finite", "repeat_bitwise", "eager_vs_replay_bitwise", "replay_repeat_bitwise",
+               "eager_repeat_bitwise", "dequant_once", "dequant_calls_per_matrix_per_pass",
+               "gemm_calls_per_matrix_per_pass"),
+    "probe": ("ok", "rc", "checks", "failed"),
+    "probe_negctls": ("ok", "runtime", "planted"),
+}
+GATE_CACHED_REQUIRED_FIELDS = (
+    "ok", "materialize_dequant_calls", "cache_materialize_ok", "cache_bytes_total",
+    "eager_vs_cached_bitwise", "cache_repeat_bitwise", "cached_eager_repeat_bitwise", "cached_max_rel",
+    "cached_finite", "node_cap", "hang_guard_nodes", "chunk_target", "planned_nodes", "planned_chunks",
+    "captured_nodes", "nodes_within_cap", "node_guard_ok", "graph_nodes_query_ok",
+    "graph_instantiate_ok", "pointer_stability_verified", "capture_safe", "replay_repeats",
+    "multi_repeat_parity", "multi_repeat_rounds", "cached_graph_vs_cached_bitwise",
+    "cached_replay_repeat_bitwise", "cached_replay_finite", "cached_replay_max_rel", "elapsed_s",
+    "hooks", "shape_cache", "measure",
+)
+GATE_CACHED_NESTED_REQUIRED = {
+    "hooks": ("materialize_dequant_calls", "cached_eager_dequant_calls", "cached_eager_gemm_calls",
+              "capture_dequant_calls", "capture_gemm_calls", "replay_dequant_calls", "replay_gemm_calls",
+              "rehash_capture_dequant_calls", "rehash_capture_gemm_calls", "rehash_replay_dequant_calls",
+              "rehash_replay_gemm_calls"),
+    "shape_cache": GATE_SHAPE_CACHE_REQUIRED_FIELDS,
+    "measure": ("cached_s", "cached_graph_replay_s", "cached_tok_s", "cached_graph_replay_tok_s",
+                "cached_speedup", "min_speedup", "cached_speedup_ok", "cache_vs_eager",
+                "cache_not_slower_ok", "cached_throughput_ok", "cached_dequant_calls",
+                "cached_gemm_calls", "cached_graph_replay_dequant_calls",
+                "cached_graph_replay_gemm_calls"),
+}
+
+
+def schema_missing_fields(required_fields, block, where: str) -> list[str]:
+    """Fail-closed required-field check driven by the single schema source above."""
+    if not isinstance(block, dict):
+        return [f"{where} missing/not an object"]
+    return [f"{where} missing required field {k}" for k in required_fields if k not in block]
+
+
+def schema_block_missing_fields(block, required_fields, nested_required, where: str) -> list[str]:
+    """Top-level + nested required-field check using the single schema source."""
+    errs = schema_missing_fields(required_fields, block, where)
+    if isinstance(block, dict):
+        for sub, fields in (nested_required or {}).items():
+            if sub in block and isinstance(block.get(sub), dict):
+                for k in fields:
+                    if k not in block[sub]:
+                        errs.append(f"{where}.{sub} missing required field {k}")
+    return errs
+
+
 THRESHOLDS = {
     "logits_rel": LOGITS_REL_TOL,
     "gemm_rel": GEMM_REL_TOL,
@@ -479,6 +555,8 @@ def _validate_cached_block(c, M: int, where: str, errs: list[str]) -> None:
     if not isinstance(c, dict):
         errs.append(f"{where} cached block missing")
         return
+    errs.extend(schema_block_missing_fields(c, GATE_CACHED_REQUIRED_FIELDS, GATE_CACHED_NESTED_REQUIRED,
+                                            f"{where} cached"))
     if c.get("ok") is not True:
         errs.append(f"{where} cached ok must be true")
     if c.get("materialize_dequant_calls") != M:
@@ -864,6 +942,9 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
         errs.append("prereg_sha256 does not match live PREREG")
     g = rec.get("graph")
     M = 0
+    if isinstance(g, dict):
+        errs.extend(schema_block_missing_fields(g, GATE_GRAPH_REQUIRED_FIELDS, GATE_GRAPH_NESTED_REQUIRED,
+                                                "graph"))
     if not isinstance(g, dict) or g.get("ok") is not True:
         errs.append("graph block missing/not ok")
     else:

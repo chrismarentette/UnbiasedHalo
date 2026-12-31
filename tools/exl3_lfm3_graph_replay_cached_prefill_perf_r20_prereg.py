@@ -555,12 +555,23 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "multi_repeat_rounds": probe_g.get("multi_repeat_rounds"),
         "capture_zone": probe_g.get("capture_zone"),
         "hooks": probe_g.get("hooks"),
+        "shape_cache": probe_g.get("shape_cache"),
         "parity": probe.get("parity"),
         "cached": probe.get("cached"),
         "probe": {"ok": probe.get("ok"), "rc": meas.get("probe_rc"),
                   "checks": probe.get("checks"), "failed": probe.get("failed")},
         "probe_negctls": {"ok": bool(probe_rt_ok and graph_pl_ok), "runtime": probe_rt, "planted": graph_pl},
     }
+    cached_block = probe.get("cached")
+    # FC-021 class-level schema-parity catcher: assembler imports the validator's single schema source and
+    # fails closed if ANY required graph/cached (incl. nested) field is missing from the assembled receipt.
+    schema_errors = []
+    schema_errors.extend(V.schema_block_missing_fields(
+        graph, V.GATE_GRAPH_REQUIRED_FIELDS, V.GATE_GRAPH_NESTED_REQUIRED, "gate.graph"))
+    schema_errors.extend(V.schema_block_missing_fields(
+        cached_block, V.GATE_CACHED_REQUIRED_FIELDS, V.GATE_CACHED_NESTED_REQUIRED, "gate.cached"))
+    if schema_errors:
+        print(f"[{GATE}] assembler schema-parity FAIL-CLOSED: {schema_errors}", flush=True)
     prereg_sha = sha256_file(root / PREREG_REL) if (root / PREREG_REL).is_file() else None
     rec = {
         "ok": bool(par.get("ok") is True and measure_ok and numeric.get("ok") is True and
@@ -574,7 +585,7 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "pack_sha256": meas.get("pack_sha256") or par.get("pack_sha256"),
         "selection_sha256": meas.get("selection_sha256"),
         "graph": graph,
-        "cached": probe.get("cached"),
+        "cached": cached_block,
         "measure": probe.get("measure"),
         "numeric_parity": numeric,
         "isolation_verified": bool(iso.get("isolation_verified") is True),
@@ -605,7 +616,8 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "utc": now_z(),
     }
     vok, errs = V.validate_gate_receipt_obj(rec)
-    rec["ok"] = bool(rec["ok"] and vok)
+    errs = list(schema_errors) + list(errs)
+    rec["ok"] = bool(rec["ok"] and vok and not schema_errors)
     rec["validation_errors"] = errs
     out = pathlib.Path(gate_out) / f"{GATE}-gate-receipt.json"
     out.write_text(json.dumps(rec, indent=1, sort_keys=True, allow_nan=False) + "\n")
