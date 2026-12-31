@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -230,8 +231,9 @@ def main() -> int:
         hipcc_dir = SCRATCH / "prevalidation"
         hipcc_dir.mkdir(parents=True, exist_ok=True)
         hipcc_json = hipcc_dir / f"hipcc_compile_only_{probe_sha}.json"
-        hipcc_cmd = [sys.executable, str(HIPCC_JIG), "--root", str(ROOT), "--probe", PROBE_REL,
-                     "--json", "--out", str(hipcc_json)]
+        # auto-local: empty --machine disables the jig's remote branch on ANY host (never --machine node3)
+        hipcc_cmd = [sys.executable, str(HIPCC_JIG), "--machine", "", "--root", str(ROOT),
+                     "--probe", PROBE_REL, "--json", "--out", str(hipcc_json)]
         hrc, hout, herr = run(hipcc_cmd, 300)
         try:
             hres = json.loads(hipcc_json.read_text())
@@ -246,6 +248,87 @@ def main() -> int:
         add("hipcc_compile_only", h_ok,
             f"rc={hrc} ok={hres.get('ok')} kit={hres.get('kit')} arch={hres.get('offload_arch')} "
             f"mode={hres.get('mode')} probe_sha={hprobe0.get('sha256')}")
+
+        # SDK fields + consistency + runtime-resolved libhipblas negctl (single kit root, no /opt mixing)
+        sdk_root = hres.get("sdk") or os.environ.get("ROCM_PATH") or "/home/ctmar/rocm/install"
+        hipcc_resolved = hres.get("hipcc") or ""
+        hipcc_ver = hres.get("hipcc_version") or ""
+        rocm_path_env = os.environ.get("ROCM_PATH", "")
+        hipcc_env = os.environ.get("HIPCC", "")
+        libso = pathlib.Path(sdk_root) / "lib" / "libhipblas.so"
+        lib_realpath = os.path.realpath(libso) if libso.exists() else ""
+        soname = ""
+        if lib_realpath:
+            rre, ore, ere = run(["readelf", "-d", lib_realpath], 30)
+            mm = re.search(r"SONAME.*\[([^\]]+)\]", ore)
+            soname = mm.group(1) if mm else ""
+        probe_src = tmpdir / "libhipblas_negctl.cpp"
+        probe_bin = tmpdir / "libhipblas_negctl"
+        probe_src.write_text(
+            "#include <hipblas/hipblas.h>\n#include <cstdio>\n"
+            "int main(){ hipblasHandle_t h=nullptr; hipblasStatus_t st=hipblasCreate(&h); "
+            "if(h) hipblasDestroy(h); std::printf(\"st=%d\\n\",(int)st); "
+            "return st==HIPBLAS_STATUS_SUCCESS?0:1; }\n")
+        cxx = os.environ.get("CXX") or "g++"
+        link_cmd = [cxx, "-std=c++17", "-D__HIP_PLATFORM_AMD__", f"-I{sdk_root}/include", str(probe_src),
+                    f"-L{sdk_root}/lib", f"-Wl,-rpath,{sdk_root}/lib", f"-Wl,-rpath-link,{sdk_root}/lib",
+                    "-lhipblas", "-o", str(probe_bin)]
+        lrc, lo, le = run(link_cmd, 120)
+        ldd_out = ""
+        resolved = ""
+        run_rc = None
+        if lrc == 0 and probe_bin.is_file():
+            env_clean = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+            try:
+                lp = subprocess.run(["ldd", str(probe_bin)], capture_output=True, text=True,
+                                    env=env_clean, timeout=60)
+                ldd_out = lp.stdout or ""
+                for line in ldd_out.splitlines():
+                    if "libhipblas.so" in line and "libhipblaslt" not in line:
+                        resolved = line.split("=>")[1].strip().split(" ")[0] if "=>" in line else ""
+                        break
+                rp = subprocess.run([str(probe_bin)], capture_output=True, text=True,
+                                    env=env_clean, timeout=60)
+                run_rc = rp.returncode
+            except Exception:
+                run_rc = None
+        resolved_real = os.path.realpath(resolved) if resolved.startswith("/") else ""
+        sdk_real = os.path.realpath(sdk_root)
+        under_sdk = bool(resolved_real and resolved_real.startswith(sdk_real + "/"))
+        not_opt = bool(resolved and "/opt/rocm" not in resolved and "/opt/rocm" not in resolved_real)
+        soname_match = bool(soname and resolved and os.path.basename(resolved) == soname)
+        neg_ok = bool(lrc == 0 and run_rc == 0 and under_sdk and not_opt and soname_match)
+        jig_root = hres.get("root") or ""
+        source_prep_root_consistent = bool(
+            jig_root and os.path.realpath(jig_root) == os.path.realpath(str(ROOT)) and
+            hprobe0.get("path") and
+            os.path.realpath(hprobe0.get("path")) == os.path.realpath(str(ROOT / PROBE_REL)))
+        negctl_rt = {
+            "ok": neg_ok, "link_cmd": " ".join(shlex.quote(x) for x in link_cmd), "link_rc": lrc,
+            "binary_rc": run_rc, "ldd": [l for l in ldd_out.splitlines() if "libhipblas" in l],
+            "ldd_line": next((l for l in ldd_out.splitlines() if "libhipblas.so" in l and
+                              "libhipblaslt" not in l), ""),
+            "resolved_path": resolved, "resolved_realpath": resolved_real,
+            "resolved_soname": os.path.basename(resolved) if resolved else "",
+            "under_sdk_root": under_sdk, "not_under_opt_rocm": not_opt, "soname_matches": soname_match,
+        }
+        sdk_fields = {
+            "sdk_root": sdk_root, "sdk_root_realpath": sdk_real,
+            "rocm_path": rocm_path_env, "rocm_path_env": rocm_path_env, "hipcc_env": hipcc_env,
+            "hipcc": hipcc_resolved, "hipcc_version": hipcc_ver, "kit": hres.get("kit"),
+            "offload_arch": hres.get("offload_arch"), "mode": hres.get("mode"),
+            "libhipblas_symlink": str(libso), "libhipblas_soname": soname,
+            "libhipblas_realpath": lib_realpath,
+            "ldd": negctl_rt["ldd"], "runtime_resolved_libhipblas": resolved,
+            "negctl_runtime_resolved_libhipblas": negctl_rt,
+            "source_root": str(ROOT), "jig_root": jig_root,
+            "probe_path": hprobe0.get("path"), "source_prep_root_consistent": source_prep_root_consistent,
+            "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        add("sdk_fields", bool(hipcc_ver and soname and lib_realpath and neg_ok and
+                               source_prep_root_consistent),
+            f"sdk={sdk_root} hipcc={hipcc_resolved} ver={hipcc_ver} soname={soname} "
+            f"resolved={resolved} root_consistent={source_prep_root_consistent}")
         if hipcc_json.is_file():
             try:
                 HERE.mkdir(parents=True, exist_ok=True)
@@ -260,6 +343,11 @@ def main() -> int:
         "ok": bool(h_ok), "probe_sha256": probe_sha,
         "kit": hres.get("kit"), "offload_arch": hres.get("offload_arch"), "mode": hres.get("mode"),
         "hipcc_version": hres.get("hipcc_version"), "hipcc": hres.get("hipcc"),
+        "sdk_root": sdk_fields.get("sdk_root"), "rocm_path": sdk_fields.get("rocm_path"),
+        "libhipblas_soname": sdk_fields.get("libhipblas_soname"),
+        "libhipblas_realpath": sdk_fields.get("libhipblas_realpath"),
+        "runtime_resolved_libhipblas": sdk_fields.get("runtime_resolved_libhipblas"),
+        "sdk_fields": sdk_fields,
         "cmd": " ".join(shlex.quote(x) for x in hipcc_cmd),
         "json_path": str(hipcc_json), "json_sha256": hjson_sha,
         "house_copy_path": str(HERE / hipcc_json.name),
@@ -275,6 +363,7 @@ def main() -> int:
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": os.uname().nodename, "root": str(ROOT),
         "hipcc_compile_only": hipcc_block,
+        "sdk_fields": sdk_fields,
         "scripts": {
             "tool": {"path": str(TOOL), "sha256": script_sha},
             "test": {"path": str(TEST), "sha256": sha256_file(TEST)},
@@ -314,7 +403,9 @@ def main() -> int:
              parsed.get("admission_ready") is False and
              parsed.get("scripts", {}).get("tool", {}).get("sha256") == script_sha and
              (parsed.get("hipcc_compile_only") or {}).get("ok") is True and
-             (parsed.get("hipcc_compile_only") or {}).get("probe_sha256") == probe_sha)
+             (parsed.get("hipcc_compile_only") or {}).get("probe_sha256") == probe_sha and
+             (parsed.get("sdk_fields") or {}).get("negctl_runtime_resolved_libhipblas", {}).get("ok") is True and
+             (parsed.get("sdk_fields") or {}).get("source_prep_root_consistent") is True)
     if not rt_ok:
         ok_all = False
     print(f"PREVALIDATE {'OK' if ok_all else 'FAIL'} checks={len(checks)} failed={sum(1 for c in checks if not c['ok'])} "

@@ -257,6 +257,15 @@ class RealPrefillPerfTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 A.select_pack(trunc)
 
+    def test_phase_sdk_single_root_no_opt(self):
+        src = pathlib.Path(PHASE).read_text()
+        self.assertIn("/home/ctmar/rocm/install", src)
+        self.assertNotIn("/opt/rocm", src)
+        self.assertIn("ROCM_PATH", src)
+        self.assertIn("HIPCC", src)
+        self.assertIn("-L{sdk_root}/lib", src)
+        self.assertIn("-Wl,-rpath,{sdk_root}/lib", src)
+
     def test_driver_dry_run(self):
         p = subprocess.run([sys.executable, DRIVER, "--dry-run"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)

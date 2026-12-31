@@ -353,15 +353,20 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     pv_rec = load_json(pathlib.Path(os.path.expanduser(
         "~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation")) / f"{pv_tool_sha}.json") or {}
     hipcc_block = pv_rec.get("hipcc_compile_only") if isinstance(pv_rec, dict) else None
+    sdk_block = pv_rec.get("sdk_fields") if isinstance(pv_rec, dict) else None
     hipcc_ok = bool(isinstance(hipcc_block, dict) and hipcc_block.get("ok") is True and
                     hipcc_block.get("offload_arch") == "gfx1151" and
                     hipcc_block.get("probe_sha256") == sha256_file(root / "tools/exl3_lfm3_realprefill_perf_probe.cu"))
+    sdk_ok = bool(isinstance(sdk_block, dict) and
+                  (sdk_block.get("negctl_runtime_resolved_libhipblas") or {}).get("ok") is True and
+                  sdk_block.get("source_prep_root_consistent") is True and
+                  bool(sdk_block.get("libhipblas_soname")) and bool(sdk_block.get("hipcc_version")))
     sw = subprocess.run([sys.executable, str(root / "tools/check_switches.py"), str(root)],
                         cwd=str(root), capture_output=True, text=True)
     dc = subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)],
                         cwd=str(root), capture_output=True, text=True)
     ok = bool(par.get("ok") is True and meas.get("ok") is True and pl.get("ok") is True and ut_ok and prep_ok and
-              hipcc_ok and sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0 and
+              hipcc_ok and sdk_ok and sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0 and
               iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True)
     scripts = {}
     for key, rel in (("driver", "tools/exl3_lfm3_realprefill_perf_prereg.py"),
@@ -378,7 +383,9 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
            "isolation": iso,
            "hipcc_compile_only": hipcc_block,
            "hipcc_compile_only_ok": hipcc_ok,
-           "checks": ["hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound)",
+           "sdk_fields": sdk_block,
+           "sdk_fields_ok": sdk_ok,
+           "checks": ["hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound; SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
                       "build outside isolation (parity probe + hipcc perf probe + 4 perf + 4 parity planted)",
                       "parity (real W1 pack, unchanged 30685a parity tool; selection frozen)",
                       "planted negctls rc1 (outside isolation)",

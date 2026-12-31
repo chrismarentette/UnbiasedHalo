@@ -21,10 +21,10 @@ prevalidation receipt, fail-closed negctls, cold review before node2 MEASURE adm
 |---|---|
 | `tools/exl3_lfm3_realprefill_perf_probe.cu` | `ce3b404c1c4b995db97497f1d2ec66656988ca85e6b49d7a82f1828234354577` |
 | `tools/exl3_lfm3_realprefill_perf.py` | `9c10ad1f80615dfe881234936e1301a45126117519b16e3b3b120743b42ec28c` |
-| `tools/exl3_lfm3_realprefill_perf_phase.py` | `382f61d1888de7e6ca0022f40af2fd335739ba0fc4e8200affa7a40b4010159e` |
-| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `610dd32766cc8c815c7d59858a89157569b0fd29902d280a989be8c3696112e9` |
-| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `e07e31e5b5d1006fea3645b4cfcebdfd53f80901acbe29d6f428e18637df97e2` |
-| `tools/test_exl3_lfm3_realprefill_perf.py` | `5893b20e270576c4eebf80e97e02cd24294cfa4d91c515b3ef5c715206f1faca` |
+| `tools/exl3_lfm3_realprefill_perf_phase.py` | `ac1a3fb4dfd2e20445feac1b2b2d19407f313ec74c502a8de031bc4c5f8afd32` |
+| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `823ffed0a6de818b2bf512773d0a6892957f9f9d7ed8a47e8eaf54b5a5a6ea32` |
+| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `05da971613b26489f20bfd0921a1852bda532c12b8a7e86c6a5b59848c90d01c` |
+| `tools/test_exl3_lfm3_realprefill_perf.py` | `39f17b6c2ae8bdacab50fe52e813bc561d3a027f41f917bc03a8352523e9b075` |
 
 Baseline commit `69e8d408e`; unchanged upstream seams consumed (NO product/quant code changes in this card):
 `tools/exl3_lfm3_realprefill.py` + `tools/exl3_lfm3_realprefill_probe.cpp` (unchanged card-30685a numeric parity
@@ -96,13 +96,28 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
   `bad_geometry_dequant`) all refused; 4 planted compile macros
   (`STRATA_NEGCTL_EXL3_LFM3_PERF_{ALLOW_BAD_SELECTION,SKIP_FINITE,SKIP_ARM_PARITY,SKIP_REPEAT_BITWISE}`) each
   binary exits **rc=1**.  Plus the 4 unchanged 30685a planted negctl binaries each exit **rc=1**.
-- **Node3 compile-only hipcc pass (PA directive `jigs/hipcc-prep-check.py`):** before any node2 BUILD slot,
-  `python3 ~/house/jigs/hipcc-prep-check.py --root "$PWD" --probe tools/exl3_lfm3_realprefill_perf_probe.cu --json
-  --out ~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation/hipcc_compile_only_<probe_sha>.json`
-  MUST pass (`ok:true`, `probe_sha256` == frozen probe sha, `kit:"TheRock-7.14.1"`, `offload_arch:"gfx1151"`,
+- **Single-SDK class rule (no SDK mixing):** `tools/exl3_lfm3_realprefill_perf_phase.py`
+  `resolve_sdk_root()`/`resolve_hipcc()`/`compile_cmds()` honor `ROCM_PATH` then `HIPCC`, with pinned default
+  `/home/ctmar/rocm/install`; there are NO other system-SDK literals in the phase script (no `/opt/rocm*`), and the
+  perf probe link line is strictly `-L<sdk_root>/lib -Wl,-rpath,<sdk_root>/lib -lhipblas` from that single resolved
+  root.  `build_phase.json` records `{sdk_root, hipcc, hipcc_env, rocm_path_env, link_flags}`.
+- **Node3 compile-only hipcc pass (PA directive `jigs/hipcc-prep-check.py`, auto-local):** before any node2 BUILD
+  slot, `python3 ~/house/jigs/hipcc-prep-check.py --machine "" --root "$PWD" --probe
+  tools/exl3_lfm3_realprefill_perf_probe.cu --json --out
+  ~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation/hipcc_compile_only_<probe_sha>.json`
+  (auto-local: empty `--machine` disables the jig's remote branch on any host; never `--machine node3`) MUST
+  pass (`ok:true`, `probe_sha256` == frozen probe sha, `kit:"TheRock-7.14.1"`, `offload_arch:"gfx1151"`,
   `mode:"compile_only_fsyntax_only"`).  The prevalidation receipt records `hipcc_compile_only`
-  `{ok, probe_sha256, kit, offload_arch, mode, cmd, json_path, json_sha256, result}` (both node3 lightweight and
-  node2 full_compile prevalidation receipts); a missing/failed hipcc pass fails prevalidation closed.
+  `{ok, probe_sha256, kit, offload_arch, mode, cmd, json_path, json_sha256, result}` AND top-level `sdk_fields`
+  `{sdk_root, sdk_root_realpath, rocm_path, hipcc_env, hipcc, hipcc_version, kit, offload_arch, mode,
+  libhipblas_soname, libhipblas_realpath, libhipblas_symlink, ldd, runtime_resolved_libhipblas,
+  negctl_runtime_resolved_libhipblas{ok, link_cmd, link_rc, binary_rc, ldd_line, resolved_path,
+  resolved_soname, under_sdk_root, not_under_opt_rocm, soname_matches}, source_root, jig_root, probe_path,
+  source_prep_root_consistent}`.  The negctl builds and runs a tiny `hipblasCreate` probe against the SAME sdk
+  root (with `LD_LIBRARY_PATH` stripped) and requires runtime-resolved `libhipblas.so.*` under `<sdk_root>/lib`, not
+  an alternate system SDK, soname matching `readelf -d` SONAME, rc==0.  Both node3 lightweight and node2
+  full_compile prevalidation receipts carry these blocks; a missing/failed hipcc or SDK check fails prevalidation
+  closed.
 - **Switches:** `python3 tools/check_switches.py .` PASS **852 registered == 852 reads, ceiling 852, zero new env
   switches**.  **Docs:** `python3 tools/check_doc_citations.py "$PWD"` PASS.
 - **Evidence levels:** node3 lightweight prevalidation receipt (`compile_mode="lightweight_node3_prevalidation"`,

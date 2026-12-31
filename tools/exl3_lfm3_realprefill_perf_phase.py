@@ -77,20 +77,40 @@ def sha256_file(p: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+PINNED_SDK_ROOT = "/home/ctmar/rocm/install"
+
+
+def resolve_sdk_root() -> str:
+    """SDK root: honor ROCM_PATH, then HIPCC's parent kit, else pinned /home/ctmar/rocm/install.
+
+    Never falls back to a second system SDK (SDK mixing class fix): the pinned kit is the only default and
+    every include/lib/rpath in compile_cmds comes from this single root.
+    """
+    rp = os.environ.get("ROCM_PATH")
+    if rp:
+        return rp
+    cand = os.environ.get("HIPCC")
+    if cand and pathlib.Path(cand).is_file():
+        return str(pathlib.Path(cand).resolve().parent.parent)
+    return PINNED_SDK_ROOT
+
+
 def resolve_hipcc() -> str:
+    """hipcc path: honor HIPCC, then ROCM_PATH/bin/hipcc, else pinned SDK/bin/hipcc (no /opt, no PATH)."""
     cand = os.environ.get("HIPCC")
     if cand and pathlib.Path(cand).is_file():
         return cand
-    for rocm in (os.environ.get("ROCM_PATH"), "/opt/rocm", "/opt/rocm-6.2.0"):
-        if rocm:
-            p = pathlib.Path(rocm) / "bin" / "hipcc"
-            if p.is_file():
-                return str(p)
-    return shutil.which("hipcc") or "hipcc"
+    root = resolve_sdk_root()
+    p = pathlib.Path(root) / "bin" / "hipcc"
+    if p.is_file():
+        return str(p)
+    return ""
 
 
-def compile_cmds(root: pathlib.Path, bindir: pathlib.Path, gxx: str, hipcc: str):
+def compile_cmds(root: pathlib.Path, bindir: pathlib.Path, gxx: str, hipcc: str, sdk_root: str = ""):
     cmds = []
+    if not sdk_root:
+        sdk_root = resolve_sdk_root()
     parity_srcs = [str(root / s) for s in PARITY_CORE_SRCS]
     parity_base = [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas",
                    f"-I{root / 'include'}", str(root / "tools" / "exl3_lfm3_realprefill_probe.cpp")]
@@ -104,12 +124,8 @@ def compile_cmds(root: pathlib.Path, bindir: pathlib.Path, gxx: str, hipcc: str)
                  "-Wno-unknown-pragmas", f"-I{root / 'include'}",
                  f"-I{root / 'include' / 'strata' / 'hip_compat'}",
                  str(root / "tools" / "exl3_lfm3_realprefill_perf_probe.cu")]
-    libs = []
-    for libdir in ("/opt/rocm/lib", "/opt/rocm-6.2.0/lib"):
-        if pathlib.Path(libdir).is_dir():
-            libs = [f"-L{libdir}", f"-Wl,-rpath,{libdir}"]
-            break
-    link = libs + ["-lhipblas"]
+    # link AND rpath strictly from the single resolved kit root (no alternate SDK mixing)
+    link = [f"-L{sdk_root}/lib", f"-Wl,-rpath,{sdk_root}/lib", "-lhipblas"]
     cmds.append(("exl3_lfm3_realprefill_perf_probe",
                  perf_base + perf_srcs + ["-o", str(bindir / "exl3_lfm3_realprefill_perf_probe")] + link))
     for m in PLANTED:
@@ -125,12 +141,19 @@ def build(a):
     bindir = pathlib.Path(a.build_dir)
     bindir.mkdir(parents=True, exist_ok=True)
     gxx = os.environ.get("CXX") or "g++"
+    sdk_root = resolve_sdk_root()
     hipcc = resolve_hipcc()
+    if not hipcc or not pathlib.Path(hipcc).is_file():
+        write_json(gate_out / "build_phase.json", {"ok": False, "error": "hipcc not found in resolved SDK",
+                                                   "sdk_root": sdk_root, "hipcc": hipcc, "gxx": gxx,
+                                                   "utc": now()})
+        print(json.dumps({"phase": "build", "ok": False, "error": "hipcc missing"}))
+        return 1
     try:
         jobs = max(1, int(os.environ.get("BUILD_JOBS", "4")))
     except ValueError:
         jobs = 4
-    cmds = compile_cmds(root, bindir, gxx, hipcc)
+    cmds = compile_cmds(root, bindir, gxx, hipcc, sdk_root)
 
     def run_one(item):
         name, cmd = item
@@ -152,6 +175,11 @@ def build(a):
             if rc != 0:
                 ok = False
     write_json(gate_out / "build_phase.json", {"ok": ok, "binaries": bins, "gxx": gxx, "hipcc": hipcc,
+                                               "sdk_root": sdk_root,
+                                               "rocm_path_env": os.environ.get("ROCM_PATH", ""),
+                                               "hipcc_env": os.environ.get("HIPCC", ""),
+                                               "link_flags": [f"-L{sdk_root}/lib", f"-Wl,-rpath,{sdk_root}/lib",
+                                                              "-lhipblas"],
                                                "utc": now()})
     print(json.dumps({"phase": "build", "ok": ok, "binaries": len(bins)}))
     return 0 if ok else 1
