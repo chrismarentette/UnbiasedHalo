@@ -65,6 +65,7 @@ PLANTED_NEGCTLS = [
 ]
 BASELINE_FILES = [
     "tools/exl3_lfm3_realprefill_perf_probe.cu",
+    "tools/exl3_lfm3_realprefill_perf_parity_probe.cpp",
     "tools/exl3_lfm3_realprefill_perf.py",
     "tools/exl3_lfm3_realprefill_perf_phase.py",
     "tools/exl3_lfm3_realprefill_perf_prereg.py",
@@ -200,6 +201,10 @@ def validate_probe_obj(raw: dict) -> tuple[bool, list[str]]:
     if not _int_pos(M):
         errs.append("probe selection matrices invalid")
         M = 0
+    if not _num(raw.get("setup_s")) or raw["setup_s"] <= 0.0:
+        errs.append(f"probe setup_s invalid: {raw.get('setup_s')!r}")
+    if not _int_pos(raw.get("threads")):
+        errs.append(f"probe threads invalid: {raw.get('threads')!r}")
     load = raw.get("load") or {}
     if not isinstance(load, dict):
         errs.append("probe load missing")
@@ -365,6 +370,10 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
             errs.append("perf mode must be MEASURE")
         if perf.get("isolation_verified") is not True:
             errs.append("perf isolation_verified must be true")
+        if not _num(perf.get("setup_s")) or perf["setup_s"] <= 0.0:
+            errs.append(f"perf setup_s invalid: {perf.get('setup_s')!r}")
+        if not _int_pos(perf.get("threads")):
+            errs.append(f"perf threads invalid: {perf.get('threads')!r}")
         M = perf.get("matrices")
         if not _int_pos(M):
             errs.append("perf matrices invalid")
@@ -600,6 +609,7 @@ def phase_measure(a) -> int:
             "parity_tokens": sel["perf_prompt"]["parity_tokens"],
             "matrices": sel["matrix_count"],
         },
+        "setup_s": raw.get("setup_s"), "threads": raw.get("threads"),
         "probe": raw,
         "utc": now_z(),
     }

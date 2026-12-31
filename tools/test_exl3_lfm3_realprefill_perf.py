@@ -12,6 +12,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tools", "exl3_lfm3_realprefill_perf.py")
 PROBE = os.path.join(ROOT, "tools", "exl3_lfm3_realprefill_perf_probe.cu")
+PARITY_PROBE = os.path.join(ROOT, "tools", "exl3_lfm3_realprefill_perf_parity_probe.cpp")
 DRIVER = os.path.join(ROOT, "tools", "exl3_lfm3_realprefill_perf_prereg.py")
 PHASE = os.path.join(ROOT, "tools", "exl3_lfm3_realprefill_perf_phase.py")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -35,7 +36,8 @@ def good_receipt():
                         "prompt_len": len(A.PERF_PROMPT_IDS)},
         "pack_sha256": "0" * 64, "selection_sha256": "0" * 64,
         "perf": {
-            "ok": True, "mode": "MEASURE", "isolation_verified": True, "matrices": M,
+            "ok": True, "mode": "MEASURE", "isolation_verified": True,
+            "setup_s": 1.5, "threads": 8, "matrices": M,
             "load": {"exl3_s": 1.0, "dense_bf16_s": 2.0, "exl3_blob_bytes": 1000, "dense_bf16_bytes": 4000},
             "prefill": {"exl3_s": 1.0, "dense_bf16_s": 0.5, "exl3_tok_s": 100.0, "dense_bf16_tok_s": 200.0,
                         "tokens": A.PP_TOKENS * A.PREFILL_REPEATS, "repeats": A.PREFILL_REPEATS,
@@ -164,6 +166,9 @@ class RealPrefillPerfTests(unittest.TestCase):
             lambda d: d["numeric_parity"]["probe_negctls"]["planted"][0].update(name="bogus_planted"),
             lambda d: d.update(isolation_verified=False),
             lambda d: d["perf"].update(isolation_verified=False),
+            lambda d: d["perf"].update(setup_s=0.0),
+            lambda d: d["perf"].update(setup_s=float("nan")),
+            lambda d: d["perf"].update(threads=0),
             lambda d: d.pop("isolation"),
             lambda d: d["isolation"].update(isolation_verified=False),
             lambda d: d["isolation"].update(cleanup_verified=False),
@@ -214,6 +219,10 @@ class RealPrefillPerfTests(unittest.TestCase):
     def test_probe_validator_and_gate_truncated(self):
         raw = {
             "kind": "exl3_lfm3_realprefill_perf_probe", "ok": True, "checks": 30, "failed": 0, "error": "",
+            "setup_s": 1.5, "threads": 8,
+            "setup": {"threads": 8, "setup_s": 1.5, "host_pack_load_s": 0.7, "device_load_s": 0.3,
+                      "dense_bf16_load_s": 0.4, "dense_cache_write_s": 0.1,
+                      "dense_cache": {"hit": False, "saved": True, "key": "k", "dir": "/tmp"}},
             "selection": {"pp_tokens": 250, "prefill_repeats": 16, "decode_steps": 128, "parity_tokens": 8,
                           "matrices": 13},
             "load": {"exl3_s": 1.0, "dense_bf16_s": 2.0, "exl3_blob_bytes": 1000, "dense_bf16_bytes": 4000},
@@ -231,6 +240,12 @@ class RealPrefillPerfTests(unittest.TestCase):
         self.assertTrue(A.validate_probe_obj(raw)[0])
         bad = copy.deepcopy(raw)
         bad["parity"]["max_rel"] = 0.05
+        self.assertFalse(A.validate_probe_obj(bad)[0])
+        bad = copy.deepcopy(raw)
+        bad["threads"] = 0
+        self.assertFalse(A.validate_probe_obj(bad)[0])
+        bad = copy.deepcopy(raw)
+        bad["setup_s"] = 0.0
         self.assertFalse(A.validate_probe_obj(bad)[0])
         with tempfile.TemporaryDirectory() as td:
             pack = B.build_fixture_pack(pathlib.Path(td), seed=1234)
@@ -256,6 +271,18 @@ class RealPrefillPerfTests(unittest.TestCase):
             trunc.write_bytes(pack.read_bytes()[:512])
             with self.assertRaises(Exception):
                 A.select_pack(trunc)
+
+    def test_parallel_setup_probe_features(self):
+        perf_src = pathlib.Path(PROBE).read_text()
+        par_src = pathlib.Path(PARITY_PROBE).read_text()
+        for src in (perf_src, par_src):
+            self.assertIn("std::thread", src)
+            self.assertIn("hardware_concurrency", src)
+            self.assertIn("setup_s", src)
+            self.assertIn("parallel_threads", src)
+        self.assertIn("dense_bf16_cache_v1", perf_src)
+        self.assertIn("parallel_rows", par_src)
+        self.assertIn("parity_dequant_hook", par_src)
 
     def test_phase_sdk_single_root_no_opt(self):
         src = pathlib.Path(PHASE).read_text()

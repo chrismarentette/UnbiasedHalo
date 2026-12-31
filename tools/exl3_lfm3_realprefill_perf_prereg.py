@@ -343,6 +343,18 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     par = load_json(pathlib.Path(gate_out) / "parity_phase.json") or {}
     meas = load_json(pathlib.Path(gate_out) / "exl3_lfm3_realprefill_perf_measure.json") or {}
     pl = load_json(pathlib.Path(gate_out) / "planted_phase.json") or {}
+    probe_raw = meas.get("probe") if isinstance(meas.get("probe"), dict) else {}
+    par_ps = par.get("parallel_setup") if isinstance(par.get("parallel_setup"), dict) else {}
+    par_setup = {"setup_s": par_ps.get("setup_s"), "threads": par_ps.get("threads"),
+                 "ok": bool(par_ps.get("ok") is True and isinstance(par_ps.get("setup_s"), (int, float)) and
+                            par_ps.get("setup_s") > 0 and isinstance(par_ps.get("threads"), int) and
+                            par_ps.get("threads") >= 1), "probe": "exl3_lfm3_realprefill_perf_parity_probe.cpp"}
+    meas_setup = {"setup_s": probe_raw.get("setup_s"), "threads": probe_raw.get("threads"),
+                  "ok": bool(isinstance(probe_raw.get("setup_s"), (int, float)) and probe_raw.get("setup_s") > 0 and
+                             isinstance(probe_raw.get("threads"), int) and probe_raw.get("threads") >= 1),
+                  "setup": probe_raw.get("setup"),
+                  "probe": "exl3_lfm3_realprefill_perf_probe.cu"}
+    par_setup_ok = bool(par_setup["ok"] and meas_setup["ok"])
     ut = subprocess.run([sys.executable, "-m", "unittest", str(root / "tools/test_exl3_lfm3_realprefill_perf.py")],
                         cwd=str(root), capture_output=True, text=True)
     ut_ok = ut.returncode == 0 and "skipped" not in (ut.stdout + ut.stderr).lower()
@@ -366,8 +378,9 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     dc = subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)],
                         cwd=str(root), capture_output=True, text=True)
     ok = bool(par.get("ok") is True and meas.get("ok") is True and pl.get("ok") is True and ut_ok and prep_ok and
-              hipcc_ok and sdk_ok and sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0 and
-              iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True)
+              hipcc_ok and sdk_ok and par_setup_ok and sw.returncode == 0 and "852" in sw.stdout and
+              dc.returncode == 0 and iso.get("isolation_verified") is True and
+              iso.get("cleanup_verified") is True)
     scripts = {}
     for key, rel in (("driver", "tools/exl3_lfm3_realprefill_perf_prereg.py"),
                      ("phase", "tools/exl3_lfm3_realprefill_perf_phase.py"),
@@ -385,7 +398,10 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
            "hipcc_compile_only_ok": hipcc_ok,
            "sdk_fields": sdk_block,
            "sdk_fields_ok": sdk_ok,
-           "checks": ["hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound; SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
+           "parallel_setup": {"parity": par_setup, "measure": meas_setup, "ok": par_setup_ok},
+           "parallel_setup_ok": par_setup_ok,
+           "checks": ["parallel_setup ok (parity + measure setup_s>0, threads>=1)",
+                      "hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound; SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
                       "build outside isolation (parity probe + hipcc perf probe + 4 perf + 4 parity planted)",
                       "parity (real W1 pack, unchanged 30685a parity tool; selection frozen)",
                       "planted negctls rc1 (outside isolation)",
@@ -453,6 +469,8 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
 
     numeric = dict(par.get("prefill") or {})
     numeric["pack_sha256"] = par.get("pack_sha256")
+    numeric["setup_s"] = par.get("setup_s")
+    numeric["threads"] = par.get("threads")
     rt = ((numeric.get("probe_negctls") or {}).get("runtime")) or []
     rt_ok = _runtime_ok(rt, B.RUNTIME_NEGCTLS)
     parity_pl = pl.get("parity_planted") or []
@@ -468,6 +486,7 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
                    (meas.get("probe_rc") == 0) and probe_rt_ok and perf_pl_ok)
     perf = {
         "ok": perf_ok, "mode": "MEASURE", "isolation_verified": bool(iso.get("isolation_verified") is True),
+        "setup_s": probe.get("setup_s"), "threads": probe.get("threads"),
         "matrices": (probe.get("selection") or {}).get("matrices"),
         "load": probe.get("load"), "prefill": probe.get("prefill"), "decode": probe.get("decode"),
         "arm_parity": probe.get("parity"),

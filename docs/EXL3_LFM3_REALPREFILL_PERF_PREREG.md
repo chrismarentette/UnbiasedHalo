@@ -19,12 +19,13 @@ prevalidation receipt, fail-closed negctls, cold review before node2 MEASURE adm
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_realprefill_perf_probe.cu` | `ce3b404c1c4b995db97497f1d2ec66656988ca85e6b49d7a82f1828234354577` |
-| `tools/exl3_lfm3_realprefill_perf.py` | `9c10ad1f80615dfe881234936e1301a45126117519b16e3b3b120743b42ec28c` |
-| `tools/exl3_lfm3_realprefill_perf_phase.py` | `ac1a3fb4dfd2e20445feac1b2b2d19407f313ec74c502a8de031bc4c5f8afd32` |
-| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `823ffed0a6de818b2bf512773d0a6892957f9f9d7ed8a47e8eaf54b5a5a6ea32` |
-| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `05da971613b26489f20bfd0921a1852bda532c12b8a7e86c6a5b59848c90d01c` |
-| `tools/test_exl3_lfm3_realprefill_perf.py` | `39f17b6c2ae8bdacab50fe52e813bc561d3a027f41f917bc03a8352523e9b075` |
+| `tools/exl3_lfm3_realprefill_perf_probe.cu` | `0cefee0560d987b774968e401e0d6c29f3cdd52cce1145af20217f96637702b7` |
+| `tools/exl3_lfm3_realprefill_perf_parity_probe.cpp` | `64bff3aec01db40feed333f8c6bd2252b9ed43ff99255208c307d8c8757e6804` |
+| `tools/exl3_lfm3_realprefill_perf.py` | `730495626ba85979486038b6b9930819613646e4eae44318b2d48d1084bd3aa1` |
+| `tools/exl3_lfm3_realprefill_perf_phase.py` | `7bd836add4e3d3454fe31d0368e2ad6c2a6657fa3a1e3f73c111c68bc68909df` |
+| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `000f96400d059d81b8854644da79ddfe19081540f494d9126483817ab7539b4a` |
+| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `8b08360e6dbd088b9645c60f4ca783a27de7715f2a9c76d5ca83c931d4f8a4ec` |
+| `tools/test_exl3_lfm3_realprefill_perf.py` | `a3cd391dec5acd91783208d7ac83a1f1f9e6e03291d2820df79c52d37333454a` |
 
 Baseline commit `69e8d408e`; unchanged upstream seams consumed (NO product/quant code changes in this card):
 `tools/exl3_lfm3_realprefill.py` + `tools/exl3_lfm3_realprefill_probe.cpp` (unchanged card-30685a numeric parity
@@ -101,6 +102,27 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
   `/home/ctmar/rocm/install`; there are NO other system-SDK literals in the phase script (no `/opt/rocm*`), and the
   perf probe link line is strictly `-L<sdk_root>/lib -Wl,-rpath,<sdk_root>/lib -lhipblas` from that single resolved
   root.  `build_phase.json` records `{sdk_root, hipcc, hipcc_env, rocm_path_env, link_flags}`.
+- **Parallel host setup + BF16 reference cache (class fix):** both host-side setup paths must parallelize with
+  `std::thread` (threads = `hardware_concurrency()` capped at 32, `>= 1`):
+  - `tools/exl3_lfm3_realprefill_perf_probe.cu`: parallel host pack blob read across matrices (threads recorded),
+    safe retained host buffers before H2D sync, and an on-disk dense BF16 reference cache in
+    `<workdir>/dense_bf16_cache_v1/` (`manifest.txt` written last + `m<i>.bf16` per matrix; key binds pack size,
+    path and every selected matrix's name/k/n/blob_offset/blob_bytes).  First run materializes device dequant +
+    f16->bf16 and persists the cache (paid once); later runs / repeats reuse it (cache hit) instead of recomputing.
+    Probe JSON records top-level `setup_s` (finite >0), `threads` (>=1), `setup:{threads, setup_s,
+    host_pack_load_s, device_load_s, dense_bf16_load_s, dense_cache_write_s, dense_cache:{hit, saved, key, dir}}`;
+    load_s is still reported separately per arm.
+  - `tools/exl3_lfm3_realprefill_perf_parity_probe.cpp` (parallelized variant of the 30685a probe): identical
+    numeric outputs/negctls (same per-output accumulation order), pre-dequantizes every pack matrix `w16` ONCE
+    in parallel across up to 32 threads (cached and replayed bit-identically by all arms/repeats) and
+    parallelizes the CPU GEMM row loops (`cpu_gemm_ref`, `dense_ref_gemm`) via `parallel_rows`; writes
+    `setup_s` and `threads` into the probe receipt JSON.  The unchanged 30685a Python gate/validator consumes
+    its outputs and thresholds; `parity_phase.json` records `setup_s`, `threads`, `parallel_setup{setup_s,
+    threads, ok, probe}`.
+  - `measure`/`parity` results and the gate receipt perf/numeric_parity blocks carry `setup_s` and `threads`;
+    the prep prevalidation receipt carries `parallel_setup{setup_s, threads, single_core_est, items, ok,
+    probe_source_features_ok, mode}` and the driver full_compile prevalidation receipt requires
+    `parallel_setup_ok` (both parity and measure `setup_s>0`, `threads>=1`).
 - **Node3 compile-only hipcc pass (PA directive `jigs/hipcc-prep-check.py`, auto-local):** before any node2 BUILD
   slot, `python3 ~/house/jigs/hipcc-prep-check.py --machine "" --root "$PWD" --probe
   tools/exl3_lfm3_realprefill_perf_probe.cu --json --out
@@ -132,7 +154,7 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
 - `ok:true`, `gate:"exl3-lfm3-realprefill-perf"`; `model_config` LFM3 positive ints; `fixed_prompt` exact
   (text/ids/length); `perf_prompt:{ids, ids_sha256, pp_tokens:250, prefill_repeats:16, decode_steps:128,
   parity_tokens:8, prompt_sha256:"1fab8eee...", prompt_len:250}`; `pack_sha256`, `selection_sha256` 64-hex.
-- `perf:{ok:true, mode:"MEASURE", matrices:M>=1,
+- `perf:{ok:true, mode:"MEASURE", isolation_verified:true, setup_s>0 finite, threads int>=1, matrices:M>=1,
   load:{exl3_s>0 finite, dense_bf16_s>=0 finite, exl3_blob_bytes int>=1, dense_bf16_bytes int>=1},
   prefill:{exl3_s>0, dense_bf16_s>0, exl3_tok_s>0, dense_bf16_tok_s>0, tokens==250*16, repeats==16,
   dequant_calls==gemm_calls_exl3==gemm_calls_dense_bf16==M*16},
@@ -160,8 +182,9 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
 
 - Inner phases: `tools/exl3_lfm3_realprefill_perf_phase.py --phase build|parity|measure|planted|gate`; perf tool
   `tools/exl3_lfm3_realprefill_perf.py --phase select|measure|gate|dry-run`; probes
-  `tools/exl3_lfm3_realprefill_perf_probe.cu` (hipcc gfx1151) and the unchanged
-  `tools/exl3_lfm3_realprefill_probe.cpp` (g++ numeric parity).
+  `tools/exl3_lfm3_realprefill_perf_probe.cu` (hipcc gfx1151) and
+  `tools/exl3_lfm3_realprefill_perf_parity_probe.cpp` (g++ parallel numeric parity variant driving the unchanged
+  30685a tool/validator).
 - Build phase (node2 BUILD slot): parallel g++ compile of the 30685a parity probe + 4 parity planted binaries and
   hipcc gfx1151 compile of the perf probe + 4 perf planted binaries (links `-lhipblas`).
 - One-command driver (node2 only, inside the coordinator's clean isolation window; outer wrapper receipt
@@ -186,7 +209,8 @@ ssh node2 'timeout --kill-after=5 3000 python3 ~/house/jigs/node2-run.py --mode 
   `~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation/<tool_sha>.json` +
   `~/house/receipts/prevalidation/<tool_sha>.json` and runs the node3 compile-only hipcc pass
   (`jigs/hipcc-prep-check.py`; JSON under `.../prevalidation/hipcc_compile_only_<probe_sha>.json` + house copy);
-  synthetic finite LFM3 fixture (`exl3_lfm3_realprefill.build_fixture_pack`)
+  parallel_setup benchmark (synthetic fixture blob load serial vs thread pool, `{setup_s, threads, single_core_est, ok}`)
+  + probe parallel/cache source-feature checks; synthetic finite LFM3 fixture (`exl3_lfm3_realprefill.build_fixture_pack`)
   selection = 13 matrices, frozen prompt sha256 `1fab8eee...`, driver `--dry-run` OK, validator round-trip +
   falsy-zero + mutation negctls PASS.  Real W1 `lfm3_q4.exl3pack` parity + MEASURE perf remain PENDING node2
   BUILD-slot full_compile prevalidation + clean MEASURE gate (pack not present on node3, no download performed).

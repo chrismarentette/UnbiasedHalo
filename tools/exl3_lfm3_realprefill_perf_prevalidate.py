@@ -16,6 +16,7 @@ a fresh node2 BUILD-slot full_compile prevalidation + cold review is required be
 """
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import hashlib
 import json
@@ -37,6 +38,7 @@ TEST = ROOT / "tools" / "test_exl3_lfm3_realprefill_perf.py"
 PREREG_DRIVER = ROOT / "tools" / "exl3_lfm3_realprefill_perf_prereg.py"
 PHASE = ROOT / "tools" / "exl3_lfm3_realprefill_perf_phase.py"
 PROBE = ROOT / "tools" / "exl3_lfm3_realprefill_perf_probe.cu"
+PARITY_PROBE = ROOT / "tools" / "exl3_lfm3_realprefill_perf_parity_probe.cpp"
 PREREG = ROOT / "docs" / "EXL3_LFM3_REALPREFILL_PERF_PREREG.md"
 HIPCC_JIG = pathlib.Path(os.environ.get("HIPCC_PREP_CHECK_JIG") or
                          os.path.expanduser("~/house/jigs/hipcc-prep-check.py"))
@@ -131,6 +133,8 @@ def main() -> int:
             ("arm_repeat_false_refused", lambda d: d["perf"]["arm_parity"].update(repeat_bitwise=False)),
             ("mode_functional_refused", lambda d: d["perf"].update(mode="FUNCTIONAL")),
             ("load_zero_refused", lambda d: d["perf"]["load"].update(exl3_s=0.0)),
+            ("perf_setup_s_zero_refused", lambda d: d["perf"].update(setup_s=0.0)),
+            ("perf_threads_zero_refused", lambda d: d["perf"].update(threads=0)),
             ("prefill_zero_tok_s_refused", lambda d: d["perf"]["prefill"].update(exl3_tok_s=0.0)),
             ("decode_zero_tok_s_refused", lambda d: d["perf"]["decode"].update(dense_bf16_tok_s=0.0)),
             ("dequant_counters_refused", lambda d: d["perf"]["prefill"].update(dequant_calls=1)),
@@ -325,10 +329,47 @@ def main() -> int:
             "probe_path": hprobe0.get("path"), "source_prep_root_consistent": source_prep_root_consistent,
             "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+        sdk_fields["jig_returned"] = {k: hres.get(k) for k in
+                                     ("machine", "sdk", "hipcc", "hipcc_version", "kit", "offload_arch",
+                                      "mode", "rocm_path", "libhipblas_soname", "libhipblas_realpath",
+                                      "libhipblas_path", "ldd_checks") if k in hres}
         add("sdk_fields", bool(hipcc_ver and soname and lib_realpath and neg_ok and
                                source_prep_root_consistent),
             f"sdk={sdk_root} hipcc={hipcc_resolved} ver={hipcc_ver} soname={soname} "
             f"resolved={resolved} root_consistent={source_prep_root_consistent}")
+
+        # parallel setup probe: synthetic-fixture blob load serial vs thread pool (hw capped 32) + source features
+        import exl3_pack as X
+        pf = X.PackFile(pack, validate=True)
+        names = list(pf.matrices.keys())
+        t_s0 = time.time()
+        for nm in names:
+            pf.read_matrix_blob(nm)
+        serial_s = time.time() - t_s0
+        p_threads = min(os.cpu_count() or 1, 32)
+        p_threads = max(1, p_threads)
+        t_p0 = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=p_threads) as ex:
+            list(ex.map(lambda nm: pf.read_matrix_blob(nm), names))
+        par_s = time.time() - t_p0
+        feat_srcs = [PROBE.read_text(), PARITY_PROBE.read_text()]
+        feat_ok = all("std::thread" in s and "hardware_concurrency" in s and "setup_s" in s and
+                      "parallel_threads" in s for s in feat_srcs) and "dense_bf16_cache_v1" in feat_srcs[0] and \
+                  "parallel_rows" in feat_srcs[1]
+        par_ok = bool(feat_ok and p_threads >= 1 and par_s > 0 and serial_s >= 0 and
+                      par_s <= max(serial_s * 2.0, serial_s + 0.1))
+        parallel_setup = {
+            "setup_s": round(par_s, 6), "single_core_est": round(serial_s, 6),
+            "threads": p_threads, "threads_cap": 32, "items": len(names),
+            "ok": par_ok, "probe_source_features_ok": bool(feat_ok),
+            "mode": "synthetic_fixture_blob_load_threadpool",
+            "probe_features": {"perf_probe_threads_cache": bool("dense_bf16_cache_v1" in feat_srcs[0]),
+                               "parity_probe_parallel_rows_cache": bool("parallel_rows" in feat_srcs[1])},
+            "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        add("parallel_setup", par_ok,
+            f"setup_s={parallel_setup['setup_s']} single_core_est={parallel_setup['single_core_est']} "
+            f"threads={p_threads} items={len(names)} feat_ok={feat_ok}")
         if hipcc_json.is_file():
             try:
                 HERE.mkdir(parents=True, exist_ok=True)
@@ -364,6 +405,7 @@ def main() -> int:
         "host": os.uname().nodename, "root": str(ROOT),
         "hipcc_compile_only": hipcc_block,
         "sdk_fields": sdk_fields,
+        "parallel_setup": parallel_setup,
         "scripts": {
             "tool": {"path": str(TOOL), "sha256": script_sha},
             "test": {"path": str(TEST), "sha256": sha256_file(TEST)},
@@ -386,6 +428,7 @@ def main() -> int:
             "node2 BUILD slot: hipcc gfx1151 perf probe + 4 perf planted binaries + g++ 30685a parity probe + 4 parity planted binaries compile rc0",
             "real W1 lfm3_q4.exl3pack parity phase executed (unchanged 30685a gate: token_parity OR logits_rel<=1e-3, repeat bitwise; no skip/download)",
             "driver-owned clean/exclusive MEASURE isolation boundary around measure phase only (node2-test-mode.sh enter/exit + HUD pause/restore, isolation_verified/cleanup_verified recorded and enforced fail-closed)",
+            "parallel setup (up to 32 threads) in perf probe + parallel 30685a parity probe: setup_s/threads recorded in probe JSON, measure/parity results and receipts; dense BF16 cache in workdir paid once",
             "measure phase gpu_gate gpu_busy mean >=20% and active_ratio>=0.5, load_s/prefill_tok_s/decode_tok_s reported separately per arm",
             "8 planted negctls rc=1; fresh full_compile admission_ready=true prevalidation receipt bound to driver sha256",
             "cold review before node2 MEASURE admission",
@@ -405,7 +448,12 @@ def main() -> int:
              (parsed.get("hipcc_compile_only") or {}).get("ok") is True and
              (parsed.get("hipcc_compile_only") or {}).get("probe_sha256") == probe_sha and
              (parsed.get("sdk_fields") or {}).get("negctl_runtime_resolved_libhipblas", {}).get("ok") is True and
-             (parsed.get("sdk_fields") or {}).get("source_prep_root_consistent") is True)
+             (parsed.get("sdk_fields") or {}).get("source_prep_root_consistent") is True and
+             (parsed.get("parallel_setup") or {}).get("ok") is True and
+             isinstance((parsed.get("parallel_setup") or {}).get("setup_s"), (int, float)) and
+             (parsed.get("parallel_setup") or {}).get("setup_s") > 0 and
+             isinstance((parsed.get("parallel_setup") or {}).get("threads"), int) and
+             (parsed.get("parallel_setup") or {}).get("threads") >= 1)
     if not rt_ok:
         ok_all = False
     print(f"PREVALIDATE {'OK' if ok_all else 'FAIL'} checks={len(checks)} failed={sum(1 for c in checks if not c['ok'])} "

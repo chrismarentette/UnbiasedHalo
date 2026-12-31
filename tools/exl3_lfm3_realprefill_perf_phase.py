@@ -112,8 +112,11 @@ def compile_cmds(root: pathlib.Path, bindir: pathlib.Path, gxx: str, hipcc: str,
     if not sdk_root:
         sdk_root = resolve_sdk_root()
     parity_srcs = [str(root / s) for s in PARITY_CORE_SRCS]
+    # parallelized variant of the 30685a parity probe: identical outputs/negctls, pre-dequantizes all
+    # pack matrices once across up to 32 threads and parallelizes CPU GEMMs (bitwise identical per row).
     parity_base = [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas",
-                   f"-I{root / 'include'}", str(root / "tools" / "exl3_lfm3_realprefill_probe.cpp")]
+                   f"-I{root / 'include'}",
+                   str(root / "tools" / "exl3_lfm3_realprefill_perf_parity_probe.cpp")]
     cmds.append(("exl3_lfm3_realprefill_probe",
                  parity_base + parity_srcs + ["-o", str(bindir / "exl3_lfm3_realprefill_probe")]))
     for m in PARITY_PLANTED:
@@ -228,12 +231,25 @@ def parity(a):
                    pf.get("repeat_bitwise") is True and
                    (pf.get("token_parity") is True or
                     (isinstance(pf.get("logits_rel"), (int, float)) and pf.get("logits_rel") <= 1e-3)))
-    ok = bool(rc == 0 and base_ok)
+    try:
+        prec = json.loads((work / "probe_receipt.json").read_text())
+    except Exception:
+        prec = {}
+    psetup = prec.get("setup_s")
+    pthreads = prec.get("threads")
+    psetup_ok = bool(isinstance(psetup, (int, float)) and psetup > 0 and
+                     isinstance(pthreads, int) and not isinstance(pthreads, bool) and pthreads >= 1 and
+                     prec.get("ok") is True and prec.get("failed") == 0)
+    ok = bool(rc == 0 and base_ok and psetup_ok)
     rec = {
         "ok": ok, "rc": rc, "numeric_accept_ok": base_ok,
         "pack_sha256": raw.get("pack_sha256"), "prefill": raw.get("prefill"),
         "graph_sha256": raw.get("graph_sha256"), "model_config": raw.get("model_config"),
-        "fixed_prompt": raw.get("fixed_prompt"), "receipt": str(receipt), "utc": now(),
+        "fixed_prompt": raw.get("fixed_prompt"), "receipt": str(receipt),
+        "setup_s": psetup, "threads": pthreads,
+        "parallel_setup": {"setup_s": psetup, "threads": pthreads, "ok": psetup_ok,
+                           "probe": "exl3_lfm3_realprefill_perf_parity_probe.cpp"},
+        "utc": now(),
     }
     write_json(gate_out / "parity_phase.json", rec)
     print(json.dumps({"phase": "parity", "ok": ok, "numeric_accept_ok": base_ok}))
