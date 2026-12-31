@@ -1,0 +1,216 @@
+# FROZEN PREREG — UnbiasedHalo `428095` [exl3-expert-offload-decode-cache-policy-r6]
+
+Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only python/unit/prevalidate checks +
+node3 compile-only `hipcc -fsyntax-only` on the `.cu` probe + cheap host-only S1 planted-macro rc1 smoke;
+NO heavy g++/hipcc prebuild compile on node3, NO node2/GPU/heavy compile, NO real weights/downloads, NO
+external clone, NO merge/done); node2 BUILD-slot full_compile prevalidation + clean MEASURE gate NOT RUN.**
+Branch `feat/428095-expert-offload-decode-cache-policy-r6` off UH main `124a5154a`; worktree
+`/home/ctmar/work/wt/unbiased-halo/428095-expert-offload-decode-cache-policy-r6`; scratch
+`/home/ctmar/scratch/unbiased-halo/428095-expert-offload-decode-cache-policy-r6`.  No `.codegraph/` in this
+repo (targeted `rg`/reads only; flagged in handoff).
+
+Card: **Track A depth — R6 decode cache eviction/LRU policy arm on the REAL on-hand W1 LFM3 fixture**
+(quality-neutral, exact-equivalent; NO downloads, NO re-quantization/precision change).  Adapts the forged
+upstream MoE expert-cache path to a **decode-only clean MEASURE harness** on the real W1 `lfm3_q4.exl3pack`
+fixture (`26` real matrix blobs byte-copied into the canonical QFN/qwen4exp `expert_layouts` v8 uniform layout):
+the cached arm is a **bounded cap-3 LRU eviction policy cache** (`max_slots=3 < 4`-expert working set,
+`slot_bytes=6316032`, `max_cache_bytes=18948096`, `policy=lru_deterministic`) so decode deterministically
+exercises hits, misses and LRU evictions; compared against resident and staged decode baselines.  Exact
+numeric parity `rel<=0.02` (dequant `<=1e-3`), cross-arm/repeat bitwise exact, dequant-once counters,
+fail-closed runtime + planted negctls (literal planted macros `rc=1` including node3 S1 host-only smoke),
+switches 852/docs PASS, clean MEASURE floor>=20%, `load_s`/`decode_tok_s`/H2D bytes reported separately,
+forged upstream refs cited, frozen PREREG + node3 S1 prevalidation receipt with `compile_jobs` for node2
+pack-queue; cold review before node2 BUILD/MEASURE.
+
+## 1. Frozen source identity (one row per file; checked non-tautologically by tool/tests)
+
+| File | sha256 |
+|---|---|
+| `tools/exl3_expert_offload_decode_cache_policy_r6.py` | `cb8b207931edd7355f7e46357de842a3a86572b6b6fd2f1663d1d4e8228c11e0` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_probe.cu` | `78924eaafec8656e969979b085b7345d90226918520fd4c7890df92138abb97f` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_phase.py` | `50ff323f5df6ae9e26349b5c514aedbc4e8a316cbc64d21c1e6e198ef766d30f` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_prereg.py` | `90384633eb72024a82e2abbac2a33d74222a06e0f40d8c0e419d1125db5b9feb` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_prevalidate.py` | `b672ea14313b4b765733a9b703cc4ec747749e0365c5385ae0147efb6dd49fde` |
+| `tools/test_exl3_expert_offload_decode_cache_policy_r6.py` | `c5142699511d27a3938e35db1eca738626a112e672a3435524baaa07191d5139` |
+| `tools/exl3_expert_offload_port.py` | `94d9eabaf1895e904448993be24d8f6fd4bab0af16f354c302830fc8d51b34e7` |
+| `tools/exl3_expert_offload_port_probe.cu` | `55a43b9d269c3d0c9a3ccbd2ab644ce1acc9df29507e2ef96b051aa1848cabd5` |
+| `tools/exl3_expert_offload_port_phase.py` | `3f2a1dfcabbbd6bc62f3e6970626c0a0c44789eac5917754c3d9b5e3b8921283` |
+| `tools/exl3_expert_offload_port_prereg.py` | `2a2a3e318201f896b5acc2cdd8395d23ab401a11edc70e42777ebaaebb4e4f75` |
+| `tools/exl3_expert_offload_port_prevalidate.py` | `19bcb97125a1ec502ad0a189dd6ef76ba46d763e09bc3461da896bd727cc768d` |
+| `tools/test_exl3_expert_offload_port.py` | `76b7409ed95bc2a9545b1a945d64c32ae85bc18686ee4538ef97be2c781e727f` |
+| `docs/EXL3_EXPERT_OFFLOAD_PORT_PREREG.md` | `526a46593ce1ba80ced0748b070fe8dfcc621412d9c5cb8d6b7b84e673e2705e` |
+| `tools/exl3_expert_offload_bench.py` | `eeb70010af4114b2539447a3b58822c68dc75ee98b90229dfd614365f1c0ffa7` |
+| `docs/EXL3_EXPERT_OFFLOAD_BENCH_PREREG.md` | `742f7f5ab630fbc970c792372a853c64adcef86e4c56d46d927ec8e7331d38b3` |
+| `include/strata/prefill/exl3_qfn_model_attach.hpp` | `76244afc905f9b733ce251cdb45b7632f976e223d89d52301b431b2fb7db305c` |
+| `src/prefill/exl3_qfn_model_attach.cpp` | `89504570a325fcb0c00f5ab9fb06982abcdbcc654f17ede802a266782dd21021` |
+| `include/strata/prefill/exl3_prefill_wiring.hpp` | `ea999eaae80d68dfacbf9a32202a8452de83fbcedb37c0dd081ce399497c79ff` |
+| `src/prefill/exl3_prefill_wiring.cpp` | `2545424300dba402eee2a7c1ea936e2a22ad6e6660d7c157fa3bdb6393982bde` |
+| `include/strata/prefill/exl3_prompt.hpp` | `2dd478b4baa10324e6650ca81de39a707625e22f19c939c5b09902f56628d3a3` |
+| `src/prefill/exl3_prompt.cpp` | `3964b11540780b72dd5b1b36733ba20346e993a295c8acf3623ae9ecba0fbf77` |
+| `include/strata/prefill/exl3_integration.hpp` | `46d1365c5ca6af470e49074a9da6bc95fe683dcc478f4da203f7c67b91fdba53` |
+| `src/prefill/exl3_integration.cpp` | `137d4c684c3ad55b1b452db627856937ab20d9c67223606e60a23549be2cb2c7` |
+| `src/kernels/exl3_dequant_f16.cu` | `18a2f03e834f8b52e31ae3a5a9b933d0734274f6767b1d5ba835a1b51ef669b0` |
+| `src/kernels/exl3_wave32.cu` | `2e97f7491f522c6c9f140297ce9772d38df2d7c28acd792cbfd1d09418ac4511` |
+| `tools/exl3_qfn_model_attach.py` | `426cce559bbf927fa3fea6b2d707a3a3146111223f48363b768f6d88f0cee9ac` |
+| `tools/exl3_qfn_validate.py` | `6360afe2197e324a06b0153d5714b4f7ca9b3a1d47fa62ba84b3510b0662aa5d` |
+| `docs/EXL3_QFN_MODEL_ATTACH_PREREG.md` | `e178fa46f0dd00b537a92bc91630e0dc594a157258f1fdcbb25ea7f6bd5c0930` |
+
+PREREG sha256 is bound separately (`prevalidation.prereg_sha256` == live
+`docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_POLICY_R6_PREREG.md` sha256; PREREG does not hash itself).  No
+product/quant/precision code or switch changes: only new R6 benchmark tools/probe + this doc; prior
+`exl3_expert_offload_port*`, `exl3_qfn_model_attach*` canonical attach/guard/wiring and Wave32/loader sources
+are consumed read-only.  Real W1 source pack identity is frozen in code and verified by the fixture builder:
+`lfm3_q4.exl3pack` sha256 `70bd0b6c2cab0dd09f732f35b43e7a9b215dac739507df898e187d2b43cb73c0`, bytes
+`1470208629`, 26 selected real matrix blobs each verified against the frozen per-blob sha256; selection
+identity sha256 `bbac0e5a4f656d4d781f148a690aa885712b8eb9419a81988b0b1134f815a2c3`.  Node3 cannot read the W1
+pack (not present on node3): node3 uses the deterministic mock W1-shaped source pack only for
+dry-run/prevalidation (mock fixture sha256 `eadb42b9ab989d438829cf0b7acc09798064313339d73fbde5a54cfc5bba9c4b`,
+bytes `49500324`); the real fixture sha256 is computed and recorded at gate time on node2 with bounds
+double-build byte equality + the frozen per-blob sha256s + source pack sha256, and the gate validator fails
+closed unless `real_source_verified=true` and `mock_source=false`.
+
+## 2. Upstream / forged-path comparison (design source, attribution, license)
+
+Standing principle (roadmap `docs/ROADMAP-v0.6.0.md`): for a proven performance gap, first adapt the proven
+upstream/community implementation on this hardware rather than reinventing.  **No external source was copied or
+downloaded into this tree; no network fetch / clone was performed** (PA GO required before any external
+download).  Attribution/license headers are carried in the R3 probe file header.
+
+| Source (project / file) | Pinned commit | License | Design elements | How adapted here |
+|---|---|---|---|---|
+| `vcruz305/exllamav3-amd` `README.strix-halo.md` | `e00ee9e2a` | MIT (per `~/house/deploy/upstreams.yaml`) | gfx1151 EXL3 expert/offload staging + cache design: host-resident expert store, bounded device slots, on-demand transfer, reuse of resident slots | R3 adapts the cache/offload path onto REAL W1 LFM3 EXL3 matrix blobs placed in QFN expert roles: pinned host store for 4 experts + bounded per-expert-sized GPU slots (4 slots, slot_bytes 6316032, max_cache_bytes 25264128) + deterministic LRU, lazy fill, hit/miss/eviction accounting, H2D charged only on misses, plus cap 3/4 boundary stress; compressed EXL3 blob cached unchanged; no vendor file edited or copied |
+| `turboderp-org/exllamav3` `master` | `4a6d9e225` | MIT (per upstreams.yaml) | EXL3 format/codec + expert cache/materialization anchor | consumed only through existing repo format loader/parity and seam kernels; unchanged |
+| `CarouselAether/rocm_exl3` | **unresolved locally** — no local clone; exact commit requires clone/network -> pending PA GO; no source copied | verify before any reuse (no source copied) | ROCm EXL3 reference implementation (fused decode/staging/cache family) | Design-family reference only; no source copied, no threshold/fixture derived from it; any reuse requires PA GO + exact commit pin |
+
+Honest scope note: this card does **not** add a new kernel or change precision/quantization; it is a
+decode-only throughput+parity MEASURE harness exercising a bounded cap-3 deterministic LRU expert-cache
+eviction policy arm on real W1 LFM3 EXL3 matrix blobs (byte-copied, no re-quantization).  No real weights or
+downloads on node3; no real-model quality claim beyond the embedded parity seam gates.
+
+## 3. Frozen real-blob QFN fixture / selection / fixed decode / arms (NEVER relaxed; fix lands in code)
+
+- **Real W1 source pack (read-only, NO downloads):** `/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack`
+  (secondary candidate `/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/lfm3_q4.exl3pack`), sha256
+  `70bd0b6c2cab0dd09f732f35b43e7a9b215dac739507df898e187d2b43cb73c0`, bytes `1470208629`.  All selected real
+  matrices are K=4 mul1 (`k2=8, cb=2`) EXL3 blobs; per-blob sha256 frozen in
+  `tools/exl3_expert_offload_decode_cache_policy_r6.py` `REAL_MATRIX_SELECTION` (26 rows: 12 expert-role
+  gate/up/down + 6 dense shared-expert + 4 dense q/o + 4 dense k/v 2048x512; frozen source selection sha256
+  `bbac0e5a4f656d4d781f148a690aa885712b8eb9419a81988b0b1134f815a2c3`; no re-quantization, byte-for-byte copy).
+- **Fixture geometry (deterministic canonical QFN/qwen4exp `UHX3PACK` v1):** `hidden_size=2048`,
+  `num_hidden_layers=2`, `num_attention_heads=16`, `num_key_value_heads=4`, `head_dim=128`, `vocab_size=128`,
+  `moe_intermediate_size=2048`, `num_experts=2`, `layer_types=["full_attention","full_attention"]`; canonical
+  `expert_layouts` v8 uniform K=4 mul1 with expert blob bytes 6316032 each; frozen expert blob manifest
+  `(0,0): 12221888/6316032/8/8`, `(0,1): 18537920/6316032/8/8`, `(1,0): 36858560/6316032/8/8`,
+  `(1,1): 43174592/6316032/8/8`; total expert blob bytes `25264128`, max blob `6316032`.  Non-EXL3 surfaces
+  are deterministic synthetic; double-build byte equality and QFN structural validation required.
+- **Canonical attach/placement guards (a2b5a8, unchanged read-only):** unpack via `load_qfn_model_attach` with
+  `stage_scheduled_blobs=true`, `max_scheduled_matrices=4`, `max_scheduled_bytes=16 MiB`,
+  `require_canonical_expert_layouts=true`; `wire_qfn_model_attach`; uniform layout policy guards
+  (`uniform_layout_verified`, `default_profile_allowed`, `peer_mode_allowed_uniform`,
+  `uniform_cache_allowed_uniform`, `sized_cache_allowed`, `engine_staging_mismatch_refused`,
+  `engine_staging_zero_refused`, `v8_peer_refusal_empty_uniform`, `v8_uniform_open_allowed`,
+  `v8_sized_open_allowed`).
+- **Fixed decode steps (frozen, decode-only):** decode `64 steps x 4 repeats`, 1 row/step, 2 layer dispatches/
+  step with block-8 locality routing `expert = ((step // 8) + layer) % 2` over all 4 experts => **512 decode
+  dispatches/arm**; `decode_tokens = decode_steps = 64`, `decode_tok_s = (64 * 4) / decode_s = 256 / decode_s`.
+  Fixed deterministic FP16 activation input `0.2*sin(0.31*i + 0.7)` (max 64 rows device buffer).
+- **Arm `resident`:** all 4 real expert blobs loaded once to device memory (resolver hook path, resolver
+  calls == dispatches); H2D `{load:25264128, decode:0, total:25264128}`.
+- **Arm `staged`:** pinned host real blobs + one bounded per-expert device staging slot filled by
+  `hipMemcpyAsync` per dispatch (scheduled_blob path, zero resolver calls); H2D decode `512 * 6316032 =
+  3233808384` bytes exact.
+- **Arm `cached` (forged upstream MoE expert-cache eviction/LRU policy arm):** pinned host store for all 4
+  real experts + bounded GPU slots `max_slots=3`, `slot_bytes=6316032`, `max_cache_bytes=18948096`, policy
+  `lru_deterministic`; lazy fill on first access (miss -> `hipMemcpyAsync`, H2D += blob_bytes), hit reuses
+  cached slot with zero H2D, deterministic least-recently-used eviction on miss; scheduled_blob slot path
+  (zero resolver calls); compressed EXL3 blob cached unchanged (dequant-once seam untouched).  Frozen decode
+  access under the block-8 routing: `decode {hits:448, misses:64, evictions:61, lookups:512,
+  h2d:404226048 (=64*6316032)}`, `used_bytes_max=18948096 == max_cache_bytes` (cap-3 fully used).  Parity
+  phase also runs the unchanged cap-3 LRU eviction exercise over sequence `{0,1,2,0,3,1,0,3,3}` (`hits=4,
+  misses=5, evictions=2, h2d=25264128+6316032=31580160`) and exact-capacity cap-4 exercise over
+  `{0,1,2,3,0,1,2,3}` (`hits=4, misses=4, evictions=0, h2d=25264128`), plus cache warmup accounting
+  `hits=4, misses=4, evictions=0, h2d=25264128`.
+
+## 4. Frozen numeric / MEASURE gates (NEVER relaxed; fix lands in code)
+
+- **Numeric parity (device vs host CPU reference seam, all 4 experts at 8 rows, all 3 arms):** dequant
+  `max_rel <= 1e-3`, gate/up->swiglu->down chain `max_rel <= 2e-2`, cached arm `max_rel <= 2e-2`, all finite;
+  repeat dispatch bitwise identical (`gu16`/`down16`/`down_acc` memcmp) for resident, staged and cached;
+  cross-arm bitwise identical across all pairs; parity rows detail (4 rows) all thresholds/repeat/cross-arm/
+  cached_rel/ok; dequant-once per dispatch `dequant_calls == 1, gemm_calls == 2, swiglu_calls == 1`;
+  aggregate parity dequant 24 / GEMM 48 / swiglu 24; per arm decode 512 dispatches => dequant 512 / GEMM 1024
+  / swiglu 512; resolver calls resident == 512, staged/cached == 0.
+- **Decode-only throughput MEASURE:** `measure.pass_class == "MEASURE"`, `decode_steps == 64`,
+  `decode_repeats == 4`, `decode_dispatches == 512`, `decode_tokens == 64`; each arm `decode_s > 0`,
+  `decode_tok_s > 0` finite (equals 256/decode_s within validator tolerance), `load_s > 0` per arm
+  (`load_s.{resident,staged,cached}` match arm `load_s`, `pack_guard_s > 0`); **no `prefill` block** in the
+  decode-only measure (validator refuses one).  Frozen comparison gate: `cache_decode_not_slower == true`,
+  `comparison.ok == true`, `cached.decode_tok_s >= staged.decode_tok_s`.  H2D bytes exact per PREREG §3
+  (`resident {load:25264128,decode:0,total:25264128}`, `staged {load:0,decode:3233808384,total:3233808384}`,
+  `cached {load:0,decode:404226048,total:404226048}`); cache block config exact (cap-3, `lru_deterministic`)
+  and aggregate counters exact (`decode_hits=448, decode_misses=64, decode_evictions=61, decode_lookups=512`,
+  `used_bytes_max=18948096`).
+- **Fail-closed negctls (named):**
+  - Runtime (12, each refused/ok): `missing_pack`, `truncated_pack`, `short_staged_blob`, `missing_expert`,
+    `unknown_layer`, `uniform_engine_blob_mismatch_refused`, `uniform_engine_zero_blob_refused`,
+    `cache_max_bytes_exceeded_refused`, `cache_oversized_slot_refused`, `cache_unknown_expert_refused`,
+    `cache_capacity_zero_refused`, `cache_short_blob_refused`.
+  - Planted compile macros (8 binaries, each MUST exit **rc=1**):
+    `STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_ALLOW_SHORT_STAGED_BLOB`,
+    `...SKIP_CROSS_ARM_PARITY`, `...SKIP_REPEAT_BITWISE`, `...SKIP_UNIFORM_GUARDS`, `...SKIP_DEQUANT_ONCE`,
+    `STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_POLICY_R6_ALLOW_CACHE_OVERFLOW`,
+    `...SKIP_CACHE_HIT_ACCOUNTING`, `...SKIP_CACHE_EVICTION_LRU`.
+  - **S1 planted-macro rc1 smoke:** on node3 a cheap host-only tiny macro-guard executable compiled with
+    `g++ -O0` is source-checked to match the probe `--negctl-smoke` guard chain; normal exits rc=0 and each
+    literal `-D<planted macro>` binary exits rc=1 (8/8); recorded `s1_planted_macro_rc1_smoke.ok=true` in the
+    prevalidation receipt; full GPU parity planted teeth are exercised on node2 planted phase (each rc=1).
+- **Switches / docs:** `python3 tools/check_switches.py .` PASS **852 registered == 852 literal reads,
+  ceiling 852, zero new env switches** (benchmark opt-in tooling outside include/src/frontend); doc citations
+  PASS.
+- **Clean MEASURE isolation + GPU floor (driver-owned boundary around `measure` ONLY):** driver runs
+  `bash ~/scripts/node2-test-mode.sh enter` + pauses node1 `house-dashboard.service` BEFORE measure and always
+  runs `node2-test-mode.sh exit` + restarts `house-dashboard.service` in `finally`; `measure` refuses
+  fail-closed unless `EXL3_OFFLOAD_ISOLATED=1` set by the driver.  `build`/`parity`/`planted` run OUTSIDE
+  isolation.  The `measure` gpu_gate receipt MUST have `exit_code==0`, `samples_n>=1`,
+  `psi_mem_avg10_max<=5.0`, `mem_available_min_gib>=2.0`, `gpu_busy_pct.mean>=20.0`, `gpu_active_ratio>=0.5`,
+  no `LOW_GPU_UTIL`/`NO_GPU_SENSOR`/`LOW_GPU_ACTIVE_RATIO` flags.  Aggregate gate receipt records
+  `isolation_verified:true` + isolation block (`driver_owned:true`, `phase_scope:"measure_only"`,
+  `cleanup_verified`, `hud_paused`, `hud_restored`, `targets_clear`, `enter_rc==0`, `status_rc==0`,
+  `hud_stop_rc==0`, `exit_rc==0`, `hud_start_rc==0`, `stopped_services`, `psi_max<=5.0`, `window_ack`, `utc`).
+  Outer `driver-all` wrapper is a MIXED non-measured wrapper marked
+  `non_measured_outer_wrapper_build_plus_measure_not_floor_gated`; floor is gated on the inner `measure`
+  receipt.
+- **Gate receipt validator fail-closed:** validates gate/mode/pass_class, fixture real-source identity (frozen
+  W1 source pack sha256/bytes + selection identity sha256 + real_source_verified true + mock_source false +
+  double-build deterministic), model_config/fixed_config, frozen expert blob manifest, parity thresholds/
+  repeat/cross-arm/cached/cache parity+LRU+exact counters/4 rows, 12 runtime negctls, DECODE-ONLY measure
+  fixed decode config/counters/H2D exact/cache cap-3 config & frozen counters/comparison, planted rc=1 list,
+  switches 852, doc citations, prevalidation block (full_compile, admission_ready, source_identity live-hash
+  match, binaries, hipcc_compile_only, sdk_fields, scripts, isolation/gpu_gate), and PREREG §1 live hashes
+  (non-tautological); falsy-zero safe; refuses any prefill perf block.
+
+## 5. Node3 cheap S1 + node2 pack-queue compile jobs
+
+- **Node3 cheap S1 (NO heavy prebuild compile on node3):** py_compile, unit tests (zero skips), switches 852,
+  doc citations, frozen PREREG baseline-hash check, deterministic mock-source W1-shaped QFN fixture + selection
+  + uniform real-blob expert manifest, driver dry-run, aggregate receipt round-trip + falsy-zero + mutation
+  negctls, missing/truncated pack refusals, node3 compile-only `hipcc -fsyntax-only` on the `.cu` probe
+  (`hipcc-prep-check.py --machine ""`, TheRock-7.14.1 gfx1151), pinned single-kit SDK fields + runtime-resolved
+  libhipblas negctl, parallel setup (`setup_s`/`threads`), host-only literal planted-macro rc1 smoke (8/8),
+  and `compile_jobs` (`id`, `n_tu`, `est_wall_s`, `s1_receipt`, `cmd`, `cwd`) reported for the node2
+  pack-queue full_compile BUILD job (21 TUs: 12 core + probe + 8 planted; 9 binaries).  S1 receipt is
+  `ok:true`, `compile_mode:"lightweight_node3_prevalidation"`, `admission_ready:false`; it is sha-bound and
+  copied to `~/scratch/unbiased-halo/428095-expert-offload-decode-cache-policy-r6/prevalidation/<tool_sha>.json`
+  + `~/house/receipts/prevalidation/<tool_sha>.json`.
+- **S2 (node2 authoritative):** BUILD-slot `full_compile` prevalidation (`--prevalidate --window-ack <GO-id>`)
+  + clean MEASURE gate (`--stage all --window-ack <GO-id>`); requires cold review APPROVE first.
+
+## 6. Commands (frozen one-command scripted pass)
+
+```
+# node3 S1 prevalidation (mock source; no GPU/real weights; compile-only hipcc + host-only planted smoke)
+python3 tools/exl3_expert_offload_decode_cache_policy_r6_prevalidate.py
+
+# node2 cold-review-gated gate (real W1 source pack read-only; driver-owned isolation)
+python3 tools/exl3_expert_offload_decode_cache_policy_r6_prereg.py --window-ack <GO-id> --stage all --gate-out <gate-out>
+```
