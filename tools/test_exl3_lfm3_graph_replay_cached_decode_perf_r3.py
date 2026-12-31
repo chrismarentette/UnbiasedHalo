@@ -18,6 +18,7 @@ import exl3_lfm3_realprefill as B  # noqa: E402
 import exl3_lfm3_graph_replay_cached_decode_perf_r3 as A  # noqa: E402
 import exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate as P  # noqa: E402
 import exl3_lfm3_graph_replay_cached_decode_perf_r3_phase as PH  # noqa: E402
+import exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg as DR  # noqa: E402
 
 
 def cached_block(M, tokens):
@@ -208,6 +209,8 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
         self.assertIn("--node3-s1-receipt", src)
         self.assertIn("node3_s1_receipt", src)
         self.assertIn("host_role", src)
+        self.assertIn('"graph_steps": probe_g.get("graph_steps")', src)
+        self.assertIn("driver_self_check", src)
         self.assertIn("node3_s1_receipt_sha_bound", pathlib.Path(
             os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate.py")).read_text())
         self.assertIn("node2_build_outputs_ok", pathlib.Path(
@@ -313,11 +316,21 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
             ("cached_materialize_counter", lambda d: d["cached"]["hooks"].update(materialize_dequant_calls=1)),
             ("cached_speedup_gate_false", lambda d: d["cached"]["measure"].update(cached_speedup_ok=False)),
             ("cached_planned_nodes", lambda d: d["cached"].update(planned_nodes=13)),
+            ("graph_steps", lambda d: d["graph"].update(graph_steps=1)),
         ]
         for name, mut in bad:
             d = copy.deepcopy(g)
             mut(d)
             self.assertFalse(A.validate_gate_receipt_obj(d)[0], name)
+
+    def test_driver_self_check_catches_missing_graph_steps(self):
+        ok = DR.driver_self_check({"graph": {"graph_steps": 4}, "cached": {"graph_steps": 4}}, A)
+        self.assertTrue(ok["ok"], ok)
+        missing = DR.driver_self_check({"graph": {}, "cached": {"graph_steps": 4}}, A)
+        self.assertFalse(missing["ok"])
+        self.assertTrue(any("graph.graph_steps" in e for e in missing["errors"]))
+        bad_cached = DR.driver_self_check({"graph": {"graph_steps": 4}, "cached": {}}, A)
+        self.assertFalse(bad_cached["ok"])
 
     def test_probe_receipt_roundtrip(self):
         M = 13

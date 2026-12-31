@@ -33,9 +33,9 @@ planted-macro rc1 smoke + node2 compile jobs reported for pack-queue.
 | `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3.py` | `9b88ccb2db885099271e778830f263c7a6352c406a7e434fd52a2ac3f9de5fb7` |
 | `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_probe.cu` | `8263987e53a32de574cf4c32e5dc06c777290ebda58facb90aaf26ba9c69237a` |
 | `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_phase.py` | `1808f8f0d52407598ced1c848e540e8c6d3e6a04fa96403326980a0c48bb0093` |
-| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg.py` | `54f91dbb1a2698352d6cf0b3b5baa9f4bd6fbd9e419c15fe369d986f84068c88` |
+| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg.py` | `d2a4d871a537b6283b18b936d79c5d6a6f78ce75c29d3a2786988482b8a62921` |
 | `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate.py` | `573d119e87fe8d02386d3b3cc4027dec7f837e62239a11be82952644bfb4689c` |
-| `tools/test_exl3_lfm3_graph_replay_cached_decode_perf_r3.py` | `a882eefe7396ea3b0c45b4f8d96d0f0670dfca22b4d726dae4c17e3b429a04c3` |
+| `tools/test_exl3_lfm3_graph_replay_cached_decode_perf_r3.py` | `3ee483ec47cf56432fd6630fd4cbeda5974bbac2a464f0afb1be2ddbe538e318` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |

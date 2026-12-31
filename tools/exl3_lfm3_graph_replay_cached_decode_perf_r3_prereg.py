@@ -489,6 +489,18 @@ def _planted_ok(pl, names):
     return set(seen) == set(names)
 
 
+def driver_self_check(rec, V):
+    """Fail-closed driver-side self-check of assembled blocks (catches dropped probe fields before validator)."""
+    errs = []
+    g = rec.get("graph") if isinstance(rec.get("graph"), dict) else {}
+    c = rec.get("cached") if isinstance(rec.get("cached"), dict) else {}
+    if g.get("graph_steps") != V.GRAPH_STEPS:
+        errs.append(f"graph.graph_steps {g.get('graph_steps')!r} != probe frozen {V.GRAPH_STEPS}")
+    if c.get("graph_steps") != V.GRAPH_STEPS:
+        errs.append(f"cached.graph_steps {c.get('graph_steps')!r} != probe frozen {V.GRAPH_STEPS}")
+    return {"ok": not errs, "errors": errs}
+
+
 def assemble_gate_receipt(gate_out, root, prevalidation_path):
     sys.path.insert(0, str(root / "tools"))
     import exl3_lfm3_realprefill as B
@@ -537,6 +549,7 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "elapsed_s": probe_g.get("elapsed_s"),
         "node_cap": probe_g.get("node_cap"), "hang_guard_nodes": probe_g.get("hang_guard_nodes"),
         "chunk_target": probe_g.get("chunk_target"),
+        "graph_steps": probe_g.get("graph_steps"),
         "planned_nodes": probe_g.get("planned_nodes"), "planned_chunks": probe_g.get("planned_chunks"),
         "captured_nodes": probe_g.get("captured_nodes"),
         "capture_safe": probe_g.get("capture_safe"),
@@ -600,8 +613,12 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "outer_gpu_gate_receipt_role": OUTER_ROLE,
         "utc": now_z(),
     }
+    selfcheck = driver_self_check(rec, V)
+    rec["driver_self_check"] = selfcheck
     vok, errs = V.validate_gate_receipt_obj(rec)
-    rec["ok"] = bool(rec["ok"] and vok)
+    if not selfcheck["ok"]:
+        errs = list(errs) + ["driver_self_check: " + e for e in selfcheck["errors"]]
+    rec["ok"] = bool(rec["ok"] and vok and selfcheck["ok"])
     rec["validation_errors"] = errs
     out = pathlib.Path(gate_out) / f"{GATE}-gate-receipt.json"
     out.write_text(json.dumps(rec, indent=1, sort_keys=True, allow_nan=False) + "\n")
