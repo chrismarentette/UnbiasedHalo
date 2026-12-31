@@ -390,5 +390,8 @@ fail-closed until extended). `tools/test_exl3_pack.py` remains the low-level cod
 - No real QFN EXL3 checkpoint validation (hook validates config/tokenizer/tensor-name surface only;
   no QFN EXL3 weights on hand). Card `965fc1` adds structural-only QFN pack validation (§7.1), but
   real QFN weight/quantization validation remains gated on obtaining a QFN EXL3 checkpoint.
+- Dense non-expert `kind="exl3_matrix"` dispatch seam (name resolution + fail-closed validation + dequant-once
+  into the engine FP16 row layout + FP16 GEMM hook adapter + CPU reference) is documented separately in
+  `docs/EXL3_DENSE_DISPATCH.md` (card `d5f825`); it is additive and does not change the loader/expert paths.
 - The legacy `exl3-pack` directory/`EXL3PK01` adapter remains supported explicitly for already
   exported dirs, but canonical `uh-exl3-pack` single-file packs are the preferred/native path.
