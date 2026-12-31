@@ -44,6 +44,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/combine_norm_fuse.hpp"
+#include "strata/prefill/exl3_prefill_wiring.hpp"
 
 #include <cuda_runtime.h>
 
@@ -905,6 +906,7 @@ struct Prefill::Impl {
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
+    std::shared_ptr<const exl3::Exl3PrefillHost> exl3_host;   // set_exl3_prefill (default off)
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
@@ -1094,11 +1096,17 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() { release(); }
 
+void Prefill::set_exl3_prefill(const exl3::Exl3PrefillHost& host) {
+    exl3_host_ = std::make_shared<exl3::Exl3PrefillHost>(host);
+    if (impl_) impl_->exl3_host = exl3_host_;
+}
+
 void* Prefill::stream() const { return impl_ ? (void*) impl_->cs : nullptr; }
 
 void Prefill::reset() {
     release();
     impl_.reset(new Impl);
+    impl_->exl3_host = exl3_host_;
     stats_ = PrefillStats{};
 }
 
@@ -1299,6 +1307,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                    void* stream, std::string& err, void* borrow, uint64_t borrow_bytes, bool borrow_spill) {
     Impl& m = *impl_;
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
+    m.exl3_host = exl3_host_;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
@@ -2977,6 +2986,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         };
         const bool layer_ticks_on = on_layer_progress && next_ == nullptr && T >= 256 && loop_plan.size() > 1;
         std::vector<LayerTick> layer_ticks(layer_ticks_on ? loop_plan.size() : 0);
+        // EXL3 prefill wiring (card e52156): engine FP16 callbacks wrapped into the merged prompt hook contract.
+        exl3::Exl3EngineOps exl3_ops;
+        exl3_ops.ctx = &m;
+        exl3_ops.gemm_f16 = [](void* raw, const uint16_t* x, const uint16_t* w, float* y, int64_t TT, int64_t NN,
+                               int64_t KK, void* st) -> bool {
+            (void) st;
+            if (!raw || !x || !w || !y || TT <= 0 || NN <= 0 || KK <= 0) return false;
+            static_cast<Impl*>(raw)->gemm.f16(x, w, y, TT, NN, KK);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        exl3_ops.swiglu_interleaved = [](void* raw, const float* gu, uint16_t* h16, int64_t rows, int64_t n_ff,
+                                         void* st) -> bool {
+            if (!raw || !gu || !h16 || rows <= 0 || n_ff != F) return false;
+            auto* mm = static_cast<Impl*>(raw);
+            swiglu_interleaved(gu, h16, rows, st != nullptr ? st : (void*) mm->cs);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        bool exl3_host_validated = false;
         // Ensure any queued host callbacks finish before layer_ticks destructs, even on early error return.
         struct LayerTickGuard {
             cudaStream_t cs = nullptr;
@@ -3549,15 +3576,71 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // keep MMQ; without the variable nothing here runs.  A native pack's layer takes the native kernels
                     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
                     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-                    const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
-                    const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
-                    const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
                     // --peer-device: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
                     // fused_ring() sized the ring and the buffers for it
                     const bool no_peer = !core::peer_portable();
+                    // EXL3 prompt wiring (card e52156): default off (m.exl3_host == null) keeps every non-EXL3 layer
+                    // on its existing path unchanged.  Attached: validate mixed-v8 peer/cache refusals once per run,
+                    // resolve this layer's binding, and fail closed on missing hooks/thin bindings/peer mode.
+                    const exl3::Exl3PrefillLayerBinding* exl3_binding = nullptr;
+                    bool exl3_layer = false;
+                    // Derive the cache mode from the actual ExpertCache, not caller self-report: a valid cache with no
+                    // slot-offset table is the uniform ExpertCache::open() path (refused for mixed v8 below).
+                    const bool exl3_uniform_cache_open =
+                        m.exl3_host && (((m.cache != nullptr && m.cache->valid() && m.cache->slot_offsets() == nullptr)) ||
+                                        m.exl3_host->uniform_cache_open);
+                    if (m.exl3_host) {
+                        if (!exl3_host_validated) {
+                            std::string eerr;
+                            if (!exl3::validate_exl3_prefill_host(*m.exl3_host, !no_peer || m.pp != nullptr,
+                                                                  exl3_uniform_cache_open, eerr)) {
+                                err = "prefill: " + eerr;
+                                return false;
+                            }
+                            exl3_host_validated = true;
+                        }
+                        std::string eerr;
+                        if (!exl3::resolve_exl3_prefill_layer(*m.exl3_host, l, &exl3_binding, &exl3_layer, eerr)) {
+                            err = "prefill: " + eerr;
+                            return false;
+                        }
+                        if (exl3_layer) {
+                            if (exl3_binding == nullptr || exl3_binding->n_embd != N || exl3_binding->n_ff != F) {
+                                err = "prefill: EXL3 layer " + std::to_string(l) + " geometry does not match the " +
+                                      std::to_string(N) + "x" + std::to_string(F) + " prompt geometry";
+                                return false;
+                            }
+                            if (m.pp || !no_peer) {
+                                err = "prefill: EXL3 layer " + std::to_string(l) +
+                                      " cannot run through the peer prefill path";
+                                return false;
+                            }
+                            if (m.Xs == nullptr || m.Hh == nullptr) {
+                                err = "prefill: EXL3 layer " + std::to_string(l) +
+                                      " requires the FP16 fallback buffers (Xs/Hh)";
+                                return false;
+                            }
+                            // The existing engine staging/stager/cache copies uniform lay.blob_bytes(l); refuse
+                            // mixed-v8 or a byte-count mismatch explicitly instead of silently mis-scheduling.
+                            const bool engine_scheduled = m.src != nullptr ||
+                                                          (m.cache != nullptr && m.cache->valid()) ||
+                                                          m.host_res != nullptr;
+                            std::string serr;
+                            if (!exl3::validate_exl3_prefill_scheduling(*exl3_binding, engine_scheduled,
+                                                                        (uint64_t) lay.blob_bytes(l),
+                                                                        exl3_uniform_cache_open, serr)) {
+                                err = "prefill: " + serr;
+                                return false;
+                            }
+                        }
+                    }
+                    const bool use_mmq = !exl3_layer && mmq_plan().any && mmq_plan().layer[(size_t) l];
+                    const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
+                    const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && fused::native_supported(mmq_gt, mmq_dt);
-                    const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
+                    const bool fused_l = !exl3_layer &&
+                                         ((use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat);
                     // K-quant FP16-activation pair (F16+FUSED_KQ): exact-baseline FP32 weight decode, FP16 activation
                     // (mixed_h) and saturated FP16 H in m.Hh (taken by moe_f16_kq.cu's F16A=true kernels), skipping
                     // the int8 activation quantization.  m.Hh exists only when mp.fallback is set (STRATA_PREFILL_MMQ=0,
@@ -3837,7 +3920,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && !m.pp && !lay.fmt.empty();
+                                         lay.native && !m.pp && !lay.fmt.empty() && !exl3_layer;
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -4709,6 +4792,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             }
                             const int q = (int) (j % DQ);
+                            const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+                            if (exl3_layer) {
+                                // EXL3 layer (card e52156): loader v8 resolve_expert -> dequantize-once FP16 ->
+                                // engine Gemm::f16 gate/up -> swiglu_interleaved -> down GEMM.
+                                exl3::Exl3SeamRun er;
+                                er.layer = l;
+                                er.binding = exl3_binding;
+                                er.expert = e;
+                                er.n_embd = N;
+                                er.n_ff = F;
+                                er.routed_rows = ne;
+                                er.x = m.Xs + o0 * N;
+                                er.gu16 = m.dq_gu[q];
+                                er.down16 = m.dq_d[q];
+                                er.gu_acc = m.GU + o0 * GU;
+                                er.h16 = m.Hh + o0 * F;
+                                er.down_acc = m.Dm + o0 * N;
+                                er.gu_capacity_bytes = (uint64_t) GU * (uint64_t) N * 2u;
+                                er.down_capacity_bytes = (uint64_t) N * (uint64_t) F * 2u;
+                                er.stream = m.cs;
+                                er.scheduled_blob = blob_dev;
+                                er.scheduled_blob_bytes =
+                                    (e >= 0 && (size_t) e < exl3_binding->experts.size())
+                                        ? exl3_binding->experts[(size_t) e].blob_bytes : 0;
+                                std::string eerr;
+                                if (!exl3::dispatch_exl3_prefill_seam(exl3::Exl3PrefillSeam::PerExpertCompute,
+                                                                       *m.exl3_host, exl3_ops, er, nullptr, eerr)) {
+                                    err = "prefill: " + eerr;
+                                    return false;
+                                }
+                                if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                return true;
+                            }
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
@@ -4721,7 +4837,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
                             if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
-                            const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * GU, ne, GU, N);
                             swiglu_interleaved(m.GU + o0 * GU, m.Hh + o0 * F, ne, m.cs);

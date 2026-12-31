@@ -78,10 +78,13 @@ Interface boundary with the parallel workstreams (orchestrator coordinates):
 - **Loader/pack workstream** owns parsing v8 records and the `resolve_expert` hook returning a resident slot or
   staged ring pointer; it must guarantee the blob is not overwritten until the prompt chunk's dequant launches
   complete (same event discipline the existing ring uses).
-- **Integration seam** in `src/prefill/prefill.cpp` is the per-expert `compute` branch at lines ~4674-4692
-  (and the F16A small-expert branch ~3741-3770): an EXL3-format layer selects `run_exl3_prompt_expert` instead of
-  `iq_dequant_gu_f16`/`blob_dequant_f16`. This branch intentionally does **not** edit `prefill.cpp` (owned by
-  the prefill parity/shared paths); the hook header is ready to be called once the loader table and kernel land.
+- **Integration seam** in `src/prefill/prefill.cpp` is the per-expert `compute` branch: follow-up card `e52156`
+  (`feat/e52156-w3-prefill-wiring`, `include/strata/prefill/exl3_prefill_wiring.hpp` + `src/prefill/exl3_prefill_wiring.cpp`)
+  wires an EXL3-format layer there to `run_exl3_prompt_expert` instead of `iq_dequant_gu_f16`/`blob_dequant_f16`
+  (default-off; non-EXL3 paths unchanged; scheduled device blob preferred when present; mixed-v8 peer/uniform-cache
+  and mixed-v8 active uniform staging/cache fail closed). The F16A small-expert branch inside the fused block is
+  NOT wired for EXL3 because EXL3 layers force the fused/F16A path off; a future EXL3 F16A hybrid must add/tests
+  that seam explicitly. The original prompt-graph branch itself deliberately did not edit `prefill.cpp`.
 
 ## 3. Graph capture / zone constraints
 
@@ -191,7 +194,9 @@ workstream.
    reconstruction) and register its node count in `Exl3GraphRequest`.
 2. Loader/pack workstream: parse v8 records into `V8LayerTable`/`ExpertDequantLayout` and implement
    `resolve_expert`; keep per-expert offsets authoritative (never uniform `base + e*stride` on mixed v8).
-3. Orchestrator: wire `run_exl3_prompt_expert` at the `prefill.cpp` per-expert compute seam (and F16A small
-   branch) on the merge branch; refuse peer mode / uniform cache open for mixed v8 (`peer_refusal_reason`).
+3. Orchestrator: `prefill.cpp` per-expert compute seam is wired by card `e52156` (`exl3_prefill_wiring.*`),
+   refusing peer mode / uniform cache open for mixed v8 (`peer_refusal_reason`) and mixed-v8 active uniform
+   staging/cache; the F16A small-expert branch remains unwired/future (EXL3 forces fused off), and attaching a
+   canonical EXL3 model loader/cache to supply `Exl3PrefillHost` is the next engine-integration step.
 4. Schedule the node2 window via `node2-run.py` / exclusive-window jig with an operator GO before any device
    phase; run `docs/EXL3_PROMPT_GRAPH_PREREG.md`.
