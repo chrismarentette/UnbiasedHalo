@@ -17,8 +17,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
 
 #include "strata/kernels/wave32_xor.hpp"
 
@@ -30,10 +34,110 @@ constexpr int kStageWordsPerWarp = 64;   // max tile: k2=16 -> 4*16 = 64 uint32 
 constexpr int kTileWordsMax = 64;
 
 struct BlockSmem {
-    __half xhat[kMaxVerifyT * kChunkInputs];   // [T][128] rotated FP16 activations (2 KB)
-    float out[kMaxVerifyT * kBand];            // [T][128] raw tile sums before output rotation (2 KB)
+    // Double-buffered [2][T][128] rotated FP16 activations (2 KB): a chunk writes the opposite buffer while
+    // sibling warps may still read the current one, so only one __syncthreads per chunk is needed.
+    __half xhat[2][kMaxVerifyT * kChunkInputs];
     uint32_t stage[kWarpsPerBlock * kStageWordsPerWarp];   // per-wave tile staging for K != 4 (2 KB)
+    // Per-lane FP32 chunk accumulators (columns g, g+8 per token, 8 KB). Kept in LDS because the T=4 register
+    // array alone costs 8 VGPR per lane; only touched once per 128-input chunk, so the LDS traffic is negligible
+    // and the GEMV kernels stay under the 64-VGPR budget with zero spills.
+    float facc[kWarpsPerBlock][kMaxVerifyT][2][kWaveLanes];
 };
+
+// Split-K partial-sum workspace. One buffer per (device, stream): launches on one stream run in order, so a
+// stream reuses its buffer with no sync, and two streams (or two devices) never share one. The cache is guarded by
+// a mutex so concurrent host threads cannot clobber a slot; no caller-visible API change. Growth allocates a new
+// buffer and retires the old one instead of synchronizing the device (a growth sync would block unrelated streams
+// and is illegal during graph capture); doubling keeps a slot's retired buffers smaller than its live one. Failed
+// growth is not cached (caller sees the diagnostic and returns false). All live and retired buffers are freed by
+// an atexit handler (bounded leak fix). Pre-warm the workspace size before capturing a stream into a graph: a
+// cudaMalloc cannot run inside capture, while a warm slot never allocates.
+constexpr int kMaxDevices = 64;
+
+struct SplitWorkspaceCache {
+    struct Slot {
+        int device;
+        cudaStream_t stream;
+        float* ptr;
+        size_t floats;
+    };
+    struct Retired {
+        int device;
+        float* ptr;
+    };
+    std::mutex mu;
+    std::vector<Slot> slots;
+    std::vector<Retired> retired;
+    bool atexit_registered = false;
+};
+
+SplitWorkspaceCache& split_workspace_cache() {
+    static SplitWorkspaceCache cache;
+    return cache;
+}
+
+void free_split_workspace_at_exit() {
+    SplitWorkspaceCache& cache = split_workspace_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    int current = -1;
+    auto release = [&](int device, float* ptr) {
+        if (ptr == nullptr) return;
+        if (device != current) {
+            if (cudaSetDevice(device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            current = device;
+        }
+        (void) cudaFree(ptr);
+        (void) cudaGetLastError();
+    };
+    for (auto& s : cache.slots) {
+        release(s.device, s.ptr);
+        s.ptr = nullptr;
+        s.floats = 0;
+    }
+    for (const auto& r : cache.retired) release(r.device, r.ptr);
+    cache.retired.clear();
+    cache.slots.clear();
+}
+
+float* split_partial_workspace(int device, cudaStream_t stream, size_t floats) {
+    if (device < 0 || device >= kMaxDevices || floats == 0 || floats > SIZE_MAX / sizeof(float)) return nullptr;
+    SplitWorkspaceCache& cache = split_workspace_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (!cache.atexit_registered) {
+        cache.atexit_registered = true;
+        std::atexit(free_split_workspace_at_exit);
+    }
+    SplitWorkspaceCache::Slot* slot = nullptr;
+    for (auto& s : cache.slots) {
+        if (s.device == device && s.stream == stream) {
+            slot = &s;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        cache.slots.push_back(SplitWorkspaceCache::Slot{device, stream, nullptr, 0});
+        slot = &cache.slots.back();
+    }
+    if (slot->ptr != nullptr && floats <= slot->floats) return slot->ptr;
+    size_t want = slot->floats > 0 ? slot->floats * 2 : floats;
+    if (want < floats) want = floats;
+    void* p = nullptr;
+    if (cudaMalloc(&p, want * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        want = floats;
+        if (cudaMalloc(&p, want * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+    }
+    if (slot->ptr != nullptr) cache.retired.push_back(SplitWorkspaceCache::Retired{device, slot->ptr});
+    slot->ptr = static_cast<float*>(p);
+    slot->floats = want;
+    return slot->ptr;
+}
 
 __device__ __forceinline__ uint32_t h2u(__half2 h) {
     uint32_t u = 0;
@@ -59,11 +163,24 @@ __device__ __forceinline__ float settle_f32(float v) {
 #endif
 }
 
+// mul1_bytesum on gfx1151: v_dot4_u32_u8 computes the exact sum of the 4 unsigned bytes of (state*kMul1Mult)
+// against 0x01010101 in one instruction (same integer result as the portable header definition); the CB==1/0
+// paths and the host/portable model keep the scalar implementation.
+__device__ __forceinline__ uint32_t mul1_bytesum_dev(uint32_t state) {
+#if defined(__HIPCC__) && defined(__gfx1151__)
+    uint32_t r;
+    asm("v_dot4_u32_u8 %0, %1, 0x01010101, 0" : "=v"(r) : "v"(state * kMul1Mult));
+    return r;
+#else
+    return mul1_bytesum(state);
+#endif
+}
+
 template <int CB>
 __device__ __forceinline__ __half2 decode2h_dev(uint32_t s0, uint32_t s1) {
     if constexpr (CB == 2) {
-        const uint32_t a = 0x6400u + mul1_bytesum(s0);
-        const uint32_t b = 0x6400u + mul1_bytesum(s1);
+        const uint32_t a = 0x6400u + mul1_bytesum_dev(s0);
+        const uint32_t b = 0x6400u + mul1_bytesum_dev(s1);
         const __half2 h = __halves2half2(__ushort_as_half((unsigned short) a),
                                          __ushort_as_half((unsigned short) b));
         return __hfma2(h, __half2half2(__ushort_as_half(0x1eee)),
@@ -88,11 +205,45 @@ __device__ __forceinline__ void decode_states_dev(const uint32_t (&s)[8], uint32
         f[i] = h2u(decode2h_dev<CB>(s[2 * i] & 0xffffu, s[2 * i + 1] & 0xffffu));
 }
 
+// K >= 5: decode one state pair/quad at a time and fence between chunks. The fence pins the decoded f words
+// and orders the next LDS state loads, preventing the scheduler from interleaving all 8 CB decode/mul1-bytesum
+// chains at once (that schedule used up to 85 VGPR); arithmetic order and bits are unchanged. K=1..4 stay on
+// the compact lane_states_full path.
 template <int K, int CB>
 __device__ __forceinline__ void frag8_dev(const uint32_t* w, int lane, uint32_t (&f)[4]) {
-    uint32_t s[8];
-    lane_states_full<K>(w, lane, s);
-    decode_states_dev<CB>(s, f);
+    if constexpr (K < 5) {
+        uint32_t s[8];
+        lane_states_full<K>(w, lane, s);
+        decode_states_dev<CB>(s, f);
+    } else {
+        const int p = lane * 8;
+        auto fence = [&](int n) {
+#if defined(__HIPCC__)
+            if (n == 1) asm volatile("" : "+v"(f[0]) :: "memory");
+            if (n == 2) asm volatile("" : "+v"(f[0]), "+v"(f[1]) :: "memory");
+            if (n == 3) asm volatile("" : "+v"(f[0]), "+v"(f[1]), "+v"(f[2]) :: "memory");
+            if (n == 4) asm volatile("" : "+v"(f[0]), "+v"(f[1]), "+v"(f[2]), "+v"(f[3]) :: "memory");
+#endif
+        };
+        if constexpr (K == 7) {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint32_t s2[2];
+                states_group<7, 2>(w, p + 2 * g, s2);
+                f[g] = h2u(decode2h_dev<CB>(s2[0] & 0xffffu, s2[1] & 0xffffu));
+                fence(g + 1);
+            }
+        } else {   // K == 5, 6, 8
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t s4[4];
+                states_group<K, 4>(w, p + 4 * h, s4);
+                f[2 * h] = h2u(decode2h_dev<CB>(s4[0] & 0xffffu, s4[1] & 0xffffu));
+                f[2 * h + 1] = h2u(decode2h_dev<CB>(s4[2] & 0xffffu, s4[3] & 0xffffu));
+                fence(2 * h + 2);
+            }
+        }
+    }
 }
 
 // Decode one slice's 16x16 tile for this wave. K=4 keeps its single word per lane in registers and gets the
@@ -140,8 +291,35 @@ __device__ __forceinline__ void had128_dev(float (&v)[4], int lane) {
     for (int i = 0; i < 4; ++i) v[i] *= kHad;
 }
 
+// Pre-rotate each token's 128-input chunks once (xhat = H(x*suh) in FP16) instead of redundantly in every
+// (band, split) block. Grid = (ceil(chunks/8), T), block = 8 waves; one warp per (token, 128-input chunk).
+__global__ void __launch_bounds__(kThreads) wave32_gemv_xhat_kernel(Wave32Args a, uint16_t* xhat) {
+    const int lane = (int) (threadIdx.x & 31u);
+    const int warp = (int) (threadIdx.x >> 5);
+    const int chunks = a.m.k / kChunkInputs;
+    const int chunk = (int) blockIdx.x * kWarpsPerBlock + warp;
+    const int tok = (int) blockIdx.y;
+    if (chunk >= chunks || tok >= a.T) return;
+    const int k0 = chunk * kChunkInputs;
+    const float* xr = a.x + (size_t) tok * a.x_stride + k0;
+    float v[4], sc[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = xr[lane * 4 + i];
+        sc[i] = strata::kernels::f32_from_f16(a.m.suh[k0 + lane * 4 + i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], sc[i]);
+    had128_dev(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = settle_f32(v[i]);
+    __half2* dst = reinterpret_cast<__half2*>(xhat + (size_t) tok * a.m.k + k0);
+    dst[lane * 2] = __floats2half2_rn(v[0], v[1]);
+    dst[lane * 2 + 1] = __floats2half2_rn(v[2], v[3]);
+}
+
 template <int K, int CB>
-__global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) {
+__global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a, float* partial, int splits) {
     __shared__ __align__(16) BlockSmem sm;
     const int lane = (int) (threadIdx.x & 31u);
     const int warp = (int) (threadIdx.x >> 5);
@@ -152,52 +330,55 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
     const int tc = (int) blockIdx.x * kWarpsPerBlock + warp;
     const int t4 = lane & 3;
     const int g = lane >> 2;
+    const int split = (int) blockIdx.y;
+    const int total_chunks = a.m.k / kChunkInputs;
+    const int chunk_begin = (int) ((long long) total_chunks * split / splits);
+    const int chunk_end = (int) ((long long) total_chunks * (split + 1) / splits);
 
     __half2 hacc_a[kMaxVerifyT], hacc_b[kMaxVerifyT];
-    float facc_a[kMaxVerifyT], facc_b[kMaxVerifyT];
 #pragma unroll
     for (int tok = 0; tok < kMaxVerifyT; ++tok) {
         hacc_a[tok] = __float2half2_rn(0.0f);
         hacc_b[tok] = __float2half2_rn(0.0f);
-        facc_a[tok] = 0.0f;
-        facc_b[tok] = 0.0f;
+        sm.facc[warp][tok][0][lane] = 0.0f;
+        sm.facc[warp][tok][1][lane] = 0.0f;
     }
 
-    for (int k0 = 0; k0 < a.m.k; k0 += kChunkInputs) {
-        // One wave per token rotates that token's 128-input chunk into FP16 in shared memory.
+    int parity = 0;
+    for (int k0 = chunk_begin * kChunkInputs; k0 < chunk_end * kChunkInputs; k0 += kChunkInputs) {
+        // K=4: issue all 8 slice tile-word loads up front so their latency overlaps the xhat copy/barrier and
+        // the warp has 8 loads in flight instead of one dependent load per slice.
+        uint32_t wpre[8];
+        if constexpr (K == 4) {
+            const uint32_t* base =
+                a.m.trellis + (size_t) (k0 / kTile) * slice_stride + (size_t) tc * W + lane;
+#pragma unroll
+            for (int s = 0; s < 8; ++s) wpre[s] = __ldg(base + (size_t) s * slice_stride);
+        }
+        // One wave per token copies that token's pre-rotated 128-input chunk into this parity's LDS buffer.
         if (warp < T) {
-            if (a.xhat != nullptr) {
-                const uint16_t* src = a.xhat + (size_t) warp * a.xhat_stride + k0;
-                uint16_t* dst = reinterpret_cast<uint16_t*>(sm.xhat) + warp * kChunkInputs;
+            const uint16_t* src = a.xhat + (size_t) warp * a.xhat_stride + k0;
+            uint16_t* dst = reinterpret_cast<uint16_t*>(sm.xhat[parity]) + warp * kChunkInputs;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = src[lane * 4 + i];
-            } else {
-                const float* xr = a.x + (size_t) warp * a.x_stride + k0;
-                float v[4], sc[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    v[i] = xr[lane * 4 + i];
-                    sc[i] = strata::kernels::f32_from_f16(a.m.suh[k0 + lane * 4 + i]);
-                }
-#pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], sc[i]);
-                had128_dev(v, lane);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = settle_f32(v[i]);
-                __half2* dst = reinterpret_cast<__half2*>(sm.xhat + warp * kChunkInputs);
-                dst[lane * 2] = __floats2half2_rn(v[0], v[1]);
-                dst[lane * 2 + 1] = __floats2half2_rn(v[2], v[3]);
-            }
+            for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = src[lane * 4 + i];
         }
         __syncthreads();
 
         // Eight 16-row slices = the 128 inputs of this chunk.
-#pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            const int ks = k0 / kTile + s;
-            const uint32_t* tp = a.m.trellis + (size_t) ks * slice_stride + (size_t) tc * W;
+        const __half* xbuf = sm.xhat[parity];
+        auto do_slice = [&](int s) {
             uint32_t f[4];
-            slice_frag_dev<K, CB>(tp, sm.stage + warp * kStageWordsPerWarp, lane, f);
+            if constexpr (K == 4) {
+                const uint32_t w0 = wpre[s];
+                const uint32_t wp = __shfl_sync(0xffffffffu, w0, (lane + 31) & 31);
+                uint32_t st[8];
+                states4_local(wp, w0, st);
+                decode_states_dev<CB>(st, f);
+            } else {
+                const int ks = k0 / kTile + s;
+                const uint32_t* tp = a.m.trellis + (size_t) ks * slice_stride + (size_t) tc * W;
+                slice_frag_dev<K, CB>(tp, sm.stage + warp * kStageWordsPerWarp, lane, f);
+            }
             const __half2 w0 = u2h(f[0]);   // col g,     rows 2t4, 2t4+1
             const __half2 w1 = u2h(f[1]);   // col g,     rows 2t4+8, 2t4+9
             const __half2 w2 = u2h(f[2]);   // col g+8,   rows 2t4, 2t4+1
@@ -206,7 +387,7 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
             for (int tok = 0; tok < kMaxVerifyT; ++tok) {
                 if (tok < T) {
                     const __half2* xh =
-                        reinterpret_cast<const __half2*>(sm.xhat + tok * kChunkInputs + s * kTile);
+                        reinterpret_cast<const __half2*>(xbuf + tok * kChunkInputs + s * kTile);
                     const __half2 x0 = xh[t4];       // rows 2*t4, 2*t4+1
                     const __half2 x8 = xh[t4 + 4];   // rows 2*t4+8, 2*t4+9
                     hacc_a[tok] = __hfma2(w0, x0, hacc_a[tok]);
@@ -215,6 +396,15 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
                     hacc_b[tok] = __hfma2(w3, x8, hacc_b[tok]);
                 }
             }
+        };
+        // K=4's register/shuffle slice path stays fully unrolled; staging K != 4 paths run unrolled-by-1 so
+        // the compiler does not pipeline eight separate LDS-stage/decode iterations across each other.
+        if constexpr (K == 4) {
+#pragma unroll
+            for (int s = 0; s < 8; ++s) do_slice(s);
+        } else {
+#pragma unroll 1
+            for (int s = 0; s < 8; ++s) do_slice(s);
         }
 
         // Widen the FP16x2 accumulators to F32 once per 128-input chunk.
@@ -223,48 +413,71 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a) 
             if (tok < T) {
                 const __half2 za = hacc_a[tok];
                 const __half2 zb = hacc_b[tok];
-                facc_a[tok] = __fadd_rn(facc_a[tok], __fadd_rn(__low2float(za), __high2float(za)));
-                facc_b[tok] = __fadd_rn(facc_b[tok], __fadd_rn(__low2float(zb), __high2float(zb)));
+                sm.facc[warp][tok][0][lane] = __fadd_rn(
+                    sm.facc[warp][tok][0][lane], __fadd_rn(__low2float(za), __high2float(za)));
+                sm.facc[warp][tok][1][lane] = __fadd_rn(
+                    sm.facc[warp][tok][1][lane], __fadd_rn(__low2float(zb), __high2float(zb)));
                 hacc_a[tok] = __float2half2_rn(0.0f);
                 hacc_b[tok] = __float2half2_rn(0.0f);
             }
         }
-        __syncthreads();
+        parity ^= 1;
     }
 
-    // Sum the four input-row quartets (lanes with the same g = lane >> 2, differing in t4 = lane & 3).
+    // Sum the four input-row quartets (lanes with the same g = lane >> 2, differing in t4 = lane & 3) and
+    // write this split's partial output (one raw sum per output column per token) to global workspace.
 #pragma unroll
     for (int tok = 0; tok < kMaxVerifyT; ++tok) {
         if (tok < T) {
-            float sa = facc_a[tok];
-            float sb = facc_b[tok];
+            float sa = sm.facc[warp][tok][0][lane];
+            float sb = sm.facc[warp][tok][1][lane];
             sa = __fadd_rn(sa, strata::kernels::w32::xor_float(sa, 1));
             sa = __fadd_rn(sa, strata::kernels::w32::xor_float(sa, 2));
             sb = __fadd_rn(sb, strata::kernels::w32::xor_float(sb, 1));
             sb = __fadd_rn(sb, strata::kernels::w32::xor_float(sb, 2));
             if (t4 == 0) {
-                sm.out[tok * kBand + warp * kTile + g] = sa;
-                sm.out[tok * kBand + warp * kTile + g + 8] = sb;
+                const int c = (int) blockIdx.x * kBand + warp * kTile + g;
+                float* dst = partial + ((size_t) split * T + tok) * (size_t) a.m.n;
+                dst[c] = sa;
+                dst[c + 8] = sb;
             }
         }
     }
-    __syncthreads();
+}
 
-    // Output rotation H(y') * svh, optional alpha/bias, one wave per token.
-    if (warp < T) {
-        float v[4];
+// Merge the split-K partials in deterministic split order, then run the output rotation H(raw) * svh with
+// optional alpha/bias. One wave per (Hadamard-128 band, token); grid = (n/128, T).
+__global__ void __launch_bounds__(kWaveLanes) wave32_gemv_reduce_kernel(Wave32Args a, const float* partial,
+                                                                        int splits) {
+    const int lane = (int) threadIdx.x;
+    const int band = (int) blockIdx.x;
+    const int tok = (int) blockIdx.y;
+    const int base = band * kBand;
+    float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = sm.out[warp * kBand + lane * 4 + i];
-        had128_dev(v, lane);
-        const int base = (int) blockIdx.x * kBand;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int c = base + lane * 4 + i;
-            const float sv = strata::kernels::f32_from_f16(a.m.svh[c]);
-            const float b = a.bias != nullptr ? a.bias[c] : 0.0f;
-            a.y[(size_t) warp * a.y_stride + c] =
-                __fmaf_rn(__fmul_rn(a.alpha, v[i]), sv, b);
+    for (int i = 0; i < 4; ++i) v[i] = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float4 pv = reinterpret_cast<const float4*>(
+            partial + ((size_t) s * a.T + tok) * (size_t) a.m.n + base)[lane];
+        if (s == 0) {
+            v[0] = pv.x;
+            v[1] = pv.y;
+            v[2] = pv.z;
+            v[3] = pv.w;
+        } else {
+            v[0] = __fadd_rn(v[0], pv.x);
+            v[1] = __fadd_rn(v[1], pv.y);
+            v[2] = __fadd_rn(v[2], pv.z);
+            v[3] = __fadd_rn(v[3], pv.w);
         }
+    }
+    had128_dev(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = base + lane * 4 + i;
+        const float sv = strata::kernels::f32_from_f16(a.m.svh[c]);
+        const float b = a.bias != nullptr ? a.bias[c] : 0.0f;
+        a.y[(size_t) tok * a.y_stride + c] = __fmaf_rn(__fmul_rn(a.alpha, v[i]), sv, b);
     }
 }
 
@@ -296,14 +509,102 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_reconstruct_inner_kernel(W
     a.dst[(size_t) (r0 + 9) * ds + c0 + 8] = (uint16_t) (f[3] >> 16);
 }
 
+// Per-device SM count cache. Different devices in a layer-split run can report different SM counts, so one global
+// cached value is wrong for the second device; the value is keyed by device and out-of-range/failed queries fall
+// back to 1 safely.
+int sm_count_cached(int device) {
+    if (device < 0 || device >= kMaxDevices) return 1;
+    static std::atomic<int> cache[kMaxDevices] = {};
+    int v = cache[device].load(std::memory_order_relaxed);
+    if (v > 0) return v;
+    int q = 0;
+    if (cudaDeviceGetAttribute(&q, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || q <= 0) {
+        (void) cudaGetLastError();
+        q = 1;
+    }
+    cache[device].store(q, std::memory_order_relaxed);
+    return q;
+}
+
+// Choose the split-K factor. The GEMV grid owns one block per (128-output band, K split); with only n/128
+// blocks the T=1 large-matrix launch ran at ~40% occupancy (~0.45x stream). Split at 128-input chunk
+// boundaries so blocks = bands*splits fills the resident block budget (4 blocks/SM from launch_bounds) with
+// minimal wave tail and negligible partial-buffer traffic. Splits depend only on shape and the current device's
+// SM count (not on T), so T=1 and T=4 on the same device use the identical arithmetic tree and remain bitwise
+// equal; across devices with different SM counts the split count can differ, so cross-device bitwise equality is
+// not guaranteed.
+int choose_splits(const Wave32Args& a, int device) {
+    const int bands = a.m.n / kBand;
+    const int chunks = a.m.k / kChunkInputs;
+    const int resident = 4 * sm_count_cached(device);
+    const int max_splits = chunks < 32 ? chunks : 32;
+    if (max_splits <= 1) return 1;
+    int best = 1;
+    // Normalized time ~ ceil(bands*s / resident) * (chunks / s); minimize batches/s, tie -> smaller s.
+    double best_score = 1e30;
+    for (int s = 1; s <= max_splits; ++s) {
+        const int blocks = bands * s;
+        const int batches = (blocks + resident - 1) / resident;
+        const double score = static_cast<double>(batches) / static_cast<double>(s);
+        if (score < best_score - 1e-12) {
+            best_score = score;
+            best = s;
+        }
+    }
+    return best;
+}
+
 template <int K, int CB>
 bool launch_gemv_k(const Wave32Args& a, cudaStream_t stream) {
-    const dim3 grid((unsigned) (a.m.n / kBand));
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "exl3_wave32 gemv: cudaGetDevice failed\n");
+        return false;
+    }
+    if (device < 0 || device >= kMaxDevices) {
+        std::fprintf(stderr, "exl3_wave32 gemv: device %d outside 0..%d\n", device, kMaxDevices - 1);
+        return false;
+    }
+    const int splits = choose_splits(a, device);
+    const size_t need = (size_t) splits * (size_t) a.T * (size_t) a.m.n;
+    const bool need_xhat = a.xhat == nullptr;
+    const size_t xhat_halfs = need_xhat ? (size_t) a.T * (size_t) a.m.k : 0;
+    const size_t xhat_floats = (xhat_halfs * sizeof(uint16_t) + sizeof(float) - 1) / sizeof(float);
+    float* partial = split_partial_workspace(device, stream, need + xhat_floats);
+    if (partial == nullptr) {
+        std::fprintf(stderr, "exl3_wave32 gemv: split-K workspace allocation failed\n");
+        return false;
+    }
+    Wave32Args ga = a;
+    if (need_xhat) {
+        uint16_t* xh = reinterpret_cast<uint16_t*>(partial + need);
+        const dim3 xgrid((unsigned) ((a.m.k / kChunkInputs + kWarpsPerBlock - 1) / kWarpsPerBlock),
+                         (unsigned) a.T);
+        wave32_gemv_xhat_kernel<<<xgrid, kThreads, 0, stream>>>(a, xh);
+        cudaError_t xe = cudaGetLastError();
+        if (xe != cudaSuccess) {
+            std::fprintf(stderr, "exl3_wave32 gemv xhat K=%d cb=%d launch: %s\n", K, CB,
+                         cudaGetErrorString(xe));
+            return false;
+        }
+        ga.xhat = xh;
+        ga.xhat_stride = a.m.k;
+    }
+    const dim3 grid((unsigned) (a.m.n / kBand), (unsigned) splits);
     const dim3 block(kThreads);
-    wave32_gemv_kernel<K, CB><<<grid, block, 0, stream>>>(a);
-    const cudaError_t e = cudaGetLastError();
+    wave32_gemv_kernel<K, CB><<<grid, block, 0, stream>>>(ga, partial, splits);
+    cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "exl3_wave32 gemv K=%d cb=%d launch: %s\n", K, CB,
+                     cudaGetErrorString(e));
+        return false;
+    }
+    const dim3 rgrid((unsigned) (a.m.n / kBand), (unsigned) a.T);
+    wave32_gemv_reduce_kernel<<<rgrid, kWaveLanes, 0, stream>>>(a, partial, splits);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "exl3_wave32 gemv reduce K=%d cb=%d launch: %s\n", K, CB,
                      cudaGetErrorString(e));
         return false;
     }
