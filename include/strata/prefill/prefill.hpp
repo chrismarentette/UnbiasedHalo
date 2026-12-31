@@ -24,7 +24,7 @@
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
-namespace strata::prefill::exl3 { struct Exl3PrefillHost; struct Exl3DensePrefillHost; }
+namespace strata::prefill::exl3 { struct Exl3PrefillHost; struct Exl3DensePrefillHost; struct Lfm3ModelAttach; }
 
 namespace strata::prefill {
 
@@ -254,6 +254,11 @@ public:
     /// projection bindings + resolve/dequant hooks.  Default-off: no host -> every existing dense projection path
     /// is unchanged/bit-identical.  EXL3 dense layers dispatch resolve -> dequant-once -> existing FP16 Gemm::f16.
     void set_exl3_dense_prefill(const exl3::Exl3DensePrefillHost& host);
+    /// Canonical LFM3 pack loader-host attach (card 1c3dab): wires the loaded dense loader host (with bounded
+    /// scheduled blobs) and, when the pack carries routed-expert layouts, the expert host into this Prefill.
+    /// Default-off: a dense-only attach clears any previously attached expert host (and vice versa); a malformed
+    /// attach returns false without changing the current attachment.  `attach` must outlive this Prefill.
+    bool set_exl3_lfm3_attach(const exl3::Lfm3ModelAttach& attach);
     /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
     /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 3072) instead of 1024.
     /// Before any `bytes_needed` (the ring and the small-chunk buffers follow the limit); `init` also sets it.
