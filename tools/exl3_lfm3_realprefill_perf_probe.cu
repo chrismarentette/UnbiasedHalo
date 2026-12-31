@@ -211,10 +211,12 @@ bool gemm_run(GemmRunner& g, bool bf16, const uint16_t* x, const uint16_t* w, fl
     if (!x || !w || !y || T <= 0 || N <= 0 || K <= 0) { g.err = "gemm bad args"; return false; }
     if (T > INT32_MAX || N > INT32_MAX || K > INT32_MAX) { g.err = "gemm dim overflow"; return false; }
     const float alpha = 1.0f, beta = 0.0f;
-    const hipblasDatatype_t dt = bf16 ? HIP_R_16BF : HIP_R_16F;
+    const hipDataType dt = bf16 ? HIP_R_16BF : HIP_R_16F;
+    const hipDataType ctype = HIP_R_32F;
+    const hipblasComputeType_t ctype_compute = HIPBLAS_COMPUTE_32F;
     const hipblasStatus_t st = hipblasGemmEx(
         g.handle, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, (const void*) w, dt, (int) K,
-        (const void*) x, dt, (int) K, &beta, (void*) y, HIP_R_32F, (int) N, HIPBLAS_COMPUTE_32F,
+        (const void*) x, dt, (int) K, &beta, (void*) y, ctype, (int) N, ctype_compute,
         HIPBLAS_GEMM_DEFAULT);
     if (st != HIPBLAS_STATUS_SUCCESS) {
         g.err = "hipblasGemmEx failed status=" + std::to_string((int) st);
@@ -395,7 +397,8 @@ int main(int argc, char** argv) {
     hipStream_t stream = nullptr;
     hipblasHandle_t handle = nullptr;
     check(hip_ok(hipStreamCreate(&stream), "stream create"), "stream create");
-    check(hip_ok(hipblasCreate(&handle), "hipblas create"), "hipblas create");
+    const hipblasStatus_t hcreate = hipblasCreate(&handle);
+    check(hcreate == HIPBLAS_STATUS_SUCCESS, "hipblas create");
     if (handle) check(hipblasSetStream(handle, stream) == HIPBLAS_STATUS_SUCCESS, "hipblas set stream");
 
     uint16_t* d_w16 = nullptr;

@@ -19,7 +19,7 @@ prevalidation receipt, fail-closed negctls, cold review before node2 MEASURE adm
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_realprefill_perf_probe.cu` | `dbadb4b7c4be83d56ec05f3d341b0bd58c63ed8ad10826f1f3484315b7144101` |
+| `tools/exl3_lfm3_realprefill_perf_probe.cu` | `ce3b404c1c4b995db97497f1d2ec66656988ca85e6b49d7a82f1828234354577` |
 | `tools/exl3_lfm3_realprefill_perf.py` | `9c10ad1f80615dfe881234936e1301a45126117519b16e3b3b120743b42ec28c` |
 | `tools/exl3_lfm3_realprefill_perf_phase.py` | `382f61d1888de7e6ca0022f40af2fd335739ba0fc4e8200affa7a40b4010159e` |
 | `tools/exl3_lfm3_realprefill_perf_prereg.py` | `e08faff52b0b2a3b529b3a5728bb6cfc59ab48423de43d5192403354fae72bf2` |
