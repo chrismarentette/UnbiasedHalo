@@ -3069,10 +3069,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static_cast<Impl*>(raw)->gemm.f16(x, ww, y, T_, N_, K_);
                         return cudaGetLastError() == cudaSuccess;
                     };
+                    const uint8_t* sched_blob = nullptr;
+                    uint64_t sched_bytes = 0;
+                    if (m.exl3_dense_host->scheduled_dense_blob != nullptr) {
+                        if (!m.exl3_dense_host->scheduled_dense_blob(m.exl3_dense_host->ctx, l, role, &sched_blob,
+                                                                     &sched_bytes)) {
+                            e = "prefill: scheduled dense blob lookup failed for " + nm;
+                            return false;
+                        }
+                    }
                     bool handled = false;
                     if (!exl3::try_dispatch_dense_callsite(m.exl3_dense_host.get(), l, role, X, Y, TT, ldx, ldy,
                                                            m.gemm.scratch(), (uint64_t) m.gemm.scratch_elems() * 2u,
-                                                           (void*) m.cs, dops, nullptr, &handled, e))
+                                                           (void*) m.cs, dops, nullptr, &handled, e, sched_blob,
+                                                           sched_bytes))
                         return false;
                     if (handled) return true;
                 }

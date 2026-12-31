@@ -775,6 +775,16 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME exl3_dense_callsite_test COMMAND exl3_dense_callsite_test
            ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
   set_tests_properties(exl3_dense_callsite_test PROPERTIES TIMEOUT 120)
+  # bc7a5a: dense-EXL3 MLP full-path host test (loader host + scheduled blobs + callsite + named runtime/planted
+  # negctls; source wiring check against prefill.cpp)
+  add_executable(exl3_dense_mlp_fullpath_test
+           tests/prefill/exl3_dense_mlp_fullpath_test.cpp src/prefill/exl3_dense_loader_host.cpp
+           src/prefill/exl3_dense_callsite.cpp src/prefill/exl3_dense_wiring.cpp
+           src/prefill/exl3_dense_dispatch.cpp src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_dense_mlp_fullpath_test PRIVATE include)
+  add_test(NAME exl3_dense_mlp_fullpath_test COMMAND exl3_dense_mlp_fullpath_test
+           --prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+  set_tests_properties(exl3_dense_mlp_fullpath_test PROPERTIES TIMEOUT 120)
   # e52156: production EXL3 prefill wiring (per-expert + F16A small seams, mixed-v8 peer/cache refusals, negctls)
   add_executable(exl3_prefill_wiring_test
            tests/prefill/exl3_prefill_wiring_test.cpp src/prefill/exl3_prefill_wiring.cpp
@@ -1293,10 +1303,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp
     src/prefill/exl3_prefill_wiring.cpp src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
     src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_callsite.cpp
+    src/prefill/exl3_dense_loader_host.cpp
     src/core/exl3_pack.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
+    # bc7a5a: gfx1151 device dense EXL3 dequant-once FP16 hook (HIP only; tiny/device gate compiles it explicitly)
+    target_sources(strata_prefill PRIVATE src/kernels/exl3_dense_dequant_f16.cu)
   endif()
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})

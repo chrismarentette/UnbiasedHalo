@@ -108,6 +108,11 @@ struct Exl3DensePrefillHost {
     /// Dequantize one dense EXL3 matrix into FP16 engine row layout w16[n][k].  Called ONCE per chunk.
     bool (*dequant_dense_f16)(void* ctx, const uint8_t* blob, const DenseDequantLayout& lay, uint16_t* w16,
                               void* stream) = nullptr;
+    /// Optional engine-scheduled blob lookup (loader host staged blob / device pointer).  Returns true with
+    /// *blob=nullptr,*bytes=0 when no blob is scheduled; false on lookup error.  When non-null the prefill call site
+    /// passes the scheduled pointer/bytes into try_dispatch_dense_callsite/dispatch_dense_projection.
+    bool (*scheduled_dense_blob)(void* ctx, int64_t layer, DenseProjectionRole role, const uint8_t** blob,
+                                 uint64_t* bytes) = nullptr;
 };
 
 /// One dense projection invocation at the engine call site (row-contiguous engine buffers, matching PromptRun).

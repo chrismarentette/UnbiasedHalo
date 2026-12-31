@@ -6,12 +6,14 @@ namespace strata::prefill::exl3 {
 bool try_dispatch_dense_callsite(const Exl3DensePrefillHost* host, int64_t layer, DenseProjectionRole role,
                                  const uint16_t* x, float* y, int64_t rows, int64_t ldx, int64_t ldy,
                                  uint16_t* w16, uint64_t w_capacity_bytes, void* stream, const Exl3EngineOps& ops,
-                                 DenseRunStats* stats, bool* handled, std::string& err) {
+                                 DenseRunStats* stats, bool* handled, std::string& err,
+                                 const uint8_t* scheduled_blob, uint64_t scheduled_blob_bytes) {
     if (stats) *stats = DenseRunStats{};
     if (handled) *handled = false;
     err.clear();
     if (host == nullptr) return true;   // default-off: no host attached, existing path unchanged
-#if !defined(STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE)
+#if !defined(STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE) && \
+    !defined(STRATA_NEGCTL_EXL3_DENSE_FULLPATH_SKIP_HOST_VALIDATE)
     if (!validate_dense_prefill_host(*host, err)) return false;
 #endif
     const DenseLayerBinding* binding = nullptr;
@@ -42,7 +44,8 @@ bool try_dispatch_dense_callsite(const Exl3DensePrefillHost* host, int64_t layer
               dense_projection_role_name(role);
         return false;
     }
-#if defined(STRATA_NEGCTL_EXL3_DENSE_CALLSITE_MLP_FALLBACK)
+#if defined(STRATA_NEGCTL_EXL3_DENSE_CALLSITE_MLP_FALLBACK) || \
+    defined(STRATA_NEGCTL_EXL3_DENSE_FULLPATH_MLP_FALLBACK)
     // Planted negative control: silently fall back to the native path for MLP dense roles.
     if (role == DenseProjectionRole::MlpGate || role == DenseProjectionRole::MlpUp ||
         role == DenseProjectionRole::MlpDown) {
@@ -60,8 +63,11 @@ bool try_dispatch_dense_callsite(const Exl3DensePrefillHost* host, int64_t layer
     run.w_capacity_bytes = w_capacity_bytes;
     run.y = y;
     run.stream = stream;
+    run.scheduled_blob = scheduled_blob;
+    run.scheduled_blob_bytes = scheduled_blob_bytes;
 
-#if defined(STRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW)
+#if defined(STRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW) || \
+    defined(STRATA_NEGCTL_EXL3_DENSE_FULLPATH_DEQUANT_PER_ROW)
     // Planted negative control: dispatch one activation row at a time (dequantizes once per row).
     DenseRunStats total;
     std::string rerr;

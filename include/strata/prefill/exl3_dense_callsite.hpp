@@ -54,6 +54,7 @@ inline bool dense_callsite_role_active(const DenseLayerBinding* binding, DensePr
 bool try_dispatch_dense_callsite(const Exl3DensePrefillHost* host, int64_t layer, DenseProjectionRole role,
                                  const uint16_t* x, float* y, int64_t rows, int64_t ldx, int64_t ldy,
                                  uint16_t* w16, uint64_t w_capacity_bytes, void* stream, const Exl3EngineOps& ops,
-                                 DenseRunStats* stats, bool* handled, std::string& err);
+                                 DenseRunStats* stats, bool* handled, std::string& err,
+                                 const uint8_t* scheduled_blob = nullptr, uint64_t scheduled_blob_bytes = 0);
 
 }  // namespace strata::prefill::exl3
