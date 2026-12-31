@@ -46,7 +46,7 @@ prevalidation receipt with `compile_jobs` for node2 pack-queue; cold review befo
 | File | sha256 |
 |---|---|
 | `tools/exl3_expert_offload_decode_cache_prefetch_r56.py` | `1064c5e64a6c324a050743a074bdc0a7a98c352342f6e4869ed0a9556db0e9e8` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r56_probe.cu` | `371ac6b3251c5cd2aa848af6b97935a29acbce3b46071c1337118938dde526a1` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r56_probe.cu` | `1cae22c2dec474cfd016775075b5ac624c804eb031356e69cad20170c7046742` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r56_phase.py` | `8b5badedb0986d6fb5e45e33f82f75ef54b381b056708866a2b2679c4376fca5` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r56_prereg.py` | `a488982d4c095c263303eab23f945a1ddbcd10392ac2d80045d3263320df997b` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r56_prevalidate.py` | `eadd1284543339b0f12d989158b5e9e7660ec455c78c20e45f8e23a24a902428` |
