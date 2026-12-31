@@ -47,7 +47,7 @@ prevalidation receipt with `compile_jobs` for node2 pack-queue; cold review befo
 | `tools/exl3_expert_offload_decode_cache_prefetch_r21_probe.cu` | `d29fcea1c8287fd034e9a603a88b1665ffde7278afa655c00425275cfd71ef32` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r21_phase.py` | `fedaf1708033ca9a9ed7bd84754bd2d09f62ecc30c1b71198229cdac5e154fef` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r21_prereg.py` | `e7e37e35faee1f447dc803a23ef534325b475b9aa472d0110c96136aaa9eb7c4` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r21_prevalidate.py` | `864063d0569858612934321e166d8dc1571e03482396d40cf619a1da96dd3484` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r21_prevalidate.py` | `86a84951dec10ba0cbabdc3e268cee8cf293ac786a9c2efbd5315da70f65b145` |
 | `tools/test_exl3_expert_offload_decode_cache_prefetch_r21.py` | `0d2f375c4fe032ba7042d14a0689443ab47723c4205c93cdebaf0545715da6b1` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r16.py` | `77aaf6a4ed5ee6aed446d29ab09e7b1c19249cdfba7bb28467001d32eca1a697` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r16_probe.cu` | `3921b72aeda1d3916db5d5aafd5d201b66afe5ba67e33690d8c64cc3044f6bd1` |
@@ -352,7 +352,8 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   libhipblas negctl, parallel setup (`setup_s`/`threads`, node3 jobs capped <= 6), host-only literal
   planted-macro rc1 smoke (12/12), and `compile_jobs` (`id`, `n_tu`, `est_wall_s`, `s1_receipt`, `cmd`, `cwd`)
   reported for the node2 pack-queue full_compile BUILD job (25 TUs: 12 core + probe + 12 planted; 13 binaries),
-  with base UH main source sha `33e01ca0c4888729a1e66cf71e59727cc3b7ecc1` recorded in the receipt and
+  with base UH main source sha `33e01ca0c4888729a1e66cf71e59727cc3b7ecc1` and actual current HEAD
+  commit `source_head` (`git rev-parse HEAD` recorded at receipt time) recorded in the receipt and
   compile_jobs.  S1 receipt is `ok:true`, `compile_mode:"lightweight_node3_prevalidation"`,
   `admission_ready:false`; it is sha-bound and copied to
   `~/scratch/unbiased-halo/11d742-expert-offload-decode-cache-prefetch-r21/prevalidation/<tool_sha>.json`

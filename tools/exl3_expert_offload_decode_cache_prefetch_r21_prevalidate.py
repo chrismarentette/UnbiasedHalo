@@ -38,6 +38,21 @@ HIPCC_JIG = pathlib.Path(os.environ.get("HIPCC_PREP_CHECK_JIG") or
 PROBE_CU_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r21_probe.cu"
 VALIDATOR_VERSION = "exl3-expert-offload-decode-cache-prefetch-r21-prevalidate-v1"
 BASE_MAIN_SHA = "33e01ca0c4888729a1e66cf71e59727cc3b7ecc1"
+
+
+def _git_head_sha() -> str:
+    try:
+        cp = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True,
+                            text=True, timeout=15)
+        h = (cp.stdout or "").strip()
+        if cp.returncode == 0 and len(h) == 40 and all(c in "0123456789abcdef" for c in h):
+            return h
+    except Exception:
+        pass
+    return ""
+
+
+SOURCE_HEAD = _git_head_sha()
 NODE3_DEVKIT = pathlib.Path(os.environ.get("NODE3_ROCM_DEVKIT") or
                             os.path.expanduser("~/scratch/house/node3-rocm-devkit"))
 NODE3_SDK = NODE3_DEVKIT / "install"
@@ -810,6 +825,7 @@ def main() -> int:
         "kind": "exl3-expert-offload-decode-cache-prefetch-r21-prevalidation",
         "validator_version": VALIDATOR_VERSION,
         "base_main_sha": BASE_MAIN_SHA,
+        "source_head": SOURCE_HEAD,
         "pass_class": "MEASURE", "throughput_claims": True,
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": os.uname().nodename, "root": str(ROOT),
@@ -826,6 +842,7 @@ def main() -> int:
             "n_binaries": 1 + len(PLANTED_MACROS),
             "est_wall_s": 30.0,
             "base_main_sha": BASE_MAIN_SHA,
+            "source_head": SOURCE_HEAD,
             "build_cmd": "ROCM_PATH=/home/ctmar/rocm/install HIP_PLATFORM=amd BUILD_JOBS=30 python3 tools/exl3_expert_offload_decode_cache_prefetch_r21_phase.py --phase build --root <node2-snapshot> --build-dir <gate>/bin --gate-out <gate>",
             "s1_receipt": {"kind": "exl3-expert-offload-decode-cache-prefetch-r21-prevalidation",
                            "ok": bool(ok_all and s1_smoke.get("ok") is True),
@@ -853,9 +870,11 @@ def main() -> int:
             "cwd": str(ROOT),
             "base_main_sha": BASE_MAIN_SHA,
             "source_main_sha": BASE_MAIN_SHA,
+            "source_head": SOURCE_HEAD,
         }],
         "s1_receipt": {
             "ok": bool(ok_all and h_ok and s1_smoke.get("ok")),
+            "source_head": SOURCE_HEAD,
             "role": "node3",
             "hipcc_compile_only_ok": bool(h_ok),
             "planted_macro_rc1_smoke_ok": bool(s1_smoke.get("ok")),
@@ -891,6 +910,7 @@ def main() -> int:
     out_path.write_text(json.dumps(rec, indent=1, sort_keys=True, allow_nan=False) + "\n")
     back = json.loads(out_path.read_text())
     rt_ok = (back.get("ok") is ok_all and back["scripts"]["tool"]["sha256"] == script_sha and
+             bool(SOURCE_HEAD) and back.get("source_head") == SOURCE_HEAD and
              back.get("admission_ready") is False and
              (back.get("hipcc_compile_only") or {}).get("ok") is True and
              (back.get("hipcc_compile_only") or {}).get("probe_sha256") == probe_sha and
