@@ -370,6 +370,22 @@ void test_guards_and_fail_closed() {
               nt.resolve_calls == 0,
           "non-EXL3 layer resolves as fallback with no hook calls [" + err + "]");
 
+    // Forged caller-supplied summary on a mixed v8 table is rejected; policy verdicts use recomputed summary.
+    {
+        std::vector<Exl3PrefillLayerBinding> forged = mixed.bindings;
+        forged[0].v8_summary.uniform_types = true;
+        forged[0].v8_summary.uniform_blob_bytes = true;
+        forged[0].v8_summary.contiguous = true;
+        forged[0].v8_summary.uniform_stride = true;
+        forged[0].v8_summary.has_variable_rate = false;
+        Exl3PrefillHost fhost = host;
+        fhost.layers = forged.data();
+        err.clear();
+        check(!validate_exl3_prefill_host(fhost, false, false, err) &&
+                  err.find("summary") != std::string::npos,
+              "forged uniform summary on mixed v8 rejected fail-closed [" + err + "]");
+    }
+
     // Scheduling/cache preconditions: mixed-v8 refuses active engine staging/cache + uniform cache open;
     // uniform v8 requires exact engine blob byte match; uniform peer/cache allowed.
     {
