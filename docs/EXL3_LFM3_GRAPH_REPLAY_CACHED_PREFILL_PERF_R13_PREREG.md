@@ -38,9 +38,9 @@ pack-queue (source head `8548e0b99ccf943917c6c471431b9d398ddc8516`).
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r13.py` | `bd248e65a80cac47a9a9ba87d7533eefaf03056b164dafdb7d582a0b8fdcfdf3` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r13_probe.cu` | `6746f3c8b96d0cd557e4398b33bbc866c46c5623f9c9232ac60361def7a7141f` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r13_phase.py` | `636856e77df24c836a1a6b80f5ccec398fb62c41eeeeed0c8e0fb5a02dab22fc` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r13_prereg.py` | `e70c7a5cd1c98e5f0852055469c800452c89a732067f6c2540bb6eb038e6a175` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r13_prevalidate.py` | `ce8b250a734b5f8276dbe5b38eccea3c96cd02921ae99c7b25cc296fc3eab3a3` |
-| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r13.py` | `de839159ec3177953164ac9a43598da7bd196c1a71e2798390bf474e6ad3613a` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r13_prereg.py` | `030a9931c6fb81cbec8c85ca57f7db88a9e5da2e6e99a986b99c6c151cd85174` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r13_prevalidate.py` | `743fa31f3bb76a48c1f19b7147a51ec7ea85a0a47996d7e11606c1514cc0faec` |
+| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r13.py` | `d5ad0da96888fe0fb60673a0b5e2302494f25c1f825ac14d7ca0b50a9068c969` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |

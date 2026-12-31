@@ -239,7 +239,7 @@ def main(argv=None) -> int:
     import exl3_lfm3_realprefill as B  # noqa: E402
     import exl3_lfm3_graph_replay_cached_prefill_perf_r13 as A  # noqa: E402
     import exl3_lfm3_graph_replay_cached_prefill_perf_r13_phase as PH  # noqa: E402
-    from test_exl3_lfm3_graph_replay_cached_prefill_perf_r13 import cached_block, good_receipt  # noqa: E402
+    from test_exl3_lfm3_graph_replay_cached_prefill_perf_r13 import cached_block, good_receipt, assembled_receipt_for_probe  # noqa: E402
 
     script_sha = sha256_file(TOOL)
     checks = []
@@ -694,6 +694,29 @@ def main(argv=None) -> int:
             d = copy.deepcopy(raw_probe)
             mut(d)
             add(name, not A.validate_probe_obj(d)[0])
+
+        # gate-assembly regression: assembled graph/cached dicts must carry multi_repeat fields from probe
+        with tempfile.TemporaryDirectory() as atd:
+            aprobe = {"ok": True, "graph": {"ok": True, "multi_repeat_parity": True,
+                       "multi_repeat_rounds": A.PREFILL_REPEATS},
+                      "cached": cached_block(M, tokens), "parity": {}, "selection": {"matrices": M},
+                      "measure": {}, "negctls": {"cases": []}}
+            arec = assembled_receipt_for_probe(atd, aprobe)
+            add("assembled_graph_multi_repeat_fields",
+                arec["graph"].get("multi_repeat_parity") is True and
+                arec["graph"].get("multi_repeat_rounds") == A.PREFILL_REPEATS)
+            add("assembled_cached_multi_repeat_fields",
+                arec["cached"].get("multi_repeat_parity") is True and
+                arec["cached"].get("multi_repeat_rounds") == A.PREFILL_REPEATS)
+            badp = copy.deepcopy(aprobe)
+            badp["graph"]["multi_repeat_parity"] = False
+            badp["graph"].pop("multi_repeat_rounds")
+            brec = assembled_receipt_for_probe(atd, badp)
+            add("assembled_graph_multi_repeat_false_or_missing_refused",
+                brec["graph"].get("multi_repeat_parity") is False and
+                brec["graph"].get("multi_repeat_rounds") is None and
+                arec["graph"].get("multi_repeat_parity") is True and
+                arec["graph"].get("multi_repeat_rounds") == A.PREFILL_REPEATS)
 
         rc, o, e = run([sys.executable, str(TOOL), "--phase", "select", "--pack",
                         str(tmpdir / "missing.exl3pack")], 60)

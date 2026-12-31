@@ -551,6 +551,8 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "replay_repeat_bitwise": probe_g.get("replay_repeat_bitwise"),
         "eager_repeat_bitwise": probe_g.get("eager_repeat_bitwise"),
         "replay_repeats": probe_g.get("replay_repeats"),
+        "multi_repeat_parity": probe_g.get("multi_repeat_parity"),
+        "multi_repeat_rounds": probe_g.get("multi_repeat_rounds"),
         "capture_zone": probe_g.get("capture_zone"),
         "hooks": probe_g.get("hooks"),
         "parity": probe.get("parity"),

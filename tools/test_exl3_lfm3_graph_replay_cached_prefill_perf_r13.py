@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -166,6 +167,37 @@ def good_receipt():
         "outer_gpu_gate_receipt": f"{A.EXPECTED_GATE}--driver-all.json",
         "outer_gpu_gate_receipt_role": A.OUTER_ROLE,
     }
+
+
+def assembled_receipt_for_probe(tmpdir, probe_raw):
+    """Build a minimal gate_out tree and run the driver's real gate assembly (card d6959f regression)."""
+    import exl3_lfm3_graph_replay_cached_prefill_perf_r13_prereg as PR
+    gd = pathlib.Path(tmpdir)
+    gd.mkdir(parents=True, exist_ok=True)
+    (gd / "parity_phase.json").write_text(json.dumps({"ok": True, "prefill": {}, "pack_sha256": "0" * 64}))
+    (gd / "exl3_lfm3_graph_replay_cached_prefill_perf_r13_measure.json").write_text(
+        json.dumps({"ok": True, "probe": probe_raw, "probe_rc": 0}))
+    (gd / "planted_phase.json").write_text(json.dumps({
+        "ok": True,
+        "planted": [{"name": n, "rc": 1, "ok": True} for n in A.PLANTED_NEGCTLS],
+        "parity_planted": [{"name": n, "rc": 1, "ok": True} for n in B.PLANTED_NEGCTLS],
+    }))
+    (gd / "isolation.json").write_text(json.dumps({
+        "isolation_verified": True, "cleanup_verified": True, "hud_paused": True,
+        "hud_restored": True, "targets_clear": True, "enter_rc": 0, "status_rc": 0,
+        "hud_stop_rc": 0, "exit_rc": 0, "hud_start_rc": 0, "stopped_services": [],
+        "covered_phases": ["parity", "planted", "measure"], "window_ack": "GO-d6959f-test",
+        "utc": "2026-12-31T16:00:00Z"}))
+    (gd / f"{A.EXPECTED_GATE}--measure.json").write_text(json.dumps({
+        "exit_code": 0, "samples_n": 1, "psi_mem_avg10_max": 0.0,
+        "mem_available_min_gib": 50.0, "gpu_busy_pct": {"mean": 50.0},
+        "gpu_active_ratio": 0.9, "flags": []}))
+    (gd / "prevalidation_receipt.json").write_text(json.dumps({
+        "ok": True, "admission_ready": True, "compile_mode": "full_compile",
+        "script_sha256": "0" * 64,
+        "prereg_sha256": A.sha256_file(A.PREREG) if A.PREREG.is_file() else "0" * 64}))
+    out, _ok = PR.assemble_gate_receipt(gd, pathlib.Path(ROOT), str(gd / "prevalidation_receipt.json"))
+    return json.loads(out.read_text())
 
 
 class GraphReplayCachedPrefillR13Tests(unittest.TestCase):
@@ -423,6 +455,32 @@ class GraphReplayCachedPrefillR13Tests(unittest.TestCase):
             d = copy.deepcopy(g)
             mut(d)
             self.assertFalse(A.validate_gate_receipt_obj(d)[0], name)
+
+    def test_assemble_gate_receipt_preserves_multi_repeat_fields(self):
+        M = 13
+        cached = cached_block(M, A.TOTAL_TOKENS)
+        raw = {
+            "ok": True, "graph": {"ok": True, "multi_repeat_parity": True,
+                                  "multi_repeat_rounds": A.PREFILL_REPEATS},
+            "cached": cached, "parity": {}, "selection": {"matrices": M},
+            "measure": {}, "negctls": {"cases": []},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            rec = assembled_receipt_for_probe(td, raw)
+            self.assertIs(rec["graph"]["multi_repeat_parity"], True)
+            self.assertEqual(rec["graph"]["multi_repeat_rounds"], A.PREFILL_REPEATS)
+            self.assertIs(rec["cached"]["multi_repeat_parity"], True)
+            self.assertEqual(rec["cached"]["multi_repeat_rounds"], A.PREFILL_REPEATS)
+            bad = copy.deepcopy(raw)
+            bad["graph"]["multi_repeat_parity"] = False
+            bad["graph"].pop("multi_repeat_rounds")
+            rec_bad = assembled_receipt_for_probe(td, bad)
+            self.assertIs(rec_bad["graph"]["multi_repeat_parity"], False)
+            self.assertIsNone(rec_bad["graph"]["multi_repeat_rounds"])
+            self.assertIn("multi_repeat_parity", rec["graph"])
+            self.assertIn("multi_repeat_rounds", rec["graph"])
+            self.assertIn("multi_repeat_parity", rec["cached"])
+            self.assertIn("multi_repeat_rounds", rec["cached"])
 
     def test_probe_receipt_roundtrip(self):
         M = 13
