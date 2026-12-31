@@ -17,8 +17,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
 
 #include "strata/kernels/wave32_xor.hpp"
 
@@ -38,25 +42,99 @@ struct BlockSmem {
     float facc[kWarpsPerBlock][kMaxVerifyT][2][kWaveLanes];
 };
 
-// Split-K partial-sum workspace. The launcher caches one device buffer and grows it on demand; calls are
-// serialized on the caller's stream (the same buffer is reused by repeated launches in a stream, and a resize
-// synchronizes the device before freeing the old buffer). No caller-visible API change.
-float* g_split_partial = nullptr;
-size_t g_split_partial_floats = 0;
+// Split-K partial-sum workspace. One buffer per (device, stream): launches on one stream run in order, so a
+// stream reuses its buffer with no sync, and two streams (or two devices) never share one. The cache is guarded by
+// a mutex so concurrent host threads cannot clobber a slot; no caller-visible API change. Growth allocates a new
+// buffer and retires the old one instead of synchronizing the device (a growth sync would block unrelated streams
+// and is illegal during graph capture); doubling keeps a slot's retired buffers smaller than its live one. Failed
+// growth is not cached (caller sees the diagnostic and returns false). All live and retired buffers are freed by
+// an atexit handler (bounded leak fix). Pre-warm the workspace size before capturing a stream into a graph: a
+// cudaMalloc cannot run inside capture, while a warm slot never allocates.
+constexpr int kMaxDevices = 64;
 
-float* split_partial_workspace(size_t floats) {
-    if (g_split_partial != nullptr && floats <= g_split_partial_floats) return g_split_partial;
-    if (g_split_partial != nullptr) {
-        (void) cudaDeviceSynchronize();
-        (void) cudaFree(g_split_partial);
-        g_split_partial = nullptr;
-        g_split_partial_floats = 0;
+struct SplitWorkspaceCache {
+    struct Slot {
+        int device;
+        cudaStream_t stream;
+        float* ptr;
+        size_t floats;
+    };
+    struct Retired {
+        int device;
+        float* ptr;
+    };
+    std::mutex mu;
+    std::vector<Slot> slots;
+    std::vector<Retired> retired;
+    bool atexit_registered = false;
+};
+
+SplitWorkspaceCache& split_workspace_cache() {
+    static SplitWorkspaceCache cache;
+    return cache;
+}
+
+void free_split_workspace_at_exit() {
+    SplitWorkspaceCache& cache = split_workspace_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    int current = -1;
+    auto release = [&](int device, float* ptr) {
+        if (ptr == nullptr) return;
+        if (device != current) {
+            if (cudaSetDevice(device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            current = device;
+        }
+        (void) cudaFree(ptr);
+        (void) cudaGetLastError();
+    };
+    for (auto& s : cache.slots) {
+        release(s.device, s.ptr);
+        s.ptr = nullptr;
+        s.floats = 0;
     }
+    for (const auto& r : cache.retired) release(r.device, r.ptr);
+    cache.retired.clear();
+    cache.slots.clear();
+}
+
+float* split_partial_workspace(int device, cudaStream_t stream, size_t floats) {
+    if (device < 0 || device >= kMaxDevices || floats == 0 || floats > SIZE_MAX / sizeof(float)) return nullptr;
+    SplitWorkspaceCache& cache = split_workspace_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (!cache.atexit_registered) {
+        cache.atexit_registered = true;
+        std::atexit(free_split_workspace_at_exit);
+    }
+    SplitWorkspaceCache::Slot* slot = nullptr;
+    for (auto& s : cache.slots) {
+        if (s.device == device && s.stream == stream) {
+            slot = &s;
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        cache.slots.push_back(SplitWorkspaceCache::Slot{device, stream, nullptr, 0});
+        slot = &cache.slots.back();
+    }
+    if (slot->ptr != nullptr && floats <= slot->floats) return slot->ptr;
+    size_t want = slot->floats > 0 ? slot->floats * 2 : floats;
+    if (want < floats) want = floats;
     void* p = nullptr;
-    if (cudaMalloc(&p, floats * sizeof(float)) != cudaSuccess) return nullptr;
-    g_split_partial = static_cast<float*>(p);
-    g_split_partial_floats = floats;
-    return g_split_partial;
+    if (cudaMalloc(&p, want * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        want = floats;
+        if (cudaMalloc(&p, want * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+    }
+    if (slot->ptr != nullptr) cache.retired.push_back(SplitWorkspaceCache::Retired{device, slot->ptr});
+    slot->ptr = static_cast<float*>(p);
+    slot->floats = want;
+    return slot->ptr;
 }
 
 __device__ __forceinline__ uint32_t h2u(__half2 h) {
@@ -388,27 +466,34 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_reconstruct_inner_kernel(W
     a.dst[(size_t) (r0 + 9) * ds + c0 + 8] = (uint16_t) (f[3] >> 16);
 }
 
-int sm_count_cached() {
-    static int n = 0;
-    if (n <= 0) {
-        int dev = 0;
-        (void) cudaGetDevice(&dev);
-        int v = 0;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) v = 1;
-        n = v;
+// Per-device SM count cache. Different devices in a layer-split run can report different SM counts, so one global
+// cached value is wrong for the second device; the value is keyed by device and out-of-range/failed queries fall
+// back to 1 safely.
+int sm_count_cached(int device) {
+    if (device < 0 || device >= kMaxDevices) return 1;
+    static std::atomic<int> cache[kMaxDevices] = {};
+    int v = cache[device].load(std::memory_order_relaxed);
+    if (v > 0) return v;
+    int q = 0;
+    if (cudaDeviceGetAttribute(&q, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || q <= 0) {
+        (void) cudaGetLastError();
+        q = 1;
     }
-    return n;
+    cache[device].store(q, std::memory_order_relaxed);
+    return q;
 }
 
 // Choose the split-K factor. The GEMV grid owns one block per (128-output band, K split); with only n/128
 // blocks the T=1 large-matrix launch ran at ~40% occupancy (~0.45x stream). Split at 128-input chunk
 // boundaries so blocks = bands*splits fills the resident block budget (4 blocks/SM from launch_bounds) with
-// minimal wave tail and negligible partial-buffer traffic. Splits depend only on shape, so T=1 and T=4 use
-// the identical arithmetic tree and remain bitwise equal.
-int choose_splits(const Wave32Args& a) {
+// minimal wave tail and negligible partial-buffer traffic. Splits depend only on shape and the current device's
+// SM count (not on T), so T=1 and T=4 on the same device use the identical arithmetic tree and remain bitwise
+// equal; across devices with different SM counts the split count can differ, so cross-device bitwise equality is
+// not guaranteed.
+int choose_splits(const Wave32Args& a, int device) {
     const int bands = a.m.n / kBand;
     const int chunks = a.m.k / kChunkInputs;
-    const int resident = 4 * sm_count_cached();
+    const int resident = 4 * sm_count_cached(device);
     const int max_splits = chunks < 32 ? chunks : 32;
     if (max_splits <= 1) return 1;
     int best = 1;
@@ -428,9 +513,19 @@ int choose_splits(const Wave32Args& a) {
 
 template <int K, int CB>
 bool launch_gemv_k(const Wave32Args& a, cudaStream_t stream) {
-    const int splits = choose_splits(a);
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "exl3_wave32 gemv: cudaGetDevice failed\n");
+        return false;
+    }
+    if (device < 0 || device >= kMaxDevices) {
+        std::fprintf(stderr, "exl3_wave32 gemv: device %d outside 0..%d\n", device, kMaxDevices - 1);
+        return false;
+    }
+    const int splits = choose_splits(a, device);
     const size_t need = (size_t) splits * (size_t) a.T * (size_t) a.m.n;
-    float* partial = split_partial_workspace(need);
+    float* partial = split_partial_workspace(device, stream, need);
     if (partial == nullptr) {
         std::fprintf(stderr, "exl3_wave32 gemv: split-K workspace allocation failed\n");
         return false;

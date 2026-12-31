@@ -6,10 +6,13 @@ T=4 was 376.27 GB/s (1.643x). Root cause: the GEMV grid had only n/128 = 64 bloc
 (512 waves) against a 160-block resident budget (16 waves/SIMD), so T=1 ran at ~40% occupancy with too little
 memory-level parallelism; T=4's weight-read throughput was the same ~100 GB/s (its 1.64x ratio only reflects the
 benchmark's per-token byte scaling). The split-K rework on branch `feat/w2c-t1-bandwidth` (card `w2c-t1-bandwidth`,
-off `8a780bba6`) partitions the 128-input chunks into `splits` contiguous ranges (shape-only choice, e.g. 5 for
-the large matrix → 320 blocks, two full 160-block waves) and merges partials in a deterministic split-order
-reduction kernel before the output rotation; T=1 and T=4 use the identical arithmetic tree, so the T=4==T=1
-bitwise gate is preserved. Node3 ROCm-devkit compile-only fatbin/assembly gate now covers all 49 kernels:
+off `8a780bba6`) partitions the 128-input chunks into `splits` contiguous ranges (choice depends on shape and the
+current device's runtime SM count, e.g. 5 for the large matrix on a 40-SM device → 320 blocks, two full
+160-block waves)
+and merges partials in a deterministic split-order reduction kernel before the output rotation; T=1 and T=4 on
+the same device use the identical arithmetic tree, so the same-device T=4==T=1 bitwise gate is preserved
+(cross-device bitwise equality is not guaranteed because the SM count can change the split factor). Node3
+ROCm-devkit compile-only fatbin/assembly gate now covers all 49 kernels:
 **max VGPR 55, 0 VGPR/SGPR spills, ScratchSize 0, no dynamic stack, wave32=true, max LDS 11264 B**. Host
 parity/negctls/ASAN/UBSAN/check_switches/prereg dry-run PASS on node3; node2 W2c parity/bench re-run and cold
 review are still pending (no node2 GPU work).
@@ -75,14 +78,18 @@ modified. Format/geometry inherited from `docs/STQ-TRELLIS-FEASIBILITY.md` §8 a
   K=4 keeps its unrolled register/shuffle slice path.
 - Split-K T=1 bandwidth rework (card `w2c-t1-bandwidth`): the GEMV grid is `(n/128, splits)` blocks, where each
   block processes a contiguous chunk range `[floor(chunks*s/splits), floor(chunks*(s+1)/splits))` and writes one
-  raw partial value per output column/token to a launcher-cached device workspace (no caller API change). A
+  raw partial value per output column/token to a launcher-cached workspace keyed per (device, stream; guarded by a
+  mutex, grown by allocation with old buffers retired — no `cudaDeviceSynchronize()` — and freed at process
+  exit; no caller API change). A
   second `wave32_gemv_reduce_kernel`, one 32-lane wave per (band, token), sums the partials in split order and
-  runs the identical Hadamard-128 output rotation/epilogue. `splits` depends only on `(k, n)` and is chosen to
+  runs the identical Hadamard-128 output rotation/epilogue. `splits` depends on `(k, n)` and the current
+  device's runtime SM count, and is chosen to
   minimize the normalized block-wave cost (`ceil(bands*s / (4*SMs)) / s`, capped at 32): for the large
-  16384x8192 gate matrix that gives `splits=5` → 320 blocks (2 x 160-block full-occupancy waves) instead of 64.
-  Lane decode, FP16x2 per-chunk accumulation, quartet xor1/xor2 reduction, and T=4/T=1 per-token bitwise
-  equality are unchanged; only the FP32 chunk-partial association across splits changes (well inside the 1e-3
-  device-vs-model gate).
+  16384x8192 gate matrix on a 40-SM device that gives `splits=5` → 320 blocks (2 x 160-block full-occupancy
+  waves) instead of 64. Because the split count is device-dependent, bitwise outputs can vary across devices with
+  different SM counts; on one device T=1 and T=4 still share the identical arithmetic tree and bitwise
+  equality. Lane decode, FP16x2 per-chunk accumulation, and quartet xor1/xor2 reduction are unchanged; only the
+  FP32 chunk-partial association across splits changes (well inside the 1e-3 device-vs-model gate).
 - Odd half-step `k2=3/5/7` is valid in the portable reference (`lane_frag_generic`, `PackedExpertHook`) but is
   **not** in the native Wave32 GPU dispatch; `supported_wave32` requires integer K=1..8 (`k2` even 2..16).
 
