@@ -748,6 +748,14 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(exl3_w3_integration_test PRIVATE include tests/prefill)
   add_test(NAME exl3_w3_integration_test COMMAND exl3_w3_integration_test)
   set_tests_properties(exl3_w3_integration_test PROPERTIES TIMEOUT 120)
+  # d5f825: dense non-expert EXL3 matrix dispatch seam (resolve/validate by name -> dequant-once FP16 row layout
+  # -> existing FP16 GEMM hook + CPU reference + fail-closed negctls)
+  add_executable(exl3_dense_dispatch_test
+           tests/prefill/exl3_dense_dispatch_test.cpp src/prefill/exl3_dense_dispatch.cpp
+           src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_dense_dispatch_test PRIVATE include)
+  add_test(NAME exl3_dense_dispatch_test COMMAND exl3_dense_dispatch_test)
+  set_tests_properties(exl3_dense_dispatch_test PROPERTIES TIMEOUT 120)
   # e52156: production EXL3 prefill wiring (per-expert + F16A small seams, mixed-v8 peer/cache refusals, negctls)
   add_executable(exl3_prefill_wiring_test
            tests/prefill/exl3_prefill_wiring_test.cpp src/prefill/exl3_prefill_wiring.cpp
