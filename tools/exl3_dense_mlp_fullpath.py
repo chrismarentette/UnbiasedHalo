@@ -59,7 +59,23 @@ THRESHOLDS = {
     "switches_ceiling": 852,
     "new_env_switches_allowed": 0,
 }
-VALIDATOR_VERSION = "exl3-dense-mlp-fullpath-prevalidate-v1"
+RUNTIME_NEGCTLS = [
+    "missing_pack", "truncated_pack", "missing_descriptor", "short_blob", "corrupt_descriptor",
+    "geometry_mismatch", "mixed_layout", "partial_role", "ambiguous_alias_or_overlap",
+    "bias_unsupported", "short_scratch", "short_scheduled_blob", "padded_stride", "missing_hooks",
+    "non128_or_halfstep", "malformed_host",
+]
+PLANTED_NEGCTLS = [
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_ALLOW_BAD_GEOM",
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_ALLOW_MIXED",
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_SKIP_RANGE",
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_SKIP_SHORT_BLOB",
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_DEQUANT_PER_ROW",
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_MLP_FALLBACK",
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_SKIP_HOST_VALIDATE",
+    "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_ALLOW_HALFSTEP",
+]
+VALIDATOR_VERSION = "exl3-dense-mlp-fullpath-prevalidate-v2"
 
 
 def now_z() -> str:
@@ -87,8 +103,76 @@ def _hex64(v) -> bool:
     return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
 
 
+def _check_counts(prefix, obj, dkey, gkey, allow_zero=False):
+    errs = []
+    m = obj.get("matrices")
+    c = obj.get("chunks")
+    d = obj.get(dkey)
+    g = obj.get(gkey)
+    if not isinstance(m, int) or isinstance(m, bool) or m < (0 if allow_zero else 1):
+        errs.append(f"{prefix} matrices invalid")
+        return errs
+    if not isinstance(c, int) or isinstance(c, bool) or c < 1:
+        errs.append(f"{prefix} chunks invalid")
+        return errs
+    want = m * c
+    if not isinstance(d, int) or isinstance(d, bool) or d != want:
+        errs.append(f"{prefix} {dkey}={d!r} != matrices*chunks={want}")
+    if not isinstance(g, int) or isinstance(g, bool) or g != want:
+        errs.append(f"{prefix} {gkey}={g!r} != matrices*chunks={want}")
+    return errs, m, c
+
+
+def _check_negctls(neg):
+    errs = []
+    if not isinstance(neg, dict) or neg.get("ok") is not True or neg.get("all_rc1") is not True:
+        return ["fail_closed_negctls ok/all_rc1 must be true"]
+    rt = neg.get("runtime")
+    pl = neg.get("planted")
+    if not isinstance(rt, list):
+        errs.append("fail_closed_negctls.runtime must be a list")
+    else:
+        seen = {}
+        for e in rt:
+            if not isinstance(e, dict) or not isinstance(e.get("name"), str):
+                errs.append("fail_closed_negctls.runtime entry invalid")
+                continue
+            if e.get("ok") is not True:
+                errs.append(f"runtime negctl {e.get('name')} not ok")
+            seen[e["name"]] = e.get("ok") is True
+        for name in RUNTIME_NEGCTLS:
+            if seen.get(name) is not True:
+                errs.append(f"runtime negctl missing/not ok: {name}")
+        extra = sorted(set(seen) - set(RUNTIME_NEGCTLS))
+        if extra:
+            errs.append(f"unknown runtime negctl names: {extra}")
+    if not isinstance(pl, list):
+        errs.append("fail_closed_negctls.planted must be a list")
+    else:
+        seenp = {}
+        for e in pl:
+            if not isinstance(e, dict) or not isinstance(e.get("name"), str):
+                errs.append("fail_closed_negctls.planted entry invalid")
+                continue
+            if e.get("rc") != 1 or e.get("ok") is not True:
+                errs.append(f"planted negctl {e.get('name')} rc/ok invalid: {e}")
+            seenp[e["name"]] = (e.get("rc") == 1 and e.get("ok") is True)
+        for name in PLANTED_NEGCTLS:
+            if seenp.get(name) is not True:
+                errs.append(f"planted negctl missing/not rc1 ok: {name}")
+        extra = sorted(set(seenp) - set(PLANTED_NEGCTLS))
+        if extra:
+            errs.append(f"unknown planted negctl names: {extra}")
+    return errs
+
+
 def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
-    """Fail-closed validation of the future full-path gate receipt (falsy-zero max_rel=0.0 valid)."""
+    """Fail-closed validation of the future full-path gate receipt (falsy-zero max_rel=0.0 valid).
+
+    Frozen counter schema: for host_parity/device/real_lfm3_subset, `matrices`=M, `chunks`=C>=1,
+    `dequant_calls == M*C` (1 per matrix per chunk) and `gemm_calls == M*C`; repeat_bitwise==true and
+    max_rel thresholds checked.  real_lfm3_subset accepts M in 1..8 (deterministic multi-matrix subset).
+    """
     errs = []
     if not isinstance(rec, dict):
         return False, ["receipt is not a JSON object"]
@@ -103,16 +187,21 @@ def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
             errs.append(f"host dequant_max_rel {d!r} > {THRESHOLDS['host_dequant_max_rel']}")
         if not _num(g) or g > THRESHOLDS["host_gemm_max_rel"]:
             errs.append(f"host gemm_max_rel {g!r} > {THRESHOLDS['host_gemm_max_rel']}")
-        if hp.get("dequant_once") is not True or int(hp.get("matrices") or 0) < 3:
-            errs.append("host dequant_once/matrices check failed")
-        if hp.get("gemm_calls") != hp.get("matrices"):
-            errs.append("host gemm_calls != matrices")
+        if hp.get("dequant_once") is not True:
+            errs.append("host_parity dequant_once must be true")
+        if hp.get("repeat_bitwise") is not True:
+            errs.append("host_parity repeat_bitwise must be true")
+        out = _check_counts("host_parity", hp, "dequant_calls", "gemm_calls")
+        if isinstance(out, tuple):
+            _, m, _ = out
+            if m < 3:
+                errs.append("host_parity matrices must be >=3 (gate/up/down)")
+            errs.extend(out[0])
+        else:
+            errs.extend(out)
     if rec.get("non_exl3_bit_identical") is not True:
         errs.append("non_exl3_bit_identical must be true")
-    neg = rec.get("fail_closed_negctls")
-    if not (isinstance(neg, dict) and neg.get("ok") is True and neg.get("all_rc1") is True and
-            int(neg.get("cases") or 0) >= 8):
-        errs.append("fail_closed_negctls missing/not all rc1 (need >=8 cases)")
+    errs.extend(_check_negctls(rec.get("fail_closed_negctls")))
     dev = rec.get("device")
     if not isinstance(dev, dict) or dev.get("ok") is not True:
         errs.append("device phase missing/not ok")
@@ -120,8 +209,13 @@ def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
         r = dev.get("max_rel")
         if not _num(r) or r > THRESHOLDS["device_vs_host_max_rel"]:
             errs.append(f"device max_rel {r!r} > {THRESHOLDS['device_vs_host_max_rel']}")
-        if dev.get("dequant_calls") != dev.get("matrices") or dev.get("gemm_calls") != dev.get("matrices"):
-            errs.append("device dequant-once/gemm counts mismatch")
+        if dev.get("repeat_bitwise") is not True:
+            errs.append("device repeat_bitwise must be true")
+        out = _check_counts("device", dev, "dequant_calls", "gemm_calls")
+        if isinstance(out, tuple):
+            errs.extend(out[0])
+        else:
+            errs.extend(out)
     real = rec.get("real_lfm3_subset")
     if not isinstance(real, dict) or real.get("ok") is not True:
         errs.append("real_lfm3_subset missing/not ok")
@@ -131,8 +225,15 @@ def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
             errs.append(f"real subset dequant {d!r} > 1e-3")
         if not _num(g) or g > THRESHOLDS["host_gemm_max_rel"]:
             errs.append(f"real subset gemm {g!r} > 2e-2")
-        if real.get("dequant_calls") != 1 or real.get("gemm_calls") != 1 or real.get("repeat_bitwise") is not True:
-            errs.append("real subset dequant-once/GEMM-once/repeat_bitwise failed")
+        if real.get("repeat_bitwise") is not True:
+            errs.append("real subset repeat_bitwise must be true")
+        out = _check_counts("real_lfm3_subset", real, "dequant_calls", "gemm_calls")
+        if isinstance(out, tuple):
+            errs.extend(out[0])
+            if out[1] < 1 or out[1] > 8:
+                errs.append(f"real subset matrices {out[1]} outside 1..8")
+        else:
+            errs.extend(out)
     elif not real.get("reason"):
         errs.append("real subset skipped without reason")
     sw = rec.get("switches")
@@ -164,6 +265,27 @@ def validate_gate_receipt_file(path: pathlib.Path):
     return ok, errs, rec
 
 
+def parse_prereg_frozen_hashes(path: pathlib.Path = PREREG) -> dict:
+    out = {}
+    if not path.is_file():
+        return out
+    for line in path.read_text().splitlines():
+        m = re.match(r"\|\s*`([^`]+)`\s*\|\s*`([0-9a-f]{64})`\s*\|", line)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def validate_baseline_hashes(expected: dict, actual: dict):
+    errs = []
+    for rel in BASELINE_FILES:
+        if rel not in expected:
+            errs.append(f"PREREG missing frozen hash for {rel}")
+        elif actual.get(rel) != expected[rel]:
+            errs.append(f"baseline hash drift for {rel}: actual={actual.get(rel)} expected={expected[rel]}")
+    return (not errs), errs
+
+
 def dry_run_plan() -> dict:
     baseline = {}
     for rel in BASELINE_FILES:
@@ -178,6 +300,32 @@ def dry_run_plan() -> dict:
         "baseline_sha256": baseline,
         "planned_files": PLANNED_FILES,
         "thresholds": THRESHOLDS,
+        "frozen_gate_receipt_schema": {
+            "host_parity": ["ok", "dequant_max_rel", "gemm_max_rel", "dequant_once", "repeat_bitwise",
+                            "matrices", "chunks", "dequant_calls", "gemm_calls"],
+            "device": ["ok", "max_rel", "repeat_bitwise", "matrices", "chunks", "dequant_calls", "gemm_calls"],
+            "real_lfm3_subset": ["ok", "skipped", "reason?", "max_dequant_rel", "max_gemm_rel",
+                                 "repeat_bitwise", "matrices", "chunks", "dequant_calls", "gemm_calls"],
+            "fail_closed_negctls": ["ok", "all_rc1", "runtime[{name,ok}]", "planted[{name,rc,ok}]"],
+            "counter_units": "dequant_calls == gemm_calls == matrices*chunks (1 per matrix per chunk, independent of T)",
+            "runtime_negctls": RUNTIME_NEGCTLS,
+            "planted_negctls": PLANTED_NEGCTLS,
+        },
+        "loader_host_api": {
+            "header": "include/strata/prefill/exl3_dense_loader_host.hpp",
+            "types": ["Exl3DenseLoaderHost"],
+            "functions": [
+                "bool build_exl3_dense_loader_host(const strata::exl3load::Exl3Pack& pack, "
+                "const std::vector<std::pair<int64_t, DenseProjectionGeometry>>& layer_geometry, "
+                "Exl3DenseLoaderHost& out, std::string& err)",
+                "Exl3DensePrefillHost make_exl3_dense_loader_host_hooks(Exl3DenseLoaderHost* host)",
+                "bool exl3_dense_loader_stage_blob(Exl3DenseLoaderHost* host, int64_t layer, "
+                "DenseProjectionRole role, const uint8_t* blob, uint64_t bytes, std::string& err)",
+            ],
+            "scheduled_blob_contract": "Engine/loader owns staged blob valid through dequant completion on the "
+                                       "compute stream; resolve hook prefers scheduled pointer; short scheduled "
+                                       "blob fails closed; no extra copy; ring/stager event discipline as expert path.",
+        },
         "phases": [
             "prevalidation_full_compile (node2 BUILD slot, BUILD_JOBS=30, admission_ready=true)",
             "build (parallel g++ host fullpath test + planted negctls + probe/loader host; hipcc gfx1151 device gate)",
@@ -191,10 +339,12 @@ def dry_run_plan() -> dict:
         ],
         "one_command_template": (
             "ssh node2 'timeout --kill-after=5 1800 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 "
-            "--timeout 1500 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-dense-mlp-fullpath --phase <phase> "
+            "--timeout 1500 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-dense-mlp-fullpath --phase driver-all "
             "--out ~/scratch/house/node2-gpu-gates -- python3 <NODE2_ROOT>/tools/exl3_dense_mlp_fullpath_prereg.py "
-            "--window-ack <GO-id> --stage all --work /tmp/exl3_dense_mlp_fullpath_node2'"
+            "--window-ack <GO-id> --stage all --work /tmp/exl3_dense_mlp_fullpath_node2 "
+            "--gate-out ~/scratch/house/node2-gpu-gates'"
         ),
+        "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--driver-all.json",
         "prevalidation_plan": {
             "tool": "tools/exl3_dense_mlp_fullpath.py --phase prevalidate",
             "full_compile_required_before_admission": True,
@@ -238,26 +388,34 @@ def phase_prevalidate() -> int:
     add("spec_present", SPEC.is_file() and "MLP full-path" in SPEC.read_text())
     add("prereg_draft_present", PREREG.is_file() and "ea35cb-dense-mlp-fullpath" in PREREG.read_text())
 
-    # Baseline frozen source hashes match the plan snapshot (from PREREG §1).
+    # Baseline frozen source hashes verified against PREREG §1 frozen table (non-tautological).
     base = {}
     for rel in BASELINE_FILES:
         base[rel] = sha256_file(ROOT / rel)
+    prereg_map = parse_prereg_frozen_hashes(PREREG)
+    base_ok, base_errs = validate_baseline_hashes(prereg_map, base)
     rc, out, err = run([sys.executable, str(pathlib.Path(__file__).resolve()), "--phase", "dry-run"], 60)
     try:
         plan = json.loads(out)
-        base_ok = rc == 0 and plan.get("baseline_sha256") == base
+        dry_base_ok = rc == 0 and plan.get("baseline_sha256") == base
     except Exception:
-        base_ok = False
-    add("dry_run_plan_baseline_hashes", base_ok, "" if base_ok else (err or out)[-160:])
+        dry_base_ok = False
+    add("baseline_matches_frozen_prereg", base_ok and dry_base_ok,
+        "; ".join(base_errs) if base_errs else ("dry-run mismatch" if not dry_base_ok else ""))
 
     # Synthetic gate receipt round-trip + falsy-zero + fail-closed negctls.
     good = {
         "ok": True, "gate": GATE,
         "host_parity": {"ok": True, "dequant_max_rel": 0.0, "gemm_max_rel": 0.0, "dequant_once": True,
-                        "matrices": 3, "gemm_calls": 3},
+                        "repeat_bitwise": True, "matrices": 3, "chunks": 2, "dequant_calls": 6, "gemm_calls": 6},
         "non_exl3_bit_identical": True,
-        "fail_closed_negctls": {"ok": True, "all_rc1": True, "cases": 8},
-        "device": {"ok": True, "max_rel": 0.0, "matrices": 3, "dequant_calls": 3, "gemm_calls": 3},
+        "fail_closed_negctls": {
+            "ok": True, "all_rc1": True,
+            "runtime": [{"name": n, "ok": True} for n in RUNTIME_NEGCTLS],
+            "planted": [{"name": n, "rc": 1, "ok": True} for n in PLANTED_NEGCTLS],
+        },
+        "device": {"ok": True, "max_rel": 0.0, "repeat_bitwise": True, "matrices": 3, "chunks": 1,
+                   "dequant_calls": 3, "gemm_calls": 3},
         "real_lfm3_subset": {"ok": True, "skipped": True, "reason": "W1 pack absent; no download"},
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},
@@ -265,6 +423,7 @@ def phase_prevalidate() -> int:
                           "script_sha256": "0" * 64},
         "gpu_gate_receipt": {"exit_code": 0, "samples_n": 2, "psi_mem_avg10_max": 0.1,
                              "mem_available_min_gib": 50.0},
+        "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--driver-all.json",
     }
     ok_good, errs = validate_gate_receipt_obj(good)
     add("synthetic_receipt_roundtrip_falsy_zero_valid", ok_good, "; ".join(errs))
@@ -294,6 +453,34 @@ def phase_prevalidate() -> int:
         bad = json.loads(json.dumps(good))
         bad["non_exl3_bit_identical"] = False
         add("non_exl3_bit_identical_refused", validate_gate_receipt_obj(bad)[0] is False)
+        # multi-matrix real subset (2 matrices x 1 chunk => 2/2 calls) accepted; wrong counts rejected
+        multi = json.loads(json.dumps(good))
+        multi["real_lfm3_subset"] = {"ok": True, "skipped": False, "max_dequant_rel": 0.0, "max_gemm_rel": 0.0,
+                                     "repeat_bitwise": True, "matrices": 2, "chunks": 1,
+                                     "dequant_calls": 2, "gemm_calls": 2}
+        add("real_subset_multi_matrix_valid", validate_gate_receipt_obj(multi)[0])
+        bad = json.loads(json.dumps(multi))
+        bad["real_lfm3_subset"]["dequant_calls"] = 1
+        add("real_subset_multi_count_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        del bad["host_parity"]["dequant_calls"]
+        del bad["host_parity"]["repeat_bitwise"]
+        add("host_parity_missing_calls_repeat_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["fail_closed_negctls"]["planted"].pop()
+        add("negctl_missing_named_planted_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["fail_closed_negctls"]["runtime"][0]["ok"] = False
+        add("negctl_named_runtime_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["host_parity"]["chunks"] = 2
+        bad["host_parity"]["dequant_calls"] = 3
+        add("host_chunk_count_unit_refused", validate_gate_receipt_obj(bad)[0] is False)
+        # frozen baseline mismatch helper
+        bmap = dict(prereg_map)
+        first = BASELINE_FILES[0]
+        bmap[first] = "f" * 64
+        add("baseline_hash_mismatch_refused", validate_baseline_hashes(bmap, base)[0] is False)
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)

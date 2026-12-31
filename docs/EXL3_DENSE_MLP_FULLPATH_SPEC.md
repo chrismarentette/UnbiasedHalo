@@ -61,6 +61,39 @@ Out of scope / unchanged:
 - Padded-stride path (`STRATA_PF_PAD=1` + `STRATA_PF_GEMM=1` `attn_output` `ldx=ZV+ZV_PAD`) remains documented
   fail-closed unless explicitly handled in a separate card; MLP projections are contiguous `ldx/ldy=0`.
 
+## 2b. Frozen loader-host API + gate receipt schema / counter units
+
+- **Loader-host API (planned header `include/strata/prefill/exl3_dense_loader_host.hpp`):**
+  `struct Exl3DenseLoaderHost` (owns pack copy/pointer, `std::vector<DenseLayerBinding> layers`, staged blob
+  registry); `bool build_exl3_dense_loader_host(const strata::exl3load::Exl3Pack& pack,
+  const std::vector<std::pair<int64_t, DenseProjectionGeometry>>& layer_geometry, Exl3DenseLoaderHost& out,
+  std::string& err)`; `Exl3DensePrefillHost make_exl3_dense_loader_host_hooks(Exl3DenseLoaderHost* host)`;
+  `bool exl3_dense_loader_stage_blob(Exl3DenseLoaderHost* host, int64_t layer, DenseProjectionRole role,
+  const uint8_t* blob, uint64_t bytes, std::string& err)`.  Scheduled-blob contract: engine/loader owns the staged
+  blob and keeps it valid until dequant completes on the compute stream; resolve hook prefers the scheduled pointer;
+  a short scheduled blob fails closed; no extra copy; same ring/stager event discipline as the expert path.
+- **Frozen gate receipt schema (validator `--phase gate --receipt` enforces):**
+  - `host_parity`: `{ok:true, dequant_max_rel<=1e-3, gemm_max_rel<=2e-2, dequant_once:true, repeat_bitwise:true,
+    matrices:M>=3, chunks:C>=1, dequant_calls:M*C, gemm_calls:M*C}`.
+  - `device`: `{ok:true, max_rel<=5e-3, repeat_bitwise:true, matrices:M>=1, chunks:C>=1,
+    dequant_calls:M*C, gemm_calls:M*C}`.
+  - `real_lfm3_subset`: skipped `{ok:true, skipped:true, reason:"..."}` OR present
+    `{ok:true, skipped:false, max_dequant_rel<=1e-3, max_gemm_rel<=2e-2, repeat_bitwise:true,
+    matrices:M in 1..8, chunks:C>=1, dequant_calls:M*C, gemm_calls:M*C}` (multi-matrix subset allowed).
+  - `non_exl3_bit_identical: true`; `switches:{pass:true, registered:852, ceiling:852}`;
+    `doc_citations:{pass:true}`; `prevalidation:{ok:true, admission_ready:true, compile_mode:"full_compile",
+    script_sha256:<64hex>}`; `gpu_gate_receipt:{exit_code:0, samples_n>=1, psi_mem_avg10_max<=5.0,
+    mem_available_min_gib>=2.0}`; `outer_gpu_gate_receipt:"exl3-dense-mlp-fullpath--driver-all.json"`.
+  - `fail_closed_negctls:{ok:true, all_rc1:true, runtime:[{name,ok:true}...], planted:[{name,rc:1,ok:true}...]}`
+    requiring every frozen runtime name (`missing_pack`, `truncated_pack`, `missing_descriptor`, `short_blob`,
+    `corrupt_descriptor`, `geometry_mismatch`, `mixed_layout`, `partial_role`, `ambiguous_alias_or_overlap`,
+    `bias_unsupported`, `short_scratch`, `short_scheduled_blob`, `padded_stride`, `missing_hooks`,
+    `non128_or_halfstep`, `malformed_host` = 16) and every frozen planted macro
+    (`STRATA_NEGCTL_EXL3_DENSE_FULLPATH_{ALLOW_BAD_GEOM,ALLOW_MIXED,SKIP_RANGE,SKIP_SHORT_BLOB,DEQUANT_PER_ROW,
+    MLP_FALLBACK,SKIP_HOST_VALIDATE,ALLOW_HALFSTEP}` = 8) with rc=1.
+  - **Counter units frozen:** `dequant_calls == gemm_calls == matrices * chunks` = exactly 1 dequant and 1 GEMM per
+    matrix per layer per chunk, independent of token count T; a 2-chunk receipt for M matrices reports M*2 calls.
+
 ## 3. Quality-neutral / bit-preserving invariants (frozen)
 
 1. **Non-EXL3 bit-identical:** with no dense host attached or layer/role not EXL3-active, `native_proj(m.gemm, w, X,
