@@ -1,73 +1,42 @@
-# REPORT — UnbiasedHalo `40a95b` [exl3-dense-prefill-wiring] (node3 prep)
+# REPORT — UnbiasedHalo `exl3-dense-lfm3-subset` [Real LFM3 dense-EXL3 subset parity prep]
 
-Branch: `feat/40a95b-exl3-dense-wiring` off main `960b6e030`
-Worktree: `/home/ctmar/work/wt/unbiased-halo/40a95b-exl3-dense-wiring`
-Scratch: `/home/ctmar/scratch/unbiased-halo/40a95b-exl3-dense-wiring`
-Scope: **node3 prep only** — NO node2 GPU/commands, NO downloads/weights, NO live/prod change, NO merge/done,
-no sudo, no agy, no background waits.  No `.codegraph/` in this repo → targeted `rg`/reads flagged.
-Node3 g++ compiles were paused by manager during prevalidation (single-core crawl incident); further full
-compile validation runs in the node2 CPU BUILD slot (`BUILD_JOBS=30`, parallel ThreadPoolExecutor).  No node2
-GPU/performance claim is made here.
+Branch: `feat/exl3-dense-lfm3-subset` off `29ad7b3b0`
+Worktree: `/home/ctmar/work/wt/unbiased-halo/exl3-dense-lfm3-subset`
+Scratch: `/home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset`
+Scope: light edits/RO only — NO heavy compile on node3, NO node2 GPU, NO weights/downloads, NO merge/done.
 
-## 1. Delivered (bounded production wiring seam + tests + frozen PREREG)
+## 1. Local pack availability (RO scan)
+
+- Real W1 canonical pack `lfm3_q4.exl3pack` / `exl3_4.0bpw` is **not present on node3**; expected on node2 at
+  `/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack` (secondary
+  `.../270c54-exl3-quant/lfm3_q4.exl3pack`).  No download performed.
+- Only archived LFM3-shaped synthetic canonical pack at
+  `/home/ctmar/archive/dead/20261231-reap/scratch/5d640a-path-a-prep/gate-synth/lfm3.exl3pack` (H=256 F=768 L=2,
+  all K=4 mul1, no experts), used solely for deterministic selection/dry-run self-test on node3.
+
+## 2. Delivered
 
 | File | Role |
 |---|---|
-| `include/strata/prefill/exl3_dense_wiring.hpp` | production dense non-expert EXL3 projection seam: role geometry, layer/role binding, `Exl3DensePrefillHost`, `dispatch_dense_projection` |
-| `src/prefill/exl3_dense_wiring.cpp` | strict role/name resolver (LFM3 `feed_forward.w{1,2,3}` / `mlp.{gate,up,down}_proj`, attention q/k/v/o; optional `.weight`), fail-closed mixed/partial/ambiguous/bias/geometry/legacy refusals, resolve -> dequant-once -> existing FP16 GEMM (`Exl3EngineOps::gemm_f16` / `Gemm::f16` contract), scheduled-blob path, default-off non-EXL3 |
-| `tests/prefill/exl3_dense_wiring_test.cpp` | host tests (103 checks) + 6 planted negctls + independent reference dequant/GEMM parity + raw-dense bit-identical check |
-| `tools/exl3_dense_wiring_probe.cpp` | bounded real-pack host probe (loads canonical pack, resolves one layer, dispatches smallest dense EXL3 role, compares bitwise to direct CPU dequant+GEMM) |
-| `tools/exl3_dense_wiring_prereg.py` | one-command node2 PREREG phaserunner (`build`/`tiny-parity`/conditional `subset`/`gate`) wrapping `node2-run.py` + `gpu_gate.py`, PSI/mem abort monitor, receipt validation, teardown, report |
-| `tools/exl3_dense_wiring_phase.py` | inner phase script: host test + 6 negctls (rc=1) + tiny synthetic device gate; conditional W1 real-LFM3 subset (convert/oracle + probe, explicit skip when stage absent, NO download); gate rerun |
-| `tools/exl3_dense_wiring_prevalidate.py` | node3 prevalidation receipt generator; **parallel compiles** via `ThreadPoolExecutor(max_workers=int(os.environ.get("BUILD_JOBS","30")))` (edited per manager: 9 g++ compiles parallel on node2 BUILD slot, ~30-60s), plus host/dispatch tests, 6 negctls, py_compile/unittest, switches/docs gates, dry-run plans, synthetic receipt round-trip/falsy-zero/truncated negctls; `--from-existing` reuses existing node3 binaries when compile is paused |
-| `tools/test_exl3_dense_wiring_prereg.py` | 6 host unit tests for dry-run/refusal/receipt validation including falsy-zero and subset-skip |
-| `docs/EXL3_DENSE_WIRING.md` | contract/evidence record |
-| `PREREG-node2.md` | frozen node2 PREREG (frozen file sha256s, phases/gates, exact one-command pass, PSI/mem safety, teardown, conditional W1 subset no-download) |
-| `CMakeLists.txt` | registers `exl3_dense_wiring_test`; adds dispatch+wiring host sources to `strata_prefill` |
+| `tools/exl3_dense_lfm3_subset_probe.cpp` | host C++ probe: canonical pack loader -> merged `exl3_dense_wiring` seam -> raw FP16 W / F32 Y / FP16 X for fixed manifest; dequant-once/GEMM-once hook counts; repeat dispatch bit-identical; fail-closed negctls missing/short_blob/corrupt_descriptor; JSON receipt |
+| `tools/exl3_dense_lfm3_subset.py` | deterministic subset selection (<=8 layers, <=8 dense projections, <=32M elems, fixed role/layer rule; expert set metadata <=2 layouts×2 experts; BF16 dense probe sha bit-identical), parity harness vs independent numpy `exl3_ref.weight` (dequant<=1e-3, GEMM/out<=2e-2), fail-closed missing/truncated/corrupt pack, gate validator, dry-run |
+| `tools/test_exl3_dense_lfm3_subset.py` | 5 host unit tests: deterministic selection on synthetic LFM3 (2 layers -> q_proj each), dry-run plan/selection probe, missing+truncated pack fail-closed, parity missing probe fail-closed, gate receipt fail-closed incl. thresholds/falsy-zero-ish fields |
+| `docs/EXL3_DENSE_LFM3_SUBSET.md` | contract + pack findings + evidence |
+| `PREREG-node2.md` | frozen PREREG: source sha256s, deterministic selection rule, thresholds, prevalidation plan, exact node2 compile/parity/gate commands, PSI/mem safety, teardown, no GPU/perf claim |
 
-`src/prefill/prefill.cpp` is deliberately untouched (existing non-EXL3 paths bit-identical by construction);
-the wiring seam provides the engine call-site contract (`dispatch_dense_projection` + `make_exl3_dense_engine_hooks`
-compatible FP16 GEMM callback).  No new environment switch (`check_switches.py` PASS 852==852).
+## 3. Node3 lightweight evidence (no compile)
 
-## 2. Host evidence on node3 (before manager compile pause)
+- `python3 -m py_compile tools/exl3_dense_lfm3_subset.py tools/test_exl3_dense_lfm3_subset.py` -> OK.
+- `python3 -m unittest tools/test_exl3_dense_lfm3_subset.py` -> **5 tests OK**.
+- `python3 tools/exl3_dense_lfm3_subset.py --phase dry-run --pack <archived synthetic lfm3.exl3pack>` ->
+  `selection_probe.ok=true`, selects `model.layers.0.self_attn.q_proj`, `model.layers.1.self_attn.q_proj`,
+  BF16 dense probe `model.layers.0.self_attn.gate_proj.weight` bit-identical reread (`dry_run_synth.json` in scratch).
+- `tools/check_switches.py .` PASS 852==852; `tools/check_doc_citations.py "$PWD"` PASS.
 
-- `exl3_dense_wiring_test` (g++ `-std=c++20 -O2 -Wall -Wextra -Werror`): **103 checks, 0 failed**.
-  Positive layer-0 roles (q 128x256 K4 mul1, k 128x128 K3 3inst, v 128x128 K4 mul1, o 256x128 K2 mcg,
-  gate/up 128x256 K4/K8, down 256x128 K1):
-  dequant `max_rel` **3.45e-4 .. 3.76e-4** (gate ≤1e-3; expected ≤1e-3), GEMM `max_rel`
-  **1.46e-4 .. 2.50e-4** (gate ≤2e-2; expected ≤1e-3); `dequant_calls==1`, `gemm_calls==1`, hook counts 1/1/1
-  per role; repeat dispatch bitwise equal; zero rows does no work; scheduled-blob path bypasses host resolve and
-  refuses a one-byte-short scheduled blob; raw-dense layer-1 default-off and raw dense bytes bit-identical;
-  mixed/partial/alias/overlap/bias/duplicate/legacy/geometry/half-step/missing-hook refusals fail closed.
-- Existing `exl3_dense_dispatch_test`: **141 checks, 0 failed** (unchanged).
-- Planted negctls (each compiled separately, all **rc=1**):
-  `ALLOW_BAD_GEOM` 2 fails, `ALLOW_MIXED` 3, `ALLOW_AMBIGUOUS` 2, `SKIP_HOST_HOOKS` 2, `SKIP_BIAS` 1,
-  `DEQUANT_PER_ROW` 15.
-- `tools/check_switches.py .` PASS (852 registered == 852 literal reads, ceiling 852);
-  `tools/check_doc_citations.py "$PWD"` PASS (42 anchors / 90 citations).
-- `python3 -m unittest tools/test_exl3_dense_wiring_prereg.py`: 6 tests PASS.
-- Runner `--dry-run --stage tiny|all`: plans emit valid JSON with expected phases/wrappers; conditional subset
-  phase emits explicit skip receipt when W1 stage absent (`skipped=true`, reason names both paths, NO download).
-- `tools/exl3_dense_wiring_probe.cpp` compiled to object cleanly before the pause (`probe.o`); full link runs in
-  node2 `build` phase.
-- Prevalidation receipt (script-sha-keyed; mode `from_existing_node3_binaries`, compile paused by manager):
-  `~/scratch/unbiased-halo/40a95b-exl3-dense-wiring/prevalidation/9bfbf81159152e3267a8d29a6159c4a44e86ad02cd190f529832f2af971b5619.json`
-  (copied to `~/house/receipts/prevalidation/9bfbf811...json`), `ok=true`, includes rerun of existing binaries
-  (host/dispatch/negctls), py_compile/unittest, switches/docs, dry-run, synthetic receipt round-trip and
-  falsy-zero (`max_rel=0.0`) checks.
+## 4. Deferred to node2 BUILD slot / gate window (NOT RUN)
 
-## 3. Deferred to node2 BUILD/window (NOT RUN on node3)
-
-1. Full compile-mode prevalidation on node2 CPU BUILD slot:
-   `BUILD_JOBS=30 python3 tools/exl3_dense_wiring_prevalidate.py` (parallel compiles; fresh receipt).
-2. Frozen node2 GPU gate via `PREREG-node2.md` §3 one-command script: build, tiny synthetic dense parity
-   (device ≤5e-3, dequant-once, negctls rc1), conditional W1 `exl3_4.0bpw` subset parity (only if locally
-   present, no downloads), aggregate gate + gpu_gate report.
-3. Attach the seam to the production engine loader/call site in a follow-up card if full `prefill.cpp` dense
-   projection integration is scheduled (bounded seam + tests delivered here; full engine loader/hook is large).
-
-## 4. Handoff
-
-Commit on `feat/40a95b-exl3-dense-wiring`; no merge/done.  Task note/state set to `review`; manager + orchestrator
-notified OOB.  Reap: scratch/build evidence retained under card scratch; no worker panes/worktrees removed by this
-card (manager reaps on close).
+1. Compile `exl3_dense_lfm3_subset_probe` (g++ c++20 -Wall -Wextra -Werror, PREREG §3 command).
+2. Real pack `--phase select` + `--phase parity` on existing node2 W1 `lfm3_q4.exl3pack` (NO downloads) under
+   `node2-run.py` + `gpu_gate.py --gate exl3-dense-lfm3-subset`, then `--phase gate`.
+3. Full prevalidation receipt (probe compile rc0 + unit tests + switches/docs + real select) before gate admission.
+4. No node2 GPU/perf claim; subset is a host/CPU parity gate on real LFM3 dense EXL3 weights.
