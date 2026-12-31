@@ -4,7 +4,7 @@
 //   * valid load, asset resolution and CLI/env selection precedence against GGUF/native/EXL3 sources;
 //   * fail-closed negative controls for manifest/header/type/tile/size/alignment/overlap/family/config/tokenizer
 //     errors;
-//   * the explicit family-hook refusals (lfm3 implemented; qwen4exp recognised, not implemented yet; unknown).
+//   * the explicit family-hook refusals (lfm3 and qwen4exp implemented; unknown refused).
 //
 // `exl3_loader_test --check PACK` validates a real pack directory (manifest + headers + metadata) without reading
 // weight payloads.
@@ -96,6 +96,40 @@ const char* kValidConfig = R"({
 })";
 
 const char* kValidTokenizer = R"({"version":"1.0","model":{"type":"BPE"},"added_tokens":[]})";
+
+const char* kValidQwen4Config = R"({
+  "architectures": ["Qwen4ExpForCausalLM"],
+  "model_type": "qwen4exp",
+  "hidden_size": 2560,
+  "num_hidden_layers": 4,
+  "num_attention_heads": 24,
+  "num_key_value_heads": 2,
+  "head_dim": 256,
+  "vocab_size": 248320,
+  "rms_norm_eps": 1e-06,
+  "moe_intermediate_size": 640,
+  "num_experts": 8,
+  "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+  "tie_word_embeddings": false
+})";
+
+const char* kValidQwen4NestedConfig = R"({
+  "architectures": ["Qwen4ExpForConditionalGeneration"],
+  "model_type": "qwen4exp",
+  "text_config": {
+    "hidden_size": 2560,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "vocab_size": 248320,
+    "rms_norm_eps": 1e-06,
+    "moe_intermediate_size": 640,
+    "num_experts": 8,
+    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+    "tie_word_embeddings": false
+  }
+})";
 
 const char* kBaseManifest = R"({
   "format": "exl3-pack",
@@ -380,9 +414,8 @@ int main(int argc, char** argv) {
         const Exl3FamilyHooks* lfm = exl3_family_hooks("lfm3");
         const Exl3FamilyHooks* qfn = exl3_family_hooks("qwen4exp");
         check(lfm && lfm->implemented && exl3_family_refusal("lfm3").empty(), "lfm3 family hook implemented");
-        check(qfn && !qfn->implemented &&
-                  exl3_family_refusal("qwen4exp").find("recognised but not implemented") != std::string::npos,
-              "qwen4exp family recognised, explicit not-implemented refusal");
+        check(qfn && qfn->implemented && exl3_family_refusal("qwen4exp").empty(),
+              "qwen4exp family hook implemented");
         check(exl3_family_hooks("llama") == nullptr &&
                   exl3_family_refusal("llama").find("unsupported EXL3 model family") != std::string::npos,
               "unknown family explicit unsupported refusal");
@@ -482,9 +515,9 @@ int main(int argc, char** argv) {
     negctl_load(tmp, "bad-family", "unknown family explicit unsupported refusal",
                 [](const fs::path& d) { mutate_manifest(d, [](std::string s) { return replace_once(s, "\"lfm3\"", "\"llama\""); }); },
                 "unsupported EXL3 model family");
-    negctl_load(tmp, "qfn", "qwen4exp family explicit not-implemented refusal",
+    negctl_load(tmp, "qfn", "qwen4exp family hook rejects LFM3 config fail-closed",
                 [](const fs::path& d) { mutate_manifest(d, [](std::string s) { return replace_once(s, "\"lfm3\"", "\"qwen4exp\""); }); },
-                "recognised but not implemented");
+                "expected 'qwen4exp'");
     negctl_load(tmp, "empty-tensors", "empty tensor array refused",
                 [](const fs::path& d) { mutate_manifest(d, [](std::string s) {
                     const size_t a = s.find("\"tensors\": [");
@@ -834,19 +867,93 @@ int main(int argc, char** argv) {
                   "canonical pack derives family from aux config.json model_type" +
                       (err.empty() ? std::string() : ": " + err));
 
-            // canonical family refusals and missing sidecars
-            const fs::path qfn_pack = tmp.path / "canonical-qfn.exl3pack";
-            write_canonical_pack(
-                qfn_pack, {{"tokenizer.json", kValidTokenizer}},
-                [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
-                    const auto& t = offs.at("tokenizer.json");
-                    return std::string(
-                               R"({"format":"uh-exl3-pack","version":1,"model_config":{"model_type":"qwen4exp"},"tensors":[],"files":[{"name":"tokenizer.json","blob_offset":)") +
-                           std::to_string(t.first) + R"(,"blob_bytes":)" + std::to_string(t.second) + "}]}";
-                });
+            // canonical qwen4exp (QFN) family positive + fail-closed config/tokenizer negctls
+            auto qfn_pack_with = [&](const std::string& name, const std::string& cfg, const std::string& tok,
+                                     const std::string& declared_family = "") {
+                const fs::path pk = tmp.path / name;
+                write_canonical_pack(
+                    pk, {{"tokenizer.json", tok}},
+                    [&](const std::map<std::string, std::pair<uint64_t, uint64_t>>& offs, uint64_t) {
+                        const auto& t = offs.at("tokenizer.json");
+                        const std::string fam =
+                            declared_family.empty() ? std::string() : ("\"family\":\"" + declared_family + "\",");
+                        return std::string(R"({"format":"uh-exl3-pack","version":1,)" + fam +
+                                           R"("model_config":)" + cfg +
+                                           R"(,"tensors":[],"files":[{"name":"tokenizer.json","blob_offset":)") +
+                               std::to_string(t.first) + R"(,"blob_bytes":)" + std::to_string(t.second) + "}]}";
+                    });
+                return pk;
+            };
+            const fs::path qfn_pack = qfn_pack_with("canonical-qfn.exl3pack", kValidQwen4Config, kValidTokenizer);
+            Exl3Pack qfn;
+            check(load_exl3_pack(qfn_pack.string(), qfn, err) && qfn.manifest.family == "qwen4exp" &&
+                      qfn.config_embedded,
+                  "canonical QFN pack validates qwen4exp family hook" + (err.empty() ? std::string() : ": " + err));
+
+            const fs::path qfn_nested_pack =
+                qfn_pack_with("canonical-qfn-nested.exl3pack", kValidQwen4NestedConfig, kValidTokenizer);
+            Exl3Pack qfn_nested;
+            check(load_exl3_pack(qfn_nested_pack.string(), qfn_nested, err) &&
+                      qfn_nested.manifest.family == "qwen4exp",
+                  "canonical QFN pack validates nested text_config" +
+                      (err.empty() ? std::string() : ": " + err));
+
             Exl3Pack badp;
-            check(!load_exl3_pack(qfn_pack.string(), badp, err) && err.find("recognised but not implemented") != std::string::npos,
-                  "canonical qwen4exp family explicit not-implemented refusal");
+            auto expect_qfn_refused = [&](const std::string& name, const std::string& cfg,
+                                          const std::string& tok, const std::string& needle) {
+                const fs::path pk = qfn_pack_with(name, cfg, tok);
+                Exl3Pack out;
+                std::string e;
+                check(!load_exl3_pack(pk.string(), out, e) && e.find(needle) != std::string::npos,
+                      name + " refused [" + e + "]");
+            };
+            expect_qfn_refused("qfn-missing-hidden",
+                               replace_once(kValidQwen4Config, "\"hidden_size\": 2560,\n  ", ""),
+                               kValidTokenizer, "missing required key 'hidden_size'");
+            expect_qfn_refused("qfn-bad-layertype",
+                               replace_once(kValidQwen4Config, "\"linear_attention\"", "\"mystery\""),
+                               kValidTokenizer, "linear_attention or full_attention");
+            expect_qfn_refused("qfn-bad-arch",
+                               replace_once(kValidQwen4Config, "\"Qwen4ExpForCausalLM\"", "\"Qwen3ForCausalLM\""),
+                               kValidTokenizer, "'architectures' must name");
+            expect_qfn_refused("qfn-missing-experts",
+                               replace_once(kValidQwen4Config, "  \"num_experts\": 8,\n", ""),
+                               kValidTokenizer, "missing required key (one of 'num_experts'");
+            expect_qfn_refused("qfn-missing-eps",
+                               replace_once(kValidQwen4Config, "  \"rms_norm_eps\": 1e-06,\n", ""),
+                               kValidTokenizer, "missing required key 'rms_norm_eps'");
+            // derived family comes from model_type, so an unknown model_type refuses as unknown family
+            expect_qfn_refused("qfn-wrong-modeltype-derived",
+                               replace_once(kValidQwen4Config, "\"model_type\": \"qwen4exp\"",
+                                            "\"model_type\": \"llama\""),
+                               kValidTokenizer, "unsupported EXL3 model family (architecture 'llama')");
+            // an explicit manifest family qwen4exp with a mismatched config model_type refuses in the family hook
+            {
+                const fs::path pk = qfn_pack_with(
+                    "qfn-wrong-modeltype.exl3pack",
+                    replace_once(kValidQwen4Config, "\"model_type\": \"qwen4exp\"", "\"model_type\": \"llama\""),
+                    kValidTokenizer, "qwen4exp");
+                Exl3Pack out;
+                std::string e;
+                check(!load_exl3_pack(pk.string(), out, e) && e.find("expected 'qwen4exp'") != std::string::npos,
+                      "qfn-wrong-modeltype refused [" + e + "]");
+            }
+            expect_qfn_refused("qfn-non-bpe-tokenizer", kValidQwen4Config,
+                               R"({"version":"1.0","model":{"type":"WordPiece"}})",
+                               "QFN tokenizer model.type must be 'BPE'");
+
+            // legacy directory pack with a valid qwen4exp family/config also loads
+            {
+                const Pack qp = make_valid_pack(tmp.path, "qfn-legacy");
+                write_text(qp.dir / "config.json", kValidQwen4Config);
+                mutate_manifest(qp.dir, [](std::string m) {
+                    return replace_once(m, "\"lfm3\"", "\"qwen4exp\"");
+                });
+                Exl3Pack ql;
+                std::string e;
+                check(load_exl3_pack(qp.dir.string(), ql, e) && ql.manifest.family == "qwen4exp",
+                      "legacy qwen4exp family pack validates" + (e.empty() ? std::string() : ": " + e));
+            }
 
             const fs::path unk_fam_pack = tmp.path / "canonical-unknown-family.exl3pack";
             write_canonical_pack(

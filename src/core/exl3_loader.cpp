@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <set>
@@ -648,9 +649,11 @@ bool parse_plane(const JsonValue& tensor_obj, const std::string& key, const std:
 
 // ---- family hooks -------------------------------------------------------------------------------------------
 
-bool validate_lfm3_tokenizer_json(const std::string& text, const std::string& label, std::string& err) {
+bool validate_bpe_tokenizer_json(const std::string& text, const std::string& label, const char* family,
+                                 std::string& err) {
+    const std::string pfx = std::string(family) + " tokenizer";
     if (text.empty()) {
-        err = "LFM3 tokenizer file is empty: " + label;
+        err = pfx + " file is empty: " + label;
         return false;
     }
     JsonValue root;
@@ -661,20 +664,28 @@ bool validate_lfm3_tokenizer_json(const std::string& text, const std::string& la
         return false;
     }
     if (!root.is_object()) {
-        err = "LFM3 tokenizer file must be a JSON object: " + label;
+        err = pfx + " file must be a JSON object: " + label;
         return false;
     }
     const JsonValue* model = root.get("model");
     if (!model || !model->is_object()) {
-        err = "LFM3 tokenizer file has no 'model' object: " + label;
+        err = pfx + " file has no 'model' object: " + label;
         return false;
     }
     const JsonValue* type = model->get("type");
     if (!type || !type->is_string() || type->str != "BPE") {
-        err = "LFM3 tokenizer model.type must be 'BPE' (GPT-2 byte-level BPE): " + label;
+        err = pfx + " model.type must be 'BPE' (GPT-2 byte-level BPE): " + label;
         return false;
     }
     return true;
+}
+
+bool validate_lfm3_tokenizer_json(const std::string& text, const std::string& label, std::string& err) {
+    return validate_bpe_tokenizer_json(text, label, "LFM3", err);
+}
+
+bool validate_qwen4exp_tokenizer_json(const std::string& text, const std::string& label, std::string& err) {
+    return validate_bpe_tokenizer_json(text, label, "QFN", err);
 }
 
 bool validate_lfm3_tokenizer(const fs::path& path, std::string& err) {
@@ -692,6 +703,22 @@ bool validate_lfm3_tokenizer(const fs::path& path, std::string& err) {
     // Validate content/schema regardless of file extension: an unsupported or garbage tokenizer file is refused
     // fail-closed rather than trusted by name.
     return validate_lfm3_tokenizer_json(text, file.string(), err);
+}
+
+bool validate_qwen4exp_tokenizer(const fs::path& path, std::string& err) {
+    fs::path file = path;
+    std::error_code ec;
+    if (fs::is_directory(path, ec)) {
+        file = path / "tokenizer.json";
+    }
+    if (!fs::exists(file, ec) || !fs::is_regular_file(file, ec)) {
+        err = "QFN tokenizer file is missing: " + file.string();
+        return false;
+    }
+    std::string text;
+    if (!read_text_file(file, text, err)) return false;
+    // Validate content/schema regardless of file extension (fail-closed).
+    return validate_qwen4exp_tokenizer_json(text, file.string(), err);
 }
 
 bool validate_lfm3_config_json(const std::string& text, const std::string& label, std::string& err) {
@@ -797,9 +824,221 @@ bool validate_lfm3_pack(const Exl3Pack& pack, std::string& err) {
     return true;
 }
 
+
+// ---- qwen4exp (Qwen3.8-Flash-Next / QFN) family hook ---------------------------------------------
+// Grounded in llama.cpp conversion/qwen4exp.py + conversion/qwen.py (hf hparams merged with text_config)
+// and the engine geometry (include/strata/core/geometry.hpp): QFN is a MoE GDN+QSA model
+// (layer_types linear_attention/full_attention), GPT-2 byte-level BPE tokenizer. This is a config/tokenizer
+// surface guard; it does NOT claim real-checkpoint validation until a QFN EXL3 checkpoint is on hand.
+const JsonValue* qwen4_pick(const JsonValue& root, const JsonValue* text, const std::string& key) {
+    if (text && text->is_object()) {
+        if (const JsonValue* v = text->get(key)) return v;
+    }
+    return root.get(key);
+}
+
+bool qwen4_require_positive_u64(const JsonValue& root, const JsonValue* text, const std::string& where,
+                                const char* key, uint64_t& out, std::string& err) {
+    const JsonValue* v = qwen4_pick(root, text, key);
+    if (!v) {
+        err = where + ": missing required key '" + key + "'";
+        return false;
+    }
+    if (!json_u64(*v, out)) {
+        err = where + ": '" + key + "' must be a non-negative integer";
+        return false;
+    }
+    if (out == 0) {
+        err = where + ": '" + key + "' must be positive";
+        return false;
+    }
+    return true;
+}
+
+bool qwen4_first_positive_u64(const JsonValue& root, const JsonValue* text, const std::string& where,
+                              std::initializer_list<const char*> keys, uint64_t& out, std::string& err) {
+    for (const char* key : keys) {
+        if (const JsonValue* v = qwen4_pick(root, text, key)) {
+            if (!json_u64(*v, out)) {
+                err = where + ": '" + key + "' must be a non-negative integer";
+                return false;
+            }
+            if (out == 0) {
+                err = where + ": '" + key + "' must be positive";
+                return false;
+            }
+            return true;
+        }
+    }
+    std::string list;
+    bool first = true;
+    for (const char* key : keys) {
+        if (!first) list += ", ";
+        first = false;
+        list += std::string("'") + key + "'";
+    }
+    err = where + ": missing required key (one of " + list + ")";
+    return false;
+}
+
+bool qwen4_optional_positive_u64(const JsonValue& root, const JsonValue* text, const std::string& where,
+                                 const char* key, std::string& err) {
+    const JsonValue* v = qwen4_pick(root, text, key);
+    if (!v) return true;
+    uint64_t val = 0;
+    if (!json_u64(*v, val)) {
+        err = where + ": '" + key + "' must be a non-negative integer";
+        return false;
+    }
+    if (val == 0) {
+        err = where + ": '" + key + "' must be positive";
+        return false;
+    }
+    return true;
+}
+
+bool validate_qwen4exp_config_json(const std::string& text, const std::string& label, std::string& err) {
+    if (text.empty()) {
+        err = "QFN config.json is empty: " + label;
+        return false;
+    }
+    JsonValue root;
+    JsonParser p(text);
+    std::string perr;
+    if (!p.parse(root, perr)) {
+        err = label + ": " + perr;
+        return false;
+    }
+    if (!root.is_object()) {
+        err = "QFN config.json must be a JSON object: " + label;
+        return false;
+    }
+    const std::string where = label;
+    std::string model_type;
+    if (!require_string(root, "model_type", where, model_type, err)) return false;
+    if (model_type != "qwen4exp") {
+        err = where + ": model_type is '" + model_type + "', expected 'qwen4exp' for this family";
+        return false;
+    }
+    const JsonValue* text_cfg = root.get("text_config");
+    if (text_cfg && !text_cfg->is_object()) {
+        err = where + ": 'text_config' must be an object";
+        return false;
+    }
+    const JsonValue* tc = (text_cfg && text_cfg->is_object()) ? text_cfg : nullptr;
+    if (const JsonValue* arch = qwen4_pick(root, tc, "architectures")) {
+        if (!arch->is_array() || arch->array.empty()) {
+            err = where + ": 'architectures' must be a non-empty array";
+            return false;
+        }
+        bool known = false;
+        for (const auto& a : arch->array) {
+            if (!a.is_string() || a.str.empty()) {
+                err = where + ": 'architectures' entries must be non-empty strings";
+                return false;
+            }
+            if (a.str == "Qwen4ExpForCausalLM" || a.str == "Qwen4ExpForConditionalGeneration") known = true;
+        }
+        if (!known) {
+            err = where + ": 'architectures' must name Qwen4ExpForCausalLM or Qwen4ExpForConditionalGeneration";
+            return false;
+        }
+    }
+    uint64_t value = 0;
+    for (const char* key : {"hidden_size", "num_hidden_layers", "num_attention_heads", "vocab_size"}) {
+        if (!qwen4_require_positive_u64(root, tc, where, key, value, err)) return false;
+    }
+    for (const char* key : {"num_key_value_heads", "head_dim"}) {
+        if (!qwen4_optional_positive_u64(root, tc, where, key, err)) return false;
+    }
+    if (!qwen4_first_positive_u64(root, tc, where,
+                                  {"moe_intermediate_size", "expert_intermediate_size", "intermediate_size"},
+                                  value, err))
+        return false;
+    if (!qwen4_first_positive_u64(root, tc, where,
+                                  {"num_experts", "num_local_experts", "n_routed_experts", "expert_count"},
+                                  value, err))
+        return false;
+    const JsonValue* eps = qwen4_pick(root, tc, "rms_norm_eps");
+    if (!eps) eps = qwen4_pick(root, tc, "norm_eps");
+    if (!eps) {
+        err = where + ": missing required key 'rms_norm_eps' (or 'norm_eps')";
+        return false;
+    }
+    double eps_v = 0.0;
+    if (!json_double(*eps, eps_v) || !(eps_v > 0.0)) {
+        err = where + ": 'rms_norm_eps' must be a positive finite number";
+        return false;
+    }
+    uint64_t layers = 0;
+    if (!qwen4_require_positive_u64(root, tc, where, "num_hidden_layers", layers, err)) return false;
+    const JsonValue* layer_types = qwen4_pick(root, tc, "layer_types");
+    if (!layer_types) {
+        err = where + ": missing required key 'layer_types'";
+        return false;
+    }
+    if (!layer_types->is_array()) {
+        err = where + ": 'layer_types' must be an array";
+        return false;
+    }
+    if (layer_types->array.size() != layers) {
+        err = where + ": 'layer_types' has " + std::to_string(layer_types->array.size()) +
+              " entries, num_hidden_layers is " + std::to_string(layers);
+        return false;
+    }
+    for (size_t i = 0; i < layer_types->array.size(); ++i) {
+        const JsonValue& lt = layer_types->array[i];
+        if (!lt.is_string() || (lt.str != "linear_attention" && lt.str != "full_attention")) {
+            err = where + ": layer_types[" + std::to_string(i) +
+                  "] must be linear_attention or full_attention";
+            return false;
+        }
+    }
+    if (const JsonValue* tie = qwen4_pick(root, tc, "tie_word_embeddings")) {
+        if (!tie->is_bool()) {
+            err = where + ": 'tie_word_embeddings' must be a boolean";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_qwen4exp_config(const fs::path& path, std::string& err) {
+    std::string text;
+    if (!read_text_file(path, text, err)) return false;
+    return validate_qwen4exp_config_json(text, path.string(), err);
+}
+
+bool validate_qwen4exp_pack(const Exl3Pack& pack, std::string& err) {
+    if (pack.config_embedded) {
+        if (!validate_qwen4exp_config_json(pack.config_json,
+                                           pack.config_source.empty() ? "embedded config.json" : pack.config_source,
+                                           err))
+            return false;
+    } else if (!validate_qwen4exp_config(pack.config_path, err)) {
+        return false;
+    }
+    if (pack.tokenizer_embedded) {
+        if (!validate_qwen4exp_tokenizer_json(pack.tokenizer_json,
+                                              pack.tokenizer_source.empty() ? "embedded tokenizer.json"
+                                                                            : pack.tokenizer_source,
+                                              err))
+            return false;
+    } else if (!validate_qwen4exp_tokenizer(pack.tokenizer_path, err)) {
+        return false;
+    }
+    for (const auto& t : pack.manifest.tensors) {
+        if (t.name.empty()) {
+            err = "QFN pack contains an empty tensor name";
+            return false;
+        }
+    }
+    return true;
+}
+
 const Exl3FamilyHooks g_family_hooks[] = {
     {"lfm3", "LFM3 (LFM3-Omni-2B bootstrap)", true, validate_lfm3_pack},
-    {"qwen4exp", "Qwen3.8-Flash-Next (QFN)", false, nullptr},
+    {"qwen4exp", "Qwen3.8-Flash-Next (QFN)", true, validate_qwen4exp_pack},
 };
 
 // ---- canonical single-file UHX3PACK v1 validation (docs/EXL3_PACK_FORMAT.md) ---------------------------------
@@ -1824,7 +2063,7 @@ std::string exl3_family_refusal(const std::string& arch) {
     const Exl3FamilyHooks* h = exl3_family_hooks(arch);
     if (!h) {
         return "unsupported EXL3 model family (architecture '" + arch +
-               "'); this loader has hooks for lfm3 (implemented) and qwen4exp (recognised, not implemented yet)";
+               "'); this loader has hooks for lfm3 and qwen4exp (implemented)";
     }
     if (!h->implemented) {
         return std::string("model family '") + h->arch + "' (" + h->title +

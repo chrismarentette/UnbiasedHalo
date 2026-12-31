@@ -411,9 +411,10 @@ bool run_stage(const std::string& stage, const std::string& work_dir) {
             gr.dequant_nodes_per_expert = 3;
             const Exl3GraphZonePlan gp = plan_exl3_graph_zone(gr);
             check(gp.ok && gp.capture_safe, "subset EXL3 graph zone plan capture-safe");
-            // Fail-closed family refusals.
-            check(!strata::exl3load::exl3_family_refusal("qwen4exp").empty(),
-                  "qwen4exp family refused explicitly");
+            // Family hooks: qwen4exp implemented; unknown families fail closed.
+            check(strata::exl3load::exl3_family_refusal("qwen4exp").empty() &&
+                      !strata::exl3load::exl3_family_refusal("not-a-family").empty(),
+                  "qwen4exp family hook implemented; unknown family refused explicitly");
         }
         for (int e = 0; e < spec.n_experts; ++e) {
             ExpertDequantLayout lay;

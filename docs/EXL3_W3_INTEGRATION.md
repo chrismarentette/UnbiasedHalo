@@ -10,14 +10,15 @@ Scope is deliberately a **bounded synthetic/small-tensor integration harness**, 
   `resolve_expert`, FP16 GEMM/swiglu + Wave32 decode) execute end-to-end on a tiny deterministic canonical
   `UHX3PACK` fixture generated in code (128x128 experts, no model/weight download).
 - This W3 card itself does **not** patch `src/prefill/prefill.cpp` and does not claim full LFM3 architecture
-  support. Follow-up card `e52156` (`feat/e52156-w3-prefill-wiring`) adds the production prefill dispatch seam
-  (`include/strata/prefill/exl3_prefill_wiring.hpp`, `src/prefill/exl3_prefill_wiring.cpp`) at the per-expert
+  support. Follow-up card `e52156` (`feat/e52156-w3-prefill-wiring`, merged) adds the production prefill dispatch
+  seam (`include/strata/prefill/exl3_prefill_wiring.hpp`, `src/prefill/exl3_prefill_wiring.cpp`) at the per-expert
   compute seam (default-off; non-EXL3 paths unchanged; mixed-v8 peer/uniform-cache refused fail-closed; active
   uniform engine staging/cache refused for mixed v8). The F16A small-expert branch is **not** claimed as wired:
   EXL3 layers force the fused/F16A path off, so that branch is unreachable for EXL3 until a future EXL3 F16A
-  hybrid adds it explicitly. Unsupported families (`qwen4exp`, unknown), half-step `k2=3/5/7` prompt matrices,
-  non-128 axes, codebook mismatches, corrupt layouts, short blobs, missing hooks, and non-gfx1151 devices all fail
-  closed.
+  hybrid adds it explicitly. Follow-up card `5d640a` slice 2 implements the loader `qwen4exp`/QFN family hook;
+  this W3 fixture is LFM3-shaped (real QFN EXL3 layout validation is not claimed here). Unsupported families
+  (unknown, or `qwen4exp` without the hook), half-step `k2=3/5/7` prompt matrices, non-128 axes, codebook
+  mismatches, corrupt layouts, short blobs, missing hooks, and non-gfx1151 devices all fail closed.
 
 ## 1. Files and call-sites
 

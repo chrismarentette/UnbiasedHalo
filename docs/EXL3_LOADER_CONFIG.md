@@ -170,15 +170,27 @@ checks, and explicit family refusal before payload validation.
   canonical pack is still structurally validated (needed for the packfmt synthetic fixture, which has
   no `model_type`) but no family-specific config check runs. If a family is declared it must have a
   hook: unknown families are refused with `unsupported EXL3 model family (architecture '...')`;
-  `qwen4exp` is recognised but explicitly refused as not implemented; `lfm3` runs full validation.
+  both `lfm3` and `qwen4exp` run full family validation (`implemented=true`).
 - LFM3 config validation (grounded in the bootstrap branch's verified ExLlamaV3 v1.7.6 Lfm3 keys):
   JSON object, `model_type == "lfm3"`, positive integers `hidden_size`, `intermediate_size`,
   `num_hidden_layers`, `num_attention_heads`, `vocab_size`, positive finite `norm_eps`, `layer_types`
   array of `conv`/`full_attention`/`sliding_attention` with length `num_hidden_layers`, optional
   boolean `tie_word_embeddings`. Works identically on files and embedded canonical JSON.
-- LFM3 tokenizer validation: file, directory with `tokenizer.json`, or embedded `tokenizer.json`;
-  non-empty valid JSON object with a `model` object whose `type == "BPE"`. Content/schema is
-  validated regardless of extension (garbage non-`.json` paths refused, not trusted by suffix).
+- QFN/qwen4exp config validation (grounded in llama.cpp `conversion/qwen4exp.py` + `conversion/qwen.py`
+  hparams merged with `text_config`, and the engine geometry in `include/strata/core/geometry.hpp`):
+  JSON object with top-level `model_type == "qwen4exp"`; remaining keys are read from `text_config`
+  when present, else the top level. Optional `architectures` (when present, non-empty array naming `Qwen4ExpForCausalLM` or
+  `Qwen4ExpForConditionalGeneration`); required positive integers `hidden_size`,
+  `num_hidden_layers`, `num_attention_heads`, `vocab_size`, one of `moe_intermediate_size` /
+  `expert_intermediate_size` / `intermediate_size`, and one of `num_experts` / `num_local_experts` /
+  `n_routed_experts` / `expert_count`; optional positive `num_key_value_heads`, `head_dim`; required
+  positive finite `rms_norm_eps` (or `norm_eps`); required `layer_types` array of exact length
+  `num_hidden_layers` with entries `linear_attention` or `full_attention`; optional boolean
+  `tie_word_embeddings`. This is a config/tokenizer/tensor-name surface guard: no real QFN EXL3
+  checkpoint is on hand yet, so it does not claim QFN tensor-layout completeness.
+- Tokenizer validation (`lfm3` and `qwen4exp`): file, directory with `tokenizer.json`, or embedded
+  `tokenizer.json`; non-empty valid JSON object with a `model` object whose `type == "BPE"`. Content/schema
+  is validated regardless of extension (garbage non-`.json` paths refused, not trusted by suffix).
 - CLI/env overrides (`--exl3-config`/`STRATA_EXL3_CONFIG`, `--exl3-tokenizer`/`STRATA_EXL3_TOKENIZER`)
   are normalized absolute paths and validated; they may point outside the pack directory (e.g. an
   operator's GGUF-derived directory). Precedence is **CLI > env > manifest/embedded**.
@@ -227,26 +239,33 @@ unchanged by 54b412).
 | `arch` | Title | Implemented | Behaviour |
 |---|---|---|---|
 | `lfm3` | LFM3 (LFM3-Omni-2B bootstrap) | yes | config/tokenizer/name checks above; first bootstrap family |
-| `qwen4exp` | Qwen3.8-Flash-Next (QFN) | no | recognised, refused with explicit "recognised but not implemented in the EXL3 loader yet" |
+| `qwen4exp` | Qwen3.8-Flash-Next (QFN) | yes | QFN config (flat or nested `text_config`) + BPE tokenizer + non-empty tensor names |
 | anything else | — | — | refused with explicit "unsupported EXL3 model family (architecture '...')" naming known hooks |
 
 Adding a family later means adding a hook (`implemented=true` + validator) and tests; no silent
-fallback exists. Refusal order differs by schema: the legacy directory adapter refuses an
-unknown/`qwen4exp` family before container payload validation; a canonical single-file pack is
-structurally validated first (header, manifest, descriptors, aux config/tokenizer JSON objects),
-then its derived/declared family is refused before any family-specific config validation, so a
-`qwen4exp` pack fails with the explicit not-implemented error rather than a config mismatch.
+fallback exists. Refusal order differs by schema: the legacy directory adapter refuses an unknown
+family before container payload validation; a canonical single-file pack is structurally validated
+first (header, manifest, descriptors, aux config/tokenizer JSON objects), then its derived/declared
+family is refused before any family-specific config validation when the family is unknown, while a
+declared/derived implemented family (`lfm3`/`qwen4exp`) runs its config/tokenizer hook. Note that
+when no manifest `family` is declared, canonical family derivation takes `model_config.model_type`
+(or aux `config.json` `model_type`), so an unknown `model_type` is refused as an unknown family; an
+explicit manifest `family` is checked by that family's hook against the config's `model_type`.
 Canonical packs that declare no family/model_type skip family-specific validation only after full
 structural validation and still require valid JSON-object config/tokenizer sidecars.
 
-## 7. Verification evidence (node3, host-only)
+## 7. Verification evidence (node2 CPU, host-only; 2026-12-30, card `5d640a` slice 2)
 
-Executed in this worktree (no GPU, no downloads, no model weights):
+Executed in this worktree (no GPU, no downloads, no model weights; card `5d640a` slice 2):
 
 - `g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude tests/core/exl3_loader_test.cpp src/core/exl3_loader.cpp -o /tmp/exl3_loader_test && /tmp/exl3_loader_test`
-  -> `ALL PASSED` (132 checks).
+  -> `ALL PASSED` (142 checks).
 - `/tmp/exl3_loader_test --check tests/data/exl3/synthetic.exl3pack`
   -> `EXL3 pack OK: ... schema=canonical family= exl3_tensors=4 dense_tensors=1 embeddings=2 expert_layouts=1 aux_files=3 exl3_bytes=49152 dense_bytes=512`.
+- `python3 -m unittest tools.test_exl3_pack -v` -> `Ran 30 tests ... OK`, including the QFN-shaped
+  synthetic config/tokenizer fixture -> converter -> canonical pack -> merged C++ loader `--check`
+  (`family=qwen4exp`, flat and nested `text_config`) plus missing-`layer_types` and missing-tokenizer
+  fail-closed negctls.
 - Canonical fixture cross-check (`tests/data/exl3/synthetic.exl3pack`, packfmt @ `4469d7e75`):
   loads via direct single-file path, auto-detection and `--check`; asserts 4 matrices
   (including half-step k2=3 mul1, mcg K3, mul1 K4 with 512-byte bias), 1 dense F16, token embedding
@@ -259,15 +278,20 @@ Executed in this worktree (no GPU, no downloads, no model weights):
   dense shape*dtype mismatch, ngram non-mul1 hash codebook, duplicate names, unknown kind, unsafe
   aux traversal, duplicate aux, expert table outside tables section, invalid expert type tag,
   non-zero expert flags/reserved, plus canonical LFM3 config/tokenizer positive, aux config
-  fallback, qwen4exp refusal, unknown declared family refusal, missing config/tokenizer aux,
+  fallback, QFN/qwen4exp family positives (flat and nested `text_config`) + fail-closed config/tokenizer
+  negctls (missing required key, bad layer_type, bad architecture, mismatched model_type, non-BPE
+  tokenizer), unknown declared family refusal, missing config/tokenizer aux,
   family-empty garbage config/tokenizer override refusal (resolve + selection), valid canonical
   override content propagation, and half-step type-helper tests.
 - Legacy adapter tests from 16cab6 remain in full (valid pack, asset overrides, CLI/env precedence,
   auto-detection, family hooks + 40+ manifest/container/path/symlink/JSON-depth/64 MiB-cap negctls).
 - `python3 tools/check_switches.py .` -> `PASS: 852 registered switches == 852 literal env reads, ceiling 852 ... 25 dynamic-name read sites not gated`.
-- UBSan (`-fsanitize=undefined -fno-sanitize-recover=undefined`, `-O1` and adversarial ngram-overflow
-  probe under `-O0`) passes; the adversarial `dim=INT64_MAX, K=8` manifest is refused fail-closed.
-- No `cmake` full build or GPU/device test was run (card policy: node3 light code/unit tests only).
+- UBSan (`-fsanitize=undefined -fno-sanitize-recover=undefined`, `-O1`) passes (`ALL PASSED`);
+  the adversarial `dim=INT64_MAX, K=8` manifest is refused fail-closed.
+- `python3 tools/check_switches.py .` -> PASS (852 == 852, ceiling 852); `python3
+  tools/check_doc_citations.py .` -> PASS (42 anchors / 90 citations).
+- No `cmake` full build or GPU/device test was run (card policy: node2 CPU host-only while baseline
+  sweep runs).
 
 ## 8. Explicitly not done / blockers
 
@@ -276,6 +300,7 @@ Executed in this worktree (no GPU, no downloads, no model weights):
 - No GPU/device validation, no pack writer, no weight decode in the loader, no actual LFM3 quantizer
   run, no large model downloads. The loader validates descriptors/ranges only and never reads weight
   payload bytes.
-- No `qwen4exp`/QFN EXL3 family implementation (hook present, explicit refusal).
+- No real QFN EXL3 checkpoint validation (hook validates config/tokenizer/tensor-name surface only;
+  no QFN EXL3 weights on hand).
 - The legacy `exl3-pack` directory/`EXL3PK01` adapter remains supported explicitly for already
   exported dirs, but canonical `uh-exl3-pack` single-file packs are the preferred/native path.
