@@ -19,7 +19,7 @@ NO live/prod change, NO merge/done.
 | `src/prefill/prefill.cpp` | `79cb9467107be2fd77128230b07387995840ff85e325395db212c7f96e57029e` |
 | `tools/exl3_dense_wiring_prereg.py` | `7d80a523d1c355b71864a243ff1bcdb3afe074cceefc4290dd528e3c6892cc59` |
 | `tools/exl3_dense_wiring_phase.py` | `890527b8fb0e652a9ce118e1e9ccbaa89bf6d7f9f6c24e9423c38210bb712f77` |
-| `tools/exl3_dense_wiring_prevalidate.py` | `84a8ad27edafc229c1bba989fefc120500e65f0eb86b08e6325a9f610d7cee45` |
+| `tools/exl3_dense_wiring_prevalidate.py` | `8b59a955ca2c6a86e03b390981b025925e8afa443ddfc38f72045066f4d7a48b` |
 | `tools/test_exl3_dense_wiring_prereg.py` | `8efa4a7058f68a8750bbcf88d113d188b92e04ffd653930c0e43c51369b3d9a8` |
 | `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
 | `src/prefill/exl3_dense_wiring.cpp` | `441c385e2d808fa40c4c6886b1dbd53036cdc445ab7ab736163c9fc55b81a5c2` |

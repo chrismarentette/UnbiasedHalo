@@ -212,8 +212,8 @@ def main() -> int:
     # synthetic receipt round-trip + falsy-zero + negctls
     good_tiny = {
         "ok": True, "phase": "tiny-parity",
-        "host_test": {"rc": 0, "ok": True},
-        "callsite_test": {"rc": 0, "ok": True},
+        "host_test": {"rc": 0, "ok": True, "summary": "exl3_dense_wiring_test: 103 checks, 0 failed"},
+        "callsite_test": {"rc": 0, "ok": True, "summary": "exl3_dense_callsite_test: 80 checks, 0 failed"},
         "negctls": {m: {"rc": 1, "ok": True} for m in NEGCTLS + CALLSITE_NEGCTLS},
         "device_tiny": {"rc": 0, "ok": True, "max_rel": 0.0, "matrices": 3, "dequant_calls": 3,
                         "gemm_calls": 3, "checks": 40, "failed": 0},
