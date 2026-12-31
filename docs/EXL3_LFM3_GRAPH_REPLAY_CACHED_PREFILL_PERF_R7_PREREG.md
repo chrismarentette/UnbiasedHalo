@@ -35,10 +35,10 @@ compile jobs reported for pack-queue (source head `fbb87e520d`).
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7.py` | `c177a77bb1499dbd554e8a5be12e36815f237de697b62c5f99dd956cc425d1ca` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7.py` | `86e94cbae335b392fa3ce0b15a459656471fb606f05d28828c508bc38928c20c` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7_probe.cu` | `ea62353de597280acf46d2010de48ccfd98f2f247ff1582ed07701db00cbc931` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7_phase.py` | `3f800683ae7fb0b1cc41e59bd70be61d9aa748831abe63a4559532d6a4373dbc` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7_prereg.py` | `0d0f35b507aa3b962d6e817e2df08b86fd13303acac13662a837f6c03f362fac` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7_phase.py` | `c8ddc3405f9aef085bbcb8eafad9ad78f682d433706054fe99448f63c116ea55` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7_prereg.py` | `b681a908d55e1f8c2f8db4dffe07109dca39d08573d52b116c35259996868d4b` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r7_prevalidate.py` | `ff5b2243537e4d17d5c1c0ff0819938caeafa75075897fc97b1d449c5fe04651` |
 | `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r7.py` | `c5a4947c3c4b2d1b6eb90f6c948489ada411faeb27046932954c7ce1e404f269` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
@@ -251,7 +251,7 @@ the cache is device-memory only in this probe (no disk cache, no weights changed
   pass via `hipcc-prep-check.py --machine ""` records `hipcc_compile_only` + `sdk_fields` + runtime-resolved
   libhipblas negctl; parallel setup `setup_s > 0`/`threads >= 1`.
 - **Node3 cheap S1 + node2 pack-queue compile jobs:** node3 does NOT run heavy g++/hipcc prebuild compiles.
-  S1 receipt records `source_head` (`a29b0229a0`), `compile_jobs` list (`id`, `n_tu`, `est_wall_s`,
+  S1 receipt records `source_head` (`fbb87e520d`), `compile_jobs` list (`id`, `n_tu`, `est_wall_s`,
   `s1_receipt`, `cmd`, `cwd`, `source_head`) for the node2 pack-queue full_compile BUILD job (21 binaries:
   graph probe + 15 planted, parity probe + 4 planted) plus `s2_build_data` (`n_tu`, `est_wall_s`,
   `build_cmd`, `s1_receipt`). Node3 S1 receipt is `ok:true`, `compile_mode:"lightweight_node3_prevalidation"`,
@@ -293,7 +293,7 @@ embedded unchanged 30685a numeric parity.
   `prompt_lengths:[128,256,512,1024]`, `total_prompt_tokens:1920`, `base_ids:[597,5205,302,3980,355]`,
   `nested_prefix_ok:true`, `nested_prefix_chain:[[128],[128,256],[128,256,512],[128,256,512,1024]]`,
   `prompt_sha256s`, `prompts_sha256`, `total_tokens:15360`), `pack_sha256`/`selection_sha256` 64-hex,
-  `prereg_sha256` equal live PREREG sha, `source_head` (`a29b0229a0...`).
+  `prereg_sha256` equal live PREREG sha, `source_head` (`fbb87e520d...`).
 - `graph`: `{ok:true, mode:"MEASURE", isolation_verified:true, setup_s>0, threads>=1, matrices:M, elapsed_s>=0,
   node_cap:4096, hang_guard_nodes:8192, chunk_target:3072, planned_nodes==4*M*4, planned_chunks>=1,
   M*4<=captured_nodes<=4096, capture_safe:true, nodes_within_cap:true, node_guard_ok:true,

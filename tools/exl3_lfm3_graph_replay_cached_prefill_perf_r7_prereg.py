@@ -447,7 +447,7 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack, node3_s1_re
            "parallel_setup_ok": par_setup_ok,
            "checks": ["parallel_setup ok (parity + graph setup_s>0, threads>=1)",
                       "node3 S1 receipt sha-bound to tool/probe/phase/driver/prevalidate/test + live PREREG (ok=true, 15 planted-macro rc1 smoke, compile jobs)",
-                      "node2 build outputs (build_phase.json ok=true, 20 binaries rc0 with sha256 file match, compile_s/prebuild_s/compile_cmd/jobs/sdk fields)",
+                      "node2 build outputs (build_phase.json ok=true, 21 binaries rc0 with sha256 file match, compile_s/prebuild_s/compile_cmd/jobs/sdk fields)",
                       "hipcc compile-only pass on the running node (probe sha bound; SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
                       "build outside isolation (parity probe + gfx1151 graph probe + 15 graph + 4 parity planted)",
                       "parity (real W1 pack, unchanged 30685a parity tool; merged 45513a perf_parity probe; selection frozen)",

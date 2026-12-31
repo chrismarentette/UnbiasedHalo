@@ -22,7 +22,7 @@ the LFM3 dense-EXL3 prefill path on the existing canonical W1 lfm3_q4.exl3pack (
   * node budget guard: 4096-node safe cap / ROCm 7.14.1 8192-node hang guard;
   * numeric token/logit parity <= 1e-3 enforced by the unchanged 30685a tool in the same pass; the parity
     probe compiled for that phase is the merged 45513a tools/exl3_lfm3_realprefill_perf_parity_probe.cpp;
-  * fail-closed negctls: 26 named runtime cases inside the probe + 14 planted compile macros (each binary rc=1)
+  * fail-closed negctls: 27 named runtime cases inside the probe + 15 planted compile macros (each binary rc=1)
     + the 4 30685a parity planted binaries rc=1;
   * switches 852/docs PASS; clean MEASURE isolation boundary + GPU floor; frozen PREREG + prevalidation;
   * upstream/forged-path refs cited in the PREREG (no source copied/downloaded).

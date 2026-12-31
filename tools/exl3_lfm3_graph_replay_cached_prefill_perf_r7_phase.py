@@ -12,7 +12,7 @@ Phases:
            cached-vs-cached-graph-replay dense FP16 prefill throughput + bitwise parity + node guard
            4096/8192 + 4 nested-prefix prompts 128/256/512/1024; writes
            exl3_lfm3_graph_replay_cached_prefill_perf_r7_measure.json.
-  planted: run each planted negative-control binary (14 graph + 4 parity); each MUST exit rc=1 fail-closed.
+  planted: run each planted negative-control binary (15 graph + 4 parity); each MUST exit rc=1 fail-closed.
   gate   : verify parity + measure + planted phase outputs exist and are ok.
 """
 from __future__ import annotations
