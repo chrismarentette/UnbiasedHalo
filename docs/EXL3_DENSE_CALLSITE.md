@@ -47,13 +47,17 @@ K=2 mcg / rectangular) and layer 1 raw `kind="dense"`.
   output **bit-identical** to baseline; `host==nullptr` default-off `handled=false`; raw dense pack bytes
   unchanged.
 - Source-wiring check asserts `prefill.cpp` defines `Prefill::set_exl3_dense_prefill`, calls
-  `try_dispatch_dense_callsite`, validates/resolves the dense host, routes QSA q/k/v dense projections through
-  `dense_proj`, preserves the `native_proj` fallback, and stores the host across reset/init.
+  `try_dispatch_dense_callsite`, validates/resolves the dense host, gates dispatch on per-role
+  `dense_callsite_role_active` presence (partial-family fallback), routes QSA q/k/v/o and shared-expert MLP
+  gate/up/down dense projections through `dense_proj`, preserves the `native_proj` fallback, and stores the host
+  across reset/init.  Partial-family tests verify attention-only and MLP-only bindings fall back bit-identically
+  for absent roles while active roles still dispatch EXL3.
 - Planted negctls (each compiled separately; MUST exit rc=1):
   `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_FALLBACK_ON_EXL3`,
   `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_ALLOW_STRIDES`,
   `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW`,
-  `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE`.
+  `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE`,
+  `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_MLP_FALLBACK`.
 
 ## 2b. Scope and fail-closed constraints (d27fd4 review)
 
@@ -78,7 +82,7 @@ K=2 mcg / rectangular) and layer 1 raw `kind="dense"`.
 ## 3. Node2 gate (frozen in root `PREREG-node2.md`; NOT RUN)
 
 `tools/exl3_dense_wiring_prereg.py` `build`/`tiny-parity` now compile and run `exl3_dense_callsite_test` plus
-the 4 callsite negctls alongside the 40a95b wiring test/6 negctls and tiny synthetic device gate; conditional
+the 5 callsite negctls alongside the 40a95b wiring test/6 negctls and tiny synthetic device gate; conditional
 real-LFM3 W1 `exl3_4.0bpw` subset remains no-download/skip-if-absent.  Full compile/prevalidation runs in the
 node2 BUILD slot; node3 compile pause means the callsite test binary/negctls are built there.  No node2 GPU/perf
 claim is made by this card.

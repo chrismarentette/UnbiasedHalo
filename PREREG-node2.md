@@ -12,14 +12,14 @@ NO live/prod change, NO merge/done.
 
 | File | sha256 |
 |---|---|
-| `include/strata/prefill/exl3_dense_callsite.hpp` | `94e0326e885ccb8be085c37e84e03e705de3e5cb1b5ff52a88d1649b582084d8` |
+| `include/strata/prefill/exl3_dense_callsite.hpp` | `0e7aea27763c9db845980aeebe71b46183ca2d067b8410af63add0f72721cfea` |
 | `src/prefill/exl3_dense_callsite.cpp` | `cc7ea6251f9dd6465d7b2a3273da0c3adc1316bad4acfc0445a129b8b7a2882c` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `8ffa31d684b58c1fac5ab1892e6369949b64da9a70e613e91e9ecd154e7f023e` |
+| `tests/prefill/exl3_dense_callsite_test.cpp` | `4b7064b2e30288bff507bfce19fcb0e9b93b77bc7338ea82f0fc06bf82337053` |
 | `include/strata/prefill/prefill.hpp` | `0aa3b8f4ba8587f91b0af7896243769f027c011563631bf1286254ba8244b9a4` |
-| `src/prefill/prefill.cpp` | `fd4e5896d0d459abe7e59411c77fe7b68e416936bd7680986375731d83a05e34` |
-| `tools/exl3_dense_wiring_prereg.py` | `659ce30bfd403ccd0df071719f3b4ab67c9438be5a09a50c4478ac40e1ed533b` |
-| `tools/exl3_dense_wiring_phase.py` | `15c80a56fe35ce08a2a3b83e9bf375baa7fcf34b41f84a5a491ac60397436b86` |
-| `tools/exl3_dense_wiring_prevalidate.py` | `f46438592a37a982af41eb6575a97729efe236c90629d509a0f541777aaa3bc6` |
+| `src/prefill/prefill.cpp` | `401e137a2c72fccf4d0bb29e625f52e0fdae18fb33dcec7d11238dc07a80769a` |
+| `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
+| `tools/exl3_dense_wiring_phase.py` | `39193ad911eb40cf632d3d079219a58b3c68e27f5dfde939fbf2ddbcd8a1b04f` |
+| `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
 | `tools/test_exl3_dense_wiring_prereg.py` | `8efa4a7058f68a8750bbcf88d113d188b92e04ffd653930c0e43c51369b3d9a8` |
 | `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
 | `src/prefill/exl3_dense_wiring.cpp` | `65038984677271f5e3a7bd97568d396f279fc3f2234e2c4fd36ceeedfc1ecebd` |

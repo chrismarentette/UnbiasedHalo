@@ -3059,7 +3059,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             auto dense_proj = [&](exl3::DenseProjectionRole role, const core::WeightRef* w, const uint16_t* X, float* Y,
                                   int64_t TT, const std::string& nm, std::string& e, int64_t ldy = 0,
                                   int64_t ldx = 0) -> bool {
-                if (m.exl3_dense_host && exl3_dense_layer) {
+                if (m.exl3_dense_host && exl3_dense_layer &&
+                    exl3::dense_callsite_role_active(exl3_dense_binding, role)) {
                     exl3::Exl3EngineOps dops;
                     dops.ctx = &m;
                     dops.gemm_f16 = [](void* raw, const uint16_t* x, const uint16_t* ww, float* y, int64_t T_,

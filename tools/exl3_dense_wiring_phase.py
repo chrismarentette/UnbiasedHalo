@@ -3,7 +3,7 @@
 
 Runs inside a node2/gpu_gate-wrapped phase (node2-run.py + gpu_gate.py).  No GPU work except the tiny synthetic
 device gate; no downloads/installs/live model changes.
-  tiny-parity : host wiring test + 6 planted negctls (each MUST fail rc=1) + tiny synthetic device gate
+  tiny-parity : host wiring test + callsite test + 6 wiring + 5 callsite planted negctls (each MUST fail rc=1) + tiny synthetic device gate
                 (host ref <= 2e-2 [host test], device <= 5e-3, dequant-once==1 per matrix, negctls rc1).
   subset      : conditional real LFM3 subset parity on the existing W1 `exl3_4.0bpw` stage ONLY if locally
                 present (no download).  If the checkpoint/pack is absent the phase records an explicit skip.

@@ -57,10 +57,10 @@ PREREG = {
     "abort": "phase monitor aborts if PSI memory avg10 > 5.0 or MemAvailable < 2.0 GiB; preflight aborts on same",
     "teardown": "/tmp work dir removed at exit unless --keep-work; receipts remain under --gate-out",
     "gates": {
-        "build": "host wiring test + callsite test + 10 planted negctl binaries + probe + gfx1151 device tiny gate "
+        "build": "host wiring test + callsite test + 11 planted negctl binaries (6 wiring + 5 callsite) + probe + gfx1151 device tiny gate "
                  "compile clean",
         "tiny-parity": "host wiring test + callsite test 0 failed (dequant parity <=1e-3, GEMM parity <=2e-2, "
-                       "non-EXL3 bit-identical); all 10 planted negctls exit rc=1 fail-closed; device tiny gate "
+                       "non-EXL3 bit-identical, MLP + partial-family fallback); all 11 planted negctls exit rc=1 fail-closed; device tiny gate "
                        "receipt ok=true failed=0 checks>0, "
                        "device-vs-host max_rel<=5e-3, dequant_calls==matrices (once per matrix) and "
                        "gemm_calls==matrices, device negctls>=4",

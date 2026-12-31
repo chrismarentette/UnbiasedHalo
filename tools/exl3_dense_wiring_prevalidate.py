@@ -3,7 +3,7 @@
 
 Runs outside the node2 GPU pipeline (CPU only, no GPU/node2/network/model weights):
   * compiles + runs the host wiring test and the merged dense dispatch host test;
-  * compiles + runs the 6 planted negctls (each MUST exit rc=1);
+  * compiles + runs the 6 wiring + 5 callsite planted negctls (each MUST exit rc=1);
   * compiles the bounded real-pack probe;
   * py_compile + unit tests for the PREREG runner/phase scripts;
   * check_switches.py + check_doc_citations.py;
@@ -119,7 +119,7 @@ def main() -> int:
                 out.strip().splitlines()[-1] if out.strip() else err[-200:])
         else:
             add("callsite_test_compile_deferred_to_node2_build", False,
-                "node3 g++ compile paused by manager; callsite test + 4 negctls must compile in node2 BUILD slot")
+                "node3 g++ compile paused by manager; callsite test + 5 callsite negctls must compile in node2 BUILD slot")
         if not (pre_build / "exl3_dense_wiring_probe").is_file():
             add("probe_compile_deferred_to_node2_build", False,
                 "node3 g++ compile paused by manager; full probe link must run in node2 BUILD slot")

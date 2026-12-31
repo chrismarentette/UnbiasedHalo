@@ -440,6 +440,82 @@ void test_positive_and_non_exl3(const strata::exl3load::Exl3Pack& pack, const De
     }
 }
 
+void test_partial_family_fallback(const strata::exl3load::Exl3Pack& pack, const DenseLayerBinding& binding) {
+    std::string err;
+    // Attention-only EXL3 layer (native MLP): MLP roles must NOT enter EXL3 dispatch.
+    DenseLayerBinding attn_only = binding;
+    attn_only.present[(size_t) DenseProjectionRole::MlpGate] = false;
+    attn_only.present[(size_t) DenseProjectionRole::MlpUp] = false;
+    attn_only.present[(size_t) DenseProjectionRole::MlpDown] = false;
+    check(dense_callsite_role_active(&attn_only, DenseProjectionRole::AttnO) &&
+              !dense_callsite_role_active(&attn_only, DenseProjectionRole::MlpGate) &&
+              !dense_callsite_role_active(&attn_only, DenseProjectionRole::MlpUp) &&
+              !dense_callsite_role_active(&attn_only, DenseProjectionRole::MlpDown),
+          "attention-only EXL3 binding: attention active, MLP inactive");
+    // MLP-only EXL3 layer (native attention): attention roles must NOT enter EXL3 dispatch.
+    DenseLayerBinding mlp_only = binding;
+    mlp_only.present[(size_t) DenseProjectionRole::AttnQ] = false;
+    mlp_only.present[(size_t) DenseProjectionRole::AttnK] = false;
+    mlp_only.present[(size_t) DenseProjectionRole::AttnV] = false;
+    mlp_only.present[(size_t) DenseProjectionRole::AttnO] = false;
+    check(!dense_callsite_role_active(&mlp_only, DenseProjectionRole::AttnQ) &&
+              !dense_callsite_role_active(&mlp_only, DenseProjectionRole::AttnO) &&
+              dense_callsite_role_active(&mlp_only, DenseProjectionRole::MlpGate) &&
+              dense_callsite_role_active(&mlp_only, DenseProjectionRole::MlpDown),
+          "MLP-only EXL3 binding: MLP active, attention inactive");
+    check(!dense_callsite_role_active(nullptr, DenseProjectionRole::MlpGate),
+          "null binding has no active dense role");
+
+    // Simulate prefill.cpp dense_proj fallback: inactive role -> untouched baseline bit-identical, hooks untouched.
+    const int64_t Tn = 2, Kn = 128, Nn = 128;
+    std::vector<uint16_t> x((size_t) Tn * Kn), w((size_t) Nn * Kn), w16((size_t) Nn * Kn, 0);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = strata::kernels::f16_from_f32(0.13f * std::sin((float) i));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = strata::kernels::f16_from_f32(0.09f * std::cos((float) i * 1.7f));
+    std::vector<float> y_ref((size_t) Tn * Nn), y((size_t) Tn * Nn);
+    baseline_proj(x.data(), w.data(), y_ref.data(), Tn, Nn, Kn);
+    HostCtx ctx;
+    ctx.pack = &pack;
+    ctx.layer_is_exl3 = true;
+    Exl3DensePrefillHost host;
+    host.ctx = &ctx;
+    host.layers = &attn_only;
+    host.n_layers = 1;
+    host.layer_is_exl3_dense = &host_layer_is_exl3;
+    host.resolve_dense = &host_resolve;
+    host.dequant_dense_f16 = &host_dequant;
+    Exl3EngineOps ops;
+    ops.ctx = &ctx;
+    ops.gemm_f16 = &ops_gemm;
+    DenseRunStats st;
+    bool handled = true;
+    err.clear();
+    bool ok = true;
+    if (dense_callsite_role_active(&attn_only, DenseProjectionRole::MlpGate)) {
+        ok = try_dispatch_dense_callsite(&host, 0, DenseProjectionRole::MlpGate, x.data(), y.data(), Tn, 0, 0,
+                                         w16.data(), w16.size() * 2u, nullptr, ops, &st, &handled, err);
+    } else {
+        handled = false;
+        baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn);
+    }
+    check(ok && !handled && ctx.resolve_calls == 0 && ctx.dequant_calls == 0 && ctx.gemm_calls == 0 &&
+              std::memcmp(y.data(), y_ref.data(), y.size() * sizeof(float)) == 0,
+          "partial-family inactive MLP role falls back to baseline bit-identical with EXL3 hooks untouched [" + err + "]");
+
+    // Active role in the same partial binding still dispatches through EXL3.
+    const DenseDequantLayout& qlay = attn_only.layouts[(size_t) DenseProjectionRole::AttnQ];
+    std::vector<uint16_t> xq((size_t) qlay.matrix.shape.k, 0x3c00);
+    std::vector<float> yq((size_t) qlay.matrix.shape.n, 0.0f);
+    std::vector<uint16_t> wq((size_t) qlay.matrix.shape.n * (size_t) qlay.matrix.shape.k, 0);
+    DenseRunStats stq;
+    bool handled_q = false;
+    err.clear();
+    check(dense_callsite_role_active(&attn_only, DenseProjectionRole::AttnQ) &&
+              try_dispatch_dense_callsite(&host, 0, DenseProjectionRole::AttnQ, xq.data(), yq.data(), 1, 0, 0,
+                                          wq.data(), wq.size() * 2u, nullptr, ops, &stq, &handled_q, err) &&
+              handled_q && stq.dequant_calls == 1 && stq.gemm_calls == 1,
+          "partial-family active attention role still dispatches EXL3 [" + err + "]");
+}
+
 void test_fail_closed(const strata::exl3load::Exl3Pack& pack, const DenseLayerBinding& binding,
                       const Fixture& f) {
     std::string err;
@@ -621,6 +697,8 @@ void test_prefill_source_wiring(const char* prefill_path) {
               src.find("DenseProjectionRole::MlpUp") != std::string::npos &&
               src.find("DenseProjectionRole::MlpDown") != std::string::npos,
           "prefill.cpp routes shared-expert MLP dense projections through dense_proj seam");
+    check(src.find("dense_callsite_role_active(exl3_dense_binding, role)") != std::string::npos,
+          "prefill.cpp dense_proj gates EXL3 dispatch on per-role binding presence (partial-family fallback)");
     check(src.find("need_proj(\"ffn_gate_shexp.weight\"") != std::string::npos &&
               src.find("need_proj(\"ffn_up_shexp.weight\"") != std::string::npos &&
               src.find("need_proj(\"ffn_down_shexp.weight\"") != std::string::npos &&
@@ -638,6 +716,7 @@ int main(int argc, char** argv) {
     Fixture f;
     check(load_fixture(path, f, err), "callsite fixture loads + binds layer 0 [" + err + "]");
     test_positive_and_non_exl3(f.pack, f.layer0);
+    test_partial_family_fallback(f.pack, f.layer0);
     test_fail_closed(f.pack, f.layer0, f);
     test_prefill_source_wiring(argc > 1 ? argv[1] : nullptr);
     std::printf("exl3_dense_callsite_test: %d checks, %d failed\n", g_checks, g_fails);

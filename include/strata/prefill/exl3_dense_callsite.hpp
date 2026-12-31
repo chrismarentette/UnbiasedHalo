@@ -39,6 +39,14 @@
 
 namespace strata::prefill::exl3 {
 
+/// True iff `binding` has a present EXL3 dense layout for `role`.  Partial-family layers (e.g. attention EXL3 +
+/// native MLP or MLP-only EXL3) dispatch only their present EXL3 roles; absent roles fall back to native_proj.
+inline bool dense_callsite_role_active(const DenseLayerBinding* binding, DenseProjectionRole role) {
+    const int ridx = (int) role;
+    return binding != nullptr && ridx >= 0 && (size_t) ridx < kDenseProjectionRoles &&
+           binding->present[(size_t) ridx];
+}
+
 /// Attempts the EXL3 dense projection at a prefill.cpp call site.
 /// `handled` is set true iff the EXL3 seam took the projection; false means the caller must run its existing
 /// non-EXL3 path unchanged.  `ldx`/`ldy` are the prefill stride arguments (0 = contiguous); any nonzero stride on
