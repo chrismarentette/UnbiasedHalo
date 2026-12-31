@@ -1353,8 +1353,7 @@ int main(int argc, char** argv) {
                 std::ofstream r(receipt_path);
                 if (r) {
                     r.precision(12);
-                    auto arm_json = [&](const ArmResult& a, const char* name, int arm) {
-                        const bool is_pref = (std::string(name) == "prefill");
+                    auto arm_json = [&](const ArmResult& a, const char* name, int arm, bool is_pref) {
                         r << "\"" << name << "\": {\"load_s\": " << a.load_s
                           << ", \"prefill_s\": " << a.prefill_s << ", \"decode_s\": " << a.decode_s
                           << ", \"prefill_tok_s\": " << a.prefill_tok_s
@@ -1423,17 +1422,17 @@ int main(int argc, char** argv) {
                       << ", \"pack_guard_s\": " << pack_guard_s
                       << ", \"prefetch_s\": " << prefetch_s << "}"
                       << ",\n \"prefill\": {";
-                    arm_json(res, "resident", 0);
+                    arm_json(res, "resident", 0, true);
                     r << ", ";
-                    arm_json(stg, "staged", 1);
+                    arm_json(stg, "staged", 1, true);
                     r << ", ";
-                    arm_json(cch, "cached", 2);
+                    arm_json(cch, "cached", 2, true);
                     r << "},\n \"decode\": {";
-                    arm_json(res, "resident", 0);
+                    arm_json(res, "resident", 0, false);
                     r << ", ";
-                    arm_json(stg, "staged", 1);
+                    arm_json(stg, "staged", 1, false);
                     r << ", ";
-                    arm_json(cch, "cached", 2);
+                    arm_json(cch, "cached", 2, false);
                     r << "},\n \"h2d_bytes\": {"
                       << "\"resident\": {\"load\": " << res.h2d_load << ", \"prefill\": " << res.h2d_prefill
                       << ", \"decode\": " << res.h2d_decode

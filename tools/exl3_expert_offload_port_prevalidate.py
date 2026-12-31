@@ -204,6 +204,12 @@ def main() -> int:
              lambda d: d["measure"]["decode"]["cached"].update(h2d_bytes_decode=1)),
             ("cache_hit_counter_refused",
              lambda d: d["measure"]["prefill"]["cached"].update(cache_hits=507)),
+            ("cache_global_counter_wrong_phase_refused",
+             lambda d: d["measure"]["prefill"]["cached"].update(
+                 cache_hits=4096, cache_misses=0, cache_evictions=0, cache_lookups=4096)),
+            ("cache_prefill_counter_in_decode_refused",
+             lambda d: d["measure"]["decode"]["cached"].update(
+                 cache_hits=508, cache_misses=4, cache_evictions=0, cache_lookups=512)),
             ("cache_block_config_refused",
              lambda d: d["measure"]["cache"].update(max_slots=3)),
             ("cache_used_bytes_refused",
@@ -369,7 +375,9 @@ def main() -> int:
         feat_ok = all(tok in src for tok in (
             "std::thread", "hardware_concurrency", "setup_s", "parallel_threads", "hipMemcpyAsync",
             "hipHostMalloc", "\"resident\"", "\"staged\"", "\"cached\"", "ExpertCache",
-            "cache_acquire", "h2d_bytes"))
+            "cache_acquire", "h2d_bytes",
+            "auto arm_json = [&](const ArmResult& a, const char* name, int arm, bool is_pref)",
+            'arm_json(cch, "cached", 2, true)', 'arm_json(cch, "cached", 2, false)'))
         par_ok = bool(feat_ok and p_threads >= 1 and par_s > 0 and serial_s >= 0 and
                       par_s <= max(serial_s * 2.0, serial_s + 0.1))
         parallel_setup = {

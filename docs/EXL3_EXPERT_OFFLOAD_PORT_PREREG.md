@@ -1,6 +1,6 @@
 # FROZEN PREREG — UnbiasedHalo `833356` [exl3-expert-offload-port]
 
-Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only python/synthetic-fixture checks + node3
+Status: **R1 REFROZEN PREREG (post run-59 source rework: probe arm_json per-phase cache counter serialization fixed; regression tests added) — prep landed on node3 (light edits + host-only python/synthetic-fixture checks + node3
 compile-only hipcc pass on the `.cu` probe; NO node2/GPU/heavy compile, NO real weights/downloads, NO external
 clone); node2 BUILD-slot full_compile prevalidation + clean MEASURE gate NOT RUN.**  Branch
 `feat/833356-expert-offload-port` off UH main `e3c21e495` (ec0f31 merged at `b3dc0201c`); worktree
@@ -20,12 +20,12 @@ receipt.
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_expert_offload_port.py` | `7a6f693cb3fee8899f27563190d31dc4f0a44133baacc94f1389bbe5f9703043` |
-| `tools/exl3_expert_offload_port_probe.cu` | `e787574e463e29b7a2936e07e54af41ae1b21b58fa4f469a74b5659265d5a59c` |
+| `tools/exl3_expert_offload_port.py` | `94d9eabaf1895e904448993be24d8f6fd4bab0af16f354c302830fc8d51b34e7` |
+| `tools/exl3_expert_offload_port_probe.cu` | `55a43b9d269c3d0c9a3ccbd2ab644ce1acc9df29507e2ef96b051aa1848cabd5` |
 | `tools/exl3_expert_offload_port_phase.py` | `3f2a1dfcabbbd6bc62f3e6970626c0a0c44789eac5917754c3d9b5e3b8921283` |
 | `tools/exl3_expert_offload_port_prereg.py` | `2a2a3e318201f896b5acc2cdd8395d23ab401a11edc70e42777ebaaebb4e4f75` |
-| `tools/exl3_expert_offload_port_prevalidate.py` | `c2b6dd6155c88a05a5415580d8afb0e0e59126ce5e496691efd7f329b5e4e64d` |
-| `tools/test_exl3_expert_offload_port.py` | `5fec5e66d28af839d1d0f9952c29de6e0a56d4b1c2ad22ef824428a8c1521126` |
+| `tools/exl3_expert_offload_port_prevalidate.py` | `19bcb97125a1ec502ad0a189dd6ef76ba46d763e09bc3461da896bd727cc768d` |
+| `tools/test_exl3_expert_offload_port.py` | `76b7409ed95bc2a9545b1a945d64c32ae85bc18686ee4538ef97be2c781e727f` |
 | `tools/exl3_expert_offload_bench.py` | `eeb70010af4114b2539447a3b58822c68dc75ee98b90229dfd614365f1c0ffa7` |
 | `docs/EXL3_EXPERT_OFFLOAD_BENCH_PREREG.md` | `742f7f5ab630fbc970c792372a853c64adcef86e4c56d46d927ec8e7331d38b3` |
 | `include/strata/prefill/exl3_qfn_model_attach.hpp` | `76244afc905f9b733ce251cdb45b7632f976e223d89d52301b431b2fb7db305c` |

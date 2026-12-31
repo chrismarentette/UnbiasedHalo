@@ -329,6 +329,39 @@ class TestExpertOffloadBench(unittest.TestCase):
         bad["h2d_bytes"]["staged"]["decode"] = 1
         self.assertFalse(V.validate_measure_receipt_obj(bad)[0])
 
+    def test_per_phase_cache_counter_serialization_regression(self):
+        # Regression: raw probe arm_json serialized global cache counters into prefill.cached
+        # (hits=4096/misses=0/evictions=0/lookups=4096) while per-phase prefill fields were 508/4/0/512.
+        # Validator must require per-phase counters and refuse global/wrong-phase counters fail-closed.
+        g = good_receipt()
+        raw = {
+            "ok": True, "mode": "measure", "setup_s": 0.03, "threads": 8,
+            "mixed_family_guards": g["mixed_family_guards"],
+            "load_s": g["measure"]["load_s"], "prefill": g["measure"]["prefill"],
+            "decode": g["measure"]["decode"], "h2d_bytes": g["measure"]["h2d_bytes"],
+            "cache": g["measure"]["cache"], "comparison": g["measure"]["comparison"],
+            "expert_blobs": V.EXPECTED_BLOBS,
+        }
+        self.assertTrue(V.validate_measure_receipt_obj(raw)[0])
+        bad_pref = copy.deepcopy(raw)
+        bad_pref["prefill"]["cached"].update(cache_hits=4096, cache_misses=0, cache_evictions=0,
+                                             cache_lookups=4096)
+        ok, err = V.validate_measure_receipt_obj(bad_pref)
+        self.assertFalse(ok)
+        self.assertIn("prefill.cached cache hit/miss/eviction mismatch", err)
+        bad_dec = copy.deepcopy(raw)
+        bad_dec["decode"]["cached"].update(cache_hits=508, cache_misses=4, cache_evictions=0,
+                                           cache_lookups=512)
+        self.assertFalse(V.validate_measure_receipt_obj(bad_dec)[0])
+        # Source-mapping regression: probe arm_json must receive explicit phase boolean and pass true for
+        # prefill/ false for decode so cached phase counters are emitted per phase (not global).
+        src = (ROOT / "tools" / "exl3_expert_offload_port_probe.cu").read_text()
+        self.assertIn("auto arm_json = [&](const ArmResult& a, const char* name, int arm, bool is_pref)",
+                      src)
+        self.assertIn('arm_json(cch, "cached", 2, true)', src)
+        self.assertIn('arm_json(cch, "cached", 2, false)', src)
+        self.assertNotIn('std::string(name) == "prefill"', src)
+
     def test_select_rejects_missing_and_truncated(self):
         with self.assertRaises(Exception):
             V.select_subset(self.tmp / "missing.exl3pack")

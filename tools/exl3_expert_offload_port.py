@@ -1036,6 +1036,12 @@ def phase_prevalidate(a) -> int:
             conflict_refused = True
         add("guard_merge_conflict_fail_closed", conflict_refused)
         mutations = [
+            ("cache_global_counter_wrong_phase_refused",
+             lambda d: d["measure"]["prefill"]["cached"].update(
+                 cache_hits=4096, cache_misses=0, cache_evictions=0, cache_lookups=4096)),
+            ("cache_prefill_counter_in_decode_refused",
+             lambda d: d["measure"]["decode"]["cached"].update(
+                 cache_hits=508, cache_misses=4, cache_evictions=0, cache_lookups=512)),
             ("dequant_threshold_refused", lambda d: d["parity"]["parity_block"].update(dequant_max_rel=0.0011)),
             ("gemm_threshold_refused", lambda d: d["parity"]["parity_block"].update(gemm_max_rel=0.0201)),
             ("cross_arm_threshold_refused", lambda d: d["parity"]["parity_block"].update(cross_arm_max_rel=0.0201)),
