@@ -1,0 +1,278 @@
+# FROZEN PREREG — UnbiasedHalo `619f64` [exl3-expert-offload-decode-cache-prefetch-r9]
+
+Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only python/unit/prevalidate checks +
+node3 compile-only `hipcc -fsyntax-only` on the `.cu` probe + cheap host-only S1 planted-macro rc1 smoke;
+NO heavy g++/hipcc prebuild compile on node3, NO node2/GPU/heavy compile, NO real weights/downloads, NO
+external clone, NO merge/done); node2 BUILD-slot full_compile prevalidation + clean MEASURE gate NOT RUN.**
+Branch `feat/619f64-expert-offload-decode-cache-prefetch-r9` off UH main `63583d4387bfa04ede45657b5fa3932feadb3b4a`
+(includes merged R8 `e9b25a` lookahead-2 prefetch-window arm); worktree
+`/home/ctmar/work/wt/unbiased-halo/619f64-expert-offload-decode-cache-prefetch-r9`; scratch
+`/home/ctmar/scratch/unbiased-halo/619f64-expert-offload-decode-cache-prefetch-r9`.  No `.codegraph/` in this
+repo (targeted `rg`/reads only; flagged in handoff).
+
+Card: **Track A depth — R9 adaptive lookahead / prefetch stream-priming arm on the REAL on-hand W1 LFM3 fixture**
+(quality-neutral, exact-equivalent, bit-preserving; NO downloads, NO re-quantization/precision change).  Extends
+the R8 forged upstream MoE expert-cache decode-only clean MEASURE harness on the real W1 `lfm3_q4.exl3pack`
+fixture (`26` real matrix blobs byte-copied into the canonical QFN/qwen4exp `expert_layouts` v8 uniform layout)
+with the R9 **adaptive lookahead / prefetch stream-priming** arm: the cached arm's bounded cap-3 LRU slot set and
+the O(1) direct-indexed slot table (`slot_of[blob_idx]`) are kept; the prefetch scheduler starts at a
+stream-primed depth-1 window (primes `[route[0]]` on the side prefetch stream before the first acquire, inside
+the timed region), then deterministically adapts its lookahead depth in `[min_lookahead=1, max_lookahead=2]`
+over fixed 8-dispatch epochs: if any synchronous acquire miss occurred in the epoch it shrinks by 1, else if a
+prefetched slot was consumed as a hit it grows by 1 (clamped); each dispatch `i` refills
+`route[i+lookahead]` if in range on a side stream/event while the current dispatch computes; each acquire waits
+on the prefetch-ready event before reading, and victim-slot reuse waits on the victim's last-reader event
+(race-free).  Identical bytes are copied and the seam arithmetic is untouched -> bitwise-exact parity vs
+resident/staged/cached arms.  Compared against resident, staged, cached (R6 cap-3 LRU) and prefetch arms.
+Exact numeric parity `rel<=0.02` (dequant `<=1e-3`), cross-arm/repeat bitwise exact, dequant-once counters,
+fail-closed runtime + planted negctls (literal planted macros `rc=1` including node3 S1 host-only smoke),
+switches 852/docs PASS, clean MEASURE floor>=20%, `load_s`/`decode_tok_s`/H2D bytes reported separately, forged
+upstream refs cited, frozen PREREG + node3 S1 prevalidation receipt with `compile_jobs` for node2 pack-queue;
+cold review before node2 BUILD/MEASURE.
+
+## 1. Frozen source identity (one row per file; checked non-tautologically by tool/tests)
+
+| File | sha256 |
+|---|---|
+| `tools/exl3_expert_offload_decode_cache_prefetch_r9.py` | `b61a298758890319117440698e8362f1b44b0022d6d690c192829ac5627ae33c` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r9_probe.cu` | `61f36d81b9c94190257d9405b1a9cafcafa939e9d960ece848a917b8b3f2dd4e` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r9_phase.py` | `9973b83702c8ddfb946bbb74b4ec2d223bf8f10ba9b7a353f482ef7075f4dffe` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r9_prereg.py` | `397a6719daf4aca78ded945985c0ad1896ba88f95f40068229dda6500c0827ac` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r9_prevalidate.py` | `4af8979f513606f48f5d38e5f5640710dfdd61e272f399e937557ca86f776d16` |
+| `tools/test_exl3_expert_offload_decode_cache_prefetch_r9.py` | `31b38b10a2e4ebccc4ef025cdaee66d1461810286810cb2a83c9d54196fe33bd` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r8.py` | `a10bd2dc8ace2e099058fc4a22a18151d63d5dc9c6467febdfec26d830248546` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r8_probe.cu` | `becb6c88ab3588fbb1e3d298bafa7732fc4ece10ab8cda07b07ba467ecb4453b` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r8_phase.py` | `c01fe8b917a761b4afb4fcde60c4ad34c836c99bf84f349d51eb506957454a6c` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r8_prereg.py` | `b4d31a74511ea9f144fb3dc071a9fdee6b513b4b7dce72ce703590c425d8d40a` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r8_prevalidate.py` | `14754caa03de4bdeb029cc3e674fa623a484270e3e0f1ae2c6f45222d09acb47` |
+| `tools/test_exl3_expert_offload_decode_cache_prefetch_r8.py` | `fe025d193e1acdecf501aac4b31855abb233f86db843b30d59877e1587dc4cd6` |
+| `docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R8_PREREG.md` | `165160dcb9bab550dac1559e7d62a2461140e12beedb5274b0c0b180a2cb3cf9` |
+| `tools/exl3_expert_offload_decode_cache_hitpath_r7.py` | `f83b0bf1ab9b7d3bc3f8e6ef4497abc9cc1355109a28fb650566f9433bb5c038` |
+| `tools/exl3_expert_offload_decode_cache_hitpath_r7_probe.cu` | `f95501f755b5cec6c737f26e5b4e712401539cf345de27f9fc621cdd80f593c1` |
+| `tools/exl3_expert_offload_decode_cache_hitpath_r7_phase.py` | `32bb959978c1ecf277a2170835497a2020d37a31a2779e8737953f5a972083aa` |
+| `tools/exl3_expert_offload_decode_cache_hitpath_r7_prereg.py` | `5349660970fd89d1b992e908ba146db8e36baa5238fadbce5019947df2ad2ca7` |
+| `tools/exl3_expert_offload_decode_cache_hitpath_r7_prevalidate.py` | `cb537a3d53507667ffe89d2828ed00484f7d790043a2f3d58f25a664c5e01747` |
+| `tools/test_exl3_expert_offload_decode_cache_hitpath_r7.py` | `33b4ed2462d2847f2c0b37ce53871acca4b460f367e78fbac7a03a17a457cb19` |
+| `docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_HITPATH_R7_PREREG.md` | `0091be604f1eb95eb6ed9516811ed2302a4a56cf0958c2bb7c41fa82cb2e042d` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6.py` | `cb8b207931edd7355f7e46357de842a3a86572b6b6fd2f1663d1d4e8228c11e0` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_probe.cu` | `78924eaafec8656e969979b085b7345d90226918520fd4c7890df92138abb97f` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_phase.py` | `50ff323f5df6ae9e26349b5c514aedbc4e8a316cbc64d21c1e6e198ef766d30f` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_prereg.py` | `90384633eb72024a82e2abbac2a33d74222a06e0f40d8c0e419d1125db5b9feb` |
+| `tools/exl3_expert_offload_decode_cache_policy_r6_prevalidate.py` | `b672ea14313b4b765733a9b703cc4ec747749e0365c5385ae0147efb6dd49fde` |
+| `tools/test_exl3_expert_offload_decode_cache_policy_r6.py` | `c5142699511d27a3938e35db1eca738626a112e672a3435524baaa07191d5139` |
+| `docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_POLICY_R6_PREREG.md` | `faa9175bdf250948a695c802c8771233f5fc39641f05e68a3639a2d16f3e02ce` |
+| `tools/exl3_expert_offload_port.py` | `94d9eabaf1895e904448993be24d8f6fd4bab0af16f354c302830fc8d51b34e7` |
+| `tools/exl3_expert_offload_port_probe.cu` | `55a43b9d269c3d0c9a3ccbd2ab644ce1acc9df29507e2ef96b051aa1848cabd5` |
+| `tools/exl3_expert_offload_port_phase.py` | `3f2a1dfcabbbd6bc62f3e6970626c0a0c44789eac5917754c3d9b5e3b8921283` |
+| `tools/exl3_expert_offload_port_prereg.py` | `2a2a3e318201f896b5acc2cdd8395d23ab401a11edc70e42777ebaaebb4e4f75` |
+| `tools/exl3_expert_offload_port_prevalidate.py` | `19bcb97125a1ec502ad0a189dd6ef76ba46d763e09bc3461da896bd727cc768d` |
+| `tools/test_exl3_expert_offload_port.py` | `76b7409ed95bc2a9545b1a945d64c32ae85bc18686ee4538ef97be2c781e727f` |
+| `docs/EXL3_EXPERT_OFFLOAD_PORT_PREREG.md` | `526a46593ce1ba80ced0748b070fe8dfcc621412d9c5cb8d6b7b84e673e2705e` |
+| `tools/exl3_expert_offload_bench.py` | `eeb70010af4114b2539447a3b58822c68dc75ee98b90229dfd614365f1c0ffa7` |
+| `docs/EXL3_EXPERT_OFFLOAD_BENCH_PREREG.md` | `742f7f5ab630fbc970c792372a853c64adcef86e4c56d46d927ec8e7331d38b3` |
+| `include/strata/prefill/exl3_qfn_model_attach.hpp` | `76244afc905f9b733ce251cdb45b7632f976e223d89d52301b431b2fb7db305c` |
+| `src/prefill/exl3_qfn_model_attach.cpp` | `89504570a325fcb0c00f5ab9fb06982abcdbcc654f17ede802a266782dd21021` |
+| `include/strata/prefill/exl3_prefill_wiring.hpp` | `ea999eaae80d68dfacbf9a32202a8452de83fbcedb37c0dd081ce399497c79ff` |
+| `src/prefill/exl3_prefill_wiring.cpp` | `2545424300dba402eee2a7c1ea936e2a22ad6e6660d7c157fa3bdb6393982bde` |
+| `include/strata/prefill/exl3_prompt.hpp` | `2dd478b4baa10324e6650ca81de39a707625e22f19c939c5b09902f56628d3a3` |
+| `src/prefill/exl3_prompt.cpp` | `3964b11540780b72dd5b1b36733ba20346e993a295c8acf3623ae9ecba0fbf77` |
+| `include/strata/prefill/exl3_integration.hpp` | `46d1365c5ca6af470e49074a9da6bc95fe683dcc478f4da203f7c67b91fdba53` |
+| `src/prefill/exl3_integration.cpp` | `137d4c684c3ad55b1b452db627856937ab20d9c67223606e60a23549be2cb2c7` |
+| `src/kernels/exl3_dequant_f16.cu` | `18a2f03e834f8b52e31ae3a5a9b933d0734274f6767b1d5ba835a1b51ef669b0` |
+| `src/kernels/exl3_wave32.cu` | `2e97f7491f522c6c9f140297ce9772d38df2d7c28acd792cbfd1d09418ac4511` |
+| `tools/exl3_qfn_model_attach.py` | `426cce559bbf927fa3fea6b2d707a3a3146111223f48363b768f6d88f0cee9ac` |
+| `tools/exl3_qfn_validate.py` | `6360afe2197e324a06b0153d5714b4f7ca9b3a1d47fa62ba84b3510b0662aa5d` |
+| `docs/EXL3_QFN_MODEL_ATTACH_PREREG.md` | `e178fa46f0dd00b537a92bc91630e0dc594a157258f1fdcbb25ea7f6bd5c0930` |
+
+PREREG sha256 is bound separately (`prevalidation.prereg_sha256` == live
+`docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R9_PREREG.md` sha256; PREREG does not hash itself).  No
+product/quant/precision code or switch changes: only new R8 benchmark tools/probe + this doc; prior R7
+`exl3_expert_offload_decode_cache_hitpath_r7*`, R6 `exl3_expert_offload_decode_cache_policy_r6*` harnesses and
+`exl3_expert_offload_port*`, `exl3_qfn_model_attach*` canonical attach/guard/wiring and Wave32/loader sources
+are consumed read-only.  Real W1 source pack identity is frozen in code and verified by the fixture builder:
+`lfm3_q4.exl3pack` sha256 `70bd0b6c2cab0dd09f732f35b43e7a9b215dac739507df898e187d2b43cb73c0`, bytes
+`1470208629`, 26 selected real matrix blobs each verified against the frozen per-blob sha256; selection
+identity sha256 `bbac0e5a4f656d4d781f148a690aa885712b8eb9419a81988b0b1134f815a2c3`.  Node3 cannot read the W1
+pack (not present on node3): node3 uses the deterministic mock W1-shaped source pack only for
+dry-run/prevalidation (mock fixture sha256 `eadb42b9ab989d438829cf0b7acc09798064313339d73fbde5a54cfc5bba9c4b`,
+bytes `49500324`); the real fixture sha256 is computed and recorded at gate time on node2 with bounds
+double-build byte equality + the frozen per-blob sha256s + source pack sha256, and the gate validator fails
+closed unless `real_source_verified=true` and `mock_source=false`.
+
+## 2. Upstream / forged-path comparison (design source, attribution, license)
+
+Standing principle (roadmap `docs/ROADMAP-v0.6.0.md`): for a proven performance gap, first adapt the proven
+upstream/community implementation on this hardware rather than reinventing.  **No external source was copied or
+downloaded into this tree; no network fetch / clone was performed** (PA GO required before any external
+download).  Attribution/license headers are carried in the R9 probe file header.
+
+| Source (project / file) | Pinned commit | License | Design elements | How adapted here |
+|---|---|---|---|---|
+| `vcruz305/exllamav3-amd` `README.strix-halo.md` | `e00ee9e2a` | MIT (per `~/house/deploy/upstreams.yaml`) | gfx1151 EXL3 expert/offload staging + cache design: host-resident expert store, bounded device slots, on-demand transfer, reuse of resident slots, prefetch/overlap of staged transfers | R9 keeps the R6 pinned host store for 4 experts + cap-3 LRU slots + deterministic LRU, the R7 exact-equivalent hit path (O(1) direct-indexed slot map) and the R8 depth-2 prefetch window, and extends the scheduler to an **adaptive lookahead / prefetch stream-priming** discipline: stream-primed depth-1 start, deterministic 8-dispatch-epoch growth/shrink within `[1,2]`, each dispatch refills `route[i+lookahead]` on a side stream/event overlapped with current dispatch compute; compressed EXL3 blob cached unchanged; no vendor file edited or copied |
+| `turboderp-org/exllamav3` `master` | `4a6d9e225` | MIT (per upstreams.yaml) | EXL3 format/codec + expert cache/materialization anchor | consumed only through existing repo format loader/parity and seam kernels; unchanged |
+| `CarouselAether/rocm_exl3` | **unresolved locally** — no local clone; exact commit requires clone/network -> pending PA GO; no source copied | verify before any reuse (no source copied) | ROCm EXL3 reference implementation (fused decode/staging/cache family) | Design-family reference only; no source copied, no threshold/fixture derived from it; any reuse requires PA GO + exact commit pin |
+
+Honest scope note: this card does **not** add a new kernel or change precision/quantization; it is a
+decode-only throughput+parity MEASURE harness exercising a bounded cap-3 deterministic LRU expert-cache hit-path
++ R9 adaptive lookahead/stream-priming arm on real W1 LFM3 EXL3 matrix blobs (byte-copied, no re-quantization).
+No real weights or downloads on node3; no real-model quality claim beyond the embedded parity seam gates.  R9
+adds the adaptive lookahead/stream-priming scheduling discipline (initial stream-primed depth-1 window, then
+deterministic 8-dispatch epoch growth on prefetch hits / shrink on synchronous misses within [1,2], refill at
+distance `lookahead` onto a side stream with reader/ready events); H2D byte totals are identical to the R6
+cached arm (`64 * 6316032` decode bytes) while all 512 decode accesses hit the cache (0 synchronous in-stream
+misses; 64 prefetches, 64 of 64 prefetch hits; adaptive_switches=1, issues d1=1 / d2=62, prime=1).
+
+## 3. Frozen real-blob QFN fixture / selection / fixed decode / arms (NEVER relaxed; fix lands in code)
+
+- **Real W1 source pack (read-only, NO downloads):** `/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack`
+  (secondary candidate `/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/lfm3_q4.exl3pack`), sha256
+  `70bd0b6c2cab0dd09f732f35b43e7a9b215dac739507df898e187d2b43cb73c0`, bytes `1470208629`.  All selected real
+  matrices are K=4 mul1 (`k2=8, cb=2`) EXL3 blobs; per-blob sha256 frozen in
+  `tools/exl3_expert_offload_decode_cache_prefetch_r9.py` `REAL_MATRIX_SELECTION` (26 rows: 12 expert-role
+  gate/up/down + 6 dense shared-expert + 4 dense q/o + 4 dense k/v 2048x512; frozen source selection sha256
+  `bbac0e5a4f656d4d781f148a690aa885712b8eb9419a81988b0b1134f815a2c3`; no re-quantization, byte-for-byte copy).
+- **Fixture geometry (deterministic canonical QFN/qwen4exp `UHX3PACK` v1):** `hidden_size=2048`,
+  `num_hidden_layers=2`, `num_attention_heads=16`, `num_key_value_heads=4`, `head_dim=128`, `vocab_size=128`,
+  `moe_intermediate_size=2048`, `num_experts=2`, `layer_types=["full_attention","full_attention"]`; canonical
+  `expert_layouts` v8 uniform K=4 mul1 with expert blob bytes 6316032 each; frozen expert blob manifest
+  `(0,0): 12221888/6316032/8/8`, `(0,1): 18537920/6316032/8/8`, `(1,0): 36858560/6316032/8/8`,
+  `(1,1): 43174592/6316032/8/8`; total expert blob bytes `25264128`, max blob `6316032`.  Non-EXL3 surfaces
+  are deterministic synthetic; double-build byte equality and QFN structural validation required.
+- **Canonical attach/placement guards (a2b5a8, unchanged read-only):** unpack via `load_qfn_model_attach` with
+  `stage_scheduled_blobs=true`, `max_scheduled_matrices=4`, `max_scheduled_bytes=16 MiB`,
+  `require_canonical_expert_layouts=true`; `wire_qfn_model_attach`; uniform layout policy guards
+  (`uniform_layout_verified`, `default_profile_allowed`, `peer_mode_allowed_uniform`,
+  `uniform_cache_allowed_uniform`, `sized_cache_allowed`, `engine_staging_mismatch_refused`,
+  `engine_staging_zero_refused`, `v8_peer_refusal_empty_uniform`, `v8_uniform_open_allowed`,
+  `v8_sized_open_allowed`).
+- **Fixed decode steps (frozen, decode-only):** decode `64 steps x 4 repeats`, 1 row/step, 2 layer dispatches/
+  step with block-8 locality routing `expert = ((step // 8) + layer) % 2` over all 4 experts => **512 decode
+  dispatches/arm**; `decode_tokens = decode_steps = 64`, `decode_tok_s = (64 * 4) / decode_s = 256 / decode_s`.
+  Fixed deterministic FP16 activation input `0.2*sin(0.31*i + 0.7)` (max 64 rows device buffer).
+- **Arm `resident`:** all 4 real expert blobs loaded once to device memory (resolver hook path, resolver
+  calls == dispatches); H2D `{load:25264128, decode:0, total:25264128}`.
+- **Arm `staged`:** pinned host real blobs + one bounded per-expert device staging slot filled by
+  `hipMemcpyAsync` per dispatch (scheduled_blob path, zero resolver calls); H2D decode `512 * 6316032 =
+  3233808384` bytes exact.
+- **Arm `cached` (R6 forged upstream MoE expert-cache eviction/LRU policy baseline):** pinned host store for
+  all 4 real experts + bounded GPU slots `max_slots=3`, `slot_bytes=6316032`, `max_cache_bytes=18948096`,
+  policy `lru_deterministic`; lazy fill on first access, deterministic LRU eviction on miss, hits reuse cached
+  slot with zero H2D, scheduled_blob slot path (zero resolver calls); frozen decode access
+  `decode {hits:448, misses:64, evictions:61, lookups:512, h2d:404226048 (=64*6316032)}`,
+  `used_bytes_max=18948096 == max_cache_bytes`.  Parity phase also runs the unchanged cap-3 LRU eviction
+  exercise over sequence `{0,1,2,0,3,1,0,3,3}` (`hits=4, misses=5, evictions=2, h2d=31580160`) and
+  exact-capacity cap-4 exercise over `{0,1,2,3,0,1,2,3}` (`hits=4, misses=4, evictions=0, h2d=25264128`),
+  plus pair-sequence accounting over `[0,0,1,1,2,2,3,3]` (`hits=4, misses=4, evictions=0, h2d=25264128`).
+- **Arm `prefetch` (R9 adaptive lookahead / prefetch stream priming, exact-equivalent):** same pinned host store
+  + cap-3 LRU slot set/slot_bytes/max_cache_bytes + O(1) direct-indexed table `slot_of[blob_idx]`; deterministic
+  adaptive lookahead: `initial_lookahead=1`, `min_lookahead=1`, `max_lookahead=2`,
+  `adaptive_epoch_dispatches=8`, `stream_priming=true`; at decode start (inside timed region) prime
+  `[route[0], route[lookahead-1]]` (depth 1 initially) via side-stream async H2D + per-slot prefetch-ready
+  events; each dispatch `i` records its slot's last-reader event after compute launch, refills
+  `route[i+lookahead]` if not resident (pick free slot else deterministic LRU victim; victim reuse waits on the
+  victim's last-reader event), then updates the adaptive epoch counters (synchronous miss => shrink; prefetched
+  hit => grow; clamped to `[1,2]`; each actual change increments `lookahead_switches`); the next acquire waits
+  on the prefetch-ready event before reading.  Identical bytes/arithmetic; same total H2D as cached.  Frozen
+  decode access under block-8 routing: `decode {hits:512, misses:0, evictions:61, lookups:512, prefetches:64,
+  prefetch_hits:64, adaptive_switches:1, prefetch_issues_d1:1, prefetch_issues_d2:62,
+  stream_prime_issues:1, h2d:404226048 (=64*6316032)}`, `used_bytes_max=18948096`.  Parity pair-sequence
+  `[0,0,1,1,2,2,3,3]` cap 4: `hits=8, misses=0, evictions=0, prefetches=4, prefetch_hits=4, h2d=25264128`.
+  Adaptive eviction boundary cap 3 over `{0,1,2,0,3,1,0,3,3}`: `hits=9, misses=0, evictions=2, prefetches=5,
+  prefetch_hits=5, h2d=31580160 (=5*6316032)`.  Exact-capacity boundary cap 4 over `{0,1,2,3,0,1,2,3}`:
+  `hits=8, misses=0, evictions=0, prefetches=4, prefetch_hits=4, h2d=25264128`.
+
+## 4. Frozen numeric / MEASURE gates (NEVER relaxed; fix lands in code)
+
+- **Numeric parity (device vs host CPU reference seam, all 4 experts at 8 rows, all 4 arms):** dequant
+  `max_rel <= 1e-3`, gate/up->swiglu->down chain `max_rel <= 2e-2`, cached arm `max_rel <= 2e-2`, prefetch arm
+  `max_rel <= 2e-2`, all finite; repeat dispatch bitwise identical (`gu16`/`down16`/`down_acc` memcmp) for
+  resident, staged, cached and prefetch; cross-arm bitwise identical across all pairs; parity rows detail (4
+  rows) all thresholds/repeat/cross-arm/cached_rel/prefetch_rel/ok; dequant-once per dispatch `dequant_calls
+  == 1, gemm_calls == 2, swiglu_calls == 1`; aggregate parity dequant 32 / GEMM 64 / swiglu 32 (4 experts x 4
+  arms x 2 repeats); per arm decode 512 dispatches => dequant 512 / GEMM 1024 / swiglu 512; resolver calls
+  resident == 512, staged/cached/prefetch == 0.
+- **Decode-only throughput MEASURE:** `measure.pass_class == "MEASURE"`, `decode_steps == 64`,
+  `decode_repeats == 4`, `decode_dispatches == 512`, `decode_tokens == 64`; each arm `decode_s > 0`,
+  `decode_tok_s > 0` finite (equals 256/decode_s within validator tolerance), `load_s > 0` per arm
+  (`load_s.{resident,staged,cached,prefetch}` match arm `load_s`, `pack_guard_s > 0`); **no `prefill` block**
+  in the decode-only measure (validator refuses one).  Frozen comparison gate: `cache_decode_not_slower ==
+  true` (`cached.decode_tok_s >= staged.decode_tok_s`), `prefetch_decode_not_slower_than_staged == true`
+  (`prefetch.decode_tok_s >= staged.decode_tok_s`), `comparison.ok == true`.  H2D bytes exact per PREREG §3
+  (`resident {load:25264128,decode:0,total:25264128}`, `staged {load:0,decode:3233808384,total:3233808384}`,
+  `cached {load:0,decode:404226048,total:404226048}`, `prefetch {load:0,decode:404226048,total:404226048}`);
+  cache block config exact (cap-3, `lru_deterministic`) and aggregate counters exact (`decode_hits=448,
+  decode_misses=64, decode_evictions=61, decode_lookups=512`, `used_bytes_max=18948096`); prefetch_cache block
+  config exact (cap-3, `adaptive_lookahead_stream_priming_lru`, `initial_lookahead=1`, `min_lookahead=1`,
+  `max_lookahead=2`, `adaptive_epoch_dispatches=8`, `stream_priming=true`,
+  `hitpath=direct_indexed_slot_of`, `prefetch_stream=true`) and aggregate counters exact (`decode_hits=512,
+  decode_misses=0, decode_evictions=61, decode_lookups=512, decode_prefetches=64, decode_prefetch_hits=64,
+  adaptive_switches=1, decode_prefetch_issues_d1=1, decode_prefetch_issues_d2=62,
+  decode_stream_prime_issues=1, decode_h2d_bytes=404226048, h2d_bytes_match_cached=true`,
+  `used_bytes_max=18948096`).
+- **Fail-closed negctls (named):**
+  - Runtime (15, each refused/ok): `missing_pack`, `truncated_pack`, `short_staged_blob`, `missing_expert`,
+    `unknown_layer`, `uniform_engine_blob_mismatch_refused`, `uniform_engine_zero_blob_refused`,
+    `cache_max_bytes_exceeded_refused`, `cache_oversized_slot_refused`, `cache_unknown_expert_refused`,
+    `cache_capacity_zero_refused`, `cache_short_blob_refused`, `prefetch_unknown_expert_refused`,
+    `prefetch_oversized_blob_refused`, `prefetch_capacity_zero_refused`.
+  - Planted compile macros (8 binaries, each MUST exit **rc=1**):
+    `STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_ALLOW_SHORT_STAGED_BLOB`,
+    `...SKIP_CROSS_ARM_PARITY`, `...SKIP_REPEAT_BITWISE`, `...SKIP_UNIFORM_GUARDS`, `...SKIP_DEQUANT_ONCE`,
+    `STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R9_ALLOW_CACHE_OVERFLOW`,
+    `...SKIP_PREFETCH_HIT_ACCOUNTING`, `...SKIP_ADAPTIVE_LOOKAHEAD`.
+  - **S1 planted-macro rc1 smoke:** on node3 a cheap host-only tiny macro-guard executable compiled with
+    `g++ -O0` is source-checked to match the probe `--negctl-smoke` guard chain; normal exits rc=0 and each
+    literal `-D<planted macro>` binary exits rc=1 (8/8); recorded `s1_planted_macro_rc1_smoke.ok=true` in the
+    prevalidation receipt; full GPU parity planted teeth are exercised on node2 planted phase (each rc=1).
+- **Switches / docs:** `python3 tools/check_switches.py .` PASS **852 registered == 852 literal reads,
+  ceiling 852, zero new env switches** (benchmark opt-in tooling outside include/src/frontend); doc citations
+  PASS.
+- **Clean MEASURE isolation + GPU floor (driver-owned boundary around `measure` ONLY):** driver runs
+  `bash ~/scripts/node2-test-mode.sh enter` + pauses node1 `house-dashboard.service` BEFORE measure and always
+  runs `node2-test-mode.sh exit` + restarts `house-dashboard.service` in `finally`; `measure` refuses
+  fail-closed unless `EXL3_OFFLOAD_ISOLATED=1` set by the driver.  `build`/`parity`/`planted` run OUTSIDE
+  isolation.  The `measure` gpu_gate receipt MUST have `exit_code==0`, `samples_n>=1`,
+  `psi_mem_avg10_max<=5.0`, `mem_available_min_gib>=2.0`, `gpu_busy_pct.mean>=20.0`, `gpu_active_ratio>=0.5`,
+  no `LOW_GPU_UTIL`/`NO_GPU_SENSOR`/`LOW_GPU_ACTIVE_RATIO` flags.  Aggregate gate receipt records
+  `isolation_verified:true` + isolation block (`driver_owned:true`, `phase_scope:"measure_only"`,
+  `cleanup_verified`, `hud_paused`, `hud_restored`, `targets_clear`, `enter_rc==0`, `status_rc==0`,
+  `hud_stop_rc==0`, `exit_rc==0`, `hud_start_rc==0`, `stopped_services`, `psi_max<=5.0`, `window_ack`, `utc`).
+  Outer `driver-all` wrapper is a MIXED non-measured wrapper marked
+  `non_measured_outer_wrapper_build_plus_measure_not_floor_gated`; floor is gated on the inner `measure`
+  receipt.
+- **Gate receipt validator fail-closed:** validates gate/mode/pass_class, fixture real-source identity (frozen
+  W1 source pack sha256/bytes + selection identity sha256 + real_source_verified true + mock_source false +
+  double-build deterministic), model_config/fixed_config, frozen expert blob manifest, parity thresholds/
+  repeat/cross-arm/cached/prefetch/cache parity+LRU+adaptive-prefetch counters/4 rows, 15 runtime negctls,
+  DECODE-ONLY measure fixed decode config/counters/H2D exact/cache cap-3 config & frozen counters/prefetch
+  cache cap-3 adaptive-lookahead/stream-priming config & frozen counters/comparison, planted rc=1 list, switches 852,
+  doc citations, prevalidation block (full_compile, admission_ready, source_identity live-hash match, binaries,
+  hipcc_compile_only, sdk_fields, scripts, isolation/gpu_gate), and PREREG §1 live hashes (non-tautological);
+  falsy-zero safe; refuses any prefill perf block.
+
+## 5. Node3 cheap S1 + node2 pack-queue compile jobs
+
+- **Node3 cheap S1 (NO heavy prebuild compile on node3):** py_compile, unit tests (zero skips), switches 852,
+  doc citations, frozen PREREG baseline-hash check, deterministic mock-source W1-shaped QFN fixture + selection
+  + uniform real-blob expert manifest, driver dry-run, aggregate receipt round-trip + falsy-zero + mutation
+  negctls, missing/truncated pack refusals, node3 compile-only `hipcc -fsyntax-only` on the `.cu` probe
+  (`hipcc-prep-check.py --machine ""`, TheRock-7.14.1 gfx1151), pinned single-kit SDK fields + runtime-resolved
+  libhipblas negctl, parallel setup (`setup_s`/`threads`, node3 jobs capped <= 6), host-only literal
+  planted-macro rc1 smoke (8/8), and `compile_jobs` (`id`, `n_tu`, `est_wall_s`, `s1_receipt`, `cmd`, `cwd`)
+  reported for the node2 pack-queue full_compile BUILD job (21 TUs: 12 core + probe + 8 planted; 9 binaries), with base UH main source sha `63583d4387bfa04ede45657b5fa3932feadb3b4a` recorded in the receipt and compile_jobs.
+  S1 receipt is `ok:true`, `compile_mode:"lightweight_node3_prevalidation"`, `admission_ready:false`; it is
+  sha-bound and copied to
+  `~/scratch/unbiased-halo/619f64-expert-offload-decode-cache-prefetch-r9/prevalidation/<tool_sha>.json`
+  + `~/house/receipts/prevalidation/<tool_sha>.json`.
+- **S2 (node2 authoritative):** BUILD-slot `full_compile` prevalidation (`--prevalidate --window-ack <GO-id>`)
+  + clean MEASURE gate (`--stage all --window-ack <GO-id>`); requires cold review APPROVE first.
+
+## 6. Commands (frozen one-command scripted pass)
+
+```
+# node3 S1 prevalidation (mock source; no GPU/real weights; compile-only hipcc + host-only planted smoke)
+python3 tools/exl3_expert_offload_decode_cache_prefetch_r9_prevalidate.py
+
+# node2 cold-review-gated gate (real W1 source pack read-only; driver-owned isolation)
+python3 tools/exl3_expert_offload_decode_cache_prefetch_r9_prereg.py --window-ack <GO-id> --stage all --gate-out <gate-out>
+```
