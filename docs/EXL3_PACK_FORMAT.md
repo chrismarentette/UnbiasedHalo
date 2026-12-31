@@ -393,7 +393,7 @@ expert layers must be unique and their tables contained inside the header's tabl
 
 ## 7. Converter bridge (ExLlamaV3 checkpoint → UH pack)
 
-`python3 tools/exl3_pack.py convert --checkpoint DIR --out FILE [--hidden-size N]`
+`python3 tools/exl3_pack.py convert --checkpoint DIR --out FILE [--hidden-size N] [--config FILE] [--tokenizer FILE|DIR]`
 
 Inputs read (headers only for bulk trellis; no torch/safetensors/network needed):
 
@@ -404,8 +404,14 @@ Inputs read (headers only for bulk trellis; no torch/safetensors/network needed)
    `<prefix>.trellis` or `<prefix>.shard_N.trellis` plus `<prefix>.head_bias`,
    `.head_offsets`, `.head_vocab_sizes`, `.layer_multipliers`.
 3. `config.json` (stored verbatim in manifest `model_config`; supplies `hidden_size`,
-   `ngram_size`, `heads_per_ngram`, `eos_token_id` hints).
-4. Small sidecar files (tokenizer/config/chat template) embedded as `files`.
+   `ngram_size`, `heads_per_ngram`, `eos_token_id` hints); `--config FILE` overrides it and
+   embeds the override as the `config.json` aux file (needed when an ExLlamaV3 quantizer output
+   dir carries config only in a sidecar or when reusing the input HF dir config).
+4. Small sidecar files (tokenizer/config/chat template) embedded as `files`; `--tokenizer
+   FILE|DIR` overrides and embeds `tokenizer.json`. A `tokenizer.json` aux that is invalid JSON
+   or not an object fails closed, and a checkpoint whose `config.json` declares a known family
+   (`lfm3`/`qwen4exp`) without an embedded `tokenizer.json` fails closed before writing a pack
+   (the canonical loader requires that aux; never emit an unloadable pack).
 
 EXL3 matrix mapping (`<base>` is the tensor key without suffix):
 
@@ -537,7 +543,14 @@ g++ -std=c++20 -O2 -Wall -Wextra -I include src/core/exl3_pack.cpp tests/core/ex
 python3 tools/exl3_pack.py verify --pack tests/data/exl3/synthetic.exl3pack
 python3 tools/exl3_pack.py verify --pack tests/data/exl3/synthetic.exl3pack --json
 python3 tools/exl3_pack.py export-loader-v1 --pack <representable.exl3pack> --out-dir /tmp/loader_v1
+python3 tools/exl3_lfm3_pack_gate.py --phase convert-loader --checkpoint <ckpt> --out-pack <pack> --work-dir <dir> --receipt <dir>/pack_convert.json
+python3 tools/exl3_lfm3_pack_gate.py --phase oracle-subset --checkpoint <ckpt> --out-pack <pack> --work-dir <dir> --receipt <dir>/pack_oracle.json
+python3 -m unittest tools.test_exl3_lfm3_pack_gate -v
 ```
+
+`tools/exl3_lfm3_pack_gate.py` is the card `5d640a` Path A real-LFM3-checkpoint host gate tool
+(`convert-loader`, `oracle-subset`, `gate` phases; dry-run capable; no GPU/downloads); its node2
+PREREG is frozen in `docs/EXL3_PATH_A_LFM3_PREREG.md`.
 
 Coverage:
 
@@ -554,7 +567,13 @@ Coverage:
   expert-layer/overflow-input rejection; the C++ suite passes under
   `-fsanitize=undefined -fno-sanitize-recover=undefined`.
 - Python tests: independent numpy references for codebook/tile/ring/token embedding/ngram
-  decode; converter fixture conversion determinism and exact payload/matrix-bias preservation;
+  decode; an LFM3-shaped ExLlamaV3 checkpoint fixture (`make_lfm3_fixture`, exact LFM3 tensor
+  names/dims class, no real weights) end-to-end through `convert_checkpoint` -> merged C++
+  `exl3_loader_test --check` (`schema=canonical family=lfm3`, 19 EXL3 matrices / 19 dense) ->
+  independent `exl3_ref.weight` CPU-oracle parity (rel <= 1e-9, verifies decoder K=4 and
+  lm_head K=6 in the synthetic scale) plus negctls for missing/bad tokenizer/config sidecars,
+  `--tokenizer`/`--config` override recovery, and unknown-family loader refusal; converter
+  fixture conversion determinism and exact payload/matrix-bias preservation;
   sharded ngram; legacy `.su/.sv` sign expansion; direct expert naming styles
   (`blk.1.experts.0.w1` and `model.layers.0.experts.0.gate_proj`); rectangular fixture expert
   hook layout (256×128 gate/up, 128×256 down); loader-v1 adapter positive + fail-closed

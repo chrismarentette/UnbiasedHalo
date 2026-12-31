@@ -21,6 +21,7 @@ import numpy as np
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import exl3_pack as X  # noqa: E402
+import exl3_ref as R  # noqa: E402
 
 
 def _ring_states_ref(K: int, dim: int, row_words: np.ndarray) -> np.ndarray:
@@ -988,6 +989,147 @@ class ConverterTests(unittest.TestCase):
         b[idx + 13] = ord("6")
         b[idx + 14] = ord("8")
         fail(bytes(b), "token embedding row_bytes mismatch")
+
+
+class Lfm3EndToEndTests(unittest.TestCase):
+    """LFM3-shaped ExLlamaV3 checkpoint -> UHX3PACK -> merged C++ loader -> CPU oracle parity."""
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = pathlib.Path(tempfile.mkdtemp(prefix="exl3_lfm3_e2e_"))
+        cls.loader = cls.tmp / "exl3_loader_test"
+        subprocess.run([
+            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-I", str(REPO / "include"),
+            str(REPO / "src/core/exl3_loader.cpp"), str(REPO / "tests/core/exl3_loader_test.cpp"),
+            "-o", str(cls.loader)], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _loader_check(self, pack: pathlib.Path):
+        return subprocess.run([str(self.loader), "--check", str(pack)], capture_output=True, text=True)
+
+    def test_lfm3_checkpoint_convert_loader_and_oracle(self):
+        fx = self.tmp / "lfm3_ckpt"
+        info = X.make_lfm3_fixture(fx)
+        pack = self.tmp / "lfm3.exl3pack"
+        rep = X.convert_checkpoint(fx, pack)
+        pf = X.PackFile(pack)
+        self.assertEqual(pf.model_config.get("model_type"), "lfm3")
+        self.assertEqual(len(pf.matrices), len(info["matrix_names"]))
+        self.assertEqual(len(pf.matrices), 19)
+        self.assertEqual(len(pf.dense), len(info["dense_names"]))
+        self.assertEqual(len(pf.dense), 19)
+        self.assertEqual(len(pf.expert_layouts), 0)
+        aux = [f["name"] for f in pf.aux_files]
+        self.assertIn("tokenizer.json", aux)
+        self.assertIn("config.json", aux)
+        self.assertEqual(rep["aux_files"], sorted(aux))
+        # merged C++ loader accepts the LFM3 pack (canonical schema + family hook)
+        r = self._loader_check(pack)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("schema=canonical", r.stdout)
+        self.assertIn("family=lfm3", r.stdout)
+        self.assertIn("exl3_tensors=19", r.stdout)
+        self.assertIn("dense_tensors=19", r.stdout)
+        self.assertIn("embeddings=0 expert_layouts=0", r.stdout)
+        # converter payload fidelity: all matrix blobs and dense tensors verbatim from source
+        src = X.SafeTensors(fx / "model.safetensors")
+        for name in info["matrix_names"]:
+            exp = src.read_bytes(name + ".suh") + src.read_bytes(name + ".svh") + \
+                src.read_bytes(name + ".trellis")
+            self.assertEqual(pf.read_matrix_blob(name), exp, name)
+        for name in info["dense_names"]:
+            self.assertEqual(pf.read_dense(name), src.read_bytes(name), name)
+        # dense shape metadata preserved (shortconv Conv1d 3-D, attn_gate [16, hidden])
+        self.assertEqual(pf.dense["model.layers.0.conv.conv.weight"]["shape"], [256, 1, 7])
+        self.assertEqual(pf.dense["model.layers.0.self_attn.gate_proj.weight"]["shape"], [16, 256])
+        # CPU oracle parity vs independent numpy reference (mul1 K=4 decoder + K=6 lm_head)
+        for name in ("model.layers.0.feed_forward.w1", "model.layers.1.self_attn.q_proj", "lm_head"):
+            m = pf.matrices[name]
+            blob = pf.read_matrix_blob(name)
+            suh = np.frombuffer(blob[:2 * m["k"]], dtype="<f2")
+            svh = np.frombuffer(blob[2 * m["k"]:2 * (m["k"] + m["n"])], dtype="<f2")
+            tr = np.frombuffer(blob[2 * (m["k"] + m["n"]):], dtype="<u2").reshape(
+                m["k"] // 16, m["n"] // 16, 8 * m["k2"])
+            ref = R.weight(tr, suh, svh)
+            got = pf.decode_weight_f32(name)
+            self.assertLess(float(np.max(np.abs(got - ref))),
+                            1e-9 * max(1.0, float(np.max(np.abs(ref)))), name)
+
+    def test_lfm3_missing_tokenizer_fails_closed_and_overrides_recover(self):
+        fx = self.tmp / "lfm3_notok"
+        X.make_lfm3_fixture(fx)
+        tok = (fx / "tokenizer.json").read_bytes()
+        (fx / "tokenizer.json").unlink()
+        bad_out = self.tmp / "notok.exl3pack"
+        with self.assertRaises(X.PackError) as cm:
+            X.convert_checkpoint(fx, bad_out)
+        self.assertIn("tokenizer", str(cm.exception).lower())
+        self.assertFalse(bad_out.exists(), "converter must not write a pack that the loader refuses")
+        # --tokenizer override recovers and produces a loader-accepted LFM3 pack
+        tok_file = self.tmp / "tok_override.json"
+        tok_file.write_bytes(tok)
+        out = self.tmp / "recovered.exl3pack"
+        rep = X.convert_checkpoint(fx, out, tokenizer_file=tok_file)
+        self.assertIn("tokenizer.json", rep["aux_files"])
+        r = self._loader_check(out)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("family=lfm3", r.stdout)
+        # CLI --tokenizer path as well
+        cli_out = self.tmp / "cli_recovered.exl3pack"
+        r = subprocess.run([
+            sys.executable, str(REPO / "tools/exl3_pack.py"), "convert",
+            "--checkpoint", str(fx), "--out", str(cli_out), "--tokenizer", str(tok_file)],
+            capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self._loader_check(cli_out).returncode, 0)
+        # --config override when config.json is absent from the checkpoint
+        cfg = (fx / "config.json").read_bytes()
+        (fx / "config.json").unlink()
+        cfg_file = self.tmp / "cfg_override.json"
+        cfg_file.write_bytes(cfg)
+        out_cfg = self.tmp / "cfg_recovered.exl3pack"
+        X.convert_checkpoint(fx, out_cfg, config_file=cfg_file, tokenizer_file=tok_file)
+        pf = X.PackFile(out_cfg)
+        self.assertEqual(pf.model_config.get("model_type"), "lfm3")
+        self.assertIn("config.json", [f["name"] for f in pf.aux_files])
+        r = self._loader_check(out_cfg)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("family=lfm3", r.stdout)
+
+    def test_lfm3_negctls_bad_sidecars_and_unknown_family(self):
+        fx = self.tmp / "lfm3_neg"
+        X.make_lfm3_fixture(fx)
+        # invalid tokenizer override fails closed
+        bad_tok = self.tmp / "bad_tok.json"
+        bad_tok.write_text("not json")
+        with self.assertRaises(X.PackError) as cm:
+            X.convert_checkpoint(fx, self.tmp / "nope1.exl3pack", tokenizer_file=bad_tok)
+        self.assertIn("tokenizer", str(cm.exception).lower())
+        # invalid config override fails closed
+        bad_cfg = self.tmp / "bad_cfg.json"
+        bad_cfg.write_text("[1,2]")
+        with self.assertRaises(X.PackError) as cm:
+            X.convert_checkpoint(fx, self.tmp / "nope2.exl3pack", config_file=bad_cfg)
+        self.assertIn("config", str(cm.exception).lower())
+        # declared unknown family converts structurally, but the loader refuses it fail-closed
+        cfg = json.loads((fx / "config.json").read_text())
+        cfg["model_type"] = "llama"
+        (fx / "config.json").write_text(json.dumps(cfg))
+        p_unknown = self.tmp / "unknown.exl3pack"
+        X.convert_checkpoint(fx, p_unknown)
+        r = self._loader_check(p_unknown)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unsupported EXL3 model family", r.stderr + r.stdout)
+        # malformed tokenizer.json already in checkpoint fails closed before writing a pack
+        (fx / "config.json").write_text(json.dumps(X.make_lfm3_fixture(self.tmp / "tmp_for_cfg")["config"]))
+        (fx / "tokenizer.json").write_text("{bad")
+        bad_out = self.tmp / "nope3.exl3pack"
+        with self.assertRaises(X.PackError) as cm:
+            X.convert_checkpoint(fx, bad_out)
+        self.assertIn("tokenizer", str(cm.exception).lower())
+        self.assertFalse(bad_out.exists())
 
 
 if __name__ == "__main__":

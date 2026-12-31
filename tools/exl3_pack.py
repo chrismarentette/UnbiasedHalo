@@ -1426,11 +1426,34 @@ def _discover_tensors(ckpt: pathlib.Path) -> tuple[dict[str, tuple[SafeTensors, 
 
 
 def convert_checkpoint(ckpt_dir: str | pathlib.Path, out_path: str | pathlib.Path,
-                       hidden_size: int | None = None) -> dict:
+                       hidden_size: int | None = None, config_file: str | pathlib.Path | None = None,
+                       tokenizer_file: str | pathlib.Path | None = None) -> dict:
     ckpt = pathlib.Path(ckpt_dir)
     out_path = pathlib.Path(out_path)
     _require(ckpt.is_dir(), f"checkpoint dir not found: {ckpt}")
     all_tensors, readers, cfg = _discover_tensors(ckpt)
+    cfg_override_bytes = None
+    if config_file is not None:
+        cf = pathlib.Path(config_file)
+        _require(cf.is_file(), f"config file not found: {cf}")
+        cfg_override_bytes = cf.read_bytes()
+        try:
+            cfg = json.loads(cfg_override_bytes.decode("utf-8"))
+        except Exception as e:
+            raise PackError(f"config file {cf}: {e}") from e
+        _require(isinstance(cfg, dict), f"config file {cf}: not a JSON object")
+    tok_override_bytes = None
+    if tokenizer_file is not None:
+        tp = pathlib.Path(tokenizer_file)
+        if tp.is_dir():
+            tp = tp / "tokenizer.json"
+        _require(tp.is_file(), f"tokenizer file not found: {tp}")
+        tok_override_bytes = tp.read_bytes()
+        try:
+            tok_obj = json.loads(tok_override_bytes.decode("utf-8"))
+        except Exception as e:
+            raise PackError(f"tokenizer file {tp}: {e}") from e
+        _require(isinstance(tok_obj, dict), f"tokenizer file {tp}: not a JSON object")
     src_meta = cfg.get("quantization_config", {}) if isinstance(cfg, dict) else {}
     # include ngram_embedding.safetensors if present (not referenced by weight_map)
     ngram_readers = []
@@ -1697,15 +1720,42 @@ def convert_checkpoint(ckpt_dir: str | pathlib.Path, out_path: str | pathlib.Pat
     aux_candidates = ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
                       "generation_config.json", "chat_template.jinja", "added_tokens.json",
                       "tokenizer.model", "vocab.json", "merges.txt"]
+    aux_names: set[str] = set()
     for fn in sorted(p.name for p in ckpt.iterdir() if p.is_file()):
         if fn in aux_candidates or fn.endswith((".json", ".jinja")):
             if fn.startswith("model.safetensors") or fn.endswith((".safetensors", ".bin", ".pt", ".pth")):
                 continue
+            if cfg_override_bytes is not None and fn == "config.json":
+                continue
+            if tok_override_bytes is not None and fn == "tokenizer.json":
+                continue
             p = ckpt / fn
             if p.stat().st_size > (64 << 20):
                 continue
-            builder.add_aux_file(fn, p.read_bytes())
+            raw = p.read_bytes()
+            if fn == "tokenizer.json":
+                try:
+                    tok_obj = json.loads(raw.decode("utf-8"))
+                except Exception as e:
+                    raise PackError(f"tokenizer.json: {e}") from e
+                _require(isinstance(tok_obj, dict), "tokenizer.json: not a JSON object")
+            builder.add_aux_file(fn, raw)
+            aux_names.add(fn)
             report["aux_files"].append(fn)
+    if cfg_override_bytes is not None:
+        builder.add_aux_file("config.json", cfg_override_bytes)
+        aux_names.add("config.json")
+        report["aux_files"].append("config.json")
+    if tok_override_bytes is not None:
+        builder.add_aux_file("tokenizer.json", tok_override_bytes)
+        aux_names.add("tokenizer.json")
+        report["aux_files"].append("tokenizer.json")
+    # canonical UHX3PACK loader requires an embedded tokenizer.json aux for any declared family; known
+    # families (lfm3/qwen4exp) fail closed here instead of writing an unloadable pack.
+    if isinstance(cfg, dict) and cfg.get("model_type") in ("lfm3", "qwen4exp"):
+        _require("tokenizer.json" in aux_names,
+                 f"{ckpt}: model_type '{cfg.get('model_type')}' requires an embedded tokenizer.json "
+                 f"(canonical UH pack loader requires it; pass --tokenizer FILE|DIR)")
 
     builder.write(out_path)
     report["out"] = str(out_path)
@@ -1997,6 +2047,90 @@ def make_fixture(out_dir: pathlib.Path, seed: int = 1234) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------
+# synthetic LFM3-shaped ExLlamaV3 quantized checkpoint fixture (exact LFM3 tensor names from
+# tools/exl3_bootstrap.py hf_name; small 128-multiple dims, no real weights). Used by the
+# converter -> canonical loader -> CPU oracle end-to-end host test.
+def make_lfm3_fixture(out_dir: pathlib.Path, seed: int = 1234) -> dict:
+    out_dir = pathlib.Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    H, F, V, NH, NKV, HD, L = 256, 768, 128, 4, 2, 64, 2
+    tensors: list[tuple[str, str, list[int], bytes]] = []
+    matrix_names: list[str] = []
+    dense_names: list[str] = []
+
+    def add_dense(name: str, dtype: str, shape: list[int], nbytes: int | None = None) -> None:
+        count = int(np.prod(shape, dtype=np.int64))
+        raw = rng.bytes(count * DTYPE_SIZE[dtype] if nbytes is None else nbytes)
+        tensors.append((name, dtype, shape, raw))
+        dense_names.append(name)
+
+    def add_matrix(base: str, k: int, n: int, K: int, cb: int = CB_MUL1) -> None:
+        k2 = 2 * K
+        _require(cb_k2_valid(cb, k2), f"lfm3 fixture: bad K/cb ({K}, {cb})")
+        suh = (0x2000 + rng.integers(0, 0x0FFF, size=k, dtype=np.uint16)).astype("<u2")
+        svh = (0x3C00 + rng.integers(0, 0x03FF, size=n, dtype=np.uint16)).astype("<u2")
+        tr = rng.integers(0, 65536, size=(k // 16, n // 16, 8 * k2), dtype=np.uint16).astype("<i2")
+        tensors.append((base + ".suh", "F16", [k], suh.tobytes()))
+        tensors.append((base + ".svh", "F16", [n], svh.tobytes()))
+        tensors.append((base + ".trellis", "I16", [k // 16, n // 16, 8 * k2], tr.tobytes()))
+        if cb == CB_MUL1:
+            tensors.append((base + ".mul1", "I32", [], struct.pack("<I", MUL1_MULT)))
+        elif cb == CB_MCG:
+            tensors.append((base + ".mcg", "I32", [], struct.pack("<I", MCG_MULT)))
+        matrix_names.append(base)
+
+    add_dense("model.embed_tokens.weight", "BF16", [V, H])
+    add_dense("model.embedding_norm.weight", "F32", [H])
+    add_dense("model.rotary_emb.inv_freq", "F32", [HD // 2])
+    for i in range(L):
+        p = f"model.layers.{i}"
+        for norm, dim in (("operator_norm.weight", H), ("ffn_norm.weight", H),
+                          ("post_operator_norm.weight", H), ("post_ffn_norm.weight", H),
+                          ("self_attn.q_norm.weight", HD), ("self_attn.k_norm.weight", HD)):
+            add_dense(f"{p}.{norm}", "F32", [dim])
+        add_matrix(f"{p}.feed_forward.w1", H, F, 4)
+        add_matrix(f"{p}.feed_forward.w3", H, F, 4)
+        add_matrix(f"{p}.feed_forward.w2", F, H, 4)
+        add_matrix(f"{p}.conv.in_proj", H, H, 4)
+        add_matrix(f"{p}.conv.out_proj", H, H, 4)
+        add_dense(f"{p}.conv.conv.weight", "BF16", [H, 1, 7])
+        add_matrix(f"{p}.self_attn.q_proj", H, NH * HD, 4)
+        add_matrix(f"{p}.self_attn.k_proj", H, NKV * HD, 4)
+        add_matrix(f"{p}.self_attn.v_proj", H, NKV * HD, 4)
+        add_matrix(f"{p}.self_attn.o_proj", NH * HD, H, 4)
+        # LFM3 attn_gate outputs 16 per-head gates: non-128-aligned, stays dense BF16
+        add_dense(f"{p}.self_attn.gate_proj.weight", "BF16", [16, H])
+    # ExLlamaV3 default -hb 6 saves a separate quantized lm_head (config untying tie_word_embeddings)
+    add_matrix("lm_head", H, V, 6)
+    write_safetensors(out_dir / "model.safetensors", tensors, metadata={"format": "pt"})
+    cfg = {
+        "architectures": ["Lfm3ForCausalLM"], "model_type": "lfm3",
+        "hidden_size": H, "intermediate_size": F, "num_hidden_layers": L,
+        "num_attention_heads": NH, "num_key_value_heads": NKV, "head_dim": HD, "vocab_size": V,
+        "max_position_embeddings": 128000, "initializer_range": 0.02, "norm_eps": 1e-5,
+        "conv_L_cache": 7, "conv_bias": False, "use_sandwich_norm": True, "use_cache": True,
+        "sliding_window": 256, "layer_types": ["conv", "full_attention"],
+        "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1e6,
+                                               "partial_rotary_factor": 0.5},
+                            "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}},
+        "bos_token_id": 124894, "eos_token_id": 124900, "pad_token_id": 124893,
+        "tie_word_embeddings": False,
+        "quantization_config": {"quant_method": "exl3", "version": "1.7.6", "bits": 4,
+                                "head_bits": 6, "embed_bits": 16, "codebook": "mul1"},
+    }
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+    tok = {"version": "1.0",
+           "model": {"type": "BPE", "vocab": {}, "merges": [], "ignore_merges": True},
+           "added_tokens": []}
+    (out_dir / "tokenizer.json").write_text(json.dumps(tok, separators=(",", ":")) + "\n")
+    (out_dir / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "TokenizersBackend"}) + "\n")
+    return {"dir": str(out_dir), "config": cfg, "matrix_names": sorted(matrix_names),
+            "dense_names": sorted(dense_names),
+            "tensors": sorted(t[0] for t in tensors)}
+
+
+# ------------------------------------------------------------------------------------------------
 # selftest / CLI
 def cmd_verify(a) -> int:
     try:
@@ -2020,7 +2154,8 @@ def cmd_verify(a) -> int:
 
 def cmd_convert(a) -> int:
     try:
-        rep = convert_checkpoint(a.checkpoint, a.out, hidden_size=a.hidden_size)
+        rep = convert_checkpoint(a.checkpoint, a.out, hidden_size=a.hidden_size,
+                                 config_file=a.config, tokenizer_file=a.tokenizer)
     except PackError as e:
         print(f"CONVERT FAILED: {e}", file=sys.stderr)
         return 1
@@ -2214,6 +2349,8 @@ def main() -> int:
     c.add_argument("--checkpoint", required=True)
     c.add_argument("--out", required=True)
     c.add_argument("--hidden-size", type=int, default=None)
+    c.add_argument("--config", default=None, help="config.json override (embedded as aux + model_config)")
+    c.add_argument("--tokenizer", default=None, help="tokenizer.json override (file or dir; embedded aux)")
     c.add_argument("--json")
     c.set_defaults(fn=cmd_convert)
     d = sub.add_parser("decode")
