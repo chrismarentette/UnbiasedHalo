@@ -35,7 +35,7 @@ def good_receipt():
                         "prompt_len": len(A.PERF_PROMPT_IDS)},
         "pack_sha256": "0" * 64, "selection_sha256": "0" * 64,
         "perf": {
-            "ok": True, "mode": "MEASURE", "matrices": M,
+            "ok": True, "mode": "MEASURE", "isolation_verified": True, "matrices": M,
             "load": {"exl3_s": 1.0, "dense_bf16_s": 2.0, "exl3_blob_bytes": 1000, "dense_bf16_bytes": 4000},
             "prefill": {"exl3_s": 1.0, "dense_bf16_s": 0.5, "exl3_tok_s": 100.0, "dense_bf16_tok_s": 200.0,
                         "tokens": A.PP_TOKENS * A.PREFILL_REPEATS, "repeats": A.PREFILL_REPEATS,
@@ -66,6 +66,15 @@ def good_receipt():
                 "planted": [{"name": n, "rc": 1, "ok": True} for n in B.PLANTED_NEGCTLS],
             },
         },
+        "isolation_verified": True,
+        "isolation": {
+            "driver_owned": True, "phase_scope": "measure_only", "isolation_verified": True,
+            "cleanup_verified": True, "hud_paused": True, "hud_restored": True,
+            "enter_rc": 0, "status_rc": 0, "targets_clear": True, "hud_stop_rc": 0,
+            "exit_rc": 0, "hud_start_rc": 0,
+            "stopped_services": ["open-webui", "cookiegate.service"],
+            "psi_max": 0.1, "window_ack": "GO-45513a-test", "utc": "2026-12-31T10:00:00Z",
+        },
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},
         "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
@@ -74,6 +83,7 @@ def good_receipt():
                              "mem_available_min_gib": 50.0, "gpu_busy_pct": {"mean": 55.0},
                              "gpu_active_ratio": 0.9, "flags": []},
         "outer_gpu_gate_receipt": f"{A.EXPECTED_GATE}--driver-all.json",
+        "outer_gpu_gate_receipt_role": "non_measured_outer_wrapper_build_plus_measure_not_floor_gated",
     }
 
 
@@ -149,6 +159,28 @@ class RealPrefillPerfTests(unittest.TestCase):
             lambda d: d["perf"]["probe_negctls"].update(planted=[]),
             lambda d: d["perf"]["probe_negctls"]["planted"][0].update(rc=0),
             lambda d: d["numeric_parity"].update(token_parity=False, accept_mode="logits_rel", logits_rel=0.002),
+            lambda d: d["numeric_parity"].update(token_parity=False, accept_mode="token_parity", logits_rel=1e-4),
+            lambda d: d["numeric_parity"]["probe_negctls"]["runtime"][0].update(name="bogus_name"),
+            lambda d: d["numeric_parity"]["probe_negctls"]["planted"][0].update(name="bogus_planted"),
+            lambda d: d.update(isolation_verified=False),
+            lambda d: d["perf"].update(isolation_verified=False),
+            lambda d: d.pop("isolation"),
+            lambda d: d["isolation"].update(isolation_verified=False),
+            lambda d: d["isolation"].update(cleanup_verified=False),
+            lambda d: d["isolation"].update(hud_paused=False),
+            lambda d: d["isolation"].update(hud_restored=False),
+            lambda d: d["isolation"].update(phase_scope="build_plus_measure"),
+            lambda d: d["isolation"].update(driver_owned=False),
+            lambda d: d["isolation"].update(targets_clear=False),
+            lambda d: d["isolation"].update(enter_rc=1),
+            lambda d: d["isolation"].update(exit_rc=1),
+            lambda d: d["isolation"].update(hud_stop_rc=1),
+            lambda d: d["isolation"].update(hud_start_rc=1),
+            lambda d: d["isolation"].update(stopped_services="none"),
+            lambda d: d["isolation"].update(psi_max=6.0),
+            lambda d: d["isolation"].update(window_ack=""),
+            lambda d: d.update(outer_gpu_gate_receipt_role="floor_gated"),
+            lambda d: d.pop("outer_gpu_gate_receipt_role"),
             lambda d: d["numeric_parity"].update(repeat_bitwise=False),
             lambda d: d["numeric_parity"].update(logits_rel=float("nan")),
             lambda d: d["numeric_parity"].update(pack_sha256="1" * 64),
@@ -230,9 +262,14 @@ class RealPrefillPerfTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         dp = json.loads(p.stdout)
         self.assertEqual(dp["gate"], A.EXPECTED_GATE)
-        self.assertEqual(dp["stages"], ["build", "parity", "measure", "planted", "gate"])
+        self.assertEqual(dp["stages"], ["build", "parity", "planted", "measure", "gate"])
         self.assertEqual(dp["gpu_floor_pct"], 20.0)
-        self.assertEqual(set(dp["commands"]), {"build", "parity", "measure", "planted", "gate"})
+        self.assertEqual(set(dp["commands"]), {"build", "parity", "planted", "measure", "gate"})
+        self.assertIn("measure", dp["stage_choices"])
+        self.assertEqual(dp["isolation_boundary"]["scope"], "measure_only")
+        self.assertEqual(dp["isolation_boundary"]["owner"], "driver")
+        self.assertEqual(dp["outer_gpu_gate_receipt_role"],
+                         "non_measured_outer_wrapper_build_plus_measure_not_floor_gated")
         src = pathlib.Path(PHASE).read_text()
         for m in A.PLANTED_NEGCTLS:
             self.assertIn(m, src, m)

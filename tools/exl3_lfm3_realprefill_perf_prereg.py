@@ -2,15 +2,21 @@
 """Node2 one-command scripted PREREG driver for card 45513a (exl3-dense-realprefill-perf).
 
 Frozen one-command pass on the existing W1 lfm3_q4.exl3pack ONLY (NO downloads, NO quant change):
-  build (node2 BUILD slot) -> parity (unchanged 30685a token/logit parity <=1e-3, repeat bitwise) ->
-  measure (clean MEASURE gfx1151 perf: dense-EXL3 vs dense/BF16 load_s/prefill_tok_s/decode_tok_s, GPU floor)
-  -> planted (4 perf + 4 parity planted negctls each rc=1) -> gate (aggregate receipt validated fail-closed).
+  build (node2 BUILD slot, outside isolation) -> parity (unchanged 30685a token/logit parity <=1e-3, repeat
+  bitwise; also freezes selection) -> planted (4 perf + 4 parity planted negctls each rc=1, outside isolation)
+  -> measure (driver-owned clean/exclusive MEASURE isolation boundary: node2-test-mode.sh enter + node1
+  house-dashboard.service stop BEFORE, cleanup node2-test-mode.sh exit + house-dashboard.service start in
+  finally/EXIT trap AFTER; ONLY the measure phase runs inside; records isolation_verified/hud_paused/
+  stopped_services/cleanup_verified in gate_out/isolation.json and the gate receipt) -> gate (aggregate receipt
+  validated fail-closed).
 
-Every phase is wrapped by node2-run.py + gpu_gate.py --gate exl3-lfm3-realprefill-perf --phase <phase>
-(--min-gpu-pct 20.0 --low-util-mean 20.0 so the measure phase receipt carries the sustained >=20% GPU floor
-check).  Outer wrapper uses distinct gpu_gate phase `driver-all`; the driver's inner `measure` gpu_gate receipt
-is embedded as `gpu_gate_receipt` in the aggregate receipt `exl3-lfm3-realprefill-perf-gate-receipt.json`,
-validated fail-closed against the frozen PREREG schema (`tools/exl3_lfm3_realprefill_perf.py`).
+Stages: --stage all|build|parity|planted|measure|gate.  `measure` is a standalone measure-only stage (requires
+prebuilt binaries; enters/exits isolation itself, writes measure receipt + isolation.json; never runs build).
+`build` never enters isolation.  Every phase is wrapped by node2-run.py + gpu_gate.py --gate
+exl3-lfm3-realprefill-perf --phase <phase> (--min-gpu-pct 20.0 --low-util-mean 20.0 so the measure phase receipt
+carries the sustained >=20% GPU floor check).  Outer gpu_gate phase `driver-all` is a MIXED non-measured wrapper
+(build+prep+measure) and is marked `outer_gpu_gate_receipt_role = non_measured_outer_wrapper_build_plus_measure_
+not_floor_gated`; the GPU floor is enforced ONLY on the inner isolated measure-phase receipt.
 """
 from __future__ import annotations
 
@@ -30,10 +36,14 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GATE = "exl3-lfm3-realprefill-perf"
-BASE_GATE = "exl3-lfm3-realprefill"
 DEFAULT_PACK = "/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack"
 GPU_FLOOR_PCT = 20.0
 GPU_ACTIVE_RATIO_MIN = 0.5
+OUTER_ROLE = "non_measured_outer_wrapper_build_plus_measure_not_floor_gated"
+TEST_MODE_CONTAINERS = ["open-webui", "searxng", "embed-nomic", "kokoro-tts"]
+TEST_MODE_UNITS = ["cookiegate.service", "localsearch-3.service", "gvfs-metadata.service"]
+HUD_SERVICE = "house-dashboard.service"
+NODE1_HOST = os.environ.get("NODE1_HOST", "node1")
 
 
 def now_z():
@@ -110,18 +120,156 @@ class Aborter:
         self.t.join(timeout=2)
 
 
-def run_wrapped(phase, mode, timeout, inner, gate_out, aborter, max_jobs=4):
+def run_wrapped(phase, mode, timeout, inner, gate_out, aborter, max_jobs=4, extra_env=None):
     nr = os.path.expanduser("~/house/jigs/node2-run.py")
     gg = os.path.expanduser("~/house/jigs/gpu_gate.py")
     cmd = [sys.executable, nr, "--mode", mode, "--max-jobs", str(max_jobs), "--timeout", str(timeout), "--",
            sys.executable, gg, "--gate", GATE, "--phase", phase, "--out", gate_out,
            "--min-gpu-pct", str(GPU_FLOOR_PCT), "--low-util-mean", str(GPU_FLOOR_PCT), "--"] + list(inner)
     print(f"[{GATE}] phase={phase} mode={mode}: {' '.join(cmd)}", flush=True)
-    p = subprocess.Popen(cmd, start_new_session=True)
+    env = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+    p = subprocess.Popen(cmd, start_new_session=True, env=env)
     aborter.proc = p
     rc = p.wait()
     aborter.proc = None
     return rc
+
+
+# ---------------------------------------------------------------- driver-owned isolation boundary (MEASURE only)
+def _run_capture(cmd, timeout=90):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return {"rc": p.returncode, "output": ((p.stdout or "") + (p.stderr or ""))[-4000:],
+                "command": " ".join(cmd)}
+    except Exception as e:
+        return {"rc": 127, "output": f"exception: {e}", "command": " ".join(cmd)}
+
+
+def _test_mode_script():
+    for cand in (os.environ.get("NODE2_TEST_MODE"), os.path.expanduser("~/scripts/node2-test-mode.sh"),
+                 "/home/ctmar/scripts/node2-test-mode.sh"):
+        if cand and os.path.isfile(cand):
+            return cand
+    return os.path.expanduser("~/scripts/node2-test-mode.sh")
+
+
+def _parse_test_mode_status(out):
+    docker_line = ""
+    unit_states = {}
+    for line in (out or "").splitlines():
+        if "docker running:" in line:
+            docker_line = line.split("docker running:", 1)[1]
+        m = re.search(r"\[test-mode\]\s+(\S+)\s+(active|inactive|failed|unknown)", line)
+        if m:
+            unit_states[m.group(1)] = m.group(2)
+    return set(docker_line.split()), unit_states
+
+
+def _read_test_mode_state():
+    p = pathlib.Path(os.path.expanduser("~/.cache/node2-test-mode.state"))
+    names = []
+    try:
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("container:") or line.startswith("unit:"):
+                names.append(line.split(":", 1)[1])
+    except OSError:
+        pass
+    return names
+
+
+def _node1_cmd(shell_cmd):
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", NODE1_HOST, shell_cmd]
+
+
+def isolation_enter(gate_out, window_ack):
+    script = _test_mode_script()
+    enter = _run_capture(["bash", script, "enter"], timeout=120)
+    stopped = _read_test_mode_state()
+    status = _run_capture(["bash", script, "status"], timeout=60)
+    running_containers, unit_states = _parse_test_mode_status(status.get("output", ""))
+    targets_clear = bool(status.get("rc") == 0 and
+                         not (running_containers & set(TEST_MODE_CONTAINERS)) and
+                         all(unit_states.get(u) != "active" for u in TEST_MODE_UNITS))
+    hud_stop = _run_capture(_node1_cmd(f"XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop {HUD_SERVICE}"),
+                            timeout=60)
+    hud_paused = hud_stop.get("rc") == 0
+    verified = bool(enter.get("rc") == 0 and status.get("rc") == 0 and targets_clear and hud_paused)
+    rec = {
+        "driver_owned": True, "phase_scope": "measure_only", "window_ack": window_ack,
+        "test_mode_script": script, "enter": enter, "status": status, "stopped_services": stopped,
+        "targets_clear": targets_clear, "hud_stop": hud_stop, "hud_paused": hud_paused,
+        "isolation_verified": verified, "utc": now_z(),
+    }
+    try:
+        pathlib.Path(gate_out).mkdir(parents=True, exist_ok=True)
+        (pathlib.Path(gate_out) / "isolation_enter.json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    except Exception:
+        pass
+    return rec
+
+
+def isolation_exit(gate_out, enter_rec):
+    script = enter_rec.get("test_mode_script") or _test_mode_script()
+    stopped = enter_rec.get("stopped_services") or []
+    exit_r = _run_capture(["bash", script, "exit"], timeout=120)
+    status = _run_capture(["bash", script, "status"], timeout=60)
+    running_containers, unit_states = _parse_test_mode_status(status.get("output", ""))
+    restore_errors = []
+    for name in stopped:
+        if name.endswith(".service"):
+            if unit_states.get(name) != "active":
+                restore_errors.append(f"unit not active after cleanup: {name}")
+        else:
+            if name not in running_containers:
+                restore_errors.append(f"container not restored after cleanup: {name}")
+    hud_start = _run_capture(_node1_cmd(
+        f"XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user start {HUD_SERVICE}; sleep 1; "
+        f"state=$(XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-active {HUD_SERVICE}); "
+        f"echo \"$state\"; [ \"$state\" = active ]"), timeout=60)
+    hud_restored = hud_start.get("rc") == 0
+    cleanup_verified = bool(exit_r.get("rc") == 0 and status.get("rc") == 0 and not restore_errors and
+                            hud_restored)
+    rec = {
+        "driver_owned": True, "phase_scope": "measure_only",
+        "isolation_verified": bool(enter_rec.get("isolation_verified") is True),
+        "cleanup_verified": cleanup_verified,
+        "hud_paused": bool(enter_rec.get("hud_paused") is True),
+        "hud_restored": hud_restored,
+        "enter_rc": enter_rec.get("enter", {}).get("rc"),
+        "status_rc": enter_rec.get("status", {}).get("rc"),
+        "targets_clear": bool(enter_rec.get("targets_clear") is True),
+        "hud_stop_rc": enter_rec.get("hud_stop", {}).get("rc"),
+        "exit_rc": exit_r.get("rc"),
+        "post_exit_status_rc": status.get("rc"),
+        "hud_start_rc": hud_start.get("rc"),
+        "restore_errors": restore_errors,
+        "stopped_services": stopped,
+        "window_ack": enter_rec.get("window_ack", ""),
+        "utc": now_z(),
+    }
+    try:
+        (pathlib.Path(gate_out) / "isolation.json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    except Exception:
+        pass
+    return rec
+
+
+def run_measure_isolated(gate_out, window_ack, inner, timeout, aborter):
+    enter_rec = isolation_enter(gate_out, window_ack)
+    rc = 97
+    try:
+        if enter_rec.get("isolation_verified") is True:
+            rc = run_wrapped("measure", "bench", timeout, inner, gate_out, aborter,
+                             extra_env={"EXL3_PERF_ISOLATED": "1"})
+        else:
+            print(f"[{GATE}] isolation enter FAILED -> measure refused fail-closed", flush=True)
+    finally:
+        iso = isolation_exit(gate_out, enter_rec)
+    return rc, iso
 
 
 def validate_gpu_receipt(gate_out, phase, psi=5.0, mem=2.0, require_floor=False):
@@ -158,25 +306,40 @@ def build_plan(root, work, gate_out, pack):
     cmds = {
         "build": [sys.executable, py, "--phase", "build"] + common,
         "parity": [sys.executable, py, "--phase", "parity"] + common + ["--pack", pack],
-        "measure": [sys.executable, py, "--phase", "measure"] + common + ["--pack", pack],
         "planted": [sys.executable, py, "--phase", "planted"] + common + ["--pack", pack],
+        "measure": [sys.executable, py, "--phase", "measure"] + common + ["--pack", pack],
         "gate": [sys.executable, py, "--phase", "gate"] + common,
     }
     return {"gate": GATE, "root": str(root), "work": str(work), "gate_out": gate_out, "pack": pack,
-            "commands": cmds, "bindir": bindir, "stages": ["build", "parity", "measure", "planted", "gate"],
-            "gpu_floor_pct": GPU_FLOOR_PCT, "gpu_active_ratio_min": GPU_ACTIVE_RATIO_MIN}
+            "commands": cmds, "bindir": bindir,
+            "stages": ["build", "parity", "planted", "measure", "gate"],
+            "stage_choices": ["all", "build", "parity", "planted", "measure", "gate"],
+            "gpu_floor_pct": GPU_FLOOR_PCT, "gpu_active_ratio_min": GPU_ACTIVE_RATIO_MIN,
+            "isolation_boundary": {
+                "owner": "driver", "scope": "measure_only", "trap": "finally",
+                "enter": "bash ~/scripts/node2-test-mode.sh enter + ssh node1 systemctl --user stop house-dashboard.service",
+                "exit": "bash ~/scripts/node2-test-mode.sh exit + ssh node1 systemctl --user start house-dashboard.service",
+                "env_marker": "EXL3_PERF_ISOLATED=1", "record": "isolation.json + gate receipt isolation_verified",
+            },
+            "outer_gpu_gate_receipt_role": OUTER_ROLE}
 
 
-def run_prevalidate(root, work, gate_out, pack, aborter):
+def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     plan = build_plan(root, work, gate_out, pack)
-    modes = [("build", "build", 1800), ("parity", "script", 2400), ("measure", "bench", 900),
-             ("planted", "script", 900)]
-    for ph, mode, to in modes:
+    for ph, mode, to in (("build", "build", 1800), ("parity", "script", 2400), ("planted", "script", 900)):
         rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter)
-        gok, gmsg = validate_gpu_receipt(gate_out, ph, require_floor=(ph == "measure"))
+        gok, gmsg = validate_gpu_receipt(gate_out, ph)
         if rc != 0 or not gok or aborter.aborted:
             print(f"prevalidate: phase {ph} failed rc={rc} {gmsg} {aborter.aborted}")
             return None
+    rc, iso = run_measure_isolated(gate_out, window_ack, plan["commands"]["measure"], 900, aborter)
+    gok, gmsg = validate_gpu_receipt(gate_out, "measure", require_floor=True)
+    if rc != 0 or not gok or aborter.aborted:
+        print(f"prevalidate: phase measure failed rc={rc} {gmsg} {aborter.aborted}")
+        return None
+    if not (iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True):
+        print(f"prevalidate: isolation invalid {iso}")
+        return None
     par = load_json(pathlib.Path(gate_out) / "parity_phase.json") or {}
     meas = load_json(pathlib.Path(gate_out) / "exl3_lfm3_realprefill_perf_measure.json") or {}
     pl = load_json(pathlib.Path(gate_out) / "planted_phase.json") or {}
@@ -191,7 +354,8 @@ def run_prevalidate(root, work, gate_out, pack, aborter):
     dc = subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)],
                         cwd=str(root), capture_output=True, text=True)
     ok = bool(par.get("ok") is True and meas.get("ok") is True and pl.get("ok") is True and ut_ok and prep_ok and
-              sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0)
+              sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0 and
+              iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True)
     scripts = {}
     for key, rel in (("driver", "tools/exl3_lfm3_realprefill_perf_prereg.py"),
                      ("phase", "tools/exl3_lfm3_realprefill_perf_phase.py"),
@@ -204,12 +368,17 @@ def run_prevalidate(root, work, gate_out, pack, aborter):
            "compile_mode": "full_compile", "admission_ready": ok,
            "script_sha256": sha256_file(pathlib.Path(__file__)),
            "scripts": scripts,
-           "checks": ["build (parity probe + hipcc perf probe + 4 perf + 4 parity planted negctls)",
-                      "parity (real W1 pack, unchanged 30685a gate)", "measure (clean MEASURE gfx1151, >=20% floor)",
-                      "planted negctls rc1", "unittest", "prep-validator", "switches 852", "doc citations"],
+           "isolation": iso,
+           "checks": ["build outside isolation (parity probe + hipcc perf probe + 4 perf + 4 parity planted)",
+                      "parity (real W1 pack, unchanged 30685a parity tool; selection frozen)",
+                      "planted negctls rc1 (outside isolation)",
+                      "measure (driver-owned clean MEASURE isolation: enter/HUD-stop -> measure -> exit/HUD-start)",
+                      "unittest", "prep-validator", "switches 852", "doc citations"],
            "unit_tests_ok": ut_ok, "prep_validator_ok": prep_ok,
            "switches_ok": bool(sw.returncode == 0 and "852" in sw.stdout),
            "doc_citations_ok": dc.returncode == 0,
+           "isolation_verified": bool(iso.get("isolation_verified") is True),
+           "cleanup_verified": bool(iso.get("cleanup_verified") is True),
            "utc": now_z()}
     p = pathlib.Path(gate_out) / "prevalidation_receipt.json"
     p.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
@@ -250,6 +419,7 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
     par = load_json(pathlib.Path(gate_out) / "parity_phase.json") or {}
     meas = load_json(pathlib.Path(gate_out) / "exl3_lfm3_realprefill_perf_measure.json") or {}
     pl = load_json(pathlib.Path(gate_out) / "planted_phase.json") or {}
+    iso = load_json(pathlib.Path(gate_out) / "isolation.json") or {}
     if not prevalidation_path:
         cand = pathlib.Path(gate_out) / "prevalidation_receipt.json"
         prevalidation_path = str(cand) if cand.is_file() else ""
@@ -280,7 +450,7 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
     perf_ok = bool(meas.get("ok") is True and probe.get("ok") is True and
                    (meas.get("probe_rc") == 0) and probe_rt_ok and perf_pl_ok)
     perf = {
-        "ok": perf_ok, "mode": "MEASURE",
+        "ok": perf_ok, "mode": "MEASURE", "isolation_verified": bool(iso.get("isolation_verified") is True),
         "matrices": (probe.get("selection") or {}).get("matrices"),
         "load": probe.get("load"), "prefill": probe.get("prefill"), "decode": probe.get("decode"),
         "arm_parity": probe.get("parity"),
@@ -289,7 +459,8 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "probe_negctls": {"ok": bool(probe_rt_ok and perf_pl_ok), "runtime": probe_rt, "planted": perf_pl},
     }
     rec = {
-        "ok": bool(par.get("ok") is True and perf_ok and numeric.get("ok") is True),
+        "ok": bool(par.get("ok") is True and perf_ok and numeric.get("ok") is True and
+                   iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True),
         "gate": V.EXPECTED_GATE,
         "model_config": meas.get("model_config") or par.get("model_config"),
         "fixed_prompt": meas.get("fixed_prompt") or par.get("fixed_prompt"),
@@ -298,12 +469,29 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "selection_sha256": meas.get("selection_sha256"),
         "perf": perf,
         "numeric_parity": numeric,
+        "isolation_verified": bool(iso.get("isolation_verified") is True),
+        "isolation": {
+            "driver_owned": True, "phase_scope": "measure_only",
+            "isolation_verified": bool(iso.get("isolation_verified") is True),
+            "cleanup_verified": bool(iso.get("cleanup_verified") is True),
+            "hud_paused": bool(iso.get("hud_paused") is True),
+            "hud_restored": bool(iso.get("hud_restored") is True),
+            "enter_rc": iso.get("enter_rc"), "status_rc": iso.get("status_rc"),
+            "targets_clear": bool(iso.get("targets_clear") is True),
+            "hud_stop_rc": iso.get("hud_stop_rc"), "exit_rc": iso.get("exit_rc"),
+            "hud_start_rc": iso.get("hud_start_rc"),
+            "stopped_services": iso.get("stopped_services") or [],
+            "psi_max": (gg or {}).get("psi_mem_avg10_max"),
+            "window_ack": iso.get("window_ack", ""),
+            "utc": iso.get("utc"),
+        },
         "switches": {"pass": bool(ps.returncode == 0 and reg == 852 and ceil == 852), "registered": reg,
                      "ceiling": ceil},
         "doc_citations": {"pass": pd.returncode == 0},
         "prevalidation": {k: (pv or {}).get(k) for k in ("ok", "admission_ready", "compile_mode", "script_sha256")},
         "gpu_gate_receipt": gg,
         "outer_gpu_gate_receipt": f"{GATE}--driver-all.json",
+        "outer_gpu_gate_receipt_role": OUTER_ROLE,
         "utc": now_z(),
     }
     vok, errs = V.validate_gate_receipt_obj(rec)
@@ -318,7 +506,7 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--window-ack", default="")
-    ap.add_argument("--stage", choices=["all", "build"], default="all")
+    ap.add_argument("--stage", choices=["all", "build", "parity", "planted", "measure", "gate"], default="all")
     ap.add_argument("--work", default="")
     ap.add_argument("--gate-out", default=os.path.expanduser("~/scratch/house/node2-gpu-gates"))
     ap.add_argument("--pack", default=DEFAULT_PACK)
@@ -332,9 +520,13 @@ def main():
     root = ROOT
     work = a.work or f"/tmp/exl3_lfm3_realprefill_perf_{os.getpid()}"
     gate_out = os.path.abspath(os.path.expanduser(a.gate_out))
-    phases = ["build", "parity", "measure", "planted", "gate"] if a.stage == "all" else ["build"]
+    if a.stage == "all":
+        phases = ["build", "parity", "planted", "measure", "gate"]
+    else:
+        phases = [a.stage]
     plan = build_plan(root, pathlib.Path(work), gate_out, a.pack)
     plan["stages"] = phases
+    plan["stage"] = a.stage
     plan["host_is_node2"] = host_is_node2()
     if a.dry_run:
         print(json.dumps(plan, indent=1))
@@ -355,19 +547,28 @@ def main():
     aborter.start()
     try:
         if a.prevalidate:
-            p = run_prevalidate(root, pathlib.Path(work), gate_out, a.pack, aborter)
+            p = run_prevalidate(root, pathlib.Path(work), gate_out, a.pack, aborter, a.window_ack)
             return 0 if p else 1
-        modes = {"build": ("build", 1800), "parity": ("script", 2400), "measure": ("bench", 900),
-                 "planted": ("script", 900), "gate": ("script", 300)}
         for ph in phases:
-            mode, to = modes[ph]
-            rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter)
-            gok, gmsg = validate_gpu_receipt(gate_out, ph, require_floor=(ph == "measure"))
+            if ph == "measure":
+                rc, iso = run_measure_isolated(gate_out, a.window_ack, plan["commands"]["measure"], 900, aborter)
+                gok, gmsg = validate_gpu_receipt(gate_out, ph, require_floor=True)
+                if iso.get("isolation_verified") is not True or iso.get("cleanup_verified") is not True:
+                    print(f"[{GATE}] isolation FAILED verified={iso.get('isolation_verified')} "
+                          f"cleanup={iso.get('cleanup_verified')}", flush=True)
+                    return 1
+            else:
+                mode, to = {"build": ("build", 1800), "parity": ("script", 2400),
+                            "planted": ("script", 900), "gate": ("script", 300)}[ph]
+                rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter)
+                gok, gmsg = validate_gpu_receipt(gate_out, ph)
             if rc != 0 or not gok or aborter.aborted:
                 print(f"[{GATE}] phase={ph} FAILED rc={rc} {gmsg} {aborter.aborted}", flush=True)
                 return 1
-        out, ok = assemble_gate_receipt(gate_out, root, a.prevalidation_receipt)
-        return 0 if ok else 1
+        if "gate" in phases:
+            out, ok = assemble_gate_receipt(gate_out, root, a.prevalidation_receipt)
+            return 0 if ok else 1
+        return 0
     finally:
         aborter.finish()
         if not a.keep_work:

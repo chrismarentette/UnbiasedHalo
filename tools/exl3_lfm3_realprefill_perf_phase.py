@@ -165,6 +165,21 @@ def parity(a):
     work = gate_out / "parity_work"
     work.mkdir(parents=True, exist_ok=True)
     tool = root / "tools" / "exl3_lfm3_realprefill.py"
+    # freeze the selection manifest here so planted binaries can run OUTSIDE the isolation window (before
+    # measure); measure reuses the same frozen selection (fail-closed if missing).
+    perf_tool = root / "tools" / "exl3_lfm3_realprefill_perf.py"
+    work.mkdir(parents=True, exist_ok=True)
+    mwork = gate_out / "measure_work"
+    mwork.mkdir(parents=True, exist_ok=True)
+    ps = subprocess.run([sys.executable, str(perf_tool), "--phase", "select", "--pack", a.pack,
+                         "--workdir", str(mwork), "--receipt", str(mwork / "selection.json")],
+                        capture_output=True, text=True, timeout=600)
+    (gate_out / "parity_select.log").write_text((ps.stdout or "") + (ps.stderr or ""))
+    if ps.returncode != 0:
+        write_json(gate_out / "parity_phase.json", {"ok": False, "error": "selection select failed",
+                                                    "rc": ps.returncode, "utc": now()})
+        print(json.dumps({"phase": "parity", "ok": False, "error": "select failed"}))
+        return 1
     receipt = gate_out / "exl3_lfm3_realprefill_perf_parity_raw.json"
     cmd = [sys.executable, str(tool), "--phase", "parity", "--pack", a.pack, "--probe", str(probe),
            "--workdir", str(work), "--gate-out", str(gate_out), "--receipt", str(receipt),
@@ -202,17 +217,23 @@ def measure(a):
     gate_out = pathlib.Path(a.gate_out)
     bindir = pathlib.Path(a.build_dir)
     tool = root / "tools" / "exl3_lfm3_realprefill_perf.py"
+    if os.environ.get("EXL3_PERF_ISOLATED") != "1":
+        write_json(gate_out / "measure_phase.json", {"ok": False, "error": "measure phase requires driver isolation",
+                                                    "utc": now()})
+        print(json.dumps({"phase": "measure", "ok": False, "error": "not isolated"}))
+        return 1
     work = gate_out / "measure_work"
     work.mkdir(parents=True, exist_ok=True)
     sel_json = work / "selection.json"
-    p1 = subprocess.run([sys.executable, str(tool), "--phase", "select", "--pack", a.pack,
-                         "--workdir", str(work), "--receipt", str(sel_json)],
-                        capture_output=True, text=True, timeout=600)
-    (gate_out / "measure_select.log").write_text((p1.stdout or "") + (p1.stderr or ""))
-    if p1.returncode != 0:
-        write_json(gate_out / "measure_phase.json", {"ok": False, "error": "select failed", "utc": now()})
-        print(json.dumps({"phase": "measure", "ok": False, "error": "select failed"}))
-        return 1
+    if not sel_json.is_file() or not (work / "selection.txt").is_file():
+        p1 = subprocess.run([sys.executable, str(tool), "--phase", "select", "--pack", a.pack,
+                             "--workdir", str(work), "--receipt", str(sel_json)],
+                            capture_output=True, text=True, timeout=600)
+        (gate_out / "measure_select.log").write_text((p1.stdout or "") + (p1.stderr or ""))
+        if p1.returncode != 0:
+            write_json(gate_out / "measure_phase.json", {"ok": False, "error": "select failed", "utc": now()})
+            print(json.dumps({"phase": "measure", "ok": False, "error": "select failed"}))
+            return 1
     receipt = gate_out / "exl3_lfm3_realprefill_perf_measure.json"
     cmd = [sys.executable, str(tool), "--phase", "measure", "--pack", a.pack,
            "--probe", str(bindir / "exl3_lfm3_realprefill_perf_probe"),

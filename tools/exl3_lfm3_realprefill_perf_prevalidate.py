@@ -133,6 +133,26 @@ def main() -> int:
             ("perf_planted_missing_refused", lambda d: d["perf"]["probe_negctls"].update(planted=[])),
             ("numeric_runtime_negctl_missing_refused", lambda d: d["numeric_parity"]["probe_negctls"].update(runtime=[])),
             ("numeric_planted_missing_refused", lambda d: d["numeric_parity"]["probe_negctls"].update(planted=[])),
+            ("numeric_accept_mode_asym_refused", lambda d: d["numeric_parity"].update(token_parity=False, accept_mode="token_parity", logits_rel=1e-4)),
+            ("numeric_runtime_name_set_refused", lambda d: d["numeric_parity"]["probe_negctls"]["runtime"][0].update(name="bogus_name")),
+            ("numeric_planted_name_set_refused", lambda d: d["numeric_parity"]["probe_negctls"]["planted"][0].update(name="bogus_planted")),
+            ("isolation_verified_false_refused", lambda d: d.update(isolation_verified=False)),
+            ("perf_isolation_verified_false_refused", lambda d: d["perf"].update(isolation_verified=False)),
+            ("isolation_block_missing_refused", lambda d: d.pop("isolation")),
+            ("isolation_cleanup_false_refused", lambda d: d["isolation"].update(cleanup_verified=False)),
+            ("isolation_hud_paused_false_refused", lambda d: d["isolation"].update(hud_paused=False)),
+            ("isolation_phase_scope_refused", lambda d: d["isolation"].update(phase_scope="build_plus_measure")),
+            ("isolation_driver_owned_refused", lambda d: d["isolation"].update(driver_owned=False)),
+            ("isolation_targets_clear_refused", lambda d: d["isolation"].update(targets_clear=False)),
+            ("isolation_enter_rc_refused", lambda d: d["isolation"].update(enter_rc=1)),
+            ("isolation_exit_rc_refused", lambda d: d["isolation"].update(exit_rc=1)),
+            ("isolation_hud_stop_rc_refused", lambda d: d["isolation"].update(hud_stop_rc=1)),
+            ("isolation_hud_start_rc_refused", lambda d: d["isolation"].update(hud_start_rc=1)),
+            ("isolation_stopped_services_refused", lambda d: d["isolation"].update(stopped_services="none")),
+            ("isolation_psi_refused", lambda d: d["isolation"].update(psi_max=6.0)),
+            ("isolation_window_ack_refused", lambda d: d["isolation"].update(window_ack="")),
+            ("outer_role_refused", lambda d: d.update(outer_gpu_gate_receipt_role="floor_gated")),
+            ("outer_role_missing_refused", lambda d: d.pop("outer_gpu_gate_receipt_role")),
             ("numeric_pack_sha_refused", lambda d: d["numeric_parity"].update(pack_sha256="1" * 64)),
             ("numeric_dequant_refused", lambda d: d["numeric_parity"].update(dequant_calls=2)),
             ("nan_metric_refused", lambda d: d["perf"]["prefill"].update(exl3_tok_s=float("nan"))),
@@ -187,8 +207,13 @@ def main() -> int:
         try:
             dp = json.loads(o)
             drv_ok = (rc == 0 and dp.get("gate") == A.EXPECTED_GATE and
-                      dp.get("stages") == ["build", "parity", "measure", "planted", "gate"] and
-                      dp.get("gpu_floor_pct") == 20.0 and len(dp.get("commands", {})) == 5)
+                      dp.get("stages") == ["build", "parity", "planted", "measure", "gate"] and
+                      dp.get("gpu_floor_pct") == 20.0 and len(dp.get("commands", {})) == 5 and
+                      "measure" in dp.get("stage_choices", []) and
+                      (dp.get("isolation_boundary") or {}).get("scope") == "measure_only" and
+                      (dp.get("isolation_boundary") or {}).get("owner") == "driver" and
+                      dp.get("outer_gpu_gate_receipt_role") ==
+                      "non_measured_outer_wrapper_build_plus_measure_not_floor_gated")
         except Exception:
             drv_ok = False
         add("driver_dry_run", drv_ok, f"rc={rc}")
@@ -216,11 +241,13 @@ def main() -> int:
         "requires_probe_compile": True,
         "requires_hipcc_compile": True,
         "requires_node2_measure_window": True,
+        "requires_driver_owned_measure_isolation": True,
         "requires_full_compile_for_admission": True,
         "full_gate_requirements": [
             "node2 BUILD slot: hipcc gfx1151 perf probe + 4 perf planted binaries + g++ 30685a parity probe + 4 parity planted binaries compile rc0",
             "real W1 lfm3_q4.exl3pack parity phase executed (unchanged 30685a gate: token_parity OR logits_rel<=1e-3, repeat bitwise; no skip/download)",
-            "clean/exclusive MEASURE phase: gpu_gate gpu_busy mean >=20% and active_ratio>=0.5, load_s/prefill_tok_s/decode_tok_s reported separately per arm",
+            "driver-owned clean/exclusive MEASURE isolation boundary around measure phase only (node2-test-mode.sh enter/exit + HUD pause/restore, isolation_verified/cleanup_verified recorded and enforced fail-closed)",
+            "measure phase gpu_gate gpu_busy mean >=20% and active_ratio>=0.5, load_s/prefill_tok_s/decode_tok_s reported separately per arm",
             "8 planted negctls rc=1; fresh full_compile admission_ready=true prevalidation receipt bound to driver sha256",
             "cold review before node2 MEASURE admission",
         ],

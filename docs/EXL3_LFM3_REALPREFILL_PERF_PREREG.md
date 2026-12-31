@@ -20,11 +20,11 @@ prevalidation receipt, fail-closed negctls, cold review before node2 MEASURE adm
 | File | sha256 |
 |---|---|
 | `tools/exl3_lfm3_realprefill_perf_probe.cu` | `dbadb4b7c4be83d56ec05f3d341b0bd58c63ed8ad10826f1f3484315b7144101` |
-| `tools/exl3_lfm3_realprefill_perf.py` | `36f7294ddceb52db1263f71e4f078439768eb3d7ecb0b16f19a92d146d0a1c24` |
-| `tools/exl3_lfm3_realprefill_perf_phase.py` | `025ff005178050b2cf2ead9085fe87561a9c1d7b3c6ce60f2a72a8f8dbaa1e13` |
-| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `ae295aed959332a00b46f46b425018968b19b53fd19b32bedece2f325af47bcc` |
-| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `c7dc0972aecf7b7e4a50979bd12c65f245a4c3ad1f8d42dd8e79c1fa85a65b84` |
-| `tools/test_exl3_lfm3_realprefill_perf.py` | `080140859c03645aa89e21c9f530bfb1b110b7be1711502af2770e59595f02e6` |
+| `tools/exl3_lfm3_realprefill_perf.py` | `9c10ad1f80615dfe881234936e1301a45126117519b16e3b3b120743b42ec28c` |
+| `tools/exl3_lfm3_realprefill_perf_phase.py` | `382f61d1888de7e6ca0022f40af2fd335739ba0fc4e8200affa7a40b4010159e` |
+| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `e08faff52b0b2a3b529b3a5728bb6cfc59ab48423de43d5192403354fae72bf2` |
+| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `095eeb22350c12e4b877e3e0ec4220a6976a108f47b8de444620d07cf9cf48c9` |
+| `tools/test_exl3_lfm3_realprefill_perf.py` | `5893b20e270576c4eebf80e97e02cd24294cfa4d91c515b3ef5c715206f1faca` |
 
 Baseline commit `69e8d408e`; unchanged upstream seams consumed (NO product/quant code changes in this card):
 `tools/exl3_lfm3_realprefill.py` + `tools/exl3_lfm3_realprefill_probe.cpp` (unchanged card-30685a numeric parity
@@ -68,13 +68,23 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
 - **Arm parity (perf probe, all selected matrices at `parity_tokens=8`):** `max_rel <= 2e-2`, all outputs finite,
   repeat arm A and arm B outputs **bitwise identical** (`memcmp`); dequant-once counters: arm A dequant calls ==
   gemm calls == `matrices * repeats/steps`, arm B gemm calls == `matrices * repeats/steps`.
-- **MEASURE clean/exclusive sustained >=20% GPU floor:** the `measure` phase runs in the node2 coordinator's
-  test-mode isolation window (`node2-test-mode.sh enter` active, `house-dashboard.service` paused, no co-running
-  build/other inference; annotated in the `--window-ack <GO-id>` and the phase `gpu_gate` receipt), one arm at a
-  time per phase with load separated; the `measure` gpu_gate receipt MUST show `exit_code == 0`, `samples_n >= 1`,
-  `psi_mem_avg10_max <= 5.0`, `mem_available_min_gib >= 2.0`, `gpu_busy_pct.mean >= 20.0`,
-  `gpu_active_ratio >= 0.5` (with `--min-gpu-pct 20.0`), and no `LOW_GPU_UTIL` / `NO_GPU_SENSOR` /
-  `LOW_GPU_ACTIVE_RATIO` flags.
+- **MEASURE clean/exclusive sustained >=20% GPU floor (driver-owned isolation boundary around MEASURE only):**
+  the driver owns the isolation boundary for the `measure` phase ONLY: before measure it runs
+  `bash ~/scripts/node2-test-mode.sh enter` (records stopped containers/units, status targets-clear) and pauses
+  node1 `house-dashboard.service`; in a `finally`/trap it always runs `node2-test-mode.sh exit` and restarts
+  `house-dashboard.service`, verifying restore.  BUILD (`build`), `parity` and `planted` run OUTSIDE the isolation
+  boundary; `measure` refuses fail-closed unless the driver sets `EXL3_PERF_ISOLATED=1`, and is a standalone
+  `--stage measure` pass.  The gate receipt records `isolation_verified:true` and an `isolation` block
+  (`driver_owned:true, phase_scope:"measure_only", isolation_verified, cleanup_verified, hud_paused,
+  hud_restored, enter_rc==0, status_rc==0, targets_clear:true, hud_stop_rc==0, exit_rc==0, hud_start_rc==0,
+  stopped_services:[...], psi_max<=5.0, window_ack, utc`), enforced fail-closed by the validator.  One arm at a
+  time inside the isolated measure phase with load separated; the `measure` gpu_gate receipt MUST show
+  `exit_code == 0`, `samples_n >= 1`, `psi_mem_avg10_max <= 5.0`, `mem_available_min_gib >= 2.0`,
+  `gpu_busy_pct.mean >= 20.0`, `gpu_active_ratio >= 0.5` (with `--min-gpu-pct 20.0`), and no `LOW_GPU_UTIL` /
+  `NO_GPU_SENSOR` / `LOW_GPU_ACTIVE_RATIO` flags.  The outer `driver-all` gpu_gate wrapper is a MIXED
+  non-measured wrapper (build+prep+measure); the receipt marks it
+  `outer_gpu_gate_receipt_role:"non_measured_outer_wrapper_build_plus_measure_not_floor_gated"` and the GPU floor
+  is enforced ONLY on the inner isolated `measure` phase receipt.
 - **Reported separately per arm:** `load.exl3_s` (pack load + selection resolve + EXL3 blob device load +
   scratch/handle init), `load.dense_bf16_s` (additional dense BF16 device materialization from the same pack),
   `prefill.exl3_tok_s` / `prefill.dense_bf16_tok_s` (`pp_tokens * prefill_repeats / prefill_s`),
@@ -115,9 +125,11 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
   `pack_sha256 == rec.pack_sha256`.
 - `switches:{pass:true, registered:852, ceiling:852}`; `doc_citations:{pass:true}`;
   `prevalidation:{ok:true, admission_ready:true, compile_mode:"full_compile", script_sha256:<64hex>}`;
-  `gpu_gate_receipt` (the `measure` phase receipt) with exit_code 0, samples_n>=1, psi<=5.0, mem>=2.0 GiB,
-  gpu_busy_pct.mean>=20.0, gpu_active_ratio>=0.5, no low-util flags;
-  `outer_gpu_gate_receipt:"exl3-lfm3-realprefill-perf--driver-all.json"`.
+  `isolation_verified:true` + `isolation` block as frozen in §3; `perf.isolation_verified:true`;
+  `gpu_gate_receipt` (the inner isolated `measure` phase receipt) with exit_code 0, samples_n>=1, psi<=5.0,
+  mem>=2.0 GiB, gpu_busy_pct.mean>=20.0, gpu_active_ratio>=0.5, no low-util flags;
+  `outer_gpu_gate_receipt:"exl3-lfm3-realprefill-perf--driver-all.json"` +
+  `outer_gpu_gate_receipt_role:"non_measured_outer_wrapper_build_plus_measure_not_floor_gated"`.
 - Validator is **falsy-zero safe** (`logits_rel == 0.0`, `max_rel == 0.0` accepted) and refuses truncated JSON,
   missing/None/NaN/Inf/negative metrics, threshold exceedance, non-bool status fields, wrong counters, missing/extra
   named negctls, non-full_compile admission, wrong/missing outer receipt, PSI/mem failures and GPU-floor misses.
@@ -137,13 +149,16 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
 ssh node2 'timeout --kill-after=5 3000 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 2700 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-lfm3-realprefill-perf --phase driver-all --out ~/scratch/house/node2-gpu-gates -- python3 <NODE2_ROOT>/tools/exl3_lfm3_realprefill_perf_prereg.py --window-ack <GO-id> --stage all --work /tmp/exl3_lfm3_realprefill_perf_node2 --gate-out ~/scratch/house/node2-gpu-gates --pack /home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack'
 ```
 
-- Driver phases: `build` -> `parity` (unchanged 30685a real-pack parity tool; receipt re-validated by the perf gate validator) ->
-  `measure` (clean MEASURE gfx1151 perf probe, >=20% GPU floor on the measure gpu_gate receipt) -> `planted`
-  (4 perf + 4 parity planted binaries each rc=1) -> `gate` (aggregate receipt assembled, numeric_parity attached,
-  validated fail-closed by `validate_gate_receipt_obj`).
-- `--prevalidate` runs build/parity/measure/planted + unit tests/lightweight prep validation/switches/docs and
-  writes `prevalidation_receipt.json` (`compile_mode="full_compile"`, `ok=true`, `admission_ready=true`, driver
-  sha256).
+- Driver stages: `--stage all|build|parity|planted|measure|gate`; `all` order = `build` (BUILD slot, outside
+  isolation) -> `parity` (unchanged 30685a real-pack parity tool; also freezes selection; outside isolation) ->
+  `planted` (4 perf + 4 parity planted binaries each rc=1; outside isolation) -> `measure` (ONLY phase inside the
+  driver-owned isolation boundary; clean MEASURE gfx1151 perf probe) -> `gate` (aggregate receipt assembled,
+  numeric_parity + isolation attached, validated fail-closed by `validate_gate_receipt_obj`).  `--stage measure`
+  runs ONLY the isolated measure phase (requires prebuilt binaries); `--stage build` never enters isolation.
+- `--prevalidate` runs build/parity/planted outside isolation, then the driver-owned isolated measure phase
+  (enter/HUD stop -> measure -> exit/HUD start), + unit tests/lightweight prep validation/switches/docs and
+  writes `prevalidation_receipt.json` (`compile_mode="full_compile"`, `ok=true`, `admission_ready=true`, isolation
+  verified/cleanup verified, driver sha256).
 - Node3 light evidence (no node2/GPU/weights/hipcc): `python3 -m unittest tools.test_exl3_lfm3_realprefill_perf -v`;
   `python3 tools/exl3_lfm3_realprefill_perf_prevalidate.py` writes the script-sha-keyed lightweight receipt under
   `~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation/<tool_sha>.json` +

@@ -363,6 +363,8 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
     else:
         if perf.get("mode") != "MEASURE":
             errs.append("perf mode must be MEASURE")
+        if perf.get("isolation_verified") is not True:
+            errs.append("perf isolation_verified must be true")
         M = perf.get("matrices")
         if not _int_pos(M):
             errs.append("perf matrices invalid")
@@ -450,6 +452,8 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
             errs.append("numeric_parity accept_mode invalid")
         if tp and am != "token_parity":
             errs.append("numeric_parity accept_mode should be token_parity when token_parity true")
+        if (not tp) and am != "logits_rel":
+            errs.append("numeric_parity accept_mode must be logits_rel when token_parity false")
         m, d, g = np.get("matrices"), np.get("dequant_calls"), np.get("gemm_calls")
         if not (_int_pos(m) and m == d == g and np.get("expected_matrices") == m):
             errs.append("numeric_parity counters not dequant-once")
@@ -463,12 +467,18 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
         elif require_planted:
             rt = neg.get("runtime")
             pl = neg.get("planted")
-            if not (isinstance(rt, list) and len(rt) == len(B.RUNTIME_NEGCTLS) and
-                    all(isinstance(e, dict) and e.get("ok") is True for e in rt)):
-                errs.append("numeric_parity runtime probe_negctls invalid")
-            if not (isinstance(pl, list) and len(pl) == len(B.PLANTED_NEGCTLS) and
-                    all(isinstance(e, dict) and e.get("rc") == 1 and e.get("ok") is True for e in pl)):
-                errs.append("numeric_parity planted probe_negctls invalid")
+            rt_names = set(e.get("name") for e in rt if isinstance(e, dict)) if isinstance(rt, list) else set()
+            pl_names = set(e.get("name") for e in pl if isinstance(e, dict)) if isinstance(pl, list) else set()
+            rt_ok = bool(isinstance(rt, list) and len(rt) == len(B.RUNTIME_NEGCTLS) and
+                         rt_names == set(B.RUNTIME_NEGCTLS) and
+                         all(isinstance(e, dict) and e.get("ok") is True for e in rt))
+            pl_ok = bool(isinstance(pl, list) and len(pl) == len(B.PLANTED_NEGCTLS) and
+                         pl_names == set(B.PLANTED_NEGCTLS) and
+                         all(isinstance(e, dict) and e.get("rc") == 1 and e.get("ok") is True for e in pl))
+            if not rt_ok:
+                errs.append("numeric_parity runtime probe_negctls invalid/names mismatch")
+            if not pl_ok:
+                errs.append("numeric_parity planted probe_negctls invalid/names mismatch")
     sw = rec.get("switches")
     if (not isinstance(sw, dict) or sw.get("pass") is not True or sw.get("registered") != 852 or
             sw.get("ceiling") != 852):
@@ -500,9 +510,36 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
         if not isinstance(flags, list) or "LOW_GPU_UTIL" in flags or "NO_GPU_SENSOR" in flags or \
                 "LOW_GPU_ACTIVE_RATIO" in flags:
             errs.append(f"gpu_gate_receipt flags invalid: {flags!r}")
+    if rec.get("isolation_verified") is not True:
+        errs.append("isolation_verified must be true")
+    iso = rec.get("isolation")
+    if not isinstance(iso, dict):
+        errs.append("isolation block missing")
+    else:
+        if iso.get("driver_owned") is not True or iso.get("phase_scope") != "measure_only":
+            errs.append("isolation driver_owned/phase_scope invalid")
+        for k in ("isolation_verified", "cleanup_verified", "hud_paused", "hud_restored", "targets_clear"):
+            if iso.get(k) is not True:
+                errs.append(f"isolation {k} must be true")
+        for k in ("enter_rc", "status_rc", "hud_stop_rc", "exit_rc", "hud_start_rc"):
+            v = iso.get(k)
+            if not isinstance(v, int) or isinstance(v, bool) or v != 0:
+                errs.append(f"isolation {k} must be 0: {v!r}")
+        ss = iso.get("stopped_services")
+        if not isinstance(ss, list) or any(not isinstance(x, str) or not x for x in ss):
+            errs.append("isolation stopped_services invalid")
+        psi_iso = iso.get("psi_max")
+        if not _num(psi_iso) or psi_iso < 0.0 or psi_iso > PSI_ABORT:
+            errs.append(f"isolation psi_max {psi_iso!r} outside 0..{PSI_ABORT}")
+        if not isinstance(iso.get("window_ack"), str) or not iso.get("window_ack"):
+            errs.append("isolation window_ack missing")
+        if not isinstance(iso.get("utc"), str) or not iso.get("utc"):
+            errs.append("isolation utc missing")
     outer = rec.get("outer_gpu_gate_receipt")
     if outer != f"{EXPECTED_GATE}--driver-all.json":
         errs.append(f"outer_gpu_gate_receipt missing/invalid: {outer!r}")
+    if rec.get("outer_gpu_gate_receipt_role") != "non_measured_outer_wrapper_build_plus_measure_not_floor_gated":
+        errs.append("outer_gpu_gate_receipt_role missing/invalid")
     return not errs, errs
 
 
