@@ -1,145 +1,88 @@
-# FROZEN PREREG-node2 DRAFT — UnbiasedHalo `ea35cb-dense-mlp-fullpath` [Dense-EXL3 MLP full-path integration]
+# FROZEN PREREG-node2 — UnbiasedHalo `exl3-dense-lfm3-subset` [Real LFM3 dense-EXL3 subset parity]
 
-Status: **FROZEN PREREG for implementation card `bc7a5a` (exl3-dense-mlp-fullpath-impl); implementation landed on node3
-(light edits only, NO node3 compile); NOT RUN on node2 (BUILD/GPU/prevalidation later).**  Branch
-`feat/bc7a5a-mlp-fullpath-impl` off main `382e7ef58` (includes spec/PREREG `d5ded95dc`); worktree
-`/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl`; scratch
-`/home/ctmar/scratch/unbiased-halo/bc7a5a-mlp-fullpath-impl`.  No `.codegraph/` (targeted `rg`/reads).  This card
-delivers spec (`docs/EXL3_DENSE_MLP_FULLPATH_SPEC.md`), this PREREG draft, and prep driver/prevalidation
-(`tools/exl3_dense_mlp_fullpath.py`, `tools/test_exl3_dense_mlp_fullpath.py`); all code/test/device/real-pack gates
-below are **frozen criteria for the follow-up implementation card**, not claims of this prep card.
+Status: **frozen node3 prep; NOT RUN on node2. Requires node2 CPU BUILD slot (probe compile) + orchestrator window
+admission for the bounded host parity phase.**  Branch `feat/exl3-dense-lfm3-subset` off `29ad7b3b0`; worktree
+`/home/ctmar/work/wt/unbiased-halo/exl3-dense-lfm3-subset`; scratch
+`/home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset`.  No `.codegraph/` (targeted `rg`/reads).  NO node3
+heavy compile, NO node2 GPU/weights/downloads, NO live/prod change, NO merge/done.
 
-## 1. Frozen baseline source identity (5185101ab)
+Pack availability (node3 RO scan): real W1 canonical pack **`lfm3_q4.exl3pack` is NOT present on node3** (only an
+archived synthetic LFM3-shaped pack `gate-synth/lfm3.exl3pack`, used only for selection/dry-run self-test).  Real
+gate reads the existing node2 W1 stage pack (NO downloads): primary
+`/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack`, secondary
+`/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/lfm3_q4.exl3pack`; if absent the parity phase fails closed
+`canonical pack not found` (no synthetic substitute, no download).
+
+## 1. Frozen source identity (node3 branch)
 
 | File | sha256 |
 |---|---|
-| `include/strata/prefill/exl3_dense_wiring.hpp` | `0d9181678619bf4fdc986643c61038f2cf4ff0f1c4db20312eebcd9c4f203316` |
-| `src/prefill/exl3_dense_wiring.cpp` | `65038984677271f5e3a7bd97568d396f279fc3f2234e2c4fd36ceeedfc1ecebd` |
-| `include/strata/prefill/exl3_dense_callsite.hpp` | `0909a1914c4371a9eadd815042e1559960229ba7f04969d7782d53bd673355a5` |
-| `src/prefill/exl3_dense_callsite.cpp` | `1bccc91056014a251c2886e41463a683dc1e111a7262ac25642998a74bcb7b4b` |
-| `src/prefill/prefill.cpp` | `bcad00fe516993987f6481ae78a4a98aeb58e31a2a75696149e4c11c7dc9214d` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `4b7064b2e30288bff507bfce19fcb0e9b93b77bc7338ea82f0fc06bf82337053` |
-| `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
-| `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
-| `tools/exl3_dense_mlp_fullpath.py` | `84064a037718464f4f39c47d0222762d3d6f2844e47b83ce6d8de185ba28c99b` |
-| `tools/test_exl3_dense_mlp_fullpath.py` | `7f3eba73901f81730d39495416d68259def87e9f4394713e622e56bfcbc7e81f` |
-| `include/strata/prefill/exl3_dense_loader_host.hpp` | `1724de26f1847691f5e428e81167dba17bfa805ab208b8e2c3053e236d4e5f97` |
-| `src/prefill/exl3_dense_loader_host.cpp` | `de87a994797c0474ad4a06fca7212e495a281bbe99f2118c8b2640680acd7c5a` |
-| `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `62126f8f47129206518dbd4e810cdd383f51ea2046277d18c19e9cbcaf93dac7` |
-| `src/kernels/exl3_dense_dequant_f16.cu` | `49021390bc565bfe0b961f6c297f00ef61a8a9f222c8a1337751063730be3878` |
-| `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `328fb2c03ea18fd38211c2a0ec6b054c6df15f84814d9b769130f3ccbcb7dbea` |
-| `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `ba08337b24c7cc5525ad256f98ff63f85df69e116016efed8bb677956fa51c93` |
-| `tools/exl3_dense_mlp_fullpath_phase.py` | `55d20d99dd4cad2e697623f11149089037824121a00aaf983f98c75da7a21986` |
-| `tools/exl3_dense_mlp_fullpath_prereg.py` | `99f7e4c83b0bd2d83ded01ec2a56778961bf25b8b7a6ad76373e1f5cd7649ccc` |
+| `tools/exl3_dense_lfm3_subset_probe.cpp` | `fa6b5a89108f176051def281a4466126a4dd7352dbb47757adcdd2e01b2284c7` |
+| `tools/exl3_dense_lfm3_subset.py` | `df4408aba910643d771cdc584348d2e70c9cb05ca6f9a9cf75e727a5c54d8721` |
+| `tools/test_exl3_dense_lfm3_subset.py` | `febf39403babf172407f1cc00e1a72a776a34877d035e2223bd66fa55854c26b` |
+| `tools/exl3_dense_lfm3_subset_prevalidate.py` | `6c322551abfc1ca10180f2b2ee9377cebb0176f239ef5e081f01e7ea26ce01a9` |
+| `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
+| `src/prefill/exl3_dense_wiring.cpp` | `441c385e2d808fa40c4c6886b1dbd53036cdc445ab7ab736163c9fc55b81a5c2` |
+| `include/strata/prefill/exl3_dense_dispatch.hpp` | `f7b00168bcdb96eee0e91b7697530b2d8c9760866aad1b6b5ea5e11f2d4da70a` |
+| `src/prefill/exl3_dense_dispatch.cpp` | `1be563e5d11e746e15f347d63ea236910431ef1d58fde4164ca0215e699d867b` |
 
-Implementation files delivered (see table above): `include/strata/prefill/exl3_dense_loader_host.hpp`,
-`src/prefill/exl3_dense_loader_host.cpp`, `include/strata/kernels/exl3_dense_dequant_f16.hpp`,
-`src/kernels/exl3_dense_dequant_f16.cu`, `tests/prefill/exl3_dense_mlp_fullpath_test.cpp`,
-`tests/hip/exl3_dense_mlp_fullpath_gate.cu`, `tools/exl3_dense_mlp_fullpath_phase.py`,
-`tools/exl3_dense_mlp_fullpath_prereg.py`; `src/prefill/prefill.cpp` passes loader-host `scheduled_dense_blob` into
-`try_dispatch_dense_callsite`; `src/prefill/exl3_dense_callsite.cpp` accepts FULLPATH planted macro aliases; device
-hook `src/kernels/exl3_dense_dequant_f16.cu` implements Wave32 + Hadamard finish into FP16 engine row layout.
+## 2. Frozen selection and thresholds
 
-## 2. Frozen thresholds / invariants (NEVER relaxed; fix lands in code)
+- Deterministic subset from pack bytes (`--phase select`): candidate layers sorted first `<=8`; dense roles
+  `attn_q, attn_o, attn_k, attn_v, mlp_gate, mlp_up, mlp_down`; one matching geometry/K=integer/cb=mul1 matrix per
+  layer, `k*n <= 24M` elems, total `<=32M` elems, `<=8` matrices; expert set metadata first `<=2` layouts ×
+  experts `0..1` (LFM3 dense expected empty); BF16 dense probe `model.layers.0.self_attn.gate_proj.weight` (or first
+  BF16/F16/F32 dense tensor) bytes sha256 + bit-identical reread.
+- Frozen thresholds: **dequant max_rel vs independent numpy `exl3_ref.weight` <= 1e-3**; **GEMM/out max_rel
+  <= 2e-2**; **`dequant_calls == 1`, `gemm_calls == 1`** per selected matrix per chunk; **repeat dispatch
+  bit-identical** (`w16` and `y`); probe fail-closed negctls `missing`, `short_blob`, `corrupt_descriptor` all
+  refused; BF16 dense probe sha unchanged.  No threshold relaxation; the PREREG number stands and fixes land in code.
 
-- Host dequant parity vs independent reference (`exl3_ref.weight` or independent C++ reference): **max_rel <= 1e-3**.
-- Host MLP GEMM/out parity (gate/up/down + swiglu MLP output): **max_rel <= 2e-2**.
-- Device-vs-host parity on gfx1151 tiny synthetic MLP gate/up/down: **max_rel <= 5e-3**.
-- Dequant-once: **dequant_calls == 1 per selected matrix per layer per chunk** (independent of T);
-  `gemm_calls == 1` per projection call; repeat dispatch **bit-identical** (`w16` + `y`).
-- **Non-EXL3 bit-identical fallback:** host parity `memcmp` bit-identical vs baseline when host absent or layer/role
-  not EXL3-active (incl. partial-family absent roles); zero EXL3 hook calls; existing `native_proj` fallback
-  preserved (`native_proj(m.gemm, w, X, Y, TT, nm, e, ldy, ldx)`).
-- **No arithmetic/fusion/quantization change:** MLP sequence gate → up → `swiglu_pair` → down unchanged; only weight
-  source (EXL3 dense dequant-once FP16 row layout → existing `Gemm::f16`) changes.
-- **Fail-closed negctls:** runtime refusals for missing/short/corrupt pack/descriptor/offset, geometry mismatch,
-  non-128/half-step, mixed EXL3+raw dense, partial/missing role, duplicate/ambiguous alias/overlap, bias, missing/short
-  scheduled blob, short FP16 scratch, padded strides, malformed host hooks; >=8 cases; compiled planted negctls
-  (allow bad geometry, allow mixed, skip range/short blob, dequant-per-row, MLP fallback, skip host validation,
-  allow half-step) MUST each exit **rc=1**.
-- **Switches:** `tools/check_switches.py .` PASS **852 registered == 852 reads, ceiling 852, zero new env switches**
-  (host attach is opt-in API; any new switch requires pruning+lower ceiling+policy approval, not allowed here).
-- **Docs:** `tools/check_doc_citations.py "$PWD"` PASS.
-- Conditional real LFM3 subset: existing W1 `lfm3_q4.exl3pack` only if locally present (NO downloads); deterministic
-  subset <=8 layers/<=8 dense projections incl MLP; dequant<=1e-3, GEMM<=2e-2, dequant-once, repeat bitwise; absent ->
-  explicit skip receipt with reason, never a fake pass.
+## 3. Prevalidation plan (node2 CPU BUILD slot; no node3 compile)
 
-## 2b. Frozen loader-host API + gate receipt schema / counter units
+1. Sync branch to node2 `<NODE2_ROOT>` (e.g. `/home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src`)
+   and verify §1 sha256s.
+2. Choose the existing W1 pack (`--pack` primary/secondary path; if absent STOP/record blocker; NO downloads).
+3. Compile the probe (host-only, parallelizable with other BUILD work):
+   `g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude tools/exl3_dense_lfm3_subset_probe.cpp src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_dispatch.cpp src/core/exl3_loader.cpp src/core/exl3_pack.cpp -o <work>/exl3_dense_lfm3_subset_probe`
+4. Lightweight checks: `python3 -m py_compile tools/exl3_dense_lfm3_subset.py tools/test_exl3_dense_lfm3_subset.py`;
+   `python3 -m unittest tools/test_exl3_dense_lfm3_subset.py`; `tools/check_switches.py .`;
+   `tools/check_doc_citations.py "$PWD"`.
+5. Synthetic selection/dry-run receipt (node3 or node2): `python3 tools/exl3_dense_lfm3_subset.py --phase dry-run
+   --pack /home/ctmar/archive/dead/20261231-reap/scratch/5d640a-path-a-prep/gate-synth/lfm3.exl3pack` -> JSON with
+   `selection_probe.ok=true`; archived in card scratch.
+6. Real pack selection receipt: `python3 tools/exl3_dense_lfm3_subset.py --phase select --pack <W1_PACK> --out <work>/subset.json`.
+7. Prevalidation receipt tooling: `tools/exl3_dense_lfm3_subset_prevalidate.py` (script-sha-keyed to
+   `tools/exl3_dense_lfm3_subset.py` sha `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97`; writes `<scratch>/prevalidation/<sha>.json` and
+   `~/house/receipts/prevalidation/<sha>.json`, parsed back before exit).  Lightweight node3 run already produced
+   `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97.json` (`ok=true`, `compile_mode="lightweight_node3_prevalidation"`, `admission_ready=false`,
+   `requires_probe_compile=true`; 15 checks: py_compile, 6 unit tests with zero skips using an in-test canonical
+   LFM3 fixture, switches/docs PASS, deterministic dry-run selection, select receipt, synthetic full-receipt gate
+   round-trip + falsy-zero `max_dequant_rel=0.0`, truncated/missing-field/threshold/negctl/gpu_gate-PSI negctls,
+   missing/truncated pack refusals).  **Gate admission still requires a fresh node2 BUILD-slot receipt that
+   additionally records probe compile rc0 + real W1 pack select/parity under the wrapped gpu_gate receipt**; the
+   lightweight receipt explicitly sets `admission_ready=false` and cannot admit the gate alone.
 
-- **Loader-host API:** header `include/strata/prefill/exl3_dense_loader_host.hpp`; `struct Exl3DenseLoaderHost`;
-  `bool build_exl3_dense_loader_host(const strata::exl3load::Exl3Pack& pack,
-  const std::vector<std::pair<int64_t, DenseProjectionGeometry>>& layer_geometry, Exl3DenseLoaderHost& out,
-  std::string& err)`; `Exl3DensePrefillHost make_exl3_dense_loader_host_hooks(Exl3DenseLoaderHost* host)`;
-  `bool exl3_dense_loader_stage_blob(Exl3DenseLoaderHost* host, int64_t layer, DenseProjectionRole role,
-  const uint8_t* blob, uint64_t bytes, std::string& err)`.  Scheduled-blob contract: engine/loader owns the staged
-  blob valid through dequant completion on the compute stream; resolve hook prefers scheduled pointer; short
-  scheduled blob fails closed; no extra copy; same ring/stager event discipline as expert path.
-- **Frozen gate receipt schema (validator enforces):**
-  - `host_parity`: `{ok:true, dequant_max_rel<=1e-3, gemm_max_rel<=2e-2, dequant_once:true, repeat_bitwise:true,
-    matrices:M>=3, chunks:C>=1, dequant_calls:M*C, gemm_calls:M*C}`.
-  - `device`: `{ok:true, max_rel<=5e-3, repeat_bitwise:true, matrices:M>=1, chunks:C>=1,
-    dequant_calls:M*C, gemm_calls:M*C}`.
-  - `real_lfm3_subset`: skipped `{ok:true, skipped:true, reason:"..."}` OR present
-    `{ok:true, skipped:false, max_dequant_rel<=1e-3, max_gemm_rel<=2e-2, repeat_bitwise:true,
-    matrices:M in 1..8, chunks:C>=1, dequant_calls:M*C, gemm_calls:M*C}` (multi-matrix subset allowed).
-  - `non_exl3_bit_identical:true`; `switches:{pass:true, registered:852, ceiling:852}`;
-    `doc_citations:{pass:true}`; `prevalidation:{ok:true, admission_ready:true, compile_mode:"full_compile",
-    script_sha256:<64hex>}`; `gpu_gate_receipt:{exit_code:0, samples_n>=1, psi_mem_avg10_max<=5.0,
-    mem_available_min_gib>=2.0}` (the outer `exl3-dense-mlp-fullpath--driver-all.json` receipt);
-    `outer_gpu_gate_receipt:"exl3-dense-mlp-fullpath--driver-all.json"`.
-  - `fail_closed_negctls:{ok:true, all_rc1:true, runtime:[{name,ok:true}...], planted:[{name,rc:1,ok:true}...]}`;
-    required runtime names (16): `missing_pack`, `truncated_pack`, `missing_descriptor`, `short_blob`,
-    `corrupt_descriptor`, `geometry_mismatch`, `mixed_layout`, `partial_role`, `ambiguous_alias_or_overlap`,
-    `bias_unsupported`, `short_scratch`, `short_scheduled_blob`, `padded_stride`, `missing_hooks`,
-    `non128_or_halfstep`, `malformed_host`.  Required planted macros (8, each rc=1):
-    `STRATA_NEGCTL_EXL3_DENSE_FULLPATH_ALLOW_BAD_GEOM`, `..._ALLOW_MIXED`, `..._SKIP_RANGE`,
-    `..._SKIP_SHORT_BLOB`, `..._DEQUANT_PER_ROW`, `..._MLP_FALLBACK`, `..._SKIP_HOST_VALIDATE`,
-    `..._ALLOW_HALFSTEP`.
-  - **Counter units frozen:** `dequant_calls == gemm_calls == matrices * chunks` (1 dequant + 1 GEMM per matrix per
-    layer per chunk, independent of T).  Real subset accepts multi-matrix `M in 1..8`; a 2-matrix receipt has
-    `dequant_calls==2`, `gemm_calls==2`, `repeat_bitwise==true` and must be accepted; 3 matrices/2 chunks on host
-    parity => 6/6.
-
-## 3. Prevalidation plan (implementation admission requires full_compile)
-
-- Prep (this card, lightweight node3): `python3 tools/exl3_dense_mlp_fullpath.py --phase dry-run` (frozen plan +
-  baseline sha256s) and `--phase prevalidate` (py_compile + `tools/test_exl3_dense_mlp_fullpath.py` zero skips +
-  switches 852==852 + doc citations + spec/PREREG present + **baseline file sha256 equality against this
-  PREREG §1 frozen table (non-tautological; drift refused)** + synthetic gate receipt round-trip + falsy-zero
-  `max_rel=0.0` + multi-matrix subset acceptance + truncated/missing-field/threshold/named-negctl/PSI/admission/
-  non-EXL3-bit-identical/counter-unit/baseline-mismatch negctls;
-  writes script-sha-keyed **prep** receipt under `<scratch>/prevalidation/` and `~/house/receipts/prevalidation/`
-  with `compile_mode=lightweight_node3_prep_validation`, `implementation_status=spec_only`,
-  `admission_ready=false`).
-- Implementation card (node2 CPU BUILD slot, parallel `BUILD_JOBS=30`): compile host full-path test + planted
-  negctls + loader host/probe + device tiny gate; run unit tests/switches/docs/dry-run/synthetic round-trip; write
-  fresh **`compile_mode=full_compile`, `ok=true`, `admission_ready=true`** script-sha-keyed receipt AND include it in
-  the gate receipt (`prevalidation.script_sha256`).  `--from-existing`/incomplete compile is non-admission.
-- Gate driver (implementation card): outer wrapper uses distinct outermost phase `driver-all` (one node2-run +
-  gpu_gate invocation); the driver internally wraps phases `build` → `host-parity` → `device-tiny` →
-  `real-lfm3-subset` (conditional no-download) → `gate` with distinct gpu_gate `--phase` names and validates the
-  outer `exl3-dense-mlp-fullpath--driver-all.json` receipt as `gpu_gate_receipt` (no filename collision with inner
-  `--phase gate`).  Prep driver
-  `--phase gate --receipt <json>` validates the aggregate receipt fail-closed (host/device/real-subset thresholds,
-  dequant-once, non-EXL3 bit-identical, fail-closed negctls, switches 852, doc citations, prevalidation
-  full_compile/admission_ready, gpu_gate exit/samples/PSI/mem).
-
-## 4. One-command scripted pass template (implementation card; GO + window required)
+## 4. Frozen node2 parity command (host/CPU; wrap with node2-run + gpu_gate where admitted)
 
 ```bash
-ssh node2 'timeout --kill-after=5 1800 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 1500 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-dense-mlp-fullpath --phase driver-all --out ~/scratch/house/node2-gpu-gates -- python3 <NODE2_ROOT>/tools/exl3_dense_mlp_fullpath_prereg.py --window-ack <GO-id> --stage all --work /tmp/exl3_dense_mlp_fullpath_node2 --gate-out ~/scratch/house/node2-gpu-gates'
+# compile (node2 BUILD slot, full width allowed)
+ssh node2 'timeout --kill-after=5 600 g++ -std=c++20 -O2 -Wall -Wextra -Werror -I/home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/include /home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/tools/exl3_dense_lfm3_subset_probe.cpp /home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/src/prefill/exl3_dense_wiring.cpp /home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/src/prefill/exl3_dense_dispatch.cpp /home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/src/core/exl3_loader.cpp /home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/src/core/exl3_pack.cpp -o /tmp/exl3_dense_lfm3_subset_probe'
+# parity pass (wrapped; cheap-first; host only, no GPU; uses existing W1 pack, NO downloads)
+ssh node2 'timeout --kill-after=5 1800 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 1500 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-dense-lfm3-subset --phase parity --out ~/scratch/house/node2-gpu-gates -- python3 /home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/tools/exl3_dense_lfm3_subset.py --phase parity --pack /home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack --probe /tmp/exl3_dense_lfm3_subset_probe --workdir /tmp/exl3_dense_lfm3_subset_work --gate-out /home/ctmar/scratch/house/node2-gpu-gates'
+# gate aggregate
+ssh node2 'timeout --kill-after=5 60 python3 /home/ctmar/scratch/unbiased-halo/exl3-dense-lfm3-subset-build-src/tools/exl3_dense_lfm3_subset.py --phase gate --receipt /home/ctmar/scratch/house/node2-gpu-gates/exl3_dense_lfm3_subset_receipt.json'
 ```
 
-Outer receipt validated as `gpu_gate_receipt` in the aggregate gate receipt:
-`~/scratch/house/node2-gpu-gates/exl3-dense-mlp-fullpath--driver-all.json`.
+Gates: probe compile rc0; parity phase rc0 and `receipt.ok=true`; `selected_n>=1`; every row `ok=true`,
+`dequant_rel<=1e-3`, `gemm_rel<=2e-2`, `dequant_calls==1`, `gemm_calls==1`, `repeat_bitwise==true`; probe
+`ok=true`, `failed=0`, negctls `missing/short_blob/corrupt_descriptor` all refused (`negctls.ok=true`); grown
+gpu_gate receipt `exit_code==0`, `samples_n>=1`, `psi_mem_avg10_max<=5.0`, `mem_available_min_gib>=2.0`;
+BF16 dense probe bytes bit-identical; expert set consistent (LFM3 `expert_layouts_present==0`, `expert_set==[]`
+expected; any expert layouts recorded, not silently dropped).
 
-Dry-run from node3 (prep, no compile): `python3 tools/exl3_dense_mlp_fullpath.py --phase dry-run`.
+## 5. Resource safety and teardown
 
-## 5. Resource safety, isolation, teardown
-
-Host/CPU parity + tiny synthetic device gate only; no weights/model downloads, no live/prod changes, no service stops
-outside approved window procedure.  Preflight/monitor abort if PSI memory avg10 >5.0 or MemAvailable <2.0 GiB
-(SIGTERM then SIGKILL phase process group).  FUTURE node2 phases follow goal-loop BUILD vs MEASURE separation
-(build/prebuild outside measurement or declared BUILD; measured parity clean/exclusive; one arm/window where device);
-teardown `/tmp/exl3_dense_mlp_fullpath_*` unless `--keep-work`; receipts under `--gate-out`.  No node2 GPU/perf claim is
-made by this prep card.
+Host/CPU only; no GPU work, no model/weight downloads, no service stop/start.  Preflight/monitor abort if PSI
+memory avg10 >5.0 or MemAvailable <2.0 GiB.  Work dirs `/tmp/exl3_dense_lfm3_subset_*` removed at teardown unless
+`--keep-work`; receipts remain under `--gate-out`/card scratch.  No node2 GPU/perf claim by this prep card.
