@@ -797,6 +797,17 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME exl3_lfm3_model_attach_test COMMAND exl3_lfm3_model_attach_test
            --prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
   set_tests_properties(exl3_lfm3_model_attach_test PROPERTIES TIMEOUT 120)
+  # 1d5422: dense-EXL3 + expert-EXL3 mixed-family placement/peer/profile/scheduled-blob guard invariants
+  # (host-only RO + host tests + named runtime/planted negctls; default-off non-EXL3 bit-identical fallback)
+  add_executable(exl3_mixed_family_guard_test
+           tests/prefill/exl3_mixed_family_guard_test.cpp src/prefill/exl3_dense_loader_host.cpp
+           src/prefill/exl3_dense_callsite.cpp src/prefill/exl3_dense_wiring.cpp
+           src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_prefill_wiring.cpp
+           src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
+           src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_mixed_family_guard_test PRIVATE include tests/prefill)
+  add_test(NAME exl3_mixed_family_guard_test COMMAND exl3_mixed_family_guard_test)
+  set_tests_properties(exl3_mixed_family_guard_test PROPERTIES TIMEOUT 120)
   # e52156: production EXL3 prefill wiring (per-expert + F16A small seams, mixed-v8 peer/cache refusals, negctls)
   add_executable(exl3_prefill_wiring_test
            tests/prefill/exl3_prefill_wiring_test.cpp src/prefill/exl3_prefill_wiring.cpp
