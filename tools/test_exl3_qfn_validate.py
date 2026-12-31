@@ -119,6 +119,28 @@ class QfnValidatorTests(unittest.TestCase):
                 self.assertIn("text_config", pf.model_config)
                 self.assertNotIn("hidden_size", pf.model_config)
 
+    def test_fixture_cli_documented_usage_no_positional(self):
+        """`--fixture-out FILE [--nested-text-config]` must work without a dummy positional PACK."""
+        for nested, flag, name in ((False, [], "cli_flat.exl3pack"),
+                                   (True, ["--nested-text-config"], "cli_nested.exl3pack")):
+            out = self.tmp / name
+            r = subprocess.run(
+                [sys.executable, str(REPO / "tools/exl3_qfn_validate.py"),
+                 "--fixture-out", str(out)] + flag,
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertTrue(out.exists())
+            vr = self._cli(out)
+            self.assertEqual(vr.returncode, 0, vr.stderr + vr.stdout)
+            lr = self._loader_check(out)
+            self.assertEqual(lr.returncode, 0, lr.stderr + lr.stdout)
+            self.assertIn("family=qwen4exp", lr.stdout)
+        # missing PACK without --fixture-out remains a usage error (rc=2)
+        bad = subprocess.run(
+            [sys.executable, str(REPO / "tools/exl3_qfn_validate.py")],
+            capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+
     # ---- fail-closed plantable negative controls (all via CLI, every one must rc=1)
     def _negative_cases(self):
         base = self._fixture("neg_base.exl3pack")
@@ -231,6 +253,92 @@ class QfnValidatorTests(unittest.TestCase):
             _write_manifest(r, h, m, dst)
 
         add("bad_embedding_dim", m_bad_embed_dim, "dim")
+
+        # ---- P2-2 presence negctls: skeleton pack / missing layer surface must fail closed
+        def m_missing_all_layers(r, h, m, dst):
+            m["tensors"] = [t for t in m["tensors"]
+                            if not t["name"].startswith("model.layers.")]
+            _write_manifest(r, h, m, dst)
+
+        add("missing_all_layer_tensors", m_missing_all_layers, "missing required")
+
+        def m_missing_routers(r, h, m, dst):
+            m["tensors"] = [t for t in m["tensors"]
+                            if t["name"] not in ("model.layers.0.mlp.gate.weight",
+                                                 "model.layers.1.mlp.gate.weight")]
+            _write_manifest(r, h, m, dst)
+
+        add("missing_router_all_layers", m_missing_routers, "mlp.gate")
+
+        def m_missing_linear_surface(r, h, m, dst):
+            m["tensors"] = [t for t in m["tensors"]
+                            if not t["name"].startswith("model.layers.0.linear_attn.")]
+            _write_manifest(r, h, m, dst)
+
+        add("missing_linear_attention_surface", m_missing_linear_surface, "linear_attn")
+
+        def m_missing_indexer_surface(r, h, m, dst):
+            m["tensors"] = [t for t in m["tensors"]
+                            if not t["name"].startswith("model.layers.1.self_attn.indexer.")]
+            _write_manifest(r, h, m, dst)
+
+        add("missing_full_attention_indexer", m_missing_indexer_surface, "indexer")
+
+        # ---- P2-3 derivable shape negctls (keep blob byte counts so PackFile accepts)
+        def _set_shape(m, name, shape):
+            t = next(t for t in m["tensors"] if t["name"] == name)
+            t["shape"] = list(shape)
+            t["rows"] = shape[0]
+            t["cols"] = shape[1] if len(shape) >= 2 else 0
+
+        def m_bad_o_proj_dense(r, h, m, dst):
+            _set_shape(m, "model.layers.1.self_attn.o_proj.weight", [512, 128])
+            _write_manifest(r, h, m, dst)
+
+        add("bad_dense_o_proj_shape", m_bad_o_proj_dense, "o_proj")
+
+        def m_bad_linear_out_proj(r, h, m, dst):
+            _set_shape(m, "model.layers.0.linear_attn.out_proj.weight", [128, 256])
+            _write_manifest(r, h, m, dst)
+
+        add("bad_linear_attn_out_proj_shape", m_bad_linear_out_proj, "out_proj")
+
+        def m_bad_indexer_q_proj(r, h, m, dst):
+            t = next(t for t in m["tensors"]
+                     if t["name"] == "model.layers.1.self_attn.indexer.index_qk_proj.weight")
+            t["name"] = "model.layers.1.self_attn.indexer.q_proj.weight"
+            _write_manifest(r, h, m, dst)
+
+        add("bad_indexer_q_proj_shape", m_bad_indexer_q_proj, "shape")
+
+        def m_bad_in_proj_qkv_rank(r, h, m, dst):
+            _set_shape(m, "model.layers.0.linear_attn.in_proj_qkv.weight", [65536])
+            _write_manifest(r, h, m, dst)
+
+        add("bad_linear_attn_in_proj_qkv_rank", m_bad_in_proj_qkv_rank, "shape")
+
+        def m_bad_merged_experts_dense(r, h, m, dst):
+            _append_dense(m, "model.layers.0.mlp.experts.gate_up_proj")
+            _write_manifest(r, h, m, dst)
+
+        add("bad_merged_experts_gate_up_shape", m_bad_merged_experts_dense, "gate_up_proj")
+
+        def m_bad_matrix_o_proj(r, h, m, dst):
+            t = next(t for t in m["tensors"]
+                     if t["name"] == "model.layers.1.mlp.shared_expert.down_proj")
+            t["name"] = "model.layers.1.self_attn.o_proj"
+            _write_manifest(r, h, m, dst)
+
+        add("bad_matrix_o_proj_dims", m_bad_matrix_o_proj, "dims")
+
+        def m_ambiguous_tokenizer(r, h, m, dst):
+            tok = next(f for f in m["files"] if f["name"] == "tokenizer.json")
+            extra = dict(tok)
+            extra["name"] = "alt.tokenizer.json"
+            m["files"].append(extra)
+            _write_manifest(r, h, m, dst)
+
+        add("ambiguous_tokenizer_aux", m_ambiguous_tokenizer, "ambiguous tokenizer")
 
         return cases
 

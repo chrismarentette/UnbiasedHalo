@@ -76,8 +76,17 @@ _LAYER_SUFFIX_RE = re.compile(
     r")$")
 
 _LAYER_NAME_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+
+# Optional QFN hparams used to derive tensor shapes (present in HF qwen4exp configs; validated
+# as positive integers when present, and explicitly required only when a tensor needs them).
+_OPTIONAL_GEOM_KEYS = (
+    "hc_count", "hc_lowrank", "indexer_n_heads", "indexer_head_dim",
+    "linear_key_head_dim", "linear_value_head_dim", "linear_num_key_heads",
+    "linear_num_value_heads", "linear_conv_kernel_dim", "ple_conv_kernel_size",
+    "embedding_length_per_layer_input", "ngram_size", "heads_per_ngram",
+)
 _DENSE_ONLY_RE = re.compile(
-    r"(?:^|\.)(?:norm|hc_norm|q_norm|k_norm|q_layernorm|k_layernorm|conv1d|A_log|dt_bias)$")
+    r"(?:^|\.)(?:norm|hc_norm|q_norm|k_norm|q_layernorm|k_layernorm|conv1d|A_log|dt_bias|dt_proj)$")
 
 
 def _base(name: str) -> str:
@@ -208,6 +217,11 @@ def validate_qfn_config(obj, where: str) -> dict:
         raise X.PackError(f"{where}: 'tie_word_embeddings' must be a boolean")
     geom["tie_word_embeddings"] = bool(tie) if tie is not None else False
     geom["layer_types"] = list(layer_types)
+    for key in _OPTIONAL_GEOM_KEYS:
+        if key in obj or (tc is not None and key in tc):
+            geom[key] = _pos_int(_pick(obj, tc, key), f"{where}: '{key}'")
+        else:
+            geom[key] = None
     return geom
 
 
@@ -253,6 +267,21 @@ def _check_tensor_name(name: str, kind: str, num_layers: int) -> None:
             f"QFN PLE ngram table '{name}' must be kind=exl3_ngram_table (got {kind})")
 
 
+def _need_dims(geom: dict, keys: tuple[str, ...], tensor: str) -> tuple[int, ...]:
+    missing = [k for k in keys if geom.get(k) is None]
+    if missing:
+        raise X.PackError(
+            f"cannot validate shape of '{tensor}': QFN config missing required key(s) "
+            f"{', '.join(missing)}")
+    return tuple(geom[k] for k in keys)
+
+
+def _rank2(shp: list[int], name: str) -> tuple[int, int]:
+    if len(shp) != 2:
+        raise X.PackError(f"dense tensor '{name}' shape {shp} must be rank 2")
+    return shp[0], shp[1]
+
+
 def _require_dense_shape(t: dict) -> list[int]:
     shp = t.get("shape")
     if not isinstance(shp, list) or not shp:
@@ -277,47 +306,199 @@ def _check_dense_qfn_shape(t: dict, geom: dict) -> None:
             raise X.PackError(
                 f"dense tensor '{name}' shape {shp} != expected {list(expected)} ({what})")
 
+    def layer_suffix(prefixes: tuple[str, ...]) -> str | None:
+        m = _LAYER_NAME_RE.match(base)
+        if not m:
+            return None
+        suf = m.group(2)
+        for p in prefixes:
+            if suf == p:
+                return p
+        return None
+
+    # ---- global tensors
     if base == "model.embed_tokens":
         eq([V, H], "QFN token embedding [vocab_size, hidden_size]")
-    elif base == "lm_head":
+        return
+    if base == "lm_head":
         eq([V, H], "QFN lm_head [vocab_size, hidden_size]")
-    elif base == "model.norm":
+        return
+    if base == "model.norm":
         eq([H], "QFN final norm [hidden_size]")
-    elif base.endswith(("self_attn.q_norm", "self_attn.k_norm")):
-        eq([HD], "QFN q/k norm [head_dim]")
-    elif base.endswith(("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")):
-        if len(shp) != 2 or shp[1] != H:
-            raise X.PackError(
-                f"dense tensor '{name}' shape {shp} input dim != hidden_size {H}")
-        expected_out = (NH if base.endswith("self_attn.q_proj") else KVH) * HD
-        if base.endswith("self_attn.q_proj"):
-            # QFN full-attention q_proj may pack [q|gate] per head (2x rows); accept 1x or 2x.
-            if shp[0] not in (expected_out, 2 * expected_out):
+        return
+
+    # ---- hyper-connection mixers (global + per-layer)
+    hc_suffix = None
+    if base.startswith("model.hyper_connection_mixer."):
+        hc_suffix = base[len("model.hyper_connection_mixer."):]
+    else:
+        hc_suffix = layer_suffix(("attn_hyper_connection.hc_norm",
+                                  "attn_hyper_connection.input_mix_weight_down",
+                                  "attn_hyper_connection.input_mix_weight_up",
+                                  "attn_hyper_connection.block_inject_weight",
+                                  "mlp_hyper_connection.hc_norm",
+                                  "mlp_hyper_connection.input_mix_weight_down",
+                                  "mlp_hyper_connection.input_mix_weight_up",
+                                  "mlp_hyper_connection.block_inject_weight"))
+        if hc_suffix is not None:
+            hc_suffix = hc_suffix.split(".", 1)[1]
+    if hc_suffix is not None:
+        hc, lr = _need_dims(geom, ("hc_count", "hc_lowrank"), name)
+        hc_dim = H * hc
+        if hc_suffix == "hc_norm":
+            if not (list(shp) == [hc, H] or list(shp) == [H * hc]):
                 raise X.PackError(
-                    f"dense tensor '{name}' shape {shp} output dim not {expected_out} or {2 * expected_out}")
-        elif shp[0] != expected_out:
-            raise X.PackError(
-                f"dense tensor '{name}' shape {shp} output dim != {expected_out}")
-    elif base.endswith("self_attn.o_proj"):
-        if len(shp) != 2 or shp[0] != H:
-            raise X.PackError(f"dense tensor '{name}' shape {shp} output dim != hidden_size {H}")
-    elif base.endswith("self_attn.indexer.q_proj") or base.endswith("self_attn.indexer.k_proj") \
-            or base.endswith("self_attn.indexer.index_qk_proj"):
-        if len(shp) != 2 or shp[1] != H:
+                    f"dense tensor '{name}' shape {shp} != [hc_count, hidden_size] "
+                    f"[{hc},{H}] or [{H * hc}]")
+        elif hc_suffix == "input_mix_weight_down":
+            eq([lr, hc_dim], "QFN HC down [hc_lowrank, hc_dim]")
+        elif hc_suffix == "input_mix_weight_up":
+            eq([hc_dim, lr], "QFN HC up [hc_dim, hc_lowrank]")
+        else:  # block_inject_weight
+            eq([hc, hc_dim], "QFN HC inject [hc_count, hc_dim]")
+        return
+
+    # ---- PLE embedding constants
+    if base.startswith("model.ple_embedding."):
+        suf = base[len("model.ple_embedding."):]
+        if suf in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"):
+            if not shp or len(shp) != 1 or shp[0] <= 0:
+                raise X.PackError(f"dense PLE constant '{name}' shape {shp} must be rank 1 positive")
+            if geom["ngram_size"] is not None and geom["heads_per_ngram"] is not None:
+                n_heads = (geom["ngram_size"] - 1) * geom["heads_per_ngram"]
+                want = geom["ngram_size"] if suf == "layer_multipliers" else n_heads
+                if shp[0] != want:
+                    raise X.PackError(
+                        f"dense PLE constant '{name}' shape {shp} != [{want}] "
+                        f"(config ngram_size/heads_per_ngram)")
+            return
+
+    # ---- per-layer tensors
+    m = _LAYER_NAME_RE.match(base)
+    if not m:
+        raise X.PackError(f"dense tensor '{name}': no QFN shape rule for this name")
+    suf = m.group(2)
+
+    if suf in ("self_attn.q_norm", "self_attn.k_norm"):
+        eq([HD], "QFN q/k norm [head_dim]")
+        return
+    if suf == "self_attn.q_proj":
+        out, inp = _rank2(shp, name)
+        if inp != H:
             raise X.PackError(f"dense tensor '{name}' shape {shp} input dim != hidden_size {H}")
-    elif base.endswith("linear_attn.out_proj"):
-        if len(shp) != 2 or shp[0] != H:
-            raise X.PackError(f"dense tensor '{name}' shape {shp} output dim != hidden_size {H}")
-    elif base.endswith("mlp.gate"):
+        if out not in (NH * HD, 2 * NH * HD):
+            raise X.PackError(
+                f"dense tensor '{name}' shape {shp} output dim not {NH * HD} or {2 * NH * HD}")
+        return
+    if suf in ("self_attn.k_proj", "self_attn.v_proj"):
+        out, inp = _rank2(shp, name)
+        if inp != H:
+            raise X.PackError(f"dense tensor '{name}' shape {shp} input dim != hidden_size {H}")
+        if out != KVH * HD:
+            raise X.PackError(
+                f"dense tensor '{name}' shape {shp} output dim != num_key_value_heads*head_dim {KVH * HD}")
+        return
+    if suf == "self_attn.o_proj":
+        eq([H, NH * HD], "QFN o_proj [hidden_size, num_attention_heads*head_dim]")
+        return
+    if suf in ("self_attn.indexer.q_proj", "self_attn.indexer.k_proj",
+               "self_attn.indexer.index_qk_proj"):
+        idx_n, idx_d = _need_dims(geom, ("indexer_n_heads", "indexer_head_dim"), name)
+        if suf.endswith("index_qk_proj"):
+            eq([(idx_n + 1) * idx_d, H], "QFN indexer.index_qk_proj [(nh+1)*d, hidden]")
+        elif suf.endswith("q_proj"):
+            eq([idx_n * idx_d, H], "QFN indexer.q_proj [nh*d, hidden]")
+        else:
+            eq([idx_d, H], "QFN indexer.k_proj [d, hidden]")
+        return
+    if suf in ("self_attn.indexer.q_layernorm", "self_attn.indexer.k_layernorm"):
+        _, idx_d = _need_dims(geom, ("indexer_n_heads", "indexer_head_dim"), name)
+        eq([idx_d], "QFN indexer layernorm [indexer_head_dim]")
+        return
+    if suf.startswith("linear_attn."):
+        lkey, lval, lnk, lnv = _need_dims(
+            geom, ("linear_key_head_dim", "linear_value_head_dim",
+                   "linear_num_key_heads", "linear_num_value_heads"), name)
+        key_dim = lkey * lnk
+        value_dim = lval * lnv
+        conv_dim = 2 * key_dim + value_dim
+        op = suf[len("linear_attn."):]
+        if op == "in_proj_qkv":
+            eq([conv_dim, H], "QFN linear_attn.in_proj_qkv [2*key_dim+value_dim, hidden]")
+        elif op == "in_proj_qkvz":
+            eq([2 * key_dim + 2 * value_dim, H], "QFN linear_attn.in_proj_qkvz [2*key_dim+2*value_dim, hidden]")
+        elif op == "in_proj_z":
+            eq([value_dim, H], "QFN linear_attn.in_proj_z [value_dim, hidden]")
+        elif op in ("in_proj_a", "in_proj_b"):
+            eq([lnv, H], "QFN linear_attn.in_proj_a/b [num_value_heads, hidden]")
+        elif op == "in_proj_ba":
+            eq([2 * lnv, H], "QFN linear_attn.in_proj_ba [2*num_value_heads, hidden]")
+        elif op == "conv1d":
+            ker, = _need_dims(geom, ("linear_conv_kernel_dim",), name)
+            if not (list(shp) == [conv_dim, 1, ker] or list(shp) == [conv_dim, ker]):
+                raise X.PackError(
+                    f"dense tensor '{name}' shape {shp} != [{conv_dim},1,{ker}] or [{conv_dim},{ker}]")
+        elif op == "dt_proj":
+            eq([lnv, lnv], "QFN linear_attn.dt_proj [num_value_heads, num_value_heads]")
+        elif op == "dt_bias":
+            eq([lnv], "QFN linear_attn.dt_bias [num_value_heads]")
+        elif op == "A_log":
+            eq([lnv], "QFN linear_attn.A_log [num_value_heads]")
+        elif op == "norm":
+            eq([lval], "QFN linear_attn.norm [linear_value_head_dim]")
+        elif op == "out_proj":
+            eq([H, value_dim], "QFN linear_attn.out_proj [hidden, value_dim]")
+        else:
+            raise X.PackError(f"dense tensor '{name}': no QFN shape rule for linear_attn op")
+        return
+    if suf.startswith("ple."):
+        op = suf[len("ple."):]
+        if op == "key_proj":
+            hc, _ = _need_dims(geom, ("hc_count", "hc_lowrank"), name)
+            eq([H * hc, H], "QFN ple.key_proj [hc_dim, hidden]")
+        elif op == "value_proj":
+            eq([H, H], "QFN ple.value_proj [hidden, hidden]")
+        elif op in ("norm_key", "norm_query", "norm_conv"):
+            hc, _ = _need_dims(geom, ("hc_count", "hc_lowrank"), name)
+            if not (list(shp) == [hc, H] or list(shp) == [H * hc] or list(shp) == [H, hc]):
+                raise X.PackError(
+                    f"dense tensor '{name}' shape {shp} != [{hc},{H}], [{H},{hc}] or [{H * hc}]")
+        elif op == "conv1d":
+            hc, _ = _need_dims(geom, ("hc_count", "hc_lowrank"), name)
+            ker, = _need_dims(geom, ("ple_conv_kernel_size",), name)
+            hc_dim = H * hc
+            if not (list(shp) == [hc_dim, 1, ker] or list(shp) == [hc_dim, ker]):
+                raise X.PackError(
+                    f"dense tensor '{name}' shape {shp} != [{hc_dim},1,{ker}] or [{hc_dim},{ker}]")
+        else:
+            raise X.PackError(f"dense tensor '{name}': no QFN shape rule for ple op")
+        return
+    if suf == "mlp.gate":
         eq([NE, H], "QFN router [num_experts, hidden_size]")
-    elif base.endswith("mlp.shared_expert.gate_proj") or base.endswith("mlp.shared_expert.up_proj"):
+        return
+    if suf == "mlp.shared_expert_gate":
+        if not (list(shp) == [1, H] or list(shp) == [H]):
+            raise X.PackError(f"dense tensor '{name}' shape {shp} != [1, {H}] or [{H}]")
+        return
+    if suf == "mlp.shared_expert.gate_proj" or suf == "mlp.shared_expert.up_proj":
         eq([FF, H], "QFN shared expert gate/up [moe_intermediate_size, hidden_size]")
-    elif base.endswith("mlp.shared_expert.down_proj"):
+        return
+    if suf == "mlp.shared_expert.down_proj":
         eq([H, FF], "QFN shared expert down [hidden_size, moe_intermediate_size]")
-    elif re.search(r"\.mlp\.experts\.\d+\.(?:gate_proj|up_proj)$", base):
+        return
+    if re.fullmatch(r"mlp\.experts\.\d+\.(?:gate_proj|up_proj)", suf):
         eq([FF, H], "QFN routed expert gate/up [moe_intermediate_size, hidden_size]")
-    elif re.search(r"\.mlp\.experts\.\d+\.down_proj$", base):
+        return
+    if re.fullmatch(r"mlp\.experts\.\d+\.down_proj", suf):
         eq([H, FF], "QFN routed expert down [hidden_size, moe_intermediate_size]")
+        return
+    if suf == "mlp.experts.gate_up_proj":
+        eq([NE, 2 * FF, H], "QFN merged experts gate_up_proj [num_experts, 2*moe_ff, hidden]")
+        return
+    if suf == "mlp.experts.down_proj":
+        eq([NE, H, FF], "QFN merged experts down_proj [num_experts, hidden, moe_ff]")
+        return
+    raise X.PackError(f"dense tensor '{name}': no QFN shape rule for this name")
 
 
 def _check_matrix_qfn_shape(t: dict, geom: dict) -> None:
@@ -335,40 +516,101 @@ def _check_matrix_qfn_shape(t: dict, geom: dict) -> None:
         raise X.PackError(f"tensor '{name}' must be dense (norm/1D plane), not exl3_matrix")
     if base == "model.embed_tokens":
         raise X.PackError(f"tensor '{name}' must be dense or exl3_token_embedding, not exl3_matrix")
+    if base.startswith("model.hyper_connection_mixer.") or ".hyper_connection." in base:
+        raise X.PackError(f"tensor '{name}' must be dense (hyper-connection mixer), not exl3_matrix")
+    if base.startswith("model.ple_embedding."):
+        raise X.PackError(f"tensor '{name}' must be dense or exl3_ngram_table, not exl3_matrix")
     if base == "lm_head":
         if (k, n) != (H, V):
             raise X.PackError(f"lm_head matrix dims {k}x{n} != hidden_size x vocab_size {H}x{V}")
-    elif base.endswith(("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")):
-        if k != H:
-            raise X.PackError(f"matrix '{name}' k={k} != hidden_size {H}")
-        expected_out = (NH if base.endswith("self_attn.q_proj") else KVH) * HD
-        if base.endswith("self_attn.q_proj"):
-            if n not in (expected_out, 2 * expected_out):
-                raise X.PackError(
-                    f"matrix '{name}' n={n} not {expected_out} or {2 * expected_out}")
-        elif n != expected_out:
-            raise X.PackError(f"matrix '{name}' n={n} != {expected_out}")
-    elif base.endswith("self_attn.o_proj"):
-        if n != H:
-            raise X.PackError(f"matrix '{name}' n={n} != hidden_size {H}")
-    elif base.endswith("self_attn.indexer.q_proj") or base.endswith("self_attn.indexer.k_proj") \
-            or base.endswith("self_attn.indexer.index_qk_proj"):
-        if k != H:
-            raise X.PackError(f"matrix '{name}' k={k} != hidden_size {H}")
-    elif base.endswith("linear_attn.out_proj"):
-        if n != H:
-            raise X.PackError(f"matrix '{name}' n={n} != hidden_size {H}")
-    elif base.endswith("mlp.gate"):
+        return
+    m = _LAYER_NAME_RE.match(base)
+    if not m:
+        raise X.PackError(f"matrix '{name}': no QFN shape rule for this name")
+    suf = m.group(2)
+    if suf.startswith("mlp.experts."):
+        raise X.PackError(
+            f"tensor '{name}': routed expert weights must be represented via expert_layouts "
+            f"(v8 records), not standalone exl3_matrix")
+    if suf == "self_attn.q_proj":
+        if k != H or n not in (NH * HD, 2 * NH * HD):
+            raise X.PackError(
+                f"matrix '{name}' dims {k}x{n} != hidden_size x (num_attention_heads*head_dim or 2x)")
+        return
+    if suf in ("self_attn.k_proj", "self_attn.v_proj"):
+        if k != H or n != KVH * HD:
+            raise X.PackError(
+                f"matrix '{name}' dims {k}x{n} != {H}x{KVH * HD} (k=hidden, n=kv_heads*head_dim)")
+        return
+    if suf == "self_attn.o_proj":
+        if (k, n) != (NH * HD, H):
+            raise X.PackError(
+                f"matrix '{name}' dims {k}x{n} != {NH * HD}x{H} (k=num_attention_heads*head_dim, n=hidden)")
+        return
+    if suf in ("self_attn.indexer.q_proj", "self_attn.indexer.k_proj",
+               "self_attn.indexer.index_qk_proj"):
+        idx_n, idx_d = _need_dims(geom, ("indexer_n_heads", "indexer_head_dim"), name)
+        if suf.endswith("index_qk_proj"):
+            want = ((idx_n + 1) * idx_d, H)
+        elif suf.endswith("q_proj"):
+            want = (idx_n * idx_d, H)
+        else:
+            want = (idx_d, H)
+        if (k, n) != want:
+            raise X.PackError(f"matrix '{name}' dims {k}x{n} != {want[0]}x{want[1]}")
+        return
+    if suf.startswith("self_attn.indexer."):
+        raise X.PackError(f"tensor '{name}' must be dense, not exl3_matrix")
+    if suf.startswith("linear_attn."):
+        lkey, lval, lnk, lnv = _need_dims(
+            geom, ("linear_key_head_dim", "linear_value_head_dim",
+                   "linear_num_key_heads", "linear_num_value_heads"), name)
+        key_dim = lkey * lnk
+        value_dim = lval * lnv
+        conv_dim = 2 * key_dim + value_dim
+        op = suf[len("linear_attn."):]
+        if op == "in_proj_qkv":
+            want = (H, conv_dim)
+        elif op == "in_proj_qkvz":
+            want = (H, 2 * key_dim + 2 * value_dim)
+        elif op == "in_proj_z":
+            want = (H, value_dim)
+        elif op in ("in_proj_a", "in_proj_b"):
+            want = (H, lnv)
+        elif op == "in_proj_ba":
+            want = (H, 2 * lnv)
+        elif op == "out_proj":
+            want = (value_dim, H)
+        else:
+            raise X.PackError(f"tensor '{name}' must be dense, not exl3_matrix")
+        if (k, n) != want:
+            raise X.PackError(f"matrix '{name}' dims {k}x{n} != {want[0]}x{want[1]}")
+        return
+    if suf.startswith("ple."):
+        op = suf[len("ple."):]
+        if op == "key_proj":
+            hc, _ = _need_dims(geom, ("hc_count", "hc_lowrank"), name)
+            want = (H, H * hc)
+        elif op == "value_proj":
+            want = (H, H)
+        else:
+            raise X.PackError(f"tensor '{name}' must be dense, not exl3_matrix")
+        if (k, n) != want:
+            raise X.PackError(f"matrix '{name}' dims {k}x{n} != {want[0]}x{want[1]}")
+        return
+    if suf == "mlp.gate":
         if (k, n) != (H, NE):
             raise X.PackError(f"router matrix dims {k}x{n} != hidden_size x num_experts {H}x{NE}")
-    elif base.endswith("mlp.shared_expert.gate_proj") or base.endswith("mlp.shared_expert.up_proj"):
+        return
+    if suf == "mlp.shared_expert.gate_proj" or suf == "mlp.shared_expert.up_proj":
         if (k, n) != (H, FF):
-            raise X.PackError(
-                f"shared expert gate/up matrix dims {k}x{n} != {H}x{FF}")
-    elif base.endswith("mlp.shared_expert.down_proj"):
+            raise X.PackError(f"shared expert gate/up matrix dims {k}x{n} != {H}x{FF}")
+        return
+    if suf == "mlp.shared_expert.down_proj":
         if (k, n) != (FF, H):
-            raise X.PackError(
-                f"shared expert down matrix dims {k}x{n} != {FF}x{H}")
+            raise X.PackError(f"shared expert down matrix dims {k}x{n} != {FF}x{H}")
+        return
+    raise X.PackError(f"matrix '{name}': no QFN shape rule for this name")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -414,12 +656,15 @@ def validate_qfn_pack(pack_path: str | pathlib.Path) -> dict:
     if fam is not None and fam != "qwen4exp":
         raise X.PackError(f"manifest declares family '{fam}', expected 'qwen4exp'")
 
-    # ---- tokenizer aux required, GPT-2 byte-level BPE JSON object
-    tok_names = [n for n in aux_by_name if n == "tokenizer.json"]
-    if not tok_names:
-        tok_names = sorted(n for n in aux_by_name if n.endswith("tokenizer.json"))
+    # ---- tokenizer aux required, GPT-2 byte-level BPE JSON object; ambiguous multiple
+    # tokenizer*.json aux names are refused fail-closed (Python/C++ selection could differ).
+    tok_names = sorted(n for n in aux_by_name
+                       if n == "tokenizer.json" or n.endswith("tokenizer.json"))
     if not tok_names:
         raise X.PackError("QFN pack is missing embedded aux tokenizer.json")
+    if len(tok_names) > 1:
+        raise X.PackError(
+            f"QFN pack has ambiguous tokenizer aux files: {', '.join(tok_names)}")
     validate_qfn_tokenizer(pf.read_aux_file(tok_names[0]), f"aux:{tok_names[0]}")
 
     num_layers = geom["num_hidden_layers"]
@@ -458,6 +703,21 @@ def validate_qfn_pack(pack_path: str | pathlib.Path) -> dict:
             if not isinstance(h, dict) or h.get("codebook") != "mul1":
                 raise X.PackError(
                     f"QFN ngram table '{name}' must carry hash.codebook == 'mul1'")
+            if geom["ngram_size"] is not None and geom["heads_per_ngram"] is not None:
+                want_heads = (geom["ngram_size"] - 1) * geom["heads_per_ngram"]
+                if t["num_heads"] != want_heads:
+                    raise X.PackError(
+                        f"QFN ngram table '{name}' num_heads {t['num_heads']} != "
+                        f"{want_heads} ((ngram_size-1)*heads_per_ngram)")
+                if t["layer_multipliers_bytes"] != geom["ngram_size"] * 8:
+                    raise X.PackError(
+                        f"QFN ngram table '{name}' layer_multipliers_bytes "
+                        f"{t['layer_multipliers_bytes']} != {geom['ngram_size'] * 8} (ngram_size*8)")
+            if geom["embedding_length_per_layer_input"] is not None and \
+                    t["dim"] != geom["embedding_length_per_layer_input"]:
+                raise X.PackError(
+                    f"QFN ngram table '{name}' dim {t['dim']} != "
+                    f"embedding_length_per_layer_input {geom['embedding_length_per_layer_input']}")
         else:
             raise X.PackError(f"unsupported embedding kind '{kind}' for '{name}'")
 
@@ -468,6 +728,52 @@ def validate_qfn_pack(pack_path: str | pathlib.Path) -> dict:
     if not geom["tie_word_embeddings"] and "lm_head" not in present_bases:
         raise X.PackError(
             "QFN pack with tie_word_embeddings=false is missing lm_head tensor")
+
+    # ---- required per-layer QFN tensor presence (fail closed; do not accept skeleton packs)
+    for layer in range(num_layers):
+        p = f"model.layers.{layer}"
+        lt = geom["layer_types"][layer]
+        required = [
+            f"{p}.mlp.gate",
+            f"{p}.mlp.shared_expert_gate",
+            f"{p}.mlp.shared_expert.gate_proj",
+            f"{p}.mlp.shared_expert.up_proj",
+            f"{p}.mlp.shared_expert.down_proj",
+        ]
+        groups: list[tuple[str, ...]] = []
+        if lt == "full_attention":
+            required += [
+                f"{p}.self_attn.q_proj", f"{p}.self_attn.k_proj",
+                f"{p}.self_attn.v_proj", f"{p}.self_attn.o_proj",
+                f"{p}.self_attn.q_norm", f"{p}.self_attn.k_norm",
+                f"{p}.self_attn.indexer.q_layernorm",
+                f"{p}.self_attn.indexer.k_layernorm",
+            ]
+            if f"{p}.self_attn.indexer.index_qk_proj" not in present_bases:
+                required.append(f"{p}.self_attn.indexer.q_proj")
+                required.append(f"{p}.self_attn.indexer.k_proj")
+        else:
+            required += [
+                f"{p}.linear_attn.out_proj",
+                f"{p}.linear_attn.conv1d",
+                f"{p}.linear_attn.norm",
+                f"{p}.linear_attn.A_log",
+                f"{p}.linear_attn.dt_bias",
+                f"{p}.linear_attn.in_proj_z",
+            ]
+            groups += [
+                (f"{p}.linear_attn.in_proj_qkv", f"{p}.linear_attn.in_proj_qkvz"),
+                (f"{p}.linear_attn.in_proj_a", f"{p}.linear_attn.in_proj_ba"),
+                (f"{p}.linear_attn.in_proj_b", f"{p}.linear_attn.in_proj_ba"),
+            ]
+        missing = [r for r in required if r not in present_bases]
+        for grp in groups:
+            if not any(item in present_bases for item in grp):
+                missing.append("|".join(grp))
+        if missing:
+            raise X.PackError(
+                f"QFN layer {layer} ({lt}) missing required core tensor(s): "
+                f"{', '.join(missing)}")
 
     # ---- MoE expert layouts: every QFN layer exactly once, ordered, config geometry, v8 records
     layers = [lo["layer"] for lo in pf.expert_layouts]
@@ -557,6 +863,20 @@ def qfn_config(nested_text_config: bool = False) -> dict:
         "num_experts": 2,
         "layer_types": ["linear_attention", "full_attention"],
         "tie_word_embeddings": False,
+        # QFN hparams used to derive tensor shapes (present in HF qwen4exp configs)
+        "hc_count": 2,
+        "hc_lowrank": 64,
+        "indexer_n_heads": 2,
+        "indexer_head_dim": 32,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 32,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_conv_kernel_dim": 4,
+        "ple_conv_kernel_size": 4,
+        "embedding_length_per_layer_input": 160,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
     }
     cfg = {
         "architectures": ["Qwen4ExpForCausalLM"],
@@ -598,6 +918,12 @@ def make_qfn_fixture(out_path: str | pathlib.Path, nested_text_config: bool = Fa
     out_path = pathlib.Path(out_path)
     cfg = qfn_config(nested_text_config=nested_text_config)
     H, FF, V, HD, L, NE = 256, 128, 128, 64, 2, 2
+    NH, KVH = 4, 2
+    fcfg = cfg.get("text_config", cfg)
+    assert fcfg["hidden_size"] == H and fcfg["num_hidden_layers"] == L
+    assert fcfg["num_attention_heads"] == NH and fcfg["num_key_value_heads"] == KVH
+    assert fcfg["head_dim"] == HD and fcfg["vocab_size"] == V
+    assert fcfg["moe_intermediate_size"] == FF and fcfg["num_experts"] == NE
 
     b = X.PackBuilder()
     b.model_config = cfg
@@ -612,29 +938,66 @@ def make_qfn_fixture(out_path: str | pathlib.Path, nested_text_config: bool = Fa
         "model.embed_tokens", V, H, K, groups,
         [("bytes", _det_bytes(V * row_bytes, 4))], row_bytes, signs)
 
-    # qwen4exp PLE n-gram table (K=2, mul1), auxiliary metadata intact
-    ng_rows, ng_dim, ng_K, ng_heads = 8, 160, 2, 2
+    # qwen4exp PLE n-gram table (K=2, mul1, 4 heads = (ngram_size-1)*heads_per_ngram)
+    ng_rows, ng_dim, ng_K, ng_heads = 8, 160, 2, 4
     ng_rw = 1 + ng_dim * ng_K // 16
     ng_rb = ng_rw * 2
     b.add_ngram_table_blob(
         "model.ple_embedding.ngram_embedding", ng_rows, ng_dim, ng_K,
         [("bytes", _det_bytes(ng_rows * ng_rb, 5))], ng_rb,
         _det_bytes(ng_heads * ng_dim * 2, 6),
-        [0, 4], [4, 4], [1], ng_heads,
+        [0, 2, 4, 6], [2, 2, 2, 2], [1, 1, 1], ng_heads,
         hash_obj={
             "format": "exl3_ngram_trellis", "version": 1, "codebook": "mul1",
             "codebook_scale": "heuristic", "rows": ng_rows, "shard_rows": ng_rows,
         })
 
-    # dense tensors: final norm, lm_head EXL3 matrix, per-layer router + q_norm + shared expert
-    b.add_dense("model.norm.weight", "F32", [H], _det_bytes(H * 4, 7))
+    def add_dense(name: str, dtype: str, shape: list[int], salt: int) -> None:
+        elems = 1
+        for d in shape:
+            elems *= d
+        nbytes = elems * {"F16": 2, "BF16": 2, "F32": 4}[dtype]
+        b.add_dense(name, dtype, shape, _det_bytes(nbytes, salt))
+
+    # dense tensors: final norm, lm_head EXL3 matrix, per-layer QFN surfaces
+    add_dense("model.norm.weight", "F32", [H], 7)
     _add_matrix(b, "lm_head", H, V, 8, X.CB_MUL1, 8)   # K=4 mul1
     for layer in range(L):
         p = f"model.layers.{layer}"
-        b.add_dense(f"{p}.mlp.gate.weight", "F32", [NE, H], _det_bytes(NE * H * 4, 10 + layer))
-        b.add_dense(f"{p}.self_attn.q_norm.weight", "F32", [HD], _det_bytes(HD * 4, 20 + layer))
+        add_dense(f"{p}.mlp.gate.weight", "F32", [NE, H], 10 + layer)
+        add_dense(f"{p}.mlp.shared_expert_gate.weight", "F32", [1, H], 12 + layer)
         _add_matrix(b, f"{p}.mlp.shared_expert.gate_proj", H, FF, 8, X.CB_MUL1, 30 + layer)
+        _add_matrix(b, f"{p}.mlp.shared_expert.up_proj", H, FF, 8, X.CB_MUL1, 35 + layer)
         _add_matrix(b, f"{p}.mlp.shared_expert.down_proj", FF, H, 8, X.CB_MUL1, 40 + layer)
+
+        if fcfg["layer_types"][layer] == "linear_attention":
+            lkey = fcfg["linear_key_head_dim"]; lval = fcfg["linear_value_head_dim"]
+            lnk = fcfg["linear_num_key_heads"]; lnv = fcfg["linear_num_value_heads"]
+            key_dim = lkey * lnk
+            value_dim = lval * lnv
+            conv_dim = 2 * key_dim + value_dim
+            ker = fcfg["linear_conv_kernel_dim"]
+            add_dense(f"{p}.linear_attn.in_proj_qkv.weight", "BF16", [conv_dim, H], 100 + layer)
+            add_dense(f"{p}.linear_attn.in_proj_z.weight", "BF16", [value_dim, H], 101 + layer)
+            add_dense(f"{p}.linear_attn.in_proj_a.weight", "F32", [lnv, H], 102 + layer)
+            add_dense(f"{p}.linear_attn.in_proj_b.weight", "F32", [lnv, H], 103 + layer)
+            add_dense(f"{p}.linear_attn.conv1d.weight", "F32", [conv_dim, 1, ker], 104 + layer)
+            add_dense(f"{p}.linear_attn.norm.weight", "F32", [lval], 105 + layer)
+            add_dense(f"{p}.linear_attn.A_log", "F32", [lnv], 106 + layer)
+            add_dense(f"{p}.linear_attn.dt_bias", "F32", [lnv], 107 + layer)
+            add_dense(f"{p}.linear_attn.out_proj.weight", "BF16", [H, value_dim], 108 + layer)
+        else:
+            add_dense(f"{p}.self_attn.q_proj.weight", "BF16", [NH * HD, H], 110 + layer)
+            add_dense(f"{p}.self_attn.k_proj.weight", "BF16", [KVH * HD, H], 111 + layer)
+            add_dense(f"{p}.self_attn.v_proj.weight", "BF16", [KVH * HD, H], 112 + layer)
+            add_dense(f"{p}.self_attn.o_proj.weight", "BF16", [H, NH * HD], 113 + layer)
+            add_dense(f"{p}.self_attn.q_norm.weight", "F32", [HD], 114 + layer)
+            add_dense(f"{p}.self_attn.k_norm.weight", "F32", [HD], 115 + layer)
+            idx_n = fcfg["indexer_n_heads"]; idx_d = fcfg["indexer_head_dim"]
+            add_dense(f"{p}.self_attn.indexer.index_qk_proj.weight", "BF16",
+                      [(idx_n + 1) * idx_d, H], 116 + layer)
+            add_dense(f"{p}.self_attn.indexer.q_layernorm.weight", "F32", [idx_d], 117 + layer)
+            add_dense(f"{p}.self_attn.indexer.k_layernorm.weight", "F32", [idx_d], 118 + layer)
 
         # 2-expert v8 mixed-rate layout (gate/up share gu_type; down independent)
         experts = []
@@ -692,7 +1055,8 @@ def make_qfn_fixture(out_path: str | pathlib.Path, nested_text_config: bool = Fa
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("pack", help="canonical UHX3PACK file to validate as a QFN pack")
+    ap.add_argument("pack", nargs="?", default=None,
+                    help="canonical UHX3PACK file to validate as a QFN pack")
     ap.add_argument("--json", nargs="?", const="-", default=None,
                     help="write the summary JSON to stdout ('-') or a file")
     ap.add_argument("--fixture-out", default="", metavar="FILE",
@@ -704,6 +1068,8 @@ def main(argv: list[str] | None = None) -> int:
         r = make_qfn_fixture(a.fixture_out, nested_text_config=a.nested_text_config)
         print(f"wrote synthetic QFN-shaped EXL3 fixture (no weights): {r['path']} ({r['bytes']} bytes)")
         return 0
+    if not a.pack:
+        ap.error("PACK is required unless --fixture-out is given")
     try:
         summary = validate_qfn_pack(a.pack)
     except X.PackError as e:

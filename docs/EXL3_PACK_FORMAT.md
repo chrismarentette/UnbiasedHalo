@@ -606,14 +606,18 @@ expert 1 is gu K4/down K1.5 (both rectangular 256×128/128×256).
 
 `python3 tools/exl3_qfn_validate.py PACK.exl3pack [--json [FILE]]` validates a canonical pack as
 a QFN (`qwen4exp`) payload structurally: QFN config (flat/nested `text_config`, matching the
-merged loader hook), required BPE tokenizer aux/config presence, every-layer MoE v8 expert
-layouts and record type/geometry consistency, QFN tensor-name allow-list with duplicate/unknown
-name refusal, dense/embedding/token-embedding/ngram shape checks, and refusal of EXL3 sidecar
-suffixes (`.trellis`/`.suh`/`.svh`/...) leaked as dense tensors. It is fail-closed (CLI rc=1),
-never reads weight bytes, and **does not claim real QFN weight validation** (no real QFN EXL3
-checkpoint on hand). `--fixture-out FILE [--nested-text-config]` writes a deterministic synthetic
-QFN-shaped fixture (no weights); `tools/test_exl3_qfn_validate.py` covers flat+nested positives,
-12 planted fail-closed negctls, and merged C++ `exl3_loader_test --check` cross-checks.
+merged loader hook; optional QFN shape hparams type-checked/required when a tensor needs them),
+required BPE tokenizer aux/config presence (multiple `*tokenizer.json` aux refused as ambiguous),
+required per-layer QFN tensor presence (router/shared-expert/attention surface per `layer_types`),
+every-layer MoE v8 expert layouts and record type/geometry consistency, QFN tensor-name allow-list
+with duplicate/unknown name refusal, full allow-list dense/matrix/embedding/ngram shape checks,
+and refusal of EXL3 sidecar suffixes (`.trellis`/`.suh`/`.svh`/...) leaked as dense tensors. It
+is fail-closed (CLI rc=1), never reads weight bytes, and **does not claim real QFN weight
+validation** (no real QFN EXL3 checkpoint on hand). `--fixture-out FILE [--nested-text-config]`
+(no positional PACK required) writes a deterministic synthetic QFN-shaped fixture (no weights);
+`tools/test_exl3_qfn_validate.py` covers flat+nested positives, the fixture CLI, **24 planted
+fail-closed negctls**, and merged C++ `exl3_loader_test --check` cross-checks (with the validator
+intentionally stricter than the merged C++ canonical loader/config hook).
 
 ## 10. Known limits / follow-ups
 
@@ -625,5 +629,6 @@ QFN-shaped fixture (no weights); `tools/test_exl3_qfn_validate.py` covers flat+n
 - No `.codegraph/` in this repo at card time; targeted `rg`/reads used.
 - QFN structural validation (`tools/exl3_qfn_validate.py`) is structural-only and grounded in
   llama.cpp's `conversion/qwen4exp.py`/`qwen.py`/tensor-name map plus the merged loader hook; no
-  real QFN EXL3 checkpoint has been validated, and any unforeseen legitimate QFN tensor name is
-  refused fail-closed until the allow-list is extended.
+  real QFN EXL3 checkpoint has been validated, and any unforeseen legitimate QFN tensor name or
+  shape convention is refused fail-closed until extended. The validator is intentionally stricter
+  than the merged C++ canonical loader hook (see `docs/EXL3_LOADER_CONFIG.md` §7.1).

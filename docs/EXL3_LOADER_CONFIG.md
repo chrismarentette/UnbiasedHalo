@@ -311,42 +311,74 @@ read-only reference copy in the local llama.cpp checkout was used):
   `model_config` and aux `config.json` are embedded, both are validated and must agree on geometry.
 - **Tokenizer/aux**: embedded `tokenizer.json` aux is required and must be a JSON object with
   `model.type == "BPE"`; config must be present (manifest `model_config` or aux `config.json`).
+  Multiple `*tokenizer.json` aux files are refused as ambiguous (Python/C++ selection could differ).
+- **Required per-layer presence** (fail-closed): every layer `0..num_hidden_layers-1` must carry
+  core QFN tensors — router `mlp.gate`, `mlp.shared_expert_gate`, shared-expert
+  `gate_proj`/`up_proj`/`down_proj`, and the attention surface matching `layer_types[L]`:
+  `full_attention` requires `self_attn.{q,k,v,o}_proj`, `self_attn.{q,k}_norm`, indexer
+  `q_layernorm`/`k_layernorm` and either `indexer.index_qk_proj` or both `indexer.{q,k}_proj`;
+  `linear_attention` requires `linear_attn.{in_proj_qkv|in_proj_qkvz}, in_proj_z,
+  in_proj_{a|ba}, in_proj_{b|ba}, conv1d, out_proj, norm, A_log, dt_bias`. Global
+  `model.embed_tokens` and `model.norm.weight` are required, and untied packs
+  (`tie_word_embeddings=false`) also require `lm_head`.
 - **MoE expert layouts**: every layer `0..num_hidden_layers-1` exactly once in increasing order,
   name `layers.L.experts`, `n_embd == hidden_size`, `n_ff == moe_intermediate_size`,
   `n_experts == num_experts`; every 32-byte v8 record has valid EXL3 type tags (half-step
   `k2=3/5/7` requires `cb=2` mul1) and exact `align64(gate)+align64(up)` / down byte geometry.
+  Routed experts must live in these layouts, not as standalone EXL3 matrices.
 - **Names/shapes**: QFN HF-style tensor-name allow-list (global `embed_tokens`/`lm_head`/
   `model.norm`/`hyper_connection_mixer`, PLE `ple_embedding`, and per-layer QFN
   `model.layers.N.*` patterns); out-of-range layer indices, unknown names, duplicates, and any
   `.trellis`/`.suh`/`.svh`/`.su`/`.sv`/`.signs`/`.mul1`/`.mcg` suffix leaked as `kind=dense`
-  are refused. Dense shapes are required and checked where derivable (`embed_tokens`, `lm_head`,
-  `model.norm`, q/k norm, attention/shared-expert/router dims); token embeddings must match
-  `rows == vocab_size`, `dim == hidden_size`, and PLE ngram tables must carry mul1 hash metadata.
-- **Fixture builder**: `--fixture-out FILE [--nested-text-config]` writes a small deterministic
-  synthetic QFN-shaped canonical pack (2 layers, 2 experts/layer mixed-rate v8 records, token
-  embedding, ngram table, dense/router/norm tensors, aux config/BPE tokenizer; no weights).
-  `make_qfn_fixture()` is importable for tests.
+  are refused. Every dense tensor must carry a shape; shape rules cover all allow-listed names,
+  deriving dims from the config (optional HF QFN hparams `hc_count`, `hc_lowrank`,
+  `indexer_n_heads`, `indexer_head_dim`, `linear_key_head_dim`, `linear_value_head_dim`,
+  `linear_num_key_heads`, `linear_num_value_heads`, `linear_conv_kernel_dim`,
+  `ple_conv_kernel_size`, `embedding_length_per_layer_input`, `ngram_size`, `heads_per_ngram`
+  are type-checked when present and explicitly required only when a tensor needs them; missing
+  required hparam fails closed with an explicit "cannot validate shape" error). Covered surfaces
+  include embed_tokens/lm_head/norm, attention q/k/v/o and q/k norms, indexer projections/norms,
+  all linear_attn projections/conv1d/dt_proj/A_log/dt_bias/norm/out_proj, PLE projections and
+  merged/per-expert dense experts, router/shared-expert shapes, and hyper-connection mixers.
+  Token embeddings must match `rows == vocab_size`, `dim == hidden_size`; PLE ngram tables must
+  carry mul1 hash metadata and match configured `ngram_size`/`heads_per_ngram`/
+  `embedding_length_per_layer_input` when present.
+- **Fixture builder**: `python3 tools/exl3_qfn_validate.py --fixture-out FILE [--nested-text-config]`
+  (no positional PACK required) writes a small deterministic synthetic QFN-shaped canonical pack
+  (2 layers — one linear_attention + one full_attention with indexer — 2 experts/layer
+  mixed-rate v8 records, token embedding, ngram table, dense QFN surface tensors, aux
+  config/BPE tokenizer; no weights). `make_qfn_fixture()` is importable for tests.
 
 Verification evidence (node3 CPU, host-only; card `965fc1`; no node2/GPU/weights):
 
-- `python3 -m unittest tools.test_exl3_qfn_validate -v` -> `Ran 3 tests ... OK`: positive flat and
+- `python3 -m unittest tools.test_exl3_qfn_validate -v` -> `Ran 4 tests ... OK`: positive flat and
   nested `text_config` fixtures pass validator CLI (rc 0) and merged C++ loader
-  `exl3_loader_test --check` (`schema=canonical family=qwen4exp`); 12 planted negative controls
-  each fail closed validator rc=1 (`bad_config_family`, `missing_tokenizer_aux`,
-  `missing_all_config`, `bad_tokenizer_schema`, `leaked_trellis_dense`, `duplicate_tensor_name`,
-  `unknown_tensor_name`, `wrong_dense_shape`, `malformed_expert_layout_layer`,
-  `bad_half_step_record`, `bad_expert_record_geometry`, `config_geometry_mismatch`,
-  `bad_embedding_dim`); merged C++ loader refuses the key config/tokenizer/half-step/record-geometry
-  negative fixtures.
+  `exl3_loader_test --check` (`schema=canonical family=qwen4exp`); documented fixture CLI works
+  with no positional PACK; **24 planted negative controls** each fail closed validator rc=1
+  (`bad_config_family`, `missing_tokenizer_aux`, `missing_all_config`, `bad_tokenizer_schema`,
+  `leaked_trellis_dense`, `duplicate_tensor_name`, `unknown_tensor_name`, `wrong_dense_shape`,
+  `malformed_expert_layout_layer`, `bad_half_step_record`, `bad_expert_record_geometry`,
+  `config_geometry_mismatch`, `bad_embedding_dim`, `missing_all_layer_tensors`,
+  `missing_router_all_layers`, `missing_linear_attention_surface`,
+  `missing_full_attention_indexer`, `bad_dense_o_proj_shape`,
+  `bad_linear_attn_out_proj_shape`, `bad_indexer_q_proj_shape`,
+  `bad_linear_attn_in_proj_qkv_rank`, `bad_merged_experts_gate_up_shape`,
+  `bad_matrix_o_proj_dims`, `ambiguous_tokenizer_aux`); merged C++ loader refuses the key
+  config/tokenizer/half-step/record-geometry negative fixtures. **Loader asymmetry:** the merged
+  C++ canonical loader validates container/records plus its config/tokenizer family hook and is
+  intentionally less strict than this validator (it accepts skeleton packs, incomplete/reordered
+  expert-layout layer coverage, leaked sidecar dense names, wrong dense/matrix dims, aux-vs-
+  manifest geometry disagreement and missing untied `lm_head`); the Python validator is the
+  stricter structural gate, not a parity claim.
 - `python3 -m unittest tools.test_exl3_pack` -> `Ran 30 tests ... OK` (existing suite unchanged).
 - `python3 tools/exl3_pack.py selftest` -> `EXL3 PACK PY SELFTEST OK`;
   `python3 tools/check_switches.py .` -> PASS (852 == 852, ceiling 852);
   `python3 tools/check_doc_citations.py .` -> PASS (42 anchors / 90 citations).
 
 Limits: structural validation only; it does not decode or verify weight payload values, does not
-replace a real QFN EXL3 checkpoint acceptance gate, and the name allow-list is QFN-surface-focused
-(an unforeseen legitimate QFN tensor name would be refused fail-closed until the allow-list is
-extended). `tools/test_exl3_pack.py` remains the low-level codec/container suite.
+replace a real QFN EXL3 checkpoint acceptance gate, and the name allow-list/shape rules are
+QFN-surface-focused (an unforeseen legitimate QFN tensor name or shape convention would be refused
+fail-closed until extended). `tools/test_exl3_pack.py` remains the low-level codec/container suite.
 
 ## 8. Explicitly not done / blockers
 
