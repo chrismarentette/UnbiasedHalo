@@ -684,10 +684,17 @@ void test_prefill_source_wiring(const char* prefill_path) {
               src.find("validate_dense_prefill_host") != std::string::npos &&
               src.find("resolve_dense_prefill_layer") != std::string::npos,
           "prefill.cpp validates dense host + resolves dense layers");
-    check(src.find("native_proj(m.gemm, wk") == std::string::npos &&
-              src.find("native_proj(m.gemm, wv") == std::string::npos &&
-              src.find("native_proj(m.gemm, wq") == std::string::npos,
+    check(src.find("native_proj(m.gemm, wk,") == std::string::npos &&
+              src.find("native_proj(m.gemm, wv,") == std::string::npos &&
+              src.find("native_proj(m.gemm, wq,") == std::string::npos,
           "QSA attention q/k/v dense projections route through dense_proj seam");
+    check(src.find("dense_proj(exl3::DenseProjectionRole::AttnK, wk,") != std::string::npos &&
+              src.find("dense_proj(exl3::DenseProjectionRole::AttnV, wv,") != std::string::npos &&
+              src.find("dense_proj(exl3::DenseProjectionRole::AttnQ, wq,") != std::string::npos &&
+              src.find("dense_proj(exl3::DenseProjectionRole::AttnO, wo,") != std::string::npos,
+          "QSA attention k/v/q/o call sites invoke dense_proj with their EXL3 roles");
+    check(src.find("native_proj(m.gemm, wqkv, m.mixed_h, m.qkv") != std::string::npos,
+          "GDN fused qkv native_proj call remains (non-QSA path untouched)");
     check(src.find("return native_proj(m.gemm, w, X, Y, TT, nm, e, ldy, ldx);") != std::string::npos,
           "non-EXL3 fallback native_proj preserved inside dense_proj");
     check(src.find("exl3_dense_host_") != std::string::npos &&
