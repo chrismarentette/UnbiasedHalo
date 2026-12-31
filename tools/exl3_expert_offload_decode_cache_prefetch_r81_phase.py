@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Inner phase script for tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py (card 6ed632).
+"""Inner phase script for tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py (card 80725a).
 
 Phases:
   build   : parallel pinned-SDK hipcc gfx1151 compile of the MEASURE probe (object-level compile + link) and the
             12 planted negative-control binaries; records sdk_root/hipcc/link flags and binary sha256.
-  parity  : run tools/exl3_expert_offload_decode_cache_prefetch_r79.py --phase parity on the real-W1-blob QFN fixture (device vs
+  parity  : run tools/exl3_expert_offload_decode_cache_prefetch_r81.py --phase parity on the real-W1-blob QFN fixture (device vs
             host reference parity, repeat/cross-arm bitwise, dequant-once counters, guards, runtime negctls).
   planted : run each planted negctl binary (--mode parity); each MUST exit rc=1.
-  measure : run tools/exl3_expert_offload_decode_cache_prefetch_r79.py --phase measure (requires EXL3_OFFLOAD_ISOLATED=1 set by the
+  measure : run tools/exl3_expert_offload_decode_cache_prefetch_r81.py --phase measure (requires EXL3_OFFLOAD_ISOLATED=1 set by the
             driver-owned isolation boundary; clean/exclusive MEASURE).
   gate    : verify parity/measure/planted phase artifacts exist and are ok.
 """
@@ -20,13 +20,13 @@ PLANTED = [
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_REPEAT_BITWISE",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_UNIFORM_GUARDS",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_LOOKAHEAD",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_DUAL_STREAM",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_MULTI_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_LOOKAHEAD",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_DUAL_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_MULTI_STREAM",
 ]
 PINNED_SDK_ROOT = "/home/ctmar/rocm/install"
 CORE_SRCS = [
@@ -43,8 +43,8 @@ CORE_SRCS = [
     "src/kernels/exl3_dequant_f16.cu",
     "src/kernels/exl3_wave32.cu",
 ]
-PROBE_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r79_probe.cu"
-TOOL_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r79.py"
+PROBE_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r81_probe.cu"
+TOOL_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r81.py"
 
 
 def now() -> str:
@@ -153,7 +153,7 @@ def build(a):
     core_objs = [str(objdir / (pathlib.Path(rel).stem + ".o")) for rel in CORE_SRCS]
     bins = {}
     if ok:
-        link_jobs = [("exl3_expert_offload_decode_cache_prefetch_r79_probe", [str(probe_obj)] + core_objs)]
+        link_jobs = [("exl3_expert_offload_decode_cache_prefetch_r81_probe", [str(probe_obj)] + core_objs)]
         for m in PLANTED:
             link_jobs.append((f"neg_{m}", [str(objdir / f'probe_{m}.o')] + core_objs))
 
@@ -198,9 +198,9 @@ def parity(a):
     root = pathlib.Path(a.root)
     gate_out = pathlib.Path(a.gate_out)
     bindir = pathlib.Path(a.build_dir)
-    out = gate_out / "exl3_expert_offload_decode_cache_prefetch_r79_parity.json"
+    out = gate_out / "exl3_expert_offload_decode_cache_prefetch_r81_parity.json"
     cmd = [sys.executable, str(root / TOOL_REL), "--phase", "parity", "--pack", a.pack,
-           "--probe", str(bindir / "exl3_expert_offload_decode_cache_prefetch_r79_probe"),
+           "--probe", str(bindir / "exl3_expert_offload_decode_cache_prefetch_r81_probe"),
            "--workdir", str(gate_out / "parity_work"), "--gate-out", str(gate_out), "--receipt", str(out)]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=700)
     (gate_out / "parity_phase.log").write_text((p.stdout or "") + (p.stderr or ""))
@@ -255,9 +255,9 @@ def measure(a):
                                                     "utc": now()})
         print(json.dumps({"phase": "measure", "ok": False, "error": "not isolated"}))
         return 1
-    out = gate_out / "exl3_expert_offload_decode_cache_prefetch_r79_measure.json"
+    out = gate_out / "exl3_expert_offload_decode_cache_prefetch_r81_measure.json"
     cmd = [sys.executable, str(root / TOOL_REL), "--phase", "measure", "--pack", a.pack,
-           "--probe", str(bindir / "exl3_expert_offload_decode_cache_prefetch_r79_probe"),
+           "--probe", str(bindir / "exl3_expert_offload_decode_cache_prefetch_r81_probe"),
            "--workdir", str(gate_out / "measure_work"), "--gate-out", str(gate_out), "--receipt", str(out),
            "--require-isolated"]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)

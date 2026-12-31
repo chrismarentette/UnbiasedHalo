@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Script-sha-keyed lightweight node3 prevalidation receipt for card 6ed632 (exl3-expert-offload-decode-cache-prefetch-r79).
+"""Script-sha-keyed lightweight node3 prevalidation receipt for card 80725a (exl3-expert-offload-decode-cache-prefetch-r81).
 
 Lightweight mode (NO GPU, NO downloads, NO heavy node3 compile; real W1 pack absent on node3): py_compile,
 unittest (zero skips), switches 852 + doc citations gates, frozen PREREG baseline-hash check, deterministic
@@ -25,19 +25,19 @@ from __future__ import annotations
 import concurrent.futures, copy, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/6ed632-expert-offload-decode-cache-prefetch-r79"))
+SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/80725a-expert-offload-decode-cache-prefetch-r81"))
 HERE = pathlib.Path(os.path.expanduser("~/house/receipts/prevalidation"))
-TOOL = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r79.py"
-TEST = ROOT / "tools" / "test_exl3_expert_offload_decode_cache_prefetch_r79.py"
-PREREG_DRIVER = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r79_prereg.py"
-PHASE = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r79_phase.py"
-PROBE_CU = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r79_probe.cu"
-PREREG = ROOT / "docs" / "EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_PREREG.md"
+TOOL = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r81.py"
+TEST = ROOT / "tools" / "test_exl3_expert_offload_decode_cache_prefetch_r81.py"
+PREREG_DRIVER = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r81_prereg.py"
+PHASE = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r81_phase.py"
+PROBE_CU = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r81_probe.cu"
+PREREG = ROOT / "docs" / "EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_PREREG.md"
 HIPCC_JIG = pathlib.Path(os.environ.get("HIPCC_PREP_CHECK_JIG") or
                          os.path.expanduser("~/house/jigs/hipcc-prep-check.py"))
-PROBE_CU_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r79_probe.cu"
-VALIDATOR_VERSION = "exl3-expert-offload-decode-cache-prefetch-r79-prevalidate-v1"
-BASE_MAIN_SHA = "feea76b3fc6e327d5dceff530d1183a5b462e6b2"
+PROBE_CU_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r81_probe.cu"
+VALIDATOR_VERSION = "exl3-expert-offload-decode-cache-prefetch-r81-prevalidate-v1"
+BASE_MAIN_SHA = "3ed2515c69cab4c527b03a4ce1d743ca0edd557d"
 
 
 def _git_head_sha() -> str:
@@ -78,18 +78,18 @@ PLANTED_MACROS = [
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_REPEAT_BITWISE",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_UNIFORM_GUARDS",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_LOOKAHEAD",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_DUAL_STREAM",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_MULTI_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_LOOKAHEAD",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_DUAL_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_MULTI_STREAM",
 ]
 
 
 def node3_prebuild(root: pathlib.Path, scratch: pathlib.Path) -> dict:
-    """Prebuild R79 probe + 12 planted negctl binaries + core objects on node3 devkit at -j<=6
+    """Prebuild R81 probe + 12 planted negctl binaries + core objects on node3 devkit at -j<=6
     (nice -n 19, leaves a core for nemo-speech), staged under <scratch>/prebuild for node2 link/verify."""
     sdk = NODE3_SDK
     hipcc = sdk / "bin" / "hipcc"
@@ -143,7 +143,7 @@ def node3_prebuild(root: pathlib.Path, scratch: pathlib.Path) -> dict:
     binaries = {}
     t_link = time.monotonic()
     if ok:
-        link_jobs = [("exl3_expert_offload_decode_cache_prefetch_r79_probe", [str(probe_obj)] + core_objs)]
+        link_jobs = [("exl3_expert_offload_decode_cache_prefetch_r81_probe", [str(probe_obj)] + core_objs)]
         for m in PLANTED_MACROS:
             link_jobs.append((f"neg_{m}", [str(objdir / f"probe_{m}.o")] + core_objs))
 
@@ -224,8 +224,8 @@ def run(cmd, timeout, cwd=None):
 def main() -> int:
     t_start = time.monotonic()
     sys.path.insert(0, str(ROOT / "tools"))
-    import exl3_expert_offload_decode_cache_prefetch_r79 as A  # noqa: E402
-    from test_exl3_expert_offload_decode_cache_prefetch_r79 import good_receipt  # noqa: E402
+    import exl3_expert_offload_decode_cache_prefetch_r81 as A  # noqa: E402
+    from test_exl3_expert_offload_decode_cache_prefetch_r81 import good_receipt  # noqa: E402
 
     checks = []
     ok_all = True
@@ -361,7 +361,7 @@ def main() -> int:
              lambda d: d["prevalidation"].update(compile_mode="lightweight_node3_prevalidation")),
             ("source_identity_stale_refused",
              lambda d: d["prevalidation"]["source_identity"].update(
-                 {"tools/exl3_expert_offload_decode_cache_prefetch_r79.py": "0" * 64})),
+                 {"tools/exl3_expert_offload_decode_cache_prefetch_r81.py": "0" * 64})),
             ("binaries_missing_refused", lambda d: d["prevalidation"]["binaries"].popitem()),
             ("hipcc_missing_refused", lambda d: d["prevalidation"].pop("hipcc_compile_only")),
             ("hipcc_probe_sha_refused",
@@ -638,6 +638,12 @@ def main() -> int:
             ("prefetch_phase_boundary_lane66_refused",
              lambda d: d["parity"]["parity_block"].update(
                  prefetch_phase_boundary_stream_phase_lane66_issues=1)),
+            ("prefetch_phase_boundary_lane67_refused",
+             lambda d: d["parity"]["parity_block"].update(
+                 prefetch_phase_boundary_stream_phase_lane67_issues=1)),
+            ("prefetch_phase_boundary_lane68_refused",
+             lambda d: d["parity"]["parity_block"].update(
+                 prefetch_phase_boundary_stream_phase_lane68_issues=1)),
             ("prefetch_decode_lane4_refused",
              lambda d: d["measure"]["prefetch_cache"].update(
                  decode_stream_phase_lane4_issues=15)),
@@ -827,6 +833,12 @@ def main() -> int:
             ("prefetch_decode_lane66_refused",
              lambda d: d["measure"]["prefetch_cache"].update(
                  decode_stream_phase_lane66_issues=5)),
+            ("prefetch_decode_lane67_refused",
+             lambda d: d["measure"]["prefetch_cache"].update(
+                 decode_stream_phase_lane67_issues=5)),
+            ("prefetch_decode_lane68_refused",
+             lambda d: d["measure"]["prefetch_cache"].update(
+                 decode_stream_phase_lane68_issues=5)),
             ("prefetch_phase_aware_false_refused",
              lambda d: d["measure"]["prefetch_cache"].update(phase_aware=False)),
             ("prefetch_streams_refused",
@@ -1059,12 +1071,12 @@ def main() -> int:
             "prefetch_phase_boundary_ok",
             "kPrefetchInitialLookahead = 3", "kPrefetchMinLookahead = 2",
             "kPrefetchMaxLookahead = 3", "kPrefetchAdaptiveEpoch = 16",
-            "R79_SKIP_PHASE_AWARENESS", "R79_SKIP_DUAL_STREAM", "R79_SKIP_MULTI_STREAM",
+            "R81_SKIP_PHASE_AWARENESS", "R81_SKIP_DUAL_STREAM", "R81_SKIP_MULTI_STREAM",
             "prefetch_issues_d3", "h2d_bytes_exact",
             "multi_stream_enabled", "dual_stream_enabled", "phase_aware_enabled",
             "stream_primary_issues", "stream_phase_issues", "prefetch_streams",
             "decode_stream_primary_issues", "decode_stream_phase_issues",
-            "kPrefetchStreams = 67", "stream_phase_lane1_issues", "stream_phase_lane2_issues",
+            "kPrefetchStreams = 69", "stream_phase_lane1_issues", "stream_phase_lane2_issues",
             "stream_phase_lane3_issues", "stream_phase_lane4_issues", "stream_phase_lane5_issues",
             "stream_phase_lane6_issues", "stream_phase_lane7_issues", "stream_phase_lane8_issues",
             "stream_phase_lane9_issues", "stream_phase_lane10_issues",
@@ -1119,6 +1131,8 @@ def main() -> int:
             "stream_phase_lane64_issues",
             "stream_phase_lane65_issues",
             "stream_phase_lane66_issues",
+            "stream_phase_lane67_issues",
+            "stream_phase_lane68_issues",
             "decode_stream_phase_lane1_issues", "decode_stream_phase_lane4_issues",
             "decode_stream_phase_lane5_issues", "decode_stream_phase_lane6_issues",
             "decode_stream_phase_lane7_issues", "decode_stream_phase_lane8_issues",
@@ -1174,6 +1188,8 @@ def main() -> int:
             "decode_stream_phase_lane64_issues",
             "decode_stream_phase_lane65_issues",
             "decode_stream_phase_lane66_issues",
+            "decode_stream_phase_lane67_issues",
+            "decode_stream_phase_lane68_issues",
             "decode_stream_phase_lane45_issues",
             "phase_boundary_issues", "decode_phase_boundary_issues", "prefetch_phase_boundary_ok",
             "adaptive_switches", "prefetch_issues_d1", "stream_prime_issues", "stream_priming",
@@ -1281,7 +1297,7 @@ def main() -> int:
     }
     total_s = max(time.monotonic() - t_start, 1e-9)
     rec = {
-        "kind": "exl3-expert-offload-decode-cache-prefetch-r79-prevalidation",
+        "kind": "exl3-expert-offload-decode-cache-prefetch-r81-prevalidation",
         "validator_version": VALIDATOR_VERSION,
         "base_main_sha": BASE_MAIN_SHA,
         "source_head": SOURCE_HEAD,
@@ -1302,8 +1318,8 @@ def main() -> int:
             "est_wall_s": 30.0,
             "base_main_sha": BASE_MAIN_SHA,
             "source_head": SOURCE_HEAD,
-            "build_cmd": "ROCM_PATH=/home/ctmar/rocm/install HIP_PLATFORM=amd BUILD_JOBS=30 python3 tools/exl3_expert_offload_decode_cache_prefetch_r79_phase.py --phase build --root <node2-snapshot> --build-dir <gate>/bin --gate-out <gate>",
-            "s1_receipt": {"kind": "exl3-expert-offload-decode-cache-prefetch-r79-prevalidation",
+            "build_cmd": "ROCM_PATH=/home/ctmar/rocm/install HIP_PLATFORM=amd BUILD_JOBS=30 python3 tools/exl3_expert_offload_decode_cache_prefetch_r81_phase.py --phase build --root <node2-snapshot> --build-dir <gate>/bin --gate-out <gate>",
+            "s1_receipt": {"kind": "exl3-expert-offload-decode-cache-prefetch-r81-prevalidation",
                            "ok": bool(ok_all and s1_smoke.get("ok") is True),
                            "hipcc_compile_only_ok": bool(h_ok),
                            "planted_macro_rc1_smoke_ok": bool(s1_smoke.get("ok")),
@@ -1325,7 +1341,7 @@ def main() -> int:
             "n_binaries": 1 + len(PLANTED_MACROS),
             "est_wall_s": 30.0,
             "s1_receipt": str(SCRATCH / "prevalidation" / f"{script_sha}.json"),
-            "cmd": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r79_phase.py --phase build --root <NODE2_ROOT> --build-dir <node2-work>/bin --gate-out <NODE2_GATE_OUT>",
+            "cmd": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r81_phase.py --phase build --root <NODE2_ROOT> --build-dir <node2-work>/bin --gate-out <NODE2_GATE_OUT>",
             "cwd": str(ROOT),
             "base_main_sha": BASE_MAIN_SHA,
             "source_main_sha": BASE_MAIN_SHA,
@@ -1356,7 +1372,7 @@ def main() -> int:
             "node3 compile-only hipcc pass recorded (hipcc_compile_only ok=true, probe sha bound, kit/arch/mode) + pinned SDK fields + runtime resolved libhipblas negctl ok",
             "parallel setup setup_s/threads recorded (fixture blob read threadpool + probe) ",
             "node3 cheap S1 (no heavy prebuild): host-only literal planted-macro rc1 smoke 12/12 + probe source guard check",
-            "node2 real W1 lfm3_q4.exl3pack source (frozen sha) -> deterministic real-blob QFN fixture (26 real EXL3 blobs byte-copied, no re-quantization, double-build equality + per-blob frozen sha); clean MEASURE isolation (driver-owned enter/HUD-stop -> measure -> exit/HUD-start), >=20% GPU floor, DECODE-ONLY perf of resident/staged baseline vs forged cached cap-3 LRU arm vs R79 multi-stream phase-aware prefetch arm load_s/decode/H2D separate, numeric parity exact/cross-arm/repeat bitwise rel<=0.02, dequant-once counters, frozen cap-3 LRU hit/miss/eviction accounting (448/64/61/512) + R79 multi-stream phase-aware tuned prefetch accounting (hits=512, misses=0, evictions=61, lookups=512, prefetches=64, prefetch_hits=64, adaptive_switches=0, epoch_switches=1, final_epoch=32, final_lookahead=3, phase_boundary_issues=62, issues d1=0/d2=0/d3=0, prime=2, h2d=64*blob=404226048), 15 runtime + 12 planted negctls rc1, switches 852/docs PASS, aggregate gate receipt validation",
+            "node2 real W1 lfm3_q4.exl3pack source (frozen sha) -> deterministic real-blob QFN fixture (26 real EXL3 blobs byte-copied, no re-quantization, double-build equality + per-blob frozen sha); clean MEASURE isolation (driver-owned enter/HUD-stop -> measure -> exit/HUD-start), >=20% GPU floor, DECODE-ONLY perf of resident/staged baseline vs forged cached cap-3 LRU arm vs R81 multi-stream phase-aware prefetch arm load_s/decode/H2D separate, numeric parity exact/cross-arm/repeat bitwise rel<=0.02, dequant-once counters, frozen cap-3 LRU hit/miss/eviction accounting (448/64/61/512) + R81 multi-stream phase-aware tuned prefetch accounting (hits=512, misses=0, evictions=61, lookups=512, prefetches=64, prefetch_hits=64, adaptive_switches=0, epoch_switches=1, final_epoch=32, final_lookahead=3, phase_boundary_issues=62, issues d1=0/d2=0/d3=0, prime=2, h2d=64*blob=404226048), 15 runtime + 12 planted negctls rc1, switches 852/docs PASS, aggregate gate receipt validation",
         ],
         "falsy_zero_checked": True,
         "no_silent_skips": True,

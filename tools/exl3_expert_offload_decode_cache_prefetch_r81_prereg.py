@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Node2 one-command scripted PREREG driver for card 6ed632 (exl3-expert-offload-decode-cache-prefetch-r79).
+"""Node2 one-command scripted PREREG driver for card 80725a (exl3-expert-offload-decode-cache-prefetch-r81).
 
 Frozen one-command pass (NO downloads): deterministic real-W1-blob QFN/qwen4exp canonical expert_layouts pack
 built from the real on-hand W1 lfm3_q4.exl3pack EXL3 matrix blobs (byte-copied, no re-quantization; uniform K=4
@@ -22,7 +22,7 @@ import argparse, hashlib, json, os, pathlib, re, shutil, signal, socket, subproc
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HERE = ROOT / "tools"
-GATE = "exl3-expert-offload-decode-cache-prefetch-r79"
+GATE = "exl3-expert-offload-decode-cache-prefetch-r81"
 GPU_FLOOR_PCT = 20.0
 GPU_ACTIVE_RATIO_MIN = 0.5
 OUTER_ROLE = "non_measured_outer_wrapper_build_plus_measure_not_floor_gated"
@@ -30,25 +30,25 @@ TEST_MODE_CONTAINERS = ["open-webui", "searxng", "embed-nomic", "kokoro-tts"]
 TEST_MODE_UNITS = ["cookiegate.service", "localsearch-3.service", "gvfs-metadata.service"]
 HUD_SERVICE = "house-dashboard.service"
 NODE1_HOST = os.environ.get("NODE1_HOST", "node1")
-SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/6ed632-expert-offload-decode-cache-prefetch-r79"))
-TOOL_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r79.py"
-PHASE_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r79_phase.py"
-PROBE_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r79_probe.cu"
-PREREG_REL = "docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_PREREG.md"
-TEST_REL = "tools/test_exl3_expert_offload_decode_cache_prefetch_r79.py"
+SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/80725a-expert-offload-decode-cache-prefetch-r81"))
+TOOL_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r81.py"
+PHASE_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r81_phase.py"
+PROBE_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r81_probe.cu"
+PREREG_REL = "docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_PREREG.md"
+TEST_REL = "tools/test_exl3_expert_offload_decode_cache_prefetch_r81.py"
 PLANTED = [
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_ALLOW_SHORT_STAGED_BLOB",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_CROSS_ARM_PARITY",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_REPEAT_BITWISE",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_UNIFORM_GUARDS",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_LOOKAHEAD",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_DUAL_STREAM",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_MULTI_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_LOOKAHEAD",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_DUAL_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_MULTI_STREAM",
 ]
 
 
@@ -333,9 +333,9 @@ def build_plan(root, work, gate_out, pack):
 
 def collect_prevalidation_block(root, gate_out, work, aborter, iso):
     sys.path.insert(0, str(root / "tools"))
-    import exl3_expert_offload_decode_cache_prefetch_r79 as V
+    import exl3_expert_offload_decode_cache_prefetch_r81 as V
     par = load_json(pathlib.Path(gate_out) / "parity_phase.json") or {}
-    meas = load_json(pathlib.Path(gate_out) / "exl3_expert_offload_decode_cache_prefetch_r79_measure.json") or {}
+    meas = load_json(pathlib.Path(gate_out) / "exl3_expert_offload_decode_cache_prefetch_r81_measure.json") or {}
     pl = load_json(pathlib.Path(gate_out) / "planted_phase.json") or {}
     ut = subprocess.run([sys.executable, "-m", "unittest", str(root / TEST_REL)],
                         cwd=str(root), capture_output=True, text=True)
@@ -397,9 +397,9 @@ def collect_prevalidation_block(root, gate_out, work, aborter, iso):
               "852" in sw.stdout and dc.returncode == 0 and iso.get("isolation_verified") is True and
               iso.get("cleanup_verified") is True)
     scripts = {}
-    for key, rel in (("driver", "tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py"),
+    for key, rel in (("driver", "tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py"),
                      ("phase", PHASE_REL), ("tool", TOOL_REL),
-                     ("prevalidate", "tools/exl3_expert_offload_decode_cache_prefetch_r79_prevalidate.py"),
+                     ("prevalidate", "tools/exl3_expert_offload_decode_cache_prefetch_r81_prevalidate.py"),
                      ("probe_cu", PROBE_REL), ("test", TEST_REL)):
         scripts[key] = {"path": str(root / rel), "sha256": sha256_file(root / rel)}
     bins = {}
@@ -408,9 +408,9 @@ def collect_prevalidation_block(root, gate_out, work, aborter, iso):
         bins[b] = sha256_file(p) if p.is_file() else None
     source_identity = {rel: sha256_file(root / rel) for rel in V.BASELINE_FILES}
     rec = {
-        "kind": "exl3-expert-offload-decode-cache-prefetch-r79-prevalidation", "ok": ok,
+        "kind": "exl3-expert-offload-decode-cache-prefetch-r81-prevalidation", "ok": ok,
         "compile_mode": "full_compile", "admission_ready": ok,
-        "script_sha256": sha256_file(root / "tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py"),
+        "script_sha256": sha256_file(root / "tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py"),
         "prereg_sha256": sha256_file(root / PREREG_REL),
         "source_identity": source_identity, "binaries": bins,
         "hipcc_compile_only": hipcc_block, "hipcc_compile_only_ok": hipcc_ok,
@@ -421,9 +421,9 @@ def collect_prevalidation_block(root, gate_out, work, aborter, iso):
         "checks": ["parallel_setup ok (parity + measure setup_s>0, threads>=1)",
                    "hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound; pinned SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
                    "build outside isolation (pinned-SDK hipcc gfx1151 probe + 12 planted negctls)",
-                   "parity (real-W1-blob QFN fixture resident/staged/cached/prefetch expert blob device vs host reference, repeat/cross-arm bitwise, dequant-once, cache LRU + R79 multi-stream phase-aware tuned-window/adaptive eviction exercises, uniform-layout guards, 15 runtime negctls)",
+                   "parity (real-W1-blob QFN fixture resident/staged/cached/prefetch expert blob device vs host reference, repeat/cross-arm bitwise, dequant-once, cache LRU + R81 multi-stream phase-aware tuned-window/adaptive eviction exercises, uniform-layout guards, 15 runtime negctls)",
                    "planted negctls rc1 (outside isolation)",
-                   "measure (driver-owned clean MEASURE isolation enter/HUD-stop -> resident/staged baseline vs forged cached cap-3 LRU arm vs R79 multi-stream phase-aware tuned prefetch arm -> exit/HUD-start; load_s/decode/H2D separate; >=20% GPU floor)",
+                   "measure (driver-owned clean MEASURE isolation enter/HUD-stop -> resident/staged baseline vs forged cached cap-3 LRU arm vs R81 multi-stream phase-aware tuned prefetch arm -> exit/HUD-start; load_s/decode/H2D separate; >=20% GPU floor)",
                    "unittest", "prep-validator", "switches 852", "doc citations"],
         "unit_tests_ok": ut_ok, "prep_validator_ok": prep_ok,
         "switches_ok": bool(sw.returncode == 0 and "852" in sw.stdout),
@@ -487,9 +487,9 @@ def _planted_ok(pl, names):
 
 def assemble_gate_receipt(gate_out, root, work, prevalidation_path):
     sys.path.insert(0, str(root / "tools"))
-    import exl3_expert_offload_decode_cache_prefetch_r79 as V
+    import exl3_expert_offload_decode_cache_prefetch_r81 as V
     par = load_json(pathlib.Path(gate_out) / "parity_phase.json") or {}
-    meas = load_json(pathlib.Path(gate_out) / "exl3_expert_offload_decode_cache_prefetch_r79_measure.json") or {}
+    meas = load_json(pathlib.Path(gate_out) / "exl3_expert_offload_decode_cache_prefetch_r81_measure.json") or {}
     pl = load_json(pathlib.Path(gate_out) / "planted_phase.json") or {}
     iso = load_json(pathlib.Path(gate_out) / "isolation.json") or {}
     if not prevalidation_path:
@@ -618,7 +618,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     root = ROOT
-    work = a.work or f"/tmp/exl3_expert_offload_decode_cache_prefetch_r79_{os.getpid()}"
+    work = a.work or f"/tmp/exl3_expert_offload_decode_cache_prefetch_r81_{os.getpid()}"
     gate_out = os.path.abspath(os.path.expanduser(a.gate_out))
     pack = str(pathlib.Path(work) / "qfn_attach_fixture.exl3pack")
     if a.stage == "all":

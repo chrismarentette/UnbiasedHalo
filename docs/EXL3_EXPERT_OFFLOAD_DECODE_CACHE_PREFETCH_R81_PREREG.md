@@ -1,27 +1,27 @@
-# FROZEN PREREG — UnbiasedHalo `6ed632` [exl3-expert-offload-decode-cache-prefetch-r79]
+# FROZEN PREREG — UnbiasedHalo `80725a` [exl3-expert-offload-decode-cache-prefetch-r81]
 
 Status: **FROZEN PREREG + prep landed on node3 (light edits only) + S1 prevalidation run on node2 via `node2-run.py --mode script` (PA un-invert; python/unit/prevalidate checks +
 node2 compile-only `hipcc -fsyntax-only` on the `.cu` probe + cheap host-only S1 planted-macro rc1 smoke;
 NO heavy g++/hipcc prebuild compile, NO GPU/MEASURE, NO real weights/downloads, NO
 external clone, NO merge/done); node2 BUILD-slot full_compile prevalidation + clean MEASURE gate NOT RUN.**
-Branch `feat/6ed632-auto` cloned from R74 prep commit
-`feea76b3fc6e327d5dceff530d1183a5b462e6b2` (R74 viginti-unus-viginti-lane prep on top of R73 prep `52079e9f6056643698d70804ebf52559f4487266` / R72 prep `cdc1ee540abe9a6e740bfe39aa20a3582ee71111` / R71 prep
+Branch `feat/80725a-auto` cloned from R79 prep commit
+`3ed2515c69cab4c527b03a4ce1d743ca0edd557d` (R79 viginti-sex-viginti-lane prep on top of R74 prep `feea76b3fc6e327d5dceff530d1183a5b462e6b2` / R73 prep `52079e9f6056643698d70804ebf52559f4487266` / R72 prep `cdc1ee540abe9a6e740bfe39aa20a3582ee71111` / R71 prep
 `ff7108bdee8ce2c032c718f77e321d480aec8b9a` / R70 prep `6308c8ecfdf2fc379e54f15552de71bf66ef094c` / R69 prep `7426a4789045b3b8554eb5fe17f9946baf3252d8` / R68 prep `c2b217216a8f6d4cf12b72e3606d7524b690d9b5` / R67 prep `0e96ec6c2f49fd6405cee95e3c12339480b11c66` / UH main `48dd79696d6875bdf8ad650ec67b614ef551efb2`; includes merged R61 `251cb36c2` octo-viginti-lane multi-stream phase-aware tuned prefetch arm, merged R59 `4330287c5` sex-viginti-lane multi-stream phase-aware tuned prefetch arm, merged R57 `54dc8b` phase-aware tuned prefetch arm, and earlier merged R58/R56/R54/R52/R49/R48/R47/R46/R45/R44/R43/R42/R41/R40/R39/R38/R37/R36/R35/R31/R30/R29/R28/R27/R26/R25/R24/R23/R21/R20/R19/R18/R17/R16/R15/R14/R12/R10/R8 arms); worktree
-`/home/ctmar/work/wt/unbiased-halo/6ed632-auto`; scratch
-`/home/ctmar/scratch/unbiased-halo/6ed632-auto`.  No `.codegraph/` in this
+`/home/ctmar/work/wt/unbiased-halo/80725a-auto`; scratch
+`/home/ctmar/scratch/unbiased-halo/80725a-auto`.  No `.codegraph/` in this
 repo (targeted `rg`/reads only; flagged in handoff).
 
-Card: **Track A depth — R79 multi-stream phase-aware prefetch arm on the REAL on-hand W1 LFM3 fixture**
+Card: **Track A depth — R81 multi-stream phase-aware prefetch arm on the REAL on-hand W1 LFM3 fixture**
 (quality-neutral, exact-equivalent, bit-preserving; NO downloads, NO re-quantization/precision change).  Extends
 the R16 forged upstream MoE expert-cache decode-only clean MEASURE harness on the real W1 `lfm3_q4.exl3pack`
 fixture (`26` real matrix blobs byte-copied into the canonical QFN/qwen4exp `expert_layouts` v8 uniform layout)
-with the R79 **multi-stream phase-aware tuned prefetch** arm: the cached arm's bounded cap-3 LRU slot set and the
-O(1) direct-indexed slot table (`slot_of[blob_idx]`) are kept; the scheduler runs sixty-seven prefetch streams
-(`prefetch_streams=67`): primary stream (lane 0) for stream-priming and intra-phase adaptive refills of
-`route[i+lookahead]` clamped to the current phase end, plus sixty-six dedicated phase lanes (lanes 1..66) assigned round-robin per phase boundary
-(`lane = 1 + (boundary_index % 66)`) for bounded incoming-phase pair prefetches at `min(lookahead, 2)`
+with the R81 **multi-stream phase-aware tuned prefetch** arm: the cached arm's bounded cap-3 LRU slot set and the
+O(1) direct-indexed slot table (`slot_of[blob_idx]`) are kept; the scheduler runs sixty-nine prefetch streams
+(`prefetch_streams=69`): primary stream (lane 0) for stream-priming and intra-phase adaptive refills of
+`route[i+lookahead]` clamped to the current phase end, plus sixty-eight dedicated phase lanes (lanes 1..68) assigned round-robin per phase boundary
+(`lane = 1 + (boundary_index % 68)`) for bounded incoming-phase pair prefetches at `min(lookahead, 2)`
 dispatches of each 16-dispatch block-8 phase boundary.  On top of the R73 viginti-viginti-lane phase-aware tuned
-scheduler, R79 **extends** to sixty-six dedicated phase lanes (viginti-sex-viginti-lane multi-stream) while keeping the tuned adaptive window/epoch policy: deeper
+scheduler, R81 **extends** to sixty-eight dedicated phase lanes (viginti-octo-viginti-lane multi-stream) while keeping the tuned adaptive window/epoch policy: deeper
 stream-primed start `initial_lookahead=3` (priming the window `[route[0], route[1], route[2]]`), tighter floor
 `min_lookahead=2` / `max_lookahead=3`, and longer epochs `initial_epoch_dispatches=16` over tuned bounds
 `[min_epoch_dispatches=8, max_epoch_dispatches=32]` (sync miss shrinks lookahead by 1 and halves epoch; prefetched
@@ -38,12 +38,12 @@ prevalidation receipt with `compile_jobs` for node2 pack-queue; cold review befo
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_expert_offload_decode_cache_prefetch_r79.py` | `c2b4ee6f362d06a115d65da3ff670e7c287fefe78848abbbeafd2aac25bd4683` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r79_probe.cu` | `1513385c3669bb0eddbc73a564064d79ea51cd4b81cbd45637353f544a41ea6a` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r79_phase.py` | `ef76d2fe408750eb6384b5130f95931c2d6587542f149db7e9552b97f842b33f` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py` | `2e47a6f14b0dd7d37c26fc951975d6d0de753408d6b41bf248bfaaf058690cfa` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r79_prevalidate.py` | `257b2159a33e6fb1758f48f8bcdd977a4546336f764d2357e8dae7d6674b65f1` |
-| `tools/test_exl3_expert_offload_decode_cache_prefetch_r79.py` | `45b632129fc29f8553937f16008fbefa43cd7769058b049b2762409ecd96e1bb` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r81.py` | `a0fd0868c5f584a098214e2afab299f4b4a54a4d435602a1083ad50a68263b8c` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r81_probe.cu` | `38835a1a6879a2b58b668641eebe0d0b8836ed890b6558e5d3c8c7f1758a8924` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r81_phase.py` | `baaf062eb2b07392542af37d43d3415d4158a67e1cc0d56300f4092e5ef65f76` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py` | `22261c5c6bc263628c668024bd437b67869822a8907b4c1780fed73fdfd98dd5` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r81_prevalidate.py` | `f2785c5a6140426ed28715fa1bc94af376d4e0e580b1f1b75d6a336fd710dbf1` |
+| `tools/test_exl3_expert_offload_decode_cache_prefetch_r81.py` | `b8f5be68810e5d9b814ad3bb4d197292e3f16c81bca443fe82cdd7fe2c366046` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r59.py` | `0d07b2f50d0b2568cbe793ec8c12140848c1d05de722d41d87f64cf78e9c8708` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r59_probe.cu` | `7137cdf7aecfeb267ee4621cd2d7adae2d1c019a3a32cb0e3f47c1771e99d5a6` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r59_phase.py` | `add710e9b8ea12110b0bb4c1be5fd235317fa453d335e6225abe8a4ef68cb236` |
@@ -180,8 +180,8 @@ prevalidation receipt with `compile_jobs` for node2 pack-queue; cold review befo
 | `docs/EXL3_QFN_MODEL_ATTACH_PREREG.md` | `e178fa46f0dd00b537a92bc91630e0dc594a157258f1fdcbb25ea7f6bd5c0930` |
 
 PREREG sha256 is bound separately (`prevalidation.prereg_sha256` == live
-`docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_PREREG.md` sha256; PREREG does not hash itself).  No
-product/quant/precision code or switch changes: only new R79 benchmark tools/probe + this doc; prior R31/R30/R29/R28/R27/R26/R25/R24/R23/R21/R16/R14/R12/R8
+`docs/EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_PREREG.md` sha256; PREREG does not hash itself).  No
+product/quant/precision code or switch changes: only new R81 benchmark tools/probe + this doc; prior R31/R30/R29/R28/R27/R26/R25/R24/R23/R21/R16/R14/R12/R8
 `exl3_expert_offload_decode_cache_prefetch_r31*`, `..._r30*`, `..._r29*`, `..._r28*`, `..._r27*`, `..._r26*`, `..._r25*`, `..._r24*`, `..._r23*`, `..._r21*`, `..._r16*`, `..._r14*` / `..._r12*` / `..._r8*`, R7
 `exl3_expert_offload_decode_cache_hitpath_r7*`, R6 `exl3_expert_offload_decode_cache_policy_r6*` harnesses and
 `exl3_expert_offload_port*`, `exl3_qfn_model_attach*` canonical attach/guard/wiring and Wave32/loader sources
@@ -199,19 +199,19 @@ and `mock_source=false`.
 Standing principle (roadmap `docs/ROADMAP-v0.6.0.md`): for a proven performance gap, first adapt the proven
 upstream/community implementation on this hardware rather than reinventing.  **No external source was copied or
 downloaded into this tree; no network fetch / clone was performed** (PA GO required before any external
-download).  Attribution/license headers are carried in the R79 probe file header.
+download).  Attribution/license headers are carried in the R81 probe file header.
 
 | Source (project / file) | Pinned commit | License | Design elements | How adapted here |
 |---|---|---|---|---|
-| `vcruz305/exllamav3-amd` `README.strix-halo.md` | `e00ee9e2a` | MIT (per `~/house/deploy/upstreams.yaml`) | gfx1151 EXL3 expert/offload staging + cache design: host-resident expert store, bounded device slots, on-demand transfer, reuse of resident slots, prefetch/overlap of staged transfers | R79 keeps the cap-3 LRU slot set and O(1) direct-index hit path, and extends the R74 viginti-unus-viginti-lane phase-aware prefetch scheduler to sixty-seven streams: primary side stream for depth-3 priming + intra-phase clamped adaptive `route[i+lookahead]` refills within lookahead [2,3], plus sixty-six dedicated phase lanes round-robined per boundary (`1 + (boundary_index % 66)`) for bounded incoming-phase pair preloads at 16-dispatch block-8 phase boundaries within `min(lookahead,2)`; tuned adaptive epoch [8,32] start 16; compressed EXL3 blob cached unchanged; no vendor file edited or copied |
+| `vcruz305/exllamav3-amd` `README.strix-halo.md` | `e00ee9e2a` | MIT (per `~/house/deploy/upstreams.yaml`) | gfx1151 EXL3 expert/offload staging + cache design: host-resident expert store, bounded device slots, on-demand transfer, reuse of resident slots, prefetch/overlap of staged transfers | R81 keeps the cap-3 LRU slot set and O(1) direct-index hit path, and extends the R74 viginti-unus-viginti-lane phase-aware prefetch scheduler to sixty-nine streams: primary side stream for depth-3 priming + intra-phase clamped adaptive `route[i+lookahead]` refills within lookahead [2,3], plus sixty-eight dedicated phase lanes round-robined per boundary (`1 + (boundary_index % 68)`) for bounded incoming-phase pair preloads at 16-dispatch block-8 phase boundaries within `min(lookahead,2)`; tuned adaptive epoch [8,32] start 16; compressed EXL3 blob cached unchanged; no vendor file edited or copied |
 | `turboderp-org/exllamav3` `master` | `4a6d9e225` | MIT (per upstreams.yaml) | EXL3 format/codec + expert cache/materialization anchor | consumed only through existing repo format loader/parity and seam kernels; unchanged |
 | `CarouselAether/rocm_exl3` | **unresolved locally** — no local clone; exact commit requires clone/network -> pending PA GO; no source copied | verify before any reuse (no source copied) | ROCm EXL3 reference implementation (fused decode/staging/cache family) | Design-family reference only; no source copied, no threshold/fixture derived from it; any reuse requires PA GO + exact commit pin |
 
 Honest scope note: this card does **not** add a new kernel or change precision/quantization; it is a
 decode-only throughput+parity MEASURE harness exercising a bounded cap-3 deterministic LRU expert-cache hit-path
-+ R79 multi-stream phase-aware tuned prefetch arm on real W1 LFM3 EXL3 matrix blobs (byte-copied, no
++ R81 multi-stream phase-aware tuned prefetch arm on real W1 LFM3 EXL3 matrix blobs (byte-copied, no
 re-quantization).  No real weights or downloads in prep/S1; no real-model quality claim beyond the embedded parity
-seam gates.  R79 adds a tuned multi-stream phase-aware scheduler (1 primary + 66 round-robin dedicated phase
+seam gates.  R81 adds a tuned multi-stream phase-aware scheduler (1 primary + 68 round-robin dedicated phase
 lanes) on the 16-dispatch block-8 routing phases: the
 deterministic decode exercise over cap-3 slots gives frozen `decode {hits:512, misses:0, evictions:61,
 lookups:512, prefetches:64, prefetch_hits:64, adaptive_switches:0, epoch_switches:1,
@@ -220,7 +220,7 @@ stream_phase_issues:62, stream_phase_lane1_issues:2, stream_phase_lane2_issues:2
 stream_phase_lane3_issues:2, stream_phase_lane4_issues:2, stream_phase_lane5_issues:2,
 stream_phase_lane6_issues:2, stream_phase_lane7_issues:2, stream_phase_lane8_issues:2,
 stream_phase_lane9_issues:2, stream_phase_lane10_issues:2, stream_phase_lane11_issues:2,
-stream_phase_lane12_issues:2, stream_phase_lane13_issues:2, stream_phase_lane14_issues:2, stream_phase_lane15_issues:2, stream_phase_lane16_issues:2, stream_phase_lane17_issues:2, stream_phase_lane18_issues:2, stream_phase_lane19_issues:2, stream_phase_lane20_issues:2, stream_phase_lane21_issues:2, stream_phase_lane22_issues:2, stream_phase_lane23_issues:2, stream_phase_lane24_issues:2, stream_phase_lane25_issues:2, stream_phase_lane26_issues:2, stream_phase_lane27_issues:2, stream_phase_lane28_issues:2, stream_phase_lane29_issues:2, stream_phase_lane30_issues:2, stream_phase_lane31_issues:2, stream_phase_lane32_issues:0, stream_phase_lane33_issues:0, stream_phase_lane34_issues:0, stream_phase_lane35_issues:0, stream_phase_lane36_issues:0, stream_phase_lane37_issues:0, stream_phase_lane38_issues:0, stream_phase_lane39_issues:0, stream_phase_lane40_issues:0, stream_phase_lane41_issues:0, stream_phase_lane42_issues:0, stream_phase_lane43_issues:0, stream_phase_lane44_issues:0, stream_phase_lane45_issues:0, stream_phase_lane46_issues:0, stream_phase_lane47_issues:0, stream_phase_lane48_issues:0, stream_phase_lane49_issues:0, stream_phase_lane50_issues:0, stream_phase_lane51_issues:0, stream_phase_lane52_issues:0, stream_phase_lane53_issues:0, stream_phase_lane54_issues:0, stream_phase_lane55_issues:0, stream_phase_lane56_issues:0, stream_phase_lane57_issues:0, stream_phase_lane58_issues:0, stream_phase_lane59_issues:0, stream_phase_lane60_issues:0, stream_phase_lane61_issues:0, stream_phase_lane62_issues:0, stream_phase_lane63_issues:0, stream_phase_lane64_issues:0, stream_phase_lane65_issues:0, stream_phase_lane66_issues:0, multi_stream:true, dual_stream:true, phase_aware:true, issues d1=0/d2=0/d3=0,
+stream_phase_lane12_issues:2, stream_phase_lane13_issues:2, stream_phase_lane14_issues:2, stream_phase_lane15_issues:2, stream_phase_lane16_issues:2, stream_phase_lane17_issues:2, stream_phase_lane18_issues:2, stream_phase_lane19_issues:2, stream_phase_lane20_issues:2, stream_phase_lane21_issues:2, stream_phase_lane22_issues:2, stream_phase_lane23_issues:2, stream_phase_lane24_issues:2, stream_phase_lane25_issues:2, stream_phase_lane26_issues:2, stream_phase_lane27_issues:2, stream_phase_lane28_issues:2, stream_phase_lane29_issues:2, stream_phase_lane30_issues:2, stream_phase_lane31_issues:2, stream_phase_lane32_issues:0, stream_phase_lane33_issues:0, stream_phase_lane34_issues:0, stream_phase_lane35_issues:0, stream_phase_lane36_issues:0, stream_phase_lane37_issues:0, stream_phase_lane38_issues:0, stream_phase_lane39_issues:0, stream_phase_lane40_issues:0, stream_phase_lane41_issues:0, stream_phase_lane42_issues:0, stream_phase_lane43_issues:0, stream_phase_lane44_issues:0, stream_phase_lane45_issues:0, stream_phase_lane46_issues:0, stream_phase_lane47_issues:0, stream_phase_lane48_issues:0, stream_phase_lane49_issues:0, stream_phase_lane50_issues:0, stream_phase_lane51_issues:0, stream_phase_lane52_issues:0, stream_phase_lane53_issues:0, stream_phase_lane54_issues:0, stream_phase_lane55_issues:0, stream_phase_lane56_issues:0, stream_phase_lane57_issues:0, stream_phase_lane58_issues:0, stream_phase_lane59_issues:0, stream_phase_lane60_issues:0, stream_phase_lane61_issues:0, stream_phase_lane62_issues:0, stream_phase_lane63_issues:0, stream_phase_lane64_issues:0, stream_phase_lane65_issues:0, stream_phase_lane66_issues:0, stream_phase_lane67_issues:0, stream_phase_lane68_issues:0, multi_stream:true, dual_stream:true, phase_aware:true, issues d1=0/d2=0/d3=0,
 stream_prime_issues:2,
 h2d:64*6316032 = 404226048}`; the cached arm's H2D remains `64*6316032 = 404226048` bytes.  H2D is counted
 exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_s`.
@@ -231,7 +231,7 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   (secondary candidate `/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/lfm3_q4.exl3pack`), sha256
   `70bd0b6c2cab0dd09f732f35b43e7a9b215dac739507df898e187d2b43cb73c0`, bytes `1470208629`.  All selected real
   matrices are K=4 mul1 (`k2=8, cb=2`) EXL3 blobs; per-blob sha256 frozen in
-  `tools/exl3_expert_offload_decode_cache_prefetch_r79.py` `REAL_MATRIX_SELECTION` (26 rows: 12 expert-role
+  `tools/exl3_expert_offload_decode_cache_prefetch_r81.py` `REAL_MATRIX_SELECTION` (26 rows: 12 expert-role
   gate/up/down + 6 dense shared-expert + 4 dense q/o + 4 dense k/v 2048x512; frozen source selection sha256
   `bbac0e5a4f656d4d781f148a690aa885712b8eb9419a81988b0b1134f815a2c3`; no re-quantization, byte-for-byte copy).
 - **Fixture geometry (deterministic canonical QFN/qwen4exp `UHX3PACK` v1):** `hidden_size=2048`,
@@ -267,19 +267,19 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   exact-capacity cap-4 exercise over `{0,1,2,3,0,1,2,3}` (`hits=4, misses=4, evictions=0, h2d=25264128`),
   plus pair-sequence accounting over `[0,0,1,1,2,2,3,3]` (`hits=4, misses=4, evictions=0, h2d=25264128`).
   `used_bytes_max=18948096`.
-- **Arm `prefetch` (R79 multi-stream phase-aware tuned, exact-equivalent):** same pinned host store + cap-3 LRU
+- **Arm `prefetch` (R81 multi-stream phase-aware tuned, exact-equivalent):** same pinned host store + cap-3 LRU
   slot set/slot_bytes/max_cache_bytes + O(1) direct-indexed table `slot_of[blob_idx]`; deterministic tuned
   adaptive lookahead: `initial_lookahead=3`, `min_lookahead=2`, `max_lookahead=3`,
   `initial_epoch_dispatches=16`, `min_epoch_dispatches=8`, `max_epoch_dispatches=32`,
   `adaptive_epoch_dispatches=16`, `stream_priming=true`, `multi_stream=true`, `dual_stream=true`,
-  `phase_aware=true`, `prefetch_streams=67`, `phase_len=16`, `phase_boundary_window=2`,
+  `phase_aware=true`, `prefetch_streams=69`, `phase_len=16`, `phase_boundary_window=2`,
   `policy=multi_stream_phase_aware_tuned_adaptive_window_lru`; at decode start (inside timed region) prime
   `[route[0], route[1], route[2]]` (depth 3 initially) on the primary side stream via async H2D + per-slot
   prefetch-ready events; each dispatch `i` records its slot's last-reader event after compute launch, refills
   `route[i+lookahead]` (clamped to current phase end) on the primary stream if not resident (pick free slot else
   deterministic LRU victim; victim reuse waits on victim last-reader event), or near a phase boundary within
   `min(lookahead, phase_boundary_window)` issues both incoming-phase experts on that boundary's dedicated
-  phase lane (`lane = 1 + (boundary_index % 66)`, round-robin over the 66 phase lanes);
+  phase lane (`lane = 1 + (boundary_index % 68)`, round-robin over the 68 phase lanes);
   then updates adaptive epoch counters (synchronous miss => shrink lookahead toward min 2 and halve epoch down
   to 8; prefetched hit => grow lookahead up to 3 and double epoch up to 32; each change increments
   `lookahead_switches` / `epoch_switches`); next acquire waits on the prefetch-ready event before reading.
@@ -290,7 +290,7 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   stream_phase_lane2_issues:2, stream_phase_lane3_issues:2, stream_phase_lane4_issues:2,
   stream_phase_lane5_issues:2, stream_phase_lane6_issues:2, stream_phase_lane7_issues:2,
   stream_phase_lane8_issues:2, stream_phase_lane9_issues:2, stream_phase_lane10_issues:2,
-  stream_phase_lane11_issues:2, stream_phase_lane12_issues:2, stream_phase_lane13_issues:2, stream_phase_lane14_issues:2, stream_phase_lane15_issues:2, stream_phase_lane16_issues:2, stream_phase_lane17_issues:2, stream_phase_lane18_issues:2, stream_phase_lane19_issues:2, stream_phase_lane20_issues:2, stream_phase_lane21_issues:2, stream_phase_lane22_issues:2, stream_phase_lane23_issues:2, stream_phase_lane24_issues:2, stream_phase_lane25_issues:2, stream_phase_lane26_issues:2, stream_phase_lane27_issues:2, stream_phase_lane28_issues:2, stream_phase_lane29_issues:2, stream_phase_lane30_issues:2, stream_phase_lane31_issues:2, stream_phase_lane32_issues:0, stream_phase_lane33_issues:0, stream_phase_lane34_issues:0, stream_phase_lane35_issues:0, stream_phase_lane36_issues:0, stream_phase_lane37_issues:0, stream_phase_lane38_issues:0, stream_phase_lane39_issues:0, stream_phase_lane40_issues:0, stream_phase_lane41_issues:0, stream_phase_lane42_issues:0, stream_phase_lane43_issues:0, stream_phase_lane44_issues:0, stream_phase_lane45_issues:0, stream_phase_lane46_issues:0, stream_phase_lane47_issues:0, stream_phase_lane48_issues:0, stream_phase_lane49_issues:0, stream_phase_lane50_issues:0, stream_phase_lane51_issues:0, stream_phase_lane52_issues:0, stream_phase_lane53_issues:0, stream_phase_lane54_issues:0, stream_phase_lane55_issues:0, stream_phase_lane56_issues:0, stream_phase_lane57_issues:0, stream_phase_lane58_issues:0, stream_phase_lane59_issues:0, stream_phase_lane60_issues:0, stream_phase_lane61_issues:0, stream_phase_lane62_issues:0, stream_phase_lane63_issues:0, stream_phase_lane64_issues:0, stream_phase_lane65_issues:0, stream_phase_lane66_issues:0,
+  stream_phase_lane11_issues:2, stream_phase_lane12_issues:2, stream_phase_lane13_issues:2, stream_phase_lane14_issues:2, stream_phase_lane15_issues:2, stream_phase_lane16_issues:2, stream_phase_lane17_issues:2, stream_phase_lane18_issues:2, stream_phase_lane19_issues:2, stream_phase_lane20_issues:2, stream_phase_lane21_issues:2, stream_phase_lane22_issues:2, stream_phase_lane23_issues:2, stream_phase_lane24_issues:2, stream_phase_lane25_issues:2, stream_phase_lane26_issues:2, stream_phase_lane27_issues:2, stream_phase_lane28_issues:2, stream_phase_lane29_issues:2, stream_phase_lane30_issues:2, stream_phase_lane31_issues:2, stream_phase_lane32_issues:0, stream_phase_lane33_issues:0, stream_phase_lane34_issues:0, stream_phase_lane35_issues:0, stream_phase_lane36_issues:0, stream_phase_lane37_issues:0, stream_phase_lane38_issues:0, stream_phase_lane39_issues:0, stream_phase_lane40_issues:0, stream_phase_lane41_issues:0, stream_phase_lane42_issues:0, stream_phase_lane43_issues:0, stream_phase_lane44_issues:0, stream_phase_lane45_issues:0, stream_phase_lane46_issues:0, stream_phase_lane47_issues:0, stream_phase_lane48_issues:0, stream_phase_lane49_issues:0, stream_phase_lane50_issues:0, stream_phase_lane51_issues:0, stream_phase_lane52_issues:0, stream_phase_lane53_issues:0, stream_phase_lane54_issues:0, stream_phase_lane55_issues:0, stream_phase_lane56_issues:0, stream_phase_lane57_issues:0, stream_phase_lane58_issues:0, stream_phase_lane59_issues:0, stream_phase_lane60_issues:0, stream_phase_lane61_issues:0, stream_phase_lane62_issues:0, stream_phase_lane63_issues:0, stream_phase_lane64_issues:0, stream_phase_lane65_issues:0, stream_phase_lane66_issues:0, stream_phase_lane67_issues:0, stream_phase_lane68_issues:0,
   multi_stream:true, dual_stream:true,
   phase_aware:true, prefetch_issues_d1:0, prefetch_issues_d2:0, prefetch_issues_d3:0,
   stream_prime_issues:2, h2d:404226048 (=64*6316032)}`,
@@ -308,11 +308,11 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   epoch_switches=1, final_epoch_dispatches=32, final_lookahead=3, phase_boundary_issues=6,
   stream_primary_issues=2, stream_phase_issues=6, stream_phase_lane1_issues=2, stream_phase_lane2_issues=2,
   stream_phase_lane3_issues=2, stream_phase_lane4_issues=0, stream_phase_lane5_issues=0,
-  stream_phase_lane6_issues=0, stream_phase_lane7_issues=0, stream_phase_lane8_issues=0, stream_phase_lane9_issues=0, stream_phase_lane10_issues=0, stream_phase_lane11_issues=0, stream_phase_lane12_issues=0, stream_phase_lane13_issues=0, stream_phase_lane14_issues=0, stream_phase_lane15_issues=0, stream_phase_lane16_issues=0, stream_phase_lane17_issues=0, stream_phase_lane18_issues=0, stream_phase_lane19_issues=0, stream_phase_lane20_issues=0, stream_phase_lane21_issues=0, stream_phase_lane22_issues=0, stream_phase_lane23_issues=0, stream_phase_lane24_issues=0, stream_phase_lane25_issues=0, stream_phase_lane26_issues=0, stream_phase_lane27_issues=0, stream_phase_lane28_issues=0, stream_phase_lane29_issues=0, stream_phase_lane30_issues=0, stream_phase_lane31_issues=0, stream_phase_lane32_issues=0, stream_phase_lane33_issues=0, stream_phase_lane34_issues=0, stream_phase_lane35_issues=0, stream_phase_lane36_issues=0, stream_phase_lane37_issues=0, stream_phase_lane38_issues=0, stream_phase_lane39_issues=0, stream_phase_lane40_issues=0, stream_phase_lane41_issues=0, stream_phase_lane42_issues=0, stream_phase_lane43_issues=0, stream_phase_lane44_issues=0, stream_phase_lane45_issues=0, stream_phase_lane46_issues=0, stream_phase_lane47_issues=0, stream_phase_lane48_issues=0, stream_phase_lane49_issues=0, stream_phase_lane50_issues=0, stream_phase_lane51_issues=0, stream_phase_lane52_issues=0, stream_phase_lane53_issues=0, stream_phase_lane54_issues=0, stream_phase_lane55_issues=0, stream_phase_lane56_issues=0, stream_phase_lane57_issues=0, stream_phase_lane58_issues=0, stream_phase_lane59_issues=0, stream_phase_lane60_issues=0, stream_phase_lane61_issues=0, stream_phase_lane62_issues=0, stream_phase_lane63_issues=0, stream_phase_lane64_issues=0, stream_phase_lane65_issues=0, stream_phase_lane66_issues=0, multi_stream=true, dual_stream=true, phase_aware=true, prime=2,
+  stream_phase_lane6_issues=0, stream_phase_lane7_issues=0, stream_phase_lane8_issues=0, stream_phase_lane9_issues=0, stream_phase_lane10_issues=0, stream_phase_lane11_issues=0, stream_phase_lane12_issues=0, stream_phase_lane13_issues=0, stream_phase_lane14_issues=0, stream_phase_lane15_issues=0, stream_phase_lane16_issues=0, stream_phase_lane17_issues=0, stream_phase_lane18_issues=0, stream_phase_lane19_issues=0, stream_phase_lane20_issues=0, stream_phase_lane21_issues=0, stream_phase_lane22_issues=0, stream_phase_lane23_issues=0, stream_phase_lane24_issues=0, stream_phase_lane25_issues=0, stream_phase_lane26_issues=0, stream_phase_lane27_issues=0, stream_phase_lane28_issues=0, stream_phase_lane29_issues=0, stream_phase_lane30_issues=0, stream_phase_lane31_issues=0, stream_phase_lane32_issues=0, stream_phase_lane33_issues=0, stream_phase_lane34_issues=0, stream_phase_lane35_issues=0, stream_phase_lane36_issues=0, stream_phase_lane37_issues=0, stream_phase_lane38_issues=0, stream_phase_lane39_issues=0, stream_phase_lane40_issues=0, stream_phase_lane41_issues=0, stream_phase_lane42_issues=0, stream_phase_lane43_issues=0, stream_phase_lane44_issues=0, stream_phase_lane45_issues=0, stream_phase_lane46_issues=0, stream_phase_lane47_issues=0, stream_phase_lane48_issues=0, stream_phase_lane49_issues=0, stream_phase_lane50_issues=0, stream_phase_lane51_issues=0, stream_phase_lane52_issues=0, stream_phase_lane53_issues=0, stream_phase_lane54_issues=0, stream_phase_lane55_issues=0, stream_phase_lane56_issues=0, stream_phase_lane57_issues=0, stream_phase_lane58_issues=0, stream_phase_lane59_issues=0, stream_phase_lane60_issues=0, stream_phase_lane61_issues=0, stream_phase_lane62_issues=0, stream_phase_lane63_issues=0, stream_phase_lane64_issues=0, stream_phase_lane65_issues=0, stream_phase_lane66_issues=0, stream_phase_lane67_issues=0, stream_phase_lane68_issues=0, multi_stream=true, dual_stream=true, phase_aware=true, prime=2,
   issues d1=d2=d3=0`.  With `SKIP_PHASE_AWARENESS` the same exercise degrades to plain adaptive refill
   (`hits=62, misses=2, evictions=9, prefetches=10, phase_boundary_issues=0, h2d=10*6316032`) so the parity
   check fails rc=1; with `SKIP_MULTI_STREAM` all phase issues collapse onto lane 1 (`lane1=6, lane2=0,
-  lane3=0, lane4=0, lane5=0, lane6=0, lane7=0, lane8=0, lane9=0, lane10=0, lane11=0, lane12=0, lane13=0, lane14=0, lane15=0, lane16=0, lane17=0, lane18=0, lane19=0, lane20=0, lane21=0, lane22=0, lane23=0, lane24=0, lane25=0, lane26=0, lane27=0, lane28=0, lane29=0, lane30=0, lane31=0, lane32=0, lane33=0, lane34=0, lane35=0, lane36=0, lane37=0, lane38=0, lane39=0, lane40=0, lane41=0, lane42=0, lane43=0, lane44=0, lane45=0, lane46=0, lane47=0, lane48=0, lane49=0, lane50=0, lane51=0, lane52=0, lane53=0, lane54=0, lane55=0, lane56=0, lane57=0, lane58=0, lane59=0, lane60=0, lane61=0, lane62=0, lane63=0, lane64=0, lane65=0, lane66=0`) so the parity multi-stream lane check fails rc=1; with `SKIP_DUAL_STREAM` all issues land on the
+  lane3=0, lane4=0, lane5=0, lane6=0, lane7=0, lane8=0, lane9=0, lane10=0, lane11=0, lane12=0, lane13=0, lane14=0, lane15=0, lane16=0, lane17=0, lane18=0, lane19=0, lane20=0, lane21=0, lane22=0, lane23=0, lane24=0, lane25=0, lane26=0, lane27=0, lane28=0, lane29=0, lane30=0, lane31=0, lane32=0, lane33=0, lane34=0, lane35=0, lane36=0, lane37=0, lane38=0, lane39=0, lane40=0, lane41=0, lane42=0, lane43=0, lane44=0, lane45=0, lane46=0, lane47=0, lane48=0, lane49=0, lane50=0, lane51=0, lane52=0, lane53=0, lane54=0, lane55=0, lane56=0, lane57=0, lane58=0, lane59=0, lane60=0, lane61=0, lane62=0, lane63=0, lane64=0, lane65=0, lane66=0, lane67=0, lane68=0`) so the parity multi-stream lane check fails rc=1; with `SKIP_DUAL_STREAM` all issues land on the
   primary lane (`stream_primary_issues=8, stream_phase_issues=0`) so the parity dual-stream check fails rc=1
   (parity-visible planted teeth).
 
@@ -342,7 +342,7 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   `max_epoch_dispatches=32`, `adaptive_epoch_dispatches=16`, `final_epoch_dispatches=32`,
   `final_lookahead=3`, `epoch_switches=1`, `phase_len=16`, `phase_boundary_window=2`,
   `stream_priming=true`, `multi_stream=true`, `dual_stream=true`, `phase_aware=true`,
-  `prefetch_streams=67`,
+  `prefetch_streams=69`,
   `hitpath=direct_indexed_slot_of`, `prefetch_stream=true`) and aggregate counters exact (`decode_hits=512,
   decode_misses=0, decode_evictions=61, decode_lookups=512, decode_prefetches=64, decode_prefetch_hits=64,
   adaptive_switches=0, decode_prefetch_issues_d1=0, decode_prefetch_issues_d2=0, decode_prefetch_issues_d3=0,
@@ -353,7 +353,7 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   decode_stream_phase_lane6_issues=2, decode_stream_phase_lane7_issues=2,
   decode_stream_phase_lane8_issues=2, decode_stream_phase_lane9_issues=2,
   decode_stream_phase_lane10_issues=2, decode_stream_phase_lane11_issues=2,
-  decode_stream_phase_lane12_issues=2, decode_stream_phase_lane13_issues=2, decode_stream_phase_lane14_issues=2, decode_stream_phase_lane15_issues=2, decode_stream_phase_lane16_issues=2, decode_stream_phase_lane17_issues=2, decode_stream_phase_lane18_issues=2, decode_stream_phase_lane19_issues=2, decode_stream_phase_lane20_issues=2, decode_stream_phase_lane21_issues=2, decode_stream_phase_lane22_issues=2, decode_stream_phase_lane23_issues=2, decode_stream_phase_lane24_issues=2, decode_stream_phase_lane25_issues=2, decode_stream_phase_lane26_issues=2, decode_stream_phase_lane27_issues=2, decode_stream_phase_lane28_issues=2, decode_stream_phase_lane29_issues=2, decode_stream_phase_lane30_issues=2, decode_stream_phase_lane31_issues=2, decode_stream_phase_lane32_issues=0, decode_stream_phase_lane33_issues=0, decode_stream_phase_lane34_issues=0, decode_stream_phase_lane35_issues=0, decode_stream_phase_lane36_issues=0, decode_stream_phase_lane37_issues=0, decode_stream_phase_lane38_issues=0, decode_stream_phase_lane39_issues=0, decode_stream_phase_lane40_issues=0, decode_stream_phase_lane41_issues=0, decode_stream_phase_lane42_issues=0, decode_stream_phase_lane43_issues=0, decode_stream_phase_lane44_issues=0, decode_stream_phase_lane45_issues=0, decode_stream_phase_lane46_issues=0, decode_stream_phase_lane47_issues=0, decode_stream_phase_lane48_issues=0, decode_stream_phase_lane49_issues=0, decode_stream_phase_lane50_issues=0, decode_stream_phase_lane51_issues=0, decode_stream_phase_lane52_issues=0, decode_stream_phase_lane53_issues=0, decode_stream_phase_lane54_issues=0, decode_stream_phase_lane55_issues=0, decode_stream_phase_lane56_issues=0, decode_stream_phase_lane57_issues=0, decode_stream_phase_lane58_issues=0, decode_stream_phase_lane59_issues=0, stream_phase_lane60_issues=0, stream_phase_lane61_issues=0, stream_phase_lane62_issues=0, stream_phase_lane63_issues=0, stream_phase_lane64_issues=0, stream_phase_lane65_issues=0, stream_phase_lane66_issues=0, stream_phase_lane55_issues=0, stream_phase_lane56_issues=0, stream_phase_lane57_issues=0, stream_phase_lane58_issues=0, stream_phase_lane59_issues=0,
+  decode_stream_phase_lane12_issues=2, decode_stream_phase_lane13_issues=2, decode_stream_phase_lane14_issues=2, decode_stream_phase_lane15_issues=2, decode_stream_phase_lane16_issues=2, decode_stream_phase_lane17_issues=2, decode_stream_phase_lane18_issues=2, decode_stream_phase_lane19_issues=2, decode_stream_phase_lane20_issues=2, decode_stream_phase_lane21_issues=2, decode_stream_phase_lane22_issues=2, decode_stream_phase_lane23_issues=2, decode_stream_phase_lane24_issues=2, decode_stream_phase_lane25_issues=2, decode_stream_phase_lane26_issues=2, decode_stream_phase_lane27_issues=2, decode_stream_phase_lane28_issues=2, decode_stream_phase_lane29_issues=2, decode_stream_phase_lane30_issues=2, decode_stream_phase_lane31_issues=2, decode_stream_phase_lane32_issues=0, decode_stream_phase_lane33_issues=0, decode_stream_phase_lane34_issues=0, decode_stream_phase_lane35_issues=0, decode_stream_phase_lane36_issues=0, decode_stream_phase_lane37_issues=0, decode_stream_phase_lane38_issues=0, decode_stream_phase_lane39_issues=0, decode_stream_phase_lane40_issues=0, decode_stream_phase_lane41_issues=0, decode_stream_phase_lane42_issues=0, decode_stream_phase_lane43_issues=0, decode_stream_phase_lane44_issues=0, decode_stream_phase_lane45_issues=0, decode_stream_phase_lane46_issues=0, decode_stream_phase_lane47_issues=0, decode_stream_phase_lane48_issues=0, decode_stream_phase_lane49_issues=0, decode_stream_phase_lane50_issues=0, decode_stream_phase_lane51_issues=0, decode_stream_phase_lane52_issues=0, decode_stream_phase_lane53_issues=0, decode_stream_phase_lane54_issues=0, decode_stream_phase_lane55_issues=0, decode_stream_phase_lane56_issues=0, decode_stream_phase_lane57_issues=0, decode_stream_phase_lane58_issues=0, decode_stream_phase_lane59_issues=0, stream_phase_lane60_issues=0, stream_phase_lane61_issues=0, stream_phase_lane62_issues=0, stream_phase_lane63_issues=0, stream_phase_lane64_issues=0, stream_phase_lane65_issues=0, stream_phase_lane66_issues=0, stream_phase_lane67_issues=0, stream_phase_lane68_issues=0, stream_phase_lane55_issues=0, stream_phase_lane56_issues=0, stream_phase_lane57_issues=0, stream_phase_lane58_issues=0, stream_phase_lane59_issues=0,
   decode_h2d_bytes=404226048, h2d_bytes_exact=true`,
   `used_bytes_max=18948096`).
 - **Fail-closed negctls (named):**
@@ -365,15 +365,15 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   - Planted compile macros (12 binaries, each MUST exit **rc=1**):
     `STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_ALLOW_SHORT_STAGED_BLOB`,
     `...SKIP_CROSS_ARM_PARITY`, `...SKIP_REPEAT_BITWISE`, `...SKIP_UNIFORM_GUARDS`, `...SKIP_DEQUANT_ONCE`,
-    `STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW`,
+    `STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW`,
     `...SKIP_PREFETCH_HIT_ACCOUNTING`, `...SKIP_ADAPTIVE_LOOKAHEAD`, `...SKIP_ADAPTIVE_EPOCH_TUNING`,
     `...SKIP_PHASE_AWARENESS`, `...SKIP_DUAL_STREAM`, `...SKIP_MULTI_STREAM`.
   - **Parity-visible teeth:** each planted binary is run in `--mode parity` on node2 planted phase.
     `SKIP_PHASE_AWARENESS` disables the phase-boundary pair preload and intra-phase clamp, which changes the
-    R79 multi-stream phase-aware parity exercise (`hits 64->62, misses 0->2, evictions 5->9, prefetches 8->10,
+    R81 multi-stream phase-aware parity exercise (`hits 64->62, misses 0->2, evictions 5->9, prefetches 8->10,
     phase_boundary_issues 6->0, h2d 8->10 blob`) and fails `prefetch_phase_boundary_ok` (`parity rc=1`);
-    `SKIP_MULTI_STREAM` collapses the sixty-six dedicated phase lanes onto lane 1 (`lane1 2->6, lane2 2->0,
-    lane3 2->0, lane4 2->0, lane5 2->0, lane6 2->0, lane7 2->0, lane8 2->0, lane9 2->0, lane10 2->0, lane11 2->0, lane12 2->0, lane13 2->0, lane14 2->0, lane15 2->0, lane16 2->0, lane17 2->0, lane18 2->0, lane19 2->0, lane20 2->0, lane21 2->0, lane22 2->0, lane23 2->0, lane24 2->0, lane25 2->0, lane26 2->0, lane27 2->0, lane28 2->0, lane29 2->0, lane30 2->0, lane31 2->0, lane32 0->0, lane33 0->0, lane34 0->0, lane35 0->0, lane36 0->0, lane37 0->0, lane38 0->0, lane39 0->0, lane40 0->0, lane41 0->0, lane42 0->0, lane43 0->0, lane44 0->0, lane45 0->0, lane46 0->0, lane47 0->0, lane48 0->0, lane49 0->0, lane50 0->0, lane51 0->0, lane52 0->0, lane53 0->0, lane54 0->0, lane55 0->0, lane56 0->0, lane57 0->0, lane58 0->0, lane59 0->0, lane60 0->0, lane61 0->0, lane62 0->0, lane63 0->0, lane64 0->0, lane65 0->0, lane66 0->0`) and fails `prefetch_phase_boundary_ok` (`parity rc=1`); `SKIP_DUAL_STREAM` collapses all
+    `SKIP_MULTI_STREAM` collapses the sixty-eight dedicated phase lanes onto lane 1 (`lane1 2->6, lane2 2->0,
+    lane3 2->0, lane4 2->0, lane5 2->0, lane6 2->0, lane7 2->0, lane8 2->0, lane9 2->0, lane10 2->0, lane11 2->0, lane12 2->0, lane13 2->0, lane14 2->0, lane15 2->0, lane16 2->0, lane17 2->0, lane18 2->0, lane19 2->0, lane20 2->0, lane21 2->0, lane22 2->0, lane23 2->0, lane24 2->0, lane25 2->0, lane26 2->0, lane27 2->0, lane28 2->0, lane29 2->0, lane30 2->0, lane31 2->0, lane32 0->0, lane33 0->0, lane34 0->0, lane35 0->0, lane36 0->0, lane37 0->0, lane38 0->0, lane39 0->0, lane40 0->0, lane41 0->0, lane42 0->0, lane43 0->0, lane44 0->0, lane45 0->0, lane46 0->0, lane47 0->0, lane48 0->0, lane49 0->0, lane50 0->0, lane51 0->0, lane52 0->0, lane53 0->0, lane54 0->0, lane55 0->0, lane56 0->0, lane57 0->0, lane58 0->0, lane59 0->0, lane60 0->0, lane61 0->0, lane62 0->0, lane63 0->0, lane64 0->0, lane65 0->0, lane66 0->0, lane67 0->0, lane68 0->0`) and fails `prefetch_phase_boundary_ok` (`parity rc=1`); `SKIP_DUAL_STREAM` collapses all
     streams to the primary lane (`stream_primary_issues 2->8, stream_phase_issues 6->0`) and fails
     `prefetch_phase_boundary_ok` (`parity rc=1`);
     `SKIP_ADAPTIVE_LOOKAHEAD` disables prefetch issuing (frozen counters fail);
@@ -404,7 +404,7 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
 - **Gate receipt validator fail-closed:** validates gate/mode/pass_class, fixture real-source identity (frozen
   W1 source pack sha256/bytes + selection identity sha256 + real_source_verified true + mock_source false +
   double-build deterministic), model_config/fixed_config, frozen expert blob manifest, parity thresholds/
-  repeat/cross-arm/cached/prefetch/cache parity+LRU+adaptive-prefetch counters/4 rows + R79 multi-stream
+  repeat/cross-arm/cached/prefetch/cache parity+LRU+adaptive-prefetch counters/4 rows + R81 multi-stream
   phase-aware tuned parity exercises, 15 runtime negctls, DECODE-ONLY measure fixed decode config/counters/H2D
   exact/cache cap-3 config & frozen counters/prefetch cache cap-3 multi-stream phase-aware tuned config & frozen
   counters/comparison, planted rc=1 list, switches 852, doc citations, prevalidation block (full_compile,
@@ -422,11 +422,11 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
   libhipblas negctl, parallel setup (`setup_s`/`threads`, jobs capped <= 6), host-only literal
   planted-macro rc1 smoke (12/12), and `compile_jobs` (`id`, `n_tu`, `est_wall_s`, `s1_receipt`, `cmd`, `cwd`)
   reported for the node2 pack-queue full_compile BUILD job (25 TUs: 12 core + probe + 12 planted; 13 binaries),
-  with base source sha `feea76b3fc6e327d5dceff530d1183a5b462e6b2` and actual current HEAD
+  with base source sha `3ed2515c69cab4c527b03a4ce1d743ca0edd557d` and actual current HEAD
   commit `source_head` (`git rev-parse HEAD` recorded at receipt time) recorded in the receipt and
   compile_jobs.  S1 receipt is `ok:true`, `compile_mode:"lightweight_node3_prevalidation"`,
   `admission_ready:false`; it is sha-bound and copied to
-  `~/scratch/unbiased-halo/6ed632-expert-offload-decode-cache-prefetch-r79/prevalidation/<tool_sha>.json`
+  `~/scratch/unbiased-halo/80725a-expert-offload-decode-cache-prefetch-r81/prevalidation/<tool_sha>.json`
   + `~/house/receipts/prevalidation/<tool_sha>.json`.
 - **S2 (node2 authoritative):** BUILD-slot `full_compile` prevalidation (`--prevalidate --window-ack <GO-id>`)
   + clean MEASURE gate (`--stage all --window-ack <GO-id>`); requires cold review APPROVE first.
@@ -435,8 +435,8 @@ exactly (misses + prefetches) and reported separately from `load_s`/`decode_tok_
 
 ```
 # node2 S1 prevalidation via node2-run.py --mode script (mock source; no GPU/real weights; compile-only hipcc + host-only planted smoke)
-python3 tools/exl3_expert_offload_decode_cache_prefetch_r79_prevalidate.py
+python3 tools/exl3_expert_offload_decode_cache_prefetch_r81_prevalidate.py
 
 # node2 cold-review-gated gate (real W1 source pack read-only; driver-owned isolation)
-python3 tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py --window-ack <GO-id> --stage all --gate-out <gate-out>
+python3 tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py --window-ack <GO-id> --stage all --gate-out <gate-out>
 ```

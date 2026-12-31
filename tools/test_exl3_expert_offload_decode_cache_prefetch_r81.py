@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for card 6ed632 (exl3-expert-offload-decode-cache-prefetch-r79) fixture/selection/validator (no GPU, no downloads)."""
+"""Unit tests for card 80725a (exl3-expert-offload-decode-cache-prefetch-r81) fixture/selection/validator (no GPU, no downloads)."""
 from __future__ import annotations
 import copy, pathlib, sys, tempfile, unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-import exl3_expert_offload_decode_cache_prefetch_r79 as V  # noqa: E402
+import exl3_expert_offload_decode_cache_prefetch_r81 as V  # noqa: E402
 
 
 def _sha_live(rel):
@@ -118,6 +118,8 @@ def good_receipt() -> dict:
         "stream_phase_lane64_issues": 0,
         "stream_phase_lane65_issues": 0,
         "stream_phase_lane66_issues": 0,
+        "stream_phase_lane67_issues": 0,
+        "stream_phase_lane68_issues": 0,
             "multi_stream": name == "prefetch",
             "dual_stream": name == "prefetch",
             "phase_aware": name == "prefetch",
@@ -238,6 +240,8 @@ def good_receipt() -> dict:
         "prefetch_phase_boundary_stream_phase_lane64_issues": 0,
         "prefetch_phase_boundary_stream_phase_lane65_issues": 0,
         "prefetch_phase_boundary_stream_phase_lane66_issues": 0,
+        "prefetch_phase_boundary_stream_phase_lane67_issues": 0,
+        "prefetch_phase_boundary_stream_phase_lane68_issues": 0,
         "prefetch_phase_boundary_multi_stream": True,
         "prefetch_phase_boundary_dual_stream": True,
         "prefetch_phase_boundary_phase_aware": True,
@@ -256,8 +260,8 @@ def good_receipt() -> dict:
         "rows_detail": rows_detail,
     }
     prereg_sha = V.sha256_file(V.PREREG) if V.PREREG.is_file() else None
-    driver_sha = _sha_live("tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py")
-    probe_sha = _sha_live("tools/exl3_expert_offload_decode_cache_prefetch_r79_probe.cu")
+    driver_sha = _sha_live("tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py")
+    probe_sha = _sha_live("tools/exl3_expert_offload_decode_cache_prefetch_r81_probe.cu")
     return {
         "ok": True, "gate": V.EXPECTED_GATE, "mode": "MEASURE",
         "pack_sha256": V.EXPECTED_MOCK_FIXTURE_SHA256,
@@ -313,7 +317,7 @@ def good_receipt() -> dict:
                 "final_lookahead": 3,
                 "epoch_switches": 1, "stream_priming": True,
                 "hitpath": "direct_indexed_slot_of", "prefetch_stream": True,
-                "multi_stream": True, "dual_stream": True, "phase_aware": True, "prefetch_streams": 67,
+                "multi_stream": True, "dual_stream": True, "phase_aware": True, "prefetch_streams": 69,
                 "decode_stream_primary_issues": 2, "decode_stream_phase_issues": 62,
                 "decode_stream_phase_lane1_issues": 2,
                 "decode_stream_phase_lane2_issues": 2,
@@ -381,6 +385,8 @@ def good_receipt() -> dict:
                 "decode_stream_phase_lane64_issues": 0,
                 "decode_stream_phase_lane65_issues": 0,
                 "decode_stream_phase_lane66_issues": 0,
+                "decode_stream_phase_lane67_issues": 0,
+                "decode_stream_phase_lane68_issues": 0,
                 "used_bytes_max": 3 * 6316032,
                 "decode_hits": 512, "decode_misses": 0, "decode_evictions": 61, "decode_lookups": 512,
                 "decode_prefetches": 64, "decode_prefetch_hits": 64,
@@ -674,6 +680,8 @@ class TestExpertOffloadBench(unittest.TestCase):
             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane64_issues=5),
             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane65_issues=5),
             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane66_issues=5),
+            lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane67_issues=5),
+            lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane68_issues=5),
             lambda d: d["parity"]["parity_block"].update(
                 prefetch_phase_boundary_stream_phase_lane7_issues=1),
             lambda d: d["parity"]["parity_block"].update(
@@ -771,7 +779,7 @@ class TestExpertOffloadBench(unittest.TestCase):
             lambda d: d["doc_citations"].update({"pass": False}),
             lambda d: d["prevalidation"].update(admission_ready=False),
             lambda d: d["prevalidation"].update(compile_mode="lightweight_node3_prevalidation"),
-            lambda d: d["prevalidation"]["source_identity"].update({"tools/exl3_expert_offload_decode_cache_prefetch_r79.py": "0" * 64}),
+            lambda d: d["prevalidation"]["source_identity"].update({"tools/exl3_expert_offload_decode_cache_prefetch_r81.py": "0" * 64}),
             lambda d: d["prevalidation"]["binaries"].popitem(),
             lambda d: d["prevalidation"].pop("hipcc_compile_only"),
             lambda d: d["prevalidation"]["hipcc_compile_only"].update(probe_sha256="0" * 64),
@@ -872,7 +880,7 @@ class TestExpertOffloadBench(unittest.TestCase):
         self.assertFalse(V.validate_measure_receipt_obj(bad4)[0])
 
     def test_r24_phase_boundary_hybrid_counters_and_config_refused(self):
-        # R79 regression: multi-stream phase-aware adaptive-window arm frozen counters
+        # R81 regression: multi-stream phase-aware adaptive-window arm frozen counters
         # (hits=512, misses=0, evictions=61, lookups=512, prefetches=64, prefetch_hits=64,
         # adaptive_switches=0, epoch_switches=1, final_epoch_dispatches=32, final_lookahead=3,
         # phase_boundary_issues=62, issues d1=0/d2=0/d3=0, prime=2, h2d=64*blob=404226048) and cache config

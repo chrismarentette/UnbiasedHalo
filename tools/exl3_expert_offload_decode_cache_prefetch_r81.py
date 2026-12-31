@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real-W1-blob QFN/qwen4exp expert_layouts forged-upstream MoE expert-cache path MEASURE harness
-(card 6ed632, exl3-expert-offload-decode-cache-prefetch-r79).  NO downloads; real on-hand W1 LFM3 EXL3 weights read-only.
+(card 80725a, exl3-expert-offload-decode-cache-prefetch-r81).  NO downloads; real on-hand W1 LFM3 EXL3 weights read-only.
 
 Builds the deterministic canonical QFN/qwen4exp expert_layouts v8 uniform K=4 mul1 fixture from the REAL on-hand
 W1 LFM3 dense-EXL3 pack (`lfm3_q4.exl3pack`, frozen sha256/bytes, 26 selected real matrix blobs byte-copied with
@@ -9,11 +9,11 @@ mock-source fixture (sha eadb42b9...) exists ONLY for node3 dry-run/prevalidatio
 the real fixture sha256 is computed/double-build-checked at gate time and the gate validator requires
 real_source_verified=true + mock_source=false.  Adds the forged upstream expert-offload/MoE cache arm: pinned host
 real-blob store + bounded per-expert-sized GPU slots (cap-3 x 6316032 B) with deterministic LRU, lazy warmup,
-hit/miss/eviction accounting and H2D counted only on misses.  R79 adds the exact-equivalent viginti-sex-viginti-lane multi-stream
+hit/miss/eviction accounting and H2D counted only on misses.  R81 adds the exact-equivalent viginti-octo-viginti-lane multi-stream
 phase-aware tuned prefetch scheduling arm: O(1) direct-indexed slot table on the hit path + deterministic
 adaptive lookahead window (stream-primed depth-3 start, growing/shrinking within [2,3] over tuned epochs
-[8,32] starting at 16) with sixty-seven prefetch streams (1 primary + 66 dedicated phase lanes assigned round-robin
-per phase boundary, `lane = 1 + (boundary_index % 66)`) and a bounded phase-aware pair preload: on the
+[8,32] starting at 16) with sixty-nine prefetch streams (1 primary + 68 dedicated phase lanes assigned round-robin
+per phase boundary, `lane = 1 + (boundary_index % 68)`) and a bounded phase-aware pair preload: on the
 block-8 x 2-layer routing the dispatch stream forms 16-dispatch phases with a constant routed-expert pair;
 within min(lookahead, 2) dispatches of a phase boundary the scheduler issues both incoming-phase experts
 (phase_boundary_issues accounting, distance 1..2) on the boundary's dedicated phase lane overlapped with
@@ -52,8 +52,8 @@ import exl3_pack as X  # noqa: E402
 import exl3_qfn_model_attach as A  # noqa: E402
 import exl3_qfn_validate as Q  # noqa: E402
 
-EXPECTED_GATE = "exl3-expert-offload-decode-cache-prefetch-r79"
-PREREG = ROOT / "docs" / "EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_PREREG.md"
+EXPECTED_GATE = "exl3-expert-offload-decode-cache-prefetch-r81"
+PREREG = ROOT / "docs" / "EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_PREREG.md"
 CACHE_CONFIG = {
     "max_slots": 3, "slot_bytes": 6316032, "max_cache_bytes": 3 * 6316032,
     "policy": "lru_deterministic", "store": "pinned_host_full_4_experts_real_w1_blobs",
@@ -78,7 +78,7 @@ PREFETCH_CONFIG = {
     "decode_prefetch_issues_d1": 0,
     "decode_prefetch_issues_d2": 0, "decode_prefetch_issues_d3": 0,
     "decode_stream_prime_issues": 2, "decode_phase_boundary_issues": 62,
-    "multi_stream": True, "dual_stream": True, "phase_aware": True, "prefetch_streams": 67,
+    "multi_stream": True, "dual_stream": True, "phase_aware": True, "prefetch_streams": 69,
     "decode_stream_primary_issues": 2, "decode_stream_phase_issues": 62,
     "decode_stream_phase_lane1_issues": 2, "decode_stream_phase_lane2_issues": 2,
     "decode_stream_phase_lane3_issues": 2, "decode_stream_phase_lane4_issues": 2,
@@ -137,6 +137,8 @@ PREFETCH_CONFIG = {
     "decode_stream_phase_lane64_issues": 0,
     "decode_stream_phase_lane65_issues": 0,
     "decode_stream_phase_lane66_issues": 0,
+    "decode_stream_phase_lane67_issues": 0,
+    "decode_stream_phase_lane68_issues": 0,
     "decode_stream_phase_lane19_issues": 2,
     "decode_stream_phase_lane18_issues": 2,
     "phase_boundary_stream_phase_lane1_issues": 2, "phase_boundary_stream_phase_lane2_issues": 2,
@@ -196,6 +198,8 @@ PREFETCH_CONFIG = {
     "phase_boundary_stream_phase_lane64_issues": 0,
     "phase_boundary_stream_phase_lane65_issues": 0,
     "phase_boundary_stream_phase_lane66_issues": 0,
+    "phase_boundary_stream_phase_lane67_issues": 0,
+    "phase_boundary_stream_phase_lane68_issues": 0,
     "phase_boundary_stream_phase_lane19_issues": 0,
     "phase_boundary_stream_phase_lane18_issues": 0,
     "parity_pair_hits": 8, "parity_pair_misses": 0, "parity_pair_prefetches": 4,
@@ -231,7 +235,7 @@ PSI_ABORT = 5.0
 MEM_ABORT_GIB = 2.0
 GPU_FLOOR_PCT = 20.0
 GPU_ACTIVE_RATIO_MIN = 0.5
-VALIDATOR_VERSION = "exl3-expert-offload-decode-cache-prefetch-r79-prevalidate-v1"
+VALIDATOR_VERSION = "exl3-expert-offload-decode-cache-prefetch-r81-prevalidate-v1"
 
 # Real on-hand source pack (node2 W1 LFM3 dense-EXL3 canonical pack; NO downloads).
 REAL_SOURCE_PACK_CANDIDATES = [
@@ -263,7 +267,7 @@ FIXED_CONFIG = {
     "prefetch_decode_phase_boundary_issues": 62,
     "prefetch_phase_boundary_seq_len": 64,
     "prefetch_multi_stream": True, "prefetch_dual_stream": True, "prefetch_phase_aware": True,
-    "prefetch_streams": 67,
+    "prefetch_streams": 69,
     "prefetch_decode_stream_primary_issues": 2, "prefetch_decode_stream_phase_issues": 62,
     "prefetch_decode_stream_phase_lane1_issues": 2,
     "prefetch_decode_stream_phase_lane2_issues": 2,
@@ -329,6 +333,8 @@ FIXED_CONFIG = {
     "prefetch_decode_stream_phase_lane64_issues": 0,
     "prefetch_decode_stream_phase_lane65_issues": 0,
     "prefetch_decode_stream_phase_lane66_issues": 0,
+    "prefetch_decode_stream_phase_lane67_issues": 0,
+    "prefetch_decode_stream_phase_lane68_issues": 0,
     "prefetch_decode_stream_phase_lane19_issues": 2,
     "prefetch_decode_stream_phase_lane18_issues": 2,
     "parity_dispatches_total": 32,
@@ -637,23 +643,23 @@ PLANTED_NEGCTLS = [
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_REPEAT_BITWISE",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_UNIFORM_GUARDS",
     "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_LOOKAHEAD",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_DUAL_STREAM",
-    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_MULTI_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_LOOKAHEAD",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_DUAL_STREAM",
+    "STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_MULTI_STREAM",
 ]
-EXPECTED_BINARIES = ["exl3_expert_offload_decode_cache_prefetch_r79_probe"] + [f"neg_{m}" for m in PLANTED_NEGCTLS]
+EXPECTED_BINARIES = ["exl3_expert_offload_decode_cache_prefetch_r81_probe"] + [f"neg_{m}" for m in PLANTED_NEGCTLS]
 BASELINE_FILES = [
-    # new card 6ed632 files
-    "tools/exl3_expert_offload_decode_cache_prefetch_r79.py",
-    "tools/exl3_expert_offload_decode_cache_prefetch_r79_probe.cu",
-    "tools/exl3_expert_offload_decode_cache_prefetch_r79_phase.py",
-    "tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py",
-    "tools/exl3_expert_offload_decode_cache_prefetch_r79_prevalidate.py",
-    "tools/test_exl3_expert_offload_decode_cache_prefetch_r79.py",
+    # new card 80725a files
+    "tools/exl3_expert_offload_decode_cache_prefetch_r81.py",
+    "tools/exl3_expert_offload_decode_cache_prefetch_r81_probe.cu",
+    "tools/exl3_expert_offload_decode_cache_prefetch_r81_phase.py",
+    "tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py",
+    "tools/exl3_expert_offload_decode_cache_prefetch_r81_prevalidate.py",
+    "tools/test_exl3_expert_offload_decode_cache_prefetch_r81.py",
     # prior R59 card files (read-only; R59 sex-viginti-lane multi-stream phase-aware tuned prefetch arm + frozen R59 PREREG)
     "tools/exl3_expert_offload_decode_cache_prefetch_r59.py",
     "tools/exl3_expert_offload_decode_cache_prefetch_r59_probe.cu",
@@ -867,7 +873,7 @@ THRESHOLDS = {
     "prefetch_phase_boundary_issues": 6,
     "prefetch_phase_boundary_prime_issues": 2,
     "prefetch_multi_stream": True, "prefetch_dual_stream": True, "prefetch_phase_aware": True,
-    "prefetch_streams": 67,
+    "prefetch_streams": 69,
     "prefetch_decode_stream_primary_issues": 2, "prefetch_decode_stream_phase_issues": 62,
     "prefetch_decode_stream_phase_lane1_issues": 2,
     "prefetch_decode_stream_phase_lane2_issues": 2,
@@ -933,6 +939,8 @@ THRESHOLDS = {
     "prefetch_decode_stream_phase_lane64_issues": 0,
     "prefetch_decode_stream_phase_lane65_issues": 0,
     "prefetch_decode_stream_phase_lane66_issues": 0,
+    "prefetch_decode_stream_phase_lane67_issues": 0,
+    "prefetch_decode_stream_phase_lane68_issues": 0,
     "prefetch_decode_stream_phase_lane19_issues": 2,
     "prefetch_decode_stream_phase_lane18_issues": 2,
     "prefetch_phase_boundary_stream_primary_issues": 2,
@@ -1001,6 +1009,8 @@ THRESHOLDS = {
     "prefetch_phase_boundary_stream_phase_lane64_issues": 0,
     "prefetch_phase_boundary_stream_phase_lane65_issues": 0,
     "prefetch_phase_boundary_stream_phase_lane66_issues": 0,
+    "prefetch_phase_boundary_stream_phase_lane67_issues": 0,
+    "prefetch_phase_boundary_stream_phase_lane68_issues": 0,
     "prefetch_phase_boundary_stream_phase_lane19_issues": 0,
     "prefetch_phase_boundary_stream_phase_lane18_issues": 0,
 }
@@ -1589,7 +1599,9 @@ def validate_parity_receipt_obj(rec: dict) -> tuple[bool, str]:
             p.get("prefetch_phase_boundary_stream_phase_lane63_issues") == 0 and
             p.get("prefetch_phase_boundary_stream_phase_lane64_issues") == 0 and
             p.get("prefetch_phase_boundary_stream_phase_lane65_issues") == 0 and
-            p.get("prefetch_phase_boundary_stream_phase_lane66_issues") == 0,
+            p.get("prefetch_phase_boundary_stream_phase_lane66_issues") == 0 and
+            p.get("prefetch_phase_boundary_stream_phase_lane67_issues") == 0 and
+            p.get("prefetch_phase_boundary_stream_phase_lane68_issues") == 0,
             "parity prefetch multi-stream phase-aware exercise (cap 3, 64-dispatch 4-phase 3-boundary) mismatch")
         req(p.get("cache_parity_hits") == 4 and p.get("cache_parity_misses") == 4 and
             p.get("cache_parity_evictions") == 0 and
@@ -1798,6 +1810,8 @@ def validate_measure_receipt_obj(rec: dict) -> tuple[bool, str]:
                     a.get("stream_phase_lane64_issues") == 0 and
                     a.get("stream_phase_lane65_issues") == 0 and
                     a.get("stream_phase_lane66_issues") == 0 and
+                    a.get("stream_phase_lane67_issues") == 0 and
+                    a.get("stream_phase_lane68_issues") == 0 and
                     a.get("multi_stream") is True and
                     a.get("dual_stream") is True and
                     a.get("phase_aware") is True,
@@ -1854,7 +1868,7 @@ def validate_measure_receipt_obj(rec: dict) -> tuple[bool, str]:
             pcblk.get("multi_stream") is True and
             pcblk.get("dual_stream") is True and
             pcblk.get("phase_aware") is True and
-            pcblk.get("prefetch_streams") == 67, "prefetch_cache multi-stream phase-aware tuned config mismatch")
+            pcblk.get("prefetch_streams") == 69, "prefetch_cache multi-stream phase-aware tuned config mismatch")
         req(pcblk.get("decode_hits") == 512 and pcblk.get("decode_misses") == 0 and
             pcblk.get("decode_evictions") == 61 and pcblk.get("decode_lookups") == 512 and
             pcblk.get("decode_prefetches") == 64 and pcblk.get("decode_prefetch_hits") == 64,
@@ -1933,7 +1947,9 @@ def validate_measure_receipt_obj(rec: dict) -> tuple[bool, str]:
             pcblk.get("decode_stream_phase_lane63_issues") == PREFETCH_CONFIG["decode_stream_phase_lane63_issues"] and
             pcblk.get("decode_stream_phase_lane64_issues") == PREFETCH_CONFIG["decode_stream_phase_lane64_issues"] and
             pcblk.get("decode_stream_phase_lane65_issues") == PREFETCH_CONFIG["decode_stream_phase_lane65_issues"] and
-            pcblk.get("decode_stream_phase_lane66_issues") == PREFETCH_CONFIG["decode_stream_phase_lane66_issues"],
+            pcblk.get("decode_stream_phase_lane66_issues") == PREFETCH_CONFIG["decode_stream_phase_lane66_issues"] and
+            pcblk.get("decode_stream_phase_lane67_issues") == PREFETCH_CONFIG["decode_stream_phase_lane67_issues"] and
+            pcblk.get("decode_stream_phase_lane68_issues") == PREFETCH_CONFIG["decode_stream_phase_lane68_issues"],
             "prefetch_cache multi-stream phase-aware tuned/adaptive counters mismatch")
         req(pcblk.get("decode_h2d_bytes") == PREFETCH_CONFIG["decode_h2d_bytes"] and
             pcblk.get("h2d_bytes_exact") is True,
@@ -2072,8 +2088,8 @@ def validate_gate_receipt_obj(rec, check_prereg: bool = False) -> tuple[bool, st
         req(pv.get("ok") is True, "prevalidation.ok must be true")
         req(pv.get("admission_ready") is True, "prevalidation.admission_ready must be true")
         req(pv.get("compile_mode") == "full_compile", "prevalidation.compile_mode must be full_compile")
-        req(pv.get("script_sha256") == (sha256_file(HERE / "exl3_expert_offload_decode_cache_prefetch_r79_prereg.py")
-                                        if (HERE / "exl3_expert_offload_decode_cache_prefetch_r79_prereg.py").is_file() else None),
+        req(pv.get("script_sha256") == (sha256_file(HERE / "exl3_expert_offload_decode_cache_prefetch_r81_prereg.py")
+                                        if (HERE / "exl3_expert_offload_decode_cache_prefetch_r81_prereg.py").is_file() else None),
             "prevalidation.script_sha256 != live driver sha256")
         req(pv.get("prereg_sha256") == (sha256_file(PREREG) if PREREG.is_file() else None),
             "prevalidation.prereg_sha256 != live PREREG sha256")
@@ -2097,8 +2113,8 @@ def validate_gate_receipt_obj(rec, check_prereg: bool = False) -> tuple[bool, st
             errs.append("prevalidation.hipcc_compile_only missing")
         else:
             req(hc.get("ok") is True, "hipcc_compile_only.ok must be true")
-            req(hc.get("probe_sha256") == (sha256_file(HERE / "exl3_expert_offload_decode_cache_prefetch_r79_probe.cu")
-                                           if (HERE / "exl3_expert_offload_decode_cache_prefetch_r79_probe.cu").is_file() else None),
+            req(hc.get("probe_sha256") == (sha256_file(HERE / "exl3_expert_offload_decode_cache_prefetch_r81_probe.cu")
+                                           if (HERE / "exl3_expert_offload_decode_cache_prefetch_r81_probe.cu").is_file() else None),
                 "hipcc_compile_only.probe_sha256 != live .cu probe sha256")
             req(isinstance(hc.get("kit"), str) and bool(hc.get("kit")), "hipcc_compile_only.kit missing")
             req(hc.get("offload_arch") == "gfx1151", "hipcc_compile_only.offload_arch must be gfx1151")
@@ -2196,12 +2212,12 @@ def dry_run_plan(pack: pathlib.Path | None = None) -> dict:
                           "CarouselAether/rocm_exl3 (commit unresolved locally; pending PA GO; no source copied)"],
         "real_w1_blobs": True, "no_downloads": True,
         "commands": {
-            "fixture": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r79.py --phase fixture --out <pack.exl3pack>",
-            "select": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r79.py --phase select --pack <pack.exl3pack> --out <subset.json>",
-            "parity": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r79.py --phase parity --pack <pack> --probe <probe-bin> --workdir <work> --gate-out <gate-out>",
-            "measure": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r79.py --phase measure --pack <pack> --probe <probe-bin> --workdir <work> --receipt <measure.json>",
-            "gate": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r79.py --phase gate --receipt <aggregate.json>",
-            "driver": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r79_prereg.py --window-ack <GO-id> --stage all --gate-out <gate-out>",
+            "fixture": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r81.py --phase fixture --out <pack.exl3pack>",
+            "select": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r81.py --phase select --pack <pack.exl3pack> --out <subset.json>",
+            "parity": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r81.py --phase parity --pack <pack> --probe <probe-bin> --workdir <work> --gate-out <gate-out>",
+            "measure": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r81.py --phase measure --pack <pack> --probe <probe-bin> --workdir <work> --receipt <measure.json>",
+            "gate": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r81.py --phase gate --receipt <aggregate.json>",
+            "driver": "python3 tools/exl3_expert_offload_decode_cache_prefetch_r81_prereg.py --window-ack <GO-id> --stage all --gate-out <gate-out>",
         },
     }
     pm = parse_prereg_frozen_hashes(PREREG)
@@ -2249,7 +2265,7 @@ def phase_fixture(a) -> int:
 
 
 def phase_select(a) -> int:
-    rec = {"kind": "exl3_expert_offload_decode_cache_prefetch_r79_select", "gate": EXPECTED_GATE, "ok": False, "utc": now_z()}
+    rec = {"kind": "exl3_expert_offload_decode_cache_prefetch_r81_select", "gate": EXPECTED_GATE, "ok": False, "utc": now_z()}
     try:
         pack = pathlib.Path(a.pack) if a.pack else None
         if pack is None:
@@ -2276,8 +2292,8 @@ def _run_probe(probe, mode, pack, workdir, receipt, timeout=900):
 def phase_parity(a) -> int:
     gate_out = pathlib.Path(a.gate_out or a.workdir or ".")
     gate_out.mkdir(parents=True, exist_ok=True)
-    receipt_path = pathlib.Path(a.receipt) if a.receipt else gate_out / "exl3_expert_offload_decode_cache_prefetch_r79_parity.json"
-    rec = {"kind": "exl3_expert_offload_decode_cache_prefetch_r79_parity", "gate": EXPECTED_GATE, "ok": False, "utc": now_z()}
+    receipt_path = pathlib.Path(a.receipt) if a.receipt else gate_out / "exl3_expert_offload_decode_cache_prefetch_r81_parity.json"
+    rec = {"kind": "exl3_expert_offload_decode_cache_prefetch_r81_parity", "gate": EXPECTED_GATE, "ok": False, "utc": now_z()}
     try:
         pack = pathlib.Path(a.pack)
         sub = select_subset(pack)
@@ -2286,7 +2302,7 @@ def phase_parity(a) -> int:
         probe = pathlib.Path(a.probe)
         if not probe.is_file():
             raise X.PackError(f"probe binary not found: {probe}")
-        raw_path = gate_out / "exl3_expert_offload_decode_cache_prefetch_r79_probe_parity_raw.json"
+        raw_path = gate_out / "exl3_expert_offload_decode_cache_prefetch_r81_probe_parity_raw.json"
         rc, log, cmd = _run_probe(probe, "parity", pack, work, raw_path, 600)
         (gate_out / "parity_probe.log").write_text(log)
         raw = {}
@@ -2344,8 +2360,8 @@ def phase_parity(a) -> int:
 def phase_measure(a) -> int:
     gate_out = pathlib.Path(a.gate_out or a.workdir or ".")
     gate_out.mkdir(parents=True, exist_ok=True)
-    receipt_path = pathlib.Path(a.receipt) if a.receipt else gate_out / "exl3_expert_offload_decode_cache_prefetch_r79_measure.json"
-    rec = {"kind": "exl3_expert_offload_decode_cache_prefetch_r79_measure", "gate": EXPECTED_GATE, "mode": "MEASURE",
+    receipt_path = pathlib.Path(a.receipt) if a.receipt else gate_out / "exl3_expert_offload_decode_cache_prefetch_r81_measure.json"
+    rec = {"kind": "exl3_expert_offload_decode_cache_prefetch_r81_measure", "gate": EXPECTED_GATE, "mode": "MEASURE",
            "ok": False, "utc": now_z()}
     try:
         if a.require_isolated and __import__("os").environ.get("EXL3_OFFLOAD_ISOLATED") != "1":
@@ -2357,7 +2373,7 @@ def phase_measure(a) -> int:
         probe = pathlib.Path(a.probe)
         if not probe.is_file():
             raise X.PackError(f"probe binary not found: {probe}")
-        raw_path = gate_out / "exl3_expert_offload_decode_cache_prefetch_r79_probe_measure_raw.json"
+        raw_path = gate_out / "exl3_expert_offload_decode_cache_prefetch_r81_probe_measure_raw.json"
         rc, log, cmd = _run_probe(probe, "measure", pack, work, raw_path, 900)
         (gate_out / "measure_probe.log").write_text(log)
         raw = {}
@@ -2405,7 +2421,7 @@ def phase_gate(a) -> int:
 
 def phase_prevalidate(a) -> int:
     import copy
-    from test_exl3_expert_offload_decode_cache_prefetch_r79 import good_receipt
+    from test_exl3_expert_offload_decode_cache_prefetch_r81 import good_receipt
     checks = []
     ok_all = True
     def add(name, ok, detail=""):
@@ -2660,6 +2676,10 @@ def phase_prevalidate(a) -> int:
              lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane65_issues=5)),
             ("prefetch_decode_lane66_issues_refused",
              lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane66_issues=5)),
+            ("prefetch_decode_lane67_issues_refused",
+             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane67_issues=5)),
+            ("prefetch_decode_lane68_issues_refused",
+             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane68_issues=5)),
             ("prefetch_phase_boundary_issues_refused",
              lambda d: d["measure"]["prefetch_cache"].update(decode_phase_boundary_issues=0)),
             ("prefetch_phase_boundary_ok_false_refused",
@@ -2842,6 +2862,10 @@ def phase_prevalidate(a) -> int:
              lambda d: d["parity"]["parity_block"].update(prefetch_phase_boundary_stream_phase_lane65_issues=1)),
             ("prefetch_phase_boundary_lane66_refused",
              lambda d: d["parity"]["parity_block"].update(prefetch_phase_boundary_stream_phase_lane66_issues=1)),
+            ("prefetch_phase_boundary_lane67_refused",
+             lambda d: d["parity"]["parity_block"].update(prefetch_phase_boundary_stream_phase_lane67_issues=1)),
+            ("prefetch_phase_boundary_lane68_refused",
+             lambda d: d["parity"]["parity_block"].update(prefetch_phase_boundary_stream_phase_lane68_issues=1)),
             ("prefetch_ev_boundary_hits_refused",
              lambda d: d["parity"]["parity_block"].update(prefetch_eviction_hits=9)),
             ("prefetch_ev_boundary_misses_refused",
@@ -2891,7 +2915,7 @@ def phase_prevalidate(a) -> int:
              lambda d: d["prevalidation"].update(compile_mode="lightweight_node3_prevalidation")),
             ("source_identity_stale_refused",
              lambda d: d["prevalidation"]["source_identity"].update(
-                 {"tools/exl3_expert_offload_decode_cache_prefetch_r79.py": "0" * 64})),
+                 {"tools/exl3_expert_offload_decode_cache_prefetch_r81.py": "0" * 64})),
             ("binaries_missing_refused", lambda d: d["prevalidation"]["binaries"].popitem()),
             ("hipcc_missing_refused", lambda d: d["prevalidation"].pop("hipcc_compile_only")),
             ("hipcc_probe_sha_refused",
@@ -2928,12 +2952,12 @@ def phase_prevalidate(a) -> int:
             bad = copy.deepcopy(g)
             mut(bad)
             add(name, validate_gate_receipt_obj(bad)[0] is False)
-        rc = subprocess.run([sys.executable, str(HERE / "exl3_expert_offload_decode_cache_prefetch_r79.py"), "--phase", "select",
+        rc = subprocess.run([sys.executable, str(HERE / "exl3_expert_offload_decode_cache_prefetch_r81.py"), "--phase", "select",
                              "--pack", str(tmp / "missing.exl3pack")], capture_output=True, text=True, timeout=60)
         add("missing_pack_refused", rc.returncode != 0)
         trunc = tmp / "trunc.exl3pack"
         trunc.write_bytes(p1.read_bytes()[:512])
-        rc = subprocess.run([sys.executable, str(HERE / "exl3_expert_offload_decode_cache_prefetch_r79.py"), "--phase", "select",
+        rc = subprocess.run([sys.executable, str(HERE / "exl3_expert_offload_decode_cache_prefetch_r81.py"), "--phase", "select",
                              "--pack", str(trunc)], capture_output=True, text=True, timeout=60)
         add("truncated_pack_refused", rc.returncode != 0)
     finally:
@@ -2949,7 +2973,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--phase", choices=["fixture", "select", "parity", "measure", "gate", "prevalidate", "dry-run"],
                     required=True)
     ap.add_argument("--pack", default="")
-    ap.add_argument("--probe", default=str(ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r79_probe"))
+    ap.add_argument("--probe", default=str(ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r81_probe"))
     ap.add_argument("--workdir", default="")
     ap.add_argument("--gate-out", default="")
     ap.add_argument("--receipt", default="")

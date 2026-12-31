@@ -1,8 +1,8 @@
-// tools/exl3_expert_offload_decode_cache_prefetch_r79_probe.cu - forged upstream MoE expert-cache hit-path +
-// adaptive lookahead / prefetch stream-priming MEASURE probe on gfx1151 (card 6ed632, exl3-expert-offload-decode-cache-prefetch-r79).
+// tools/exl3_expert_offload_decode_cache_prefetch_r81_probe.cu - forged upstream MoE expert-cache hit-path +
+// adaptive lookahead / prefetch stream-priming MEASURE probe on gfx1151 (card 80725a, exl3-expert-offload-decode-cache-prefetch-r81).
 //
 // NO downloads. Consumes the deterministic real-W1-blob QFN canonical pack written by
-// tools/exl3_expert_offload_decode_cache_prefetch_r79.py from the real on-hand W1 lfm3_q4.exl3pack EXL3 matrix blobs
+// tools/exl3_expert_offload_decode_cache_prefetch_r81.py from the real on-hand W1 lfm3_q4.exl3pack EXL3 matrix blobs
 // (byte-copied, uniform K=4 mul1 layout) through the merged a2b5a8 canonical model attach seam:
 // load_qfn_model_attach() -> dense loader host + bounded scheduled blobs + canonical expert_layouts v8 uniform
 // bindings + uniform-layout guard policy (peer/uniform cache allowed on uniform layout; engine staged blob
@@ -16,10 +16,10 @@
 // Adapted design: pinned host expert store + bounded per-expert-sized GPU slots + deterministic LRU eviction,
 // lazy warmup, hit/miss/eviction accounting, H2D bytes charged only on cache misses; compressed EXL3 blob is
 // cached unchanged (no dequant/precision change; dequant-once seam preserved).
-// R79 adds the exact-equivalent viginti-sex-viginti-lane multi-stream phase-aware tuned prefetch arm: O(1) direct-indexed slot lookup
+// R81 adds the exact-equivalent viginti-octo-viginti-lane multi-stream phase-aware tuned prefetch arm: O(1) direct-indexed slot lookup
 // (`slot_of[blob_idx]`) on the hit path + deterministic adaptive lookahead window (stream-primed depth-3 start,
 // growing/shrinking within [2,3] over tuned epochs [8,32] starting at 16; each dispatch refills
-// route[i+lookahead] with distance d1/d2/d3 issue accounting) plus sixty-six round-robin dedicated phase lanes (1+ (boundary_index % 66)) for incoming-phase
+// route[i+lookahead] with distance d1/d2/d3 issue accounting) plus sixty-eight round-robin dedicated phase lanes (1+ (boundary_index % 68)) for incoming-phase
 // pair preloads (overlapped with current dispatch compute; next acquire waits on the prefetch-ready event;
 // victim reuse waits on the reader event).  Same blobs/bytes/arithmetic as cached arm -> bitwise-exact parity;
 // frozen tuned accounting (decode: hits=512, misses=0, prefetches=64, prefetch_hits=64, evictions=61, lookups=512,
@@ -34,7 +34,7 @@
 //                    runtime fail-closed negctls.
 //   --mode measure : DECODE-ONLY clean MEASURE of four arms (resident, staged, cached, prefetch) with fixed
 //                    decode steps; load_s / decode_tok_s / H2D bytes reported separately; cap-3 LRU eviction
-//                    policy and R79 adaptive lookahead/stream-priming arm hit/miss/prefetch/eviction counters; writes
+//                    policy and R81 adaptive lookahead/stream-priming arm hit/miss/prefetch/eviction counters; writes
 //                    measure receipt JSON.  Must run inside driver-owned clean isolation (MEASURE window).
 //
 // Arms:
@@ -48,10 +48,10 @@
 //              LRU eviction; 3 slots x 6316032 B, max_cache_bytes=18948096, policy=lru_deterministic); lazy
 //              fill on first access, deterministic LRU eviction on miss, hits reuse slot with zero H2D;
 //              H2D bytes counted only on misses; scheduled_blob path (zero resolver calls).
-//   prefetch : R79 exact-equivalent multi-stream phase-aware tuned prefetch arm: same cap-3 LRU slot set + pinned host
+//   prefetch : R81 exact-equivalent multi-stream phase-aware tuned prefetch arm: same cap-3 LRU slot set + pinned host
 //              store, O(1) direct-indexed slot table on the hit path, deterministic adaptive lookahead window
 //              [2,3] (stream-primed depth-3 window [route[0..2]]; tuned adaptive epoch starts 16 within [8,32] and
-//              grows lookahead on prefetch hits / shrinks on sync misses) with sixty-seven prefetch streams (1 primary + 66 round-robin phase
+//              grows lookahead on prefetch hits / shrinks on sync misses) with sixty-nine prefetch streams (1 primary + 68 round-robin phase
 //              lanes) and a bounded phase-boundary pair preload on the boundary's dedicated phase lane: the block-8 x 2-layer routing forms
 //              16-dispatch phases with a constant routed-expert pair; within min(lookahead, 2) dispatches of a
 //              phase boundary both incoming-phase experts are issued on that boundary's dedicated phase lane (phase_boundary_issues,
@@ -68,13 +68,13 @@
 //   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_REPEAT_BITWISE
 //   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_UNIFORM_GUARDS
 //   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE
-//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW
-//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING
-//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_LOOKAHEAD
-//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING
-//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS
-//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_DUAL_STREAM
-//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_MULTI_STREAM
+//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW
+//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING
+//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_LOOKAHEAD
+//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING
+//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS
+//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_DUAL_STREAM
+//   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_MULTI_STREAM
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -115,7 +115,7 @@ constexpr int64_t kH = 2048;
 constexpr int64_t kF = 2048;
 constexpr int64_t kPhaseLen = 16;             // block-8 routing x 2 layers = 16-dispatch phase
 constexpr int64_t kPhaseBoundaryWindow = 2;   // bounded incoming-phase pair preload window
-constexpr int kPrefetchStreams = 67;           // R79 viginti-sex-viginti-lane multi-stream: 1 primary + 66 dedicated phase lanes
+constexpr int kPrefetchStreams = 69;           // R81 viginti-octo-viginti-lane multi-stream: 1 primary + 68 dedicated phase lanes
 constexpr int kPhaseStreams = kPrefetchStreams - 1;
 constexpr int kPrefillDispatches = (int) (kPrefillChunks * kTotalExperts * kPrefillRepeats);  // 256
 constexpr int kDecodeDispatches = (int) (kDecodeSteps * kDecodeRepeats * kLayers);          // 512
@@ -338,7 +338,7 @@ bool cache_acquire(ExpertCache& c, const std::vector<BlobInfo>& blobs, int64_t l
     if (bidx < 0) { c.err = "cache unknown expert"; return false; }
     const BlobInfo& bi = blobs[(size_t) bidx];
     if (c.max_slots <= 0 || c.slots.empty()) { c.err = "cache capacity zero"; return false; }
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW)
     if (bi.bytes == 0 || bi.bytes > c.slot_bytes_cap) { c.err = "cache oversized blob for slot"; return false; }
     if (c.max_cache_bytes > 0 && bi.bytes > c.max_cache_bytes) {
         c.err = "cache blob exceeds max_cache_bytes"; return false;
@@ -392,7 +392,7 @@ bool cache_acquire(ExpertCache& c, const std::vector<BlobInfo>& blobs, int64_t l
     c.used_bytes += bi.bytes;
     if (c.used_bytes > c.used_bytes_max) c.used_bytes_max = c.used_bytes;
     if (c.used_bytes > c.max_cache_bytes) {
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW)
         c.err = "cache max_cache_bytes exceeded";
         return false;
 #else
@@ -406,7 +406,7 @@ bool cache_acquire(ExpertCache& c, const std::vector<BlobInfo>& blobs, int64_t l
 
 
 // ------------------------------------------------------------------------------------------------
-// R79 adaptive lookahead / prefetch stream-priming cache (exact-equivalent to R6 cached arm).
+// R81 adaptive lookahead / prefetch stream-priming cache (exact-equivalent to R6 cached arm).
 struct PrefetchCacheSlot {
     int64_t layer = -1, expert = -1;
     int blob_idx = -1;
@@ -427,7 +427,7 @@ struct PrefetchCache {
     uint64_t tick = 0;
     int64_t hits = 0, misses = 0, evictions = 0, lookups = 0, prefetches = 0, prefetch_hits = 0;
     uint64_t h2d_bytes = 0, used_bytes = 0, used_bytes_max = 0;
-    // R79 adaptive epoch deeper-window / prefetch stream priming state (deterministic epoch policy).
+    // R81 adaptive epoch deeper-window / prefetch stream priming state (deterministic epoch policy).
     int initial_lookahead = 3, min_lookahead = 2, max_lookahead = 3;
     int initial_epoch_dispatches = 16, min_epoch_dispatches = 8, max_epoch_dispatches = 32;
     int adaptive_epoch_dispatches = 16;
@@ -436,7 +436,7 @@ struct PrefetchCache {
     int64_t lookahead_switches = 0, epoch_switches = 0, prefetch_issues_d1 = 0, prefetch_issues_d2 = 0,
             prefetch_issues_d3 = 0, stream_prime_issues = 0, phase_boundary_issues = 0;
     int64_t stream_primary_issues = 0, stream_phase_issues = 0;
-    int64_t stream_phase_lane1_issues = 0, stream_phase_lane2_issues = 0, stream_phase_lane3_issues = 0, stream_phase_lane4_issues = 0, stream_phase_lane5_issues = 0, stream_phase_lane6_issues = 0, stream_phase_lane7_issues = 0, stream_phase_lane8_issues = 0, stream_phase_lane9_issues = 0, stream_phase_lane10_issues = 0, stream_phase_lane11_issues = 0, stream_phase_lane12_issues = 0, stream_phase_lane13_issues = 0, stream_phase_lane14_issues = 0, stream_phase_lane15_issues = 0, stream_phase_lane16_issues = 0, stream_phase_lane17_issues = 0, stream_phase_lane18_issues = 0, stream_phase_lane19_issues = 0, stream_phase_lane20_issues = 0, stream_phase_lane21_issues = 0, stream_phase_lane22_issues = 0, stream_phase_lane23_issues = 0, stream_phase_lane24_issues = 0, stream_phase_lane25_issues = 0, stream_phase_lane26_issues = 0, stream_phase_lane27_issues = 0, stream_phase_lane28_issues = 0, stream_phase_lane29_issues = 0, stream_phase_lane30_issues = 0, stream_phase_lane31_issues = 0, stream_phase_lane32_issues = 0, stream_phase_lane33_issues = 0, stream_phase_lane34_issues = 0, stream_phase_lane35_issues = 0, stream_phase_lane36_issues = 0, stream_phase_lane37_issues = 0, stream_phase_lane38_issues = 0, stream_phase_lane39_issues = 0, stream_phase_lane40_issues = 0, stream_phase_lane41_issues = 0, stream_phase_lane42_issues = 0, stream_phase_lane43_issues = 0, stream_phase_lane44_issues = 0, stream_phase_lane45_issues = 0, stream_phase_lane46_issues = 0, stream_phase_lane47_issues = 0, stream_phase_lane48_issues = 0, stream_phase_lane49_issues = 0, stream_phase_lane50_issues = 0, stream_phase_lane51_issues = 0, stream_phase_lane52_issues = 0, stream_phase_lane53_issues = 0, stream_phase_lane54_issues = 0, stream_phase_lane55_issues = 0, stream_phase_lane56_issues = 0, stream_phase_lane57_issues = 0, stream_phase_lane58_issues = 0, stream_phase_lane59_issues = 0, stream_phase_lane60_issues = 0, stream_phase_lane61_issues = 0, stream_phase_lane62_issues = 0, stream_phase_lane63_issues = 0, stream_phase_lane64_issues = 0, stream_phase_lane65_issues = 0, stream_phase_lane66_issues = 0;
+    int64_t stream_phase_lane1_issues = 0, stream_phase_lane2_issues = 0, stream_phase_lane3_issues = 0, stream_phase_lane4_issues = 0, stream_phase_lane5_issues = 0, stream_phase_lane6_issues = 0, stream_phase_lane7_issues = 0, stream_phase_lane8_issues = 0, stream_phase_lane9_issues = 0, stream_phase_lane10_issues = 0, stream_phase_lane11_issues = 0, stream_phase_lane12_issues = 0, stream_phase_lane13_issues = 0, stream_phase_lane14_issues = 0, stream_phase_lane15_issues = 0, stream_phase_lane16_issues = 0, stream_phase_lane17_issues = 0, stream_phase_lane18_issues = 0, stream_phase_lane19_issues = 0, stream_phase_lane20_issues = 0, stream_phase_lane21_issues = 0, stream_phase_lane22_issues = 0, stream_phase_lane23_issues = 0, stream_phase_lane24_issues = 0, stream_phase_lane25_issues = 0, stream_phase_lane26_issues = 0, stream_phase_lane27_issues = 0, stream_phase_lane28_issues = 0, stream_phase_lane29_issues = 0, stream_phase_lane30_issues = 0, stream_phase_lane31_issues = 0, stream_phase_lane32_issues = 0, stream_phase_lane33_issues = 0, stream_phase_lane34_issues = 0, stream_phase_lane35_issues = 0, stream_phase_lane36_issues = 0, stream_phase_lane37_issues = 0, stream_phase_lane38_issues = 0, stream_phase_lane39_issues = 0, stream_phase_lane40_issues = 0, stream_phase_lane41_issues = 0, stream_phase_lane42_issues = 0, stream_phase_lane43_issues = 0, stream_phase_lane44_issues = 0, stream_phase_lane45_issues = 0, stream_phase_lane46_issues = 0, stream_phase_lane47_issues = 0, stream_phase_lane48_issues = 0, stream_phase_lane49_issues = 0, stream_phase_lane50_issues = 0, stream_phase_lane51_issues = 0, stream_phase_lane52_issues = 0, stream_phase_lane53_issues = 0, stream_phase_lane54_issues = 0, stream_phase_lane55_issues = 0, stream_phase_lane56_issues = 0, stream_phase_lane57_issues = 0, stream_phase_lane58_issues = 0, stream_phase_lane59_issues = 0, stream_phase_lane60_issues = 0, stream_phase_lane61_issues = 0, stream_phase_lane62_issues = 0, stream_phase_lane63_issues = 0, stream_phase_lane64_issues = 0, stream_phase_lane65_issues = 0, stream_phase_lane66_issues = 0, stream_phase_lane67_issues = 0, stream_phase_lane68_issues = 0;
     bool stream_primed = false;
     bool multi_stream_enabled = true, dual_stream_enabled = true, phase_aware_enabled = true;
     bool last_acquire_prefetch_hit = false, last_acquire_miss = false;
@@ -455,19 +455,19 @@ void prefetch_cache_reset_counters(PrefetchCache& c) {
     c.prefetch_issues_d1 = c.prefetch_issues_d2 = c.prefetch_issues_d3 = c.stream_prime_issues = 0;
     c.phase_boundary_issues = 0;
     c.stream_primary_issues = c.stream_phase_issues = 0;
-    c.stream_phase_lane1_issues = c.stream_phase_lane2_issues = c.stream_phase_lane3_issues = c.stream_phase_lane4_issues = c.stream_phase_lane5_issues = c.stream_phase_lane6_issues = c.stream_phase_lane7_issues = c.stream_phase_lane8_issues = c.stream_phase_lane9_issues = c.stream_phase_lane10_issues = c.stream_phase_lane11_issues = c.stream_phase_lane12_issues = c.stream_phase_lane13_issues = c.stream_phase_lane14_issues = c.stream_phase_lane15_issues = c.stream_phase_lane16_issues = c.stream_phase_lane17_issues = c.stream_phase_lane18_issues = c.stream_phase_lane19_issues = c.stream_phase_lane20_issues = c.stream_phase_lane21_issues = c.stream_phase_lane22_issues = c.stream_phase_lane23_issues = c.stream_phase_lane24_issues = c.stream_phase_lane25_issues = c.stream_phase_lane26_issues = c.stream_phase_lane27_issues = c.stream_phase_lane28_issues = c.stream_phase_lane29_issues = c.stream_phase_lane30_issues = c.stream_phase_lane31_issues = c.stream_phase_lane32_issues = c.stream_phase_lane33_issues = c.stream_phase_lane34_issues = c.stream_phase_lane35_issues = c.stream_phase_lane36_issues = c.stream_phase_lane37_issues = c.stream_phase_lane38_issues = c.stream_phase_lane39_issues = c.stream_phase_lane40_issues = c.stream_phase_lane41_issues = c.stream_phase_lane42_issues = c.stream_phase_lane43_issues = c.stream_phase_lane44_issues = c.stream_phase_lane45_issues = c.stream_phase_lane46_issues = c.stream_phase_lane47_issues = c.stream_phase_lane48_issues = c.stream_phase_lane49_issues = c.stream_phase_lane50_issues = c.stream_phase_lane51_issues = c.stream_phase_lane52_issues = c.stream_phase_lane53_issues = c.stream_phase_lane54_issues = c.stream_phase_lane55_issues = c.stream_phase_lane56_issues = c.stream_phase_lane57_issues = c.stream_phase_lane58_issues = c.stream_phase_lane59_issues = c.stream_phase_lane60_issues = c.stream_phase_lane61_issues = c.stream_phase_lane62_issues = c.stream_phase_lane63_issues = c.stream_phase_lane64_issues = c.stream_phase_lane65_issues = c.stream_phase_lane66_issues = 0;
+    c.stream_phase_lane1_issues = c.stream_phase_lane2_issues = c.stream_phase_lane3_issues = c.stream_phase_lane4_issues = c.stream_phase_lane5_issues = c.stream_phase_lane6_issues = c.stream_phase_lane7_issues = c.stream_phase_lane8_issues = c.stream_phase_lane9_issues = c.stream_phase_lane10_issues = c.stream_phase_lane11_issues = c.stream_phase_lane12_issues = c.stream_phase_lane13_issues = c.stream_phase_lane14_issues = c.stream_phase_lane15_issues = c.stream_phase_lane16_issues = c.stream_phase_lane17_issues = c.stream_phase_lane18_issues = c.stream_phase_lane19_issues = c.stream_phase_lane20_issues = c.stream_phase_lane21_issues = c.stream_phase_lane22_issues = c.stream_phase_lane23_issues = c.stream_phase_lane24_issues = c.stream_phase_lane25_issues = c.stream_phase_lane26_issues = c.stream_phase_lane27_issues = c.stream_phase_lane28_issues = c.stream_phase_lane29_issues = c.stream_phase_lane30_issues = c.stream_phase_lane31_issues = c.stream_phase_lane32_issues = c.stream_phase_lane33_issues = c.stream_phase_lane34_issues = c.stream_phase_lane35_issues = c.stream_phase_lane36_issues = c.stream_phase_lane37_issues = c.stream_phase_lane38_issues = c.stream_phase_lane39_issues = c.stream_phase_lane40_issues = c.stream_phase_lane41_issues = c.stream_phase_lane42_issues = c.stream_phase_lane43_issues = c.stream_phase_lane44_issues = c.stream_phase_lane45_issues = c.stream_phase_lane46_issues = c.stream_phase_lane47_issues = c.stream_phase_lane48_issues = c.stream_phase_lane49_issues = c.stream_phase_lane50_issues = c.stream_phase_lane51_issues = c.stream_phase_lane52_issues = c.stream_phase_lane53_issues = c.stream_phase_lane54_issues = c.stream_phase_lane55_issues = c.stream_phase_lane56_issues = c.stream_phase_lane57_issues = c.stream_phase_lane58_issues = c.stream_phase_lane59_issues = c.stream_phase_lane60_issues = c.stream_phase_lane61_issues = c.stream_phase_lane62_issues = c.stream_phase_lane63_issues = c.stream_phase_lane64_issues = c.stream_phase_lane65_issues = c.stream_phase_lane66_issues = c.stream_phase_lane67_issues = c.stream_phase_lane68_issues = 0;
     c.stream_primed = false;
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_MULTI_STREAM)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_MULTI_STREAM)
     c.multi_stream_enabled = false;
 #else
     c.multi_stream_enabled = true;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_DUAL_STREAM)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_DUAL_STREAM)
     c.dual_stream_enabled = false;
 #else
     c.dual_stream_enabled = true;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS)
     c.phase_aware_enabled = false;
 #else
     c.phase_aware_enabled = true;
@@ -560,7 +560,7 @@ bool prefetch_cache_acquire(PrefetchCache& c, const std::vector<BlobInfo>& blobs
     if (bidx < 0) { c.err = "prefetch cache unknown expert"; return false; }
     const BlobInfo& bi = blobs[(size_t) bidx];
     if (c.max_slots <= 0 || c.slots.empty()) { c.err = "prefetch cache capacity zero"; return false; }
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW)
     if (bi.bytes == 0 || bi.bytes > c.slot_bytes_cap) { c.err = "prefetch cache oversized blob for slot"; return false; }
     if (c.max_cache_bytes > 0 && bi.bytes > c.max_cache_bytes) {
         c.err = "prefetch cache blob exceeds max_cache_bytes"; return false;
@@ -581,7 +581,7 @@ bool prefetch_cache_acquire(PrefetchCache& c, const std::vector<BlobInfo>& blobs
         ++c.hits;
         if (s.prefetched) {
             c.last_acquire_prefetch_hit = true;
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING)
             ++c.prefetch_hits;
 #endif
             s.prefetched = false;
@@ -624,7 +624,7 @@ bool prefetch_cache_acquire(PrefetchCache& c, const std::vector<BlobInfo>& blobs
     c.used_bytes += bi.bytes;
     if (c.used_bytes > c.used_bytes_max) c.used_bytes_max = c.used_bytes;
     if (c.used_bytes > c.max_cache_bytes) {
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW)
         c.err = "prefetch cache max_cache_bytes exceeded"; return false;
 #else
         c.err.clear();
@@ -648,7 +648,7 @@ bool prefetch_cache_mark_used(PrefetchCache& c, int slot_index, void* compute_st
     return true;
 }
 
-// R79 deterministic adaptive epoch deeper-window update: called after each dispatch's
+// R81 deterministic adaptive epoch deeper-window update: called after each dispatch's
 // acquire/refill.  An epoch runs for the current adaptive_epoch_dispatches (starts 16, tuned within [8,32]):
 // if any synchronous acquire miss occurred in the epoch, shrink lookahead toward min_lookahead and halve the
 // epoch length (down to min_epoch_dispatches); else if a prefetched slot was consumed as a hit, grow
@@ -665,12 +665,12 @@ void prefetch_cache_note_acquire(PrefetchCache& c) {
         const int old_epoch = c.adaptive_epoch_dispatches;
         if (c.epoch_sync_misses > 0) {
             c.lookahead = std::max(c.min_lookahead, c.lookahead - 1);
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING)
             c.adaptive_epoch_dispatches = std::max(c.min_epoch_dispatches, c.adaptive_epoch_dispatches / 2);
 #endif
         } else if (c.epoch_prefetch_hits > 0) {
             c.lookahead = std::min(c.max_lookahead, c.lookahead + 1);
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING)
             c.adaptive_epoch_dispatches = std::min(c.max_epoch_dispatches, c.adaptive_epoch_dispatches * 2);
 #endif
         }
@@ -688,7 +688,7 @@ bool prefetch_cache_prefetch(PrefetchCache& c, const std::vector<BlobInfo>& blob
                              bool phase_boundary = false, int stream_lane = 0) {
     c.err.clear();
     if (out_issued) *out_issued = false;
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_LOOKAHEAD)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_LOOKAHEAD)
     (void) c; (void) blobs; (void) layer; (void) expert; (void) pinned; (void) host_available_bytes;
     (void) pf_stream; (void) out_issued; (void) stream_lane;
     return true;   // planted negctl: prefetch scheduler disabled -> frozen prefetch counters/checks fail
@@ -697,7 +697,7 @@ bool prefetch_cache_prefetch(PrefetchCache& c, const std::vector<BlobInfo>& blob
     if (bidx < 0) { c.err = "prefetch unknown expert"; return false; }
     const BlobInfo& bi = blobs[(size_t) bidx];
     if (c.max_slots <= 0 || c.slots.empty()) { c.err = "prefetch cache capacity zero"; return false; }
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW)
     if (bi.bytes == 0 || bi.bytes > c.slot_bytes_cap) { c.err = "prefetch oversized blob for slot"; return false; }
     if (c.max_cache_bytes > 0 && bi.bytes > c.max_cache_bytes) {
         c.err = "prefetch blob exceeds max_cache_bytes"; return false;
@@ -740,7 +740,7 @@ bool prefetch_cache_prefetch(PrefetchCache& c, const std::vector<BlobInfo>& blob
     c.used_bytes += bi.bytes;
     if (c.used_bytes > c.used_bytes_max) c.used_bytes_max = c.used_bytes;
     if (c.used_bytes > c.max_cache_bytes) {
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW)
         c.err = "prefetch cache max_cache_bytes exceeded"; return false;
 #else
         c.err.clear();
@@ -812,6 +812,8 @@ bool prefetch_cache_prefetch(PrefetchCache& c, const std::vector<BlobInfo>& blob
     else if (stream_lane == 64) ++c.stream_phase_lane64_issues;
     else if (stream_lane == 65) ++c.stream_phase_lane65_issues;
     else if (stream_lane == 66) ++c.stream_phase_lane66_issues;
+    else if (stream_lane == 67) ++c.stream_phase_lane67_issues;
+    else if (stream_lane == 68) ++c.stream_phase_lane68_issues;
     if (stream_lane > 0) ++c.stream_phase_issues;
     else ++c.stream_primary_issues;
     if (priming) { ++c.stream_prime_issues; c.stream_primed = true; }
@@ -902,25 +904,25 @@ int main(int argc, char** argv) {
 #if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE)
         ok = false;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_ALLOW_CACHE_OVERFLOW)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_ALLOW_CACHE_OVERFLOW)
         ok = false;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING)
         ok = false;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_LOOKAHEAD)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_LOOKAHEAD)
         ok = false;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_ADAPTIVE_EPOCH_TUNING)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_ADAPTIVE_EPOCH_TUNING)
         ok = false;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS)
         ok = false;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_DUAL_STREAM)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_DUAL_STREAM)
         ok = false;
 #endif
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_MULTI_STREAM)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_MULTI_STREAM)
         ok = false;
 #endif
         std::printf("negctl-smoke ok=%d\n", ok ? 1 : 0);
@@ -1123,7 +1125,7 @@ int main(int argc, char** argv) {
             bool cache_init_ok = cache_init(p_cache, (int) kTotalExperts, max_blob_bytes, (uint64_t) kTotalExperts * max_blob_bytes);
             check(cache_init_ok, "parity expert cache init [" + p_cache.err + "]");
             cache_reset_counters(p_cache);
-            // R79 adaptive lookahead/stream-priming scheduler instance for parity (cap 4 over the 4-expert working set).
+            // R81 adaptive lookahead/stream-priming scheduler instance for parity (cap 4 over the 4-expert working set).
             PrefetchCache p_pf_cache;
             bool pf_cache_init_ok = prefetch_cache_init(p_pf_cache, (int) kTotalExperts, max_blob_bytes,
                                                         (uint64_t) kTotalExperts * max_blob_bytes, blobs.size());
@@ -1136,7 +1138,7 @@ int main(int argc, char** argv) {
             const size_t gu_n = (size_t) (2 * kF * kH), dn_n = (size_t) (kH * kF);
             auto dev_dispatch_sync = [&](const BlobInfo& bi, int arm) -> bool {
                 // arm: 0 resident (resolver), 1 staged (one staging slot), 2 cached (LRU cache slots),
-                //      3 prefetch (R79 hit-path direct-index + adaptive lookahead/stream priming)
+                //      3 prefetch (R81 hit-path direct-index + adaptive lookahead/stream priming)
                 const int idx = blob_index(blobs, bi.layer, bi.expert);
                 const uint8_t* sched = nullptr;
                 uint64_t sched_b = 0;
@@ -1144,7 +1146,7 @@ int main(int argc, char** argv) {
                 if (arm == 3) {
                     if (parity_pf_call >= 8 || parity_pf_seq[parity_pf_call] != idx) return false;
                     if (parity_pf_call == 0) {
-                        // R79 stream priming: prime the initial adaptive lookahead window [0, lookahead) on the
+                        // R81 stream priming: prime the initial adaptive lookahead window [0, lookahead) on the
                         // side prefetch stream before the first acquire.
                         for (int wj = 0; wj < p_pf_cache.lookahead; ++wj) {
                             const BlobInfo& wb = blobs[(size_t) parity_pf_seq[wj]];
@@ -1379,7 +1381,7 @@ int main(int argc, char** argv) {
                                  cache_parity_evictions == 0 && cache_parity_h2d == total_blob_bytes;
             bool cache_used_ok = p_cache.used_bytes_max == total_blob_bytes &&
                                  p_cache.used_bytes_max <= p_cache.max_cache_bytes;
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING)
             cache_hits_ok = false;
 #endif
             check(cache_hits_ok, "parity cache hit/miss/eviction/H2D accounting");
@@ -1440,7 +1442,7 @@ int main(int argc, char** argv) {
                 check(cache_exact_boundary_ok, "cache exact-capacity boundary exercise (cap4 sequence 0..3 x2)");
                 cache_destroy(x_cache);
             }
-            // R79 adaptive lookahead/stream-priming parity accounting over the pair sequence [0,0,1,1,2,2,3,3]
+            // R81 adaptive lookahead/stream-priming parity accounting over the pair sequence [0,0,1,1,2,2,3,3]
             // (cap 4): hits=8, misses=0, prefetches=4, prefetch_hits=4, evictions=0, h2d=sum_all.
             int64_t pf_parity_hits = p_pf_cache.hits;
             int64_t pf_parity_misses = p_pf_cache.misses;
@@ -1463,12 +1465,12 @@ int main(int argc, char** argv) {
                                 p_pf_cache.prefetch_issues_d3 == 2 &&
                                 p_pf_cache.lookahead_switches == 0 && p_pf_cache.epoch_switches == 0 &&
                                 p_pf_cache.adaptive_epoch_dispatches == 16 && p_pf_cache.lookahead == 3;
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING)
             pf_parity_ok = false;
 #endif
             check(pf_parity_ok, "parity hit-path/prefetch scheduler hit/miss/prefetch/eviction/H2D accounting");
 
-            // R79 adaptive lookahead/stream-priming eviction boundary (cap 3, seq {0,1,2,0,3,1,0,3,3}): frozen
+            // R81 adaptive lookahead/stream-priming eviction boundary (cap 3, seq {0,1,2,0,3,1,0,3,3}): frozen
             // hits=9, misses=0, prefetches=5, prefetch_hits=5, evictions=2, h2d=5*max_blob_bytes.
             bool pf_ev_boundary_ok = false;
             int64_t pf_ev_hits = 0, pf_ev_misses = 0, pf_ev_evictions = 0, pf_ev_prefetches = 0,
@@ -1527,13 +1529,13 @@ int main(int argc, char** argv) {
                                     epc.prefetch_issues_d3 == 1 && epc.lookahead_switches == 0 &&
                                     epc.epoch_switches == 0 && epc.adaptive_epoch_dispatches == 16 &&
                                     epc.lookahead == 3;
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING)
                 pf_ev_boundary_ok = false;
 #endif
                 check(pf_ev_boundary_ok, "prefetch scheduler eviction boundary exercise (cap3 sequence)");
                 prefetch_cache_destroy(epc);
             }
-            // R79 adaptive lookahead/stream-priming exact-capacity boundary (cap 4, seq {0,1,2,3,0,1,2,3}): frozen
+            // R81 adaptive lookahead/stream-priming exact-capacity boundary (cap 4, seq {0,1,2,3,0,1,2,3}): frozen
             // hits=8, misses=0, prefetches=4, prefetch_hits=4, evictions=0, h2d=sum_all.
             bool pf_ex_boundary_ok = false;
             int64_t pf_ex_hits = 0, pf_ex_misses = 0, pf_ex_evictions = 0, pf_ex_prefetches = 0,
@@ -1592,19 +1594,19 @@ int main(int argc, char** argv) {
                                     xpc.prefetch_issues_d3 == 1 && xpc.lookahead_switches == 0 &&
                                     xpc.epoch_switches == 0 && xpc.adaptive_epoch_dispatches == 16 &&
                                     xpc.lookahead == 3;
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING)
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING)
                 pf_ex_boundary_ok = false;
 #endif
                 check(pf_ex_boundary_ok, "prefetch scheduler exact-capacity boundary exercise (cap4 sequence)");
                 prefetch_cache_destroy(xpc);
             }
-            // R79 multi-stream phase-aware parity exercise (cap 3, 64-dispatch 4-phase 3-boundary sequence
+            // R81 multi-stream phase-aware parity exercise (cap 3, 64-dispatch 4-phase 3-boundary sequence
             // [0,3]x8 + [1,2]x8 + [0,3]x8 + [1,2]x8): phase-boundary pair preload at min(lookahead, 2) on
-            // round-robin dedicated phase lanes (lane 1+ (boundary_index % 66)) + intra-phase clamped adaptive
+            // round-robin dedicated phase lanes (lane 1+ (boundary_index % 68)) + intra-phase clamped adaptive
             // refill.  Frozen: hits=64, misses=0, evictions=5, prefetches=8, prefetch_hits=8,
             // h2d=8*max_blob_bytes, used_max=3*max_blob_bytes, switches=0, epoch_switches=1,
             // final_epoch=32, final_lookahead=3, phase_boundary_issues=6, prime=2, issues d1=d2=d3=0,
-            // stream_primary=2, stream_phase=6, lane1=2/lane2=2/lane3=2/lane4=0/lane5=0/lane6=0/lane7=0/lane8=0/lane9=0/lane10=0/lane11=0/lane12=0/lane13=0/lane14=0/lane15=0/lane16=0/lane17=0/lane18=0/lane19=0/lane20=0/lane21=0/lane22=0/lane23=0/lane24=0/lane25=0/lane26=0/lane27=0/lane28=0/lane29=0/lane30=0/lane31=0/lane32=0/lane33=0/lane34=0/lane35=0/lane36=0/lane37=0/lane38=0/lane39=0/lane40=0/lane41=0/lane42=0/lane43=0/lane44=0/lane45=0/lane46=0/lane47=0/lane48=0/lane49=0/lane50=0/lane51=0/lane52=0/lane53=0/lane54=0/lane55=0/lane56=0/lane57=0/lane58=0/lane59=0/lane60=0/lane61=0/lane62=0/lane63=0/lane64=0/lane65=0/lane66=0.
+            // stream_primary=2, stream_phase=6, lane1=2/lane2=2/lane3=2/lane4=0/lane5=0/lane6=0/lane7=0/lane8=0/lane9=0/lane10=0/lane11=0/lane12=0/lane13=0/lane14=0/lane15=0/lane16=0/lane17=0/lane18=0/lane19=0/lane20=0/lane21=0/lane22=0/lane23=0/lane24=0/lane25=0/lane26=0/lane27=0/lane28=0/lane29=0/lane30=0/lane31=0/lane32=0/lane33=0/lane34=0/lane35=0/lane36=0/lane37=0/lane38=0/lane39=0/lane40=0/lane41=0/lane42=0/lane43=0/lane44=0/lane45=0/lane46=0/lane47=0/lane48=0/lane49=0/lane50=0/lane51=0/lane52=0/lane53=0/lane54=0/lane55=0/lane56=0/lane57=0/lane58=0/lane59=0/lane60=0/lane61=0/lane62=0/lane63=0/lane64=0/lane65=0/lane66=0/lane67=0/lane68=0.
             // With SKIP_PHASE_AWARENESS the arm degrades to plain adaptive refill (phase_boundary_issues 0,
             // hits/misses/evictions/switches/h2d change) -> parity check fails rc=1; with SKIP_MULTI_STREAM
             // all phase issues collapse onto lane 1 (lane2..lane41=0) -> parity lane check fails rc=1;
@@ -1616,7 +1618,7 @@ int main(int argc, char** argv) {
             int64_t pf_pb_switches = 0, pf_pb_epoch_switches = 0, pf_pb_final_epoch = 0,
                     pf_pb_final_la = 0, pf_pb_phase_issues = 0, pf_pb_prime_issues = 0;
             int64_t pf_pb_stream_primary = 0, pf_pb_stream_phase = 0;
-            int64_t pf_pb_lane1 = 0, pf_pb_lane2 = 0, pf_pb_lane3 = 0, pf_pb_lane4 = 0, pf_pb_lane5 = 0, pf_pb_lane6 = 0, pf_pb_lane7 = 0, pf_pb_lane8 = 0, pf_pb_lane9 = 0, pf_pb_lane10 = 0, pf_pb_lane11 = 0, pf_pb_lane12 = 0, pf_pb_lane13 = 0, pf_pb_lane14 = 0, pf_pb_lane15 = 0, pf_pb_lane16 = 0, pf_pb_lane17 = 0, pf_pb_lane18 = 0, pf_pb_lane19 = 0, pf_pb_lane20 = 0, pf_pb_lane21 = 0, pf_pb_lane22 = 0, pf_pb_lane23 = 0, pf_pb_lane24 = 0, pf_pb_lane25 = 0, pf_pb_lane26 = 0, pf_pb_lane27 = 0, pf_pb_lane28 = 0, pf_pb_lane29 = 0, pf_pb_lane30 = 0, pf_pb_lane31 = 0, pf_pb_lane32 = 0, pf_pb_lane33 = 0, pf_pb_lane34 = 0, pf_pb_lane35 = 0, pf_pb_lane36 = 0, pf_pb_lane37 = 0, pf_pb_lane38 = 0, pf_pb_lane39 = 0, pf_pb_lane40 = 0, pf_pb_lane41 = 0, pf_pb_lane42 = 0, pf_pb_lane43 = 0, pf_pb_lane44 = 0, pf_pb_lane45 = 0, pf_pb_lane46 = 0, pf_pb_lane47 = 0, pf_pb_lane48 = 0, pf_pb_lane49 = 0, pf_pb_lane50 = 0, pf_pb_lane51 = 0, pf_pb_lane52 = 0, pf_pb_lane53 = 0, pf_pb_lane54 = 0, pf_pb_lane55 = 0, pf_pb_lane56 = 0, pf_pb_lane57 = 0, pf_pb_lane58 = 0, pf_pb_lane59 = 0, pf_pb_lane60 = 0, pf_pb_lane61 = 0, pf_pb_lane62 = 0, pf_pb_lane63 = 0, pf_pb_lane64 = 0, pf_pb_lane65 = 0, pf_pb_lane66 = 0;
+            int64_t pf_pb_lane1 = 0, pf_pb_lane2 = 0, pf_pb_lane3 = 0, pf_pb_lane4 = 0, pf_pb_lane5 = 0, pf_pb_lane6 = 0, pf_pb_lane7 = 0, pf_pb_lane8 = 0, pf_pb_lane9 = 0, pf_pb_lane10 = 0, pf_pb_lane11 = 0, pf_pb_lane12 = 0, pf_pb_lane13 = 0, pf_pb_lane14 = 0, pf_pb_lane15 = 0, pf_pb_lane16 = 0, pf_pb_lane17 = 0, pf_pb_lane18 = 0, pf_pb_lane19 = 0, pf_pb_lane20 = 0, pf_pb_lane21 = 0, pf_pb_lane22 = 0, pf_pb_lane23 = 0, pf_pb_lane24 = 0, pf_pb_lane25 = 0, pf_pb_lane26 = 0, pf_pb_lane27 = 0, pf_pb_lane28 = 0, pf_pb_lane29 = 0, pf_pb_lane30 = 0, pf_pb_lane31 = 0, pf_pb_lane32 = 0, pf_pb_lane33 = 0, pf_pb_lane34 = 0, pf_pb_lane35 = 0, pf_pb_lane36 = 0, pf_pb_lane37 = 0, pf_pb_lane38 = 0, pf_pb_lane39 = 0, pf_pb_lane40 = 0, pf_pb_lane41 = 0, pf_pb_lane42 = 0, pf_pb_lane43 = 0, pf_pb_lane44 = 0, pf_pb_lane45 = 0, pf_pb_lane46 = 0, pf_pb_lane47 = 0, pf_pb_lane48 = 0, pf_pb_lane49 = 0, pf_pb_lane50 = 0, pf_pb_lane51 = 0, pf_pb_lane52 = 0, pf_pb_lane53 = 0, pf_pb_lane54 = 0, pf_pb_lane55 = 0, pf_pb_lane56 = 0, pf_pb_lane57 = 0, pf_pb_lane58 = 0, pf_pb_lane59 = 0, pf_pb_lane60 = 0, pf_pb_lane61 = 0, pf_pb_lane62 = 0, pf_pb_lane63 = 0, pf_pb_lane64 = 0, pf_pb_lane65 = 0, pf_pb_lane66 = 0, pf_pb_lane67 = 0, pf_pb_lane68 = 0;
             bool pf_pb_multi = false, pf_pb_dual = false, pf_pb_phase_aware = false;
             {
                 PrefetchCache pbpc;
@@ -1655,7 +1657,7 @@ int main(int argc, char** argv) {
                         const int nps = di - pos + (int) kPhaseLen;
                         const int dist_b = nps - di;
                         bool handled = false;
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS)
                         if (nps < pb_n && pbpc.phase_aware_enabled &&
                             dist_b <= std::min<int>(la, (int) kPhaseBoundaryWindow)) {
                             const int boundary_index = (int) (nps / kPhaseLen) - 1;
@@ -1682,7 +1684,7 @@ int main(int argc, char** argv) {
                         if (pok && !handled) {
                             const int j = di + la;
                             bool refill = j < pb_n;
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS)
                             refill = refill && j < std::min(nps, pb_n);
 #endif
                             if (refill) {
@@ -1777,6 +1779,8 @@ int main(int argc, char** argv) {
                 pf_pb_lane64 = pbpc.stream_phase_lane64_issues;
                 pf_pb_lane65 = pbpc.stream_phase_lane65_issues;
                 pf_pb_lane66 = pbpc.stream_phase_lane66_issues;
+                pf_pb_lane67 = pbpc.stream_phase_lane67_issues;
+                pf_pb_lane68 = pbpc.stream_phase_lane68_issues;
                 pf_pb_multi = pbpc.multi_stream_enabled;
                 pf_pb_dual = pbpc.dual_stream_enabled;
                 pf_pb_phase_aware = pbpc.phase_aware_enabled;
@@ -1789,7 +1793,7 @@ int main(int argc, char** argv) {
                                     pf_pb_final_epoch == 32 && pf_pb_final_la == 3 &&
                                     pf_pb_phase_issues == 6 && pf_pb_prime_issues == 2 &&
                                     pf_pb_stream_primary == 2 && pf_pb_stream_phase == 6 &&
-                                    pf_pb_lane1 == 2 && pf_pb_lane2 == 2 && pf_pb_lane3 == 2 && pf_pb_lane4 == 0 && pf_pb_lane5 == 0 && pf_pb_lane6 == 0 && pf_pb_lane7 == 0 && pf_pb_lane8 == 0 && pf_pb_lane9 == 0 && pf_pb_lane10 == 0 && pf_pb_lane11 == 0 && pf_pb_lane12 == 0 && pf_pb_lane13 == 0 && pf_pb_lane14 == 0 && pf_pb_lane15 == 0 && pf_pb_lane16 == 0 && pf_pb_lane17 == 0 && pf_pb_lane18 == 0 && pf_pb_lane19 == 0 && pf_pb_lane20 == 0 && pf_pb_lane21 == 0 && pf_pb_lane22 == 0 && pf_pb_lane23 == 0 && pf_pb_lane24 == 0 && pf_pb_lane25 == 0 && pf_pb_lane26 == 0 && pf_pb_lane27 == 0 && pf_pb_lane28 == 0 && pf_pb_lane29 == 0 && pf_pb_lane30 == 0 && pf_pb_lane31 == 0 && pf_pb_lane32 == 0 && pf_pb_lane33 == 0 && pf_pb_lane34 == 0 && pf_pb_lane35 == 0 && pf_pb_lane36 == 0 && pf_pb_lane37 == 0 && pf_pb_lane38 == 0 && pf_pb_lane39 == 0 && pf_pb_lane40 == 0 && pf_pb_lane41 == 0 && pf_pb_lane42 == 0 && pf_pb_lane43 == 0 && pf_pb_lane44 == 0 && pf_pb_lane45 == 0 && pf_pb_lane46 == 0 && pf_pb_lane47 == 0 && pf_pb_lane48 == 0 && pf_pb_lane49 == 0 && pf_pb_lane50 == 0 && pf_pb_lane51 == 0 && pf_pb_lane52 == 0 && pf_pb_lane53 == 0 && pf_pb_lane54 == 0 && pf_pb_lane55 == 0 && pf_pb_lane56 == 0 && pf_pb_lane57 == 0 && pf_pb_lane58 == 0 && pf_pb_lane59 == 0 && pf_pb_lane60 == 0 && pf_pb_lane61 == 0 && pf_pb_lane62 == 0 && pf_pb_lane63 == 0 && pf_pb_lane64 == 0 && pf_pb_lane65 == 0 && pf_pb_lane66 == 0 &&
+                                    pf_pb_lane1 == 2 && pf_pb_lane2 == 2 && pf_pb_lane3 == 2 && pf_pb_lane4 == 0 && pf_pb_lane5 == 0 && pf_pb_lane6 == 0 && pf_pb_lane7 == 0 && pf_pb_lane8 == 0 && pf_pb_lane9 == 0 && pf_pb_lane10 == 0 && pf_pb_lane11 == 0 && pf_pb_lane12 == 0 && pf_pb_lane13 == 0 && pf_pb_lane14 == 0 && pf_pb_lane15 == 0 && pf_pb_lane16 == 0 && pf_pb_lane17 == 0 && pf_pb_lane18 == 0 && pf_pb_lane19 == 0 && pf_pb_lane20 == 0 && pf_pb_lane21 == 0 && pf_pb_lane22 == 0 && pf_pb_lane23 == 0 && pf_pb_lane24 == 0 && pf_pb_lane25 == 0 && pf_pb_lane26 == 0 && pf_pb_lane27 == 0 && pf_pb_lane28 == 0 && pf_pb_lane29 == 0 && pf_pb_lane30 == 0 && pf_pb_lane31 == 0 && pf_pb_lane32 == 0 && pf_pb_lane33 == 0 && pf_pb_lane34 == 0 && pf_pb_lane35 == 0 && pf_pb_lane36 == 0 && pf_pb_lane37 == 0 && pf_pb_lane38 == 0 && pf_pb_lane39 == 0 && pf_pb_lane40 == 0 && pf_pb_lane41 == 0 && pf_pb_lane42 == 0 && pf_pb_lane43 == 0 && pf_pb_lane44 == 0 && pf_pb_lane45 == 0 && pf_pb_lane46 == 0 && pf_pb_lane47 == 0 && pf_pb_lane48 == 0 && pf_pb_lane49 == 0 && pf_pb_lane50 == 0 && pf_pb_lane51 == 0 && pf_pb_lane52 == 0 && pf_pb_lane53 == 0 && pf_pb_lane54 == 0 && pf_pb_lane55 == 0 && pf_pb_lane56 == 0 && pf_pb_lane57 == 0 && pf_pb_lane58 == 0 && pf_pb_lane59 == 0 && pf_pb_lane60 == 0 && pf_pb_lane61 == 0 && pf_pb_lane62 == 0 && pf_pb_lane63 == 0 && pf_pb_lane64 == 0 && pf_pb_lane65 == 0 && pf_pb_lane66 == 0 && pf_pb_lane67 == 0 && pf_pb_lane68 == 0 &&
                                     pf_pb_multi && pf_pb_dual && pf_pb_phase_aware &&
                                     pbpc.stream_primed && pbpc.prefetch_issues_d1 == 0 &&
                                     pbpc.prefetch_issues_d2 == 0 && pbpc.prefetch_issues_d3 == 0;
@@ -1923,7 +1927,7 @@ int main(int argc, char** argv) {
                     cache_destroy(sc);
                     add_neg("cache_short_blob_refused", refused);
                 }
-                // --- R79 adaptive lookahead/stream-priming fail-closed runtime negctls ---
+                // --- R81 adaptive lookahead/stream-priming fail-closed runtime negctls ---
                 {
                     PrefetchCache uc;
                     bool init_ok = prefetch_cache_init(uc, 1, max_blob_bytes, max_blob_bytes, blobs.size());
@@ -1962,7 +1966,7 @@ int main(int argc, char** argv) {
                 std::ofstream r(receipt_path);
                 if (r) {
                     r.precision(12);
-                    r << "{\n \"kind\": \"exl3_expert_offload_decode_cache_prefetch_r79_probe\",\n \"mode\": \"parity\""
+                    r << "{\n \"kind\": \"exl3_expert_offload_decode_cache_prefetch_r81_probe\",\n \"mode\": \"parity\""
                       << ",\n \"ok\": " << (ok ? "true" : "false")
                       << ",\n \"checks\": " << g_checks << ",\n \"failed\": " << g_fails
                       << ",\n \"error\": \"" << json_escape(g_first_fail) << "\""
@@ -2119,6 +2123,8 @@ int main(int argc, char** argv) {
                       << ", \"prefetch_phase_boundary_stream_phase_lane64_issues\": " << pf_pb_lane64
                       << ", \"prefetch_phase_boundary_stream_phase_lane65_issues\": " << pf_pb_lane65
                       << ", \"prefetch_phase_boundary_stream_phase_lane66_issues\": " << pf_pb_lane66
+                      << ", \"prefetch_phase_boundary_stream_phase_lane67_issues\": " << pf_pb_lane67
+                      << ", \"prefetch_phase_boundary_stream_phase_lane68_issues\": " << pf_pb_lane68
                       << ", \"prefetch_phase_boundary_multi_stream\": " << (pf_pb_multi ? "true" : "false")
                       << ", \"prefetch_phase_boundary_dual_stream\": " << (pf_pb_dual ? "true" : "false")
                       << ", \"prefetch_phase_boundary_phase_aware\": " << (pf_pb_phase_aware ? "true" : "false")
@@ -2176,7 +2182,7 @@ int main(int argc, char** argv) {
                     r << "]}\n}\n";
                 }
             }
-            std::printf("exl3_expert_offload_decode_cache_prefetch_r79_probe parity: checks=%d failed=%d deq=%.3e gemm=%.3e "
+            std::printf("exl3_expert_offload_decode_cache_prefetch_r81_probe parity: checks=%d failed=%d deq=%.3e gemm=%.3e "
                         "cross=%.3e repeat=%d cross_bw=%d dq=%lld gm=%lld ok=%d\n",
                         g_checks, g_fails, deq_max, gemm_max, cross_max, repeat_all ? 1 : 0,
                         cross_bitwise ? 1 : 0, (long long) tot_dq, (long long) tot_gm, ok ? 1 : 0);
@@ -2233,7 +2239,7 @@ int main(int argc, char** argv) {
                           kExpPrefetchLane28Issues = 2,
                           kExpPrefetchLane29Issues = 2,
                           kExpPrefetchLane30Issues = 2,
-                          kExpPrefetchLane31Issues = 2, kExpPrefetchLane32Issues = 0, kExpPrefetchLane33Issues = 0, kExpPrefetchLane34Issues = 0, kExpPrefetchLane35Issues = 0, kExpPrefetchLane36Issues = 0, kExpPrefetchLane37Issues = 0, kExpPrefetchLane38Issues = 0, kExpPrefetchLane39Issues = 0, kExpPrefetchLane40Issues = 0, kExpPrefetchLane41Issues = 0, kExpPrefetchLane42Issues = 0, kExpPrefetchLane43Issues = 0, kExpPrefetchLane44Issues = 0, kExpPrefetchLane45Issues = 0, kExpPrefetchLane46Issues = 0, kExpPrefetchLane47Issues = 0, kExpPrefetchLane48Issues = 0, kExpPrefetchLane49Issues = 0, kExpPrefetchLane50Issues = 0, kExpPrefetchLane51Issues = 0, kExpPrefetchLane52Issues = 0, kExpPrefetchLane53Issues = 0, kExpPrefetchLane54Issues = 0, kExpPrefetchLane55Issues = 0, kExpPrefetchLane56Issues = 0, kExpPrefetchLane57Issues = 0, kExpPrefetchLane58Issues = 0, kExpPrefetchLane59Issues = 0, kExpPrefetchLane60Issues = 0, kExpPrefetchLane61Issues = 0, kExpPrefetchLane62Issues = 0, kExpPrefetchLane63Issues = 0, kExpPrefetchLane64Issues = 0, kExpPrefetchLane65Issues = 0, kExpPrefetchLane66Issues = 0;
+                          kExpPrefetchLane31Issues = 2, kExpPrefetchLane32Issues = 0, kExpPrefetchLane33Issues = 0, kExpPrefetchLane34Issues = 0, kExpPrefetchLane35Issues = 0, kExpPrefetchLane36Issues = 0, kExpPrefetchLane37Issues = 0, kExpPrefetchLane38Issues = 0, kExpPrefetchLane39Issues = 0, kExpPrefetchLane40Issues = 0, kExpPrefetchLane41Issues = 0, kExpPrefetchLane42Issues = 0, kExpPrefetchLane43Issues = 0, kExpPrefetchLane44Issues = 0, kExpPrefetchLane45Issues = 0, kExpPrefetchLane46Issues = 0, kExpPrefetchLane47Issues = 0, kExpPrefetchLane48Issues = 0, kExpPrefetchLane49Issues = 0, kExpPrefetchLane50Issues = 0, kExpPrefetchLane51Issues = 0, kExpPrefetchLane52Issues = 0, kExpPrefetchLane53Issues = 0, kExpPrefetchLane54Issues = 0, kExpPrefetchLane55Issues = 0, kExpPrefetchLane56Issues = 0, kExpPrefetchLane57Issues = 0, kExpPrefetchLane58Issues = 0, kExpPrefetchLane59Issues = 0, kExpPrefetchLane60Issues = 0, kExpPrefetchLane61Issues = 0, kExpPrefetchLane62Issues = 0, kExpPrefetchLane63Issues = 0, kExpPrefetchLane64Issues = 0, kExpPrefetchLane65Issues = 0, kExpPrefetchLane66Issues = 0, kExpPrefetchLane67Issues = 0, kExpPrefetchLane68Issues = 0;
             const int64_t kExpPrefetchEpochSwitches = 1, kExpPrefetchFinalEpoch = 32,
                           kExpPrefetchFinalLa = 3;
             // Frozen decode routing (block-8 locality over 4 experts, 64 steps x 4 repeats x 2 layers).
@@ -2257,7 +2263,7 @@ int main(int argc, char** argv) {
                         prefetch_issues_d2 = 0, prefetch_issues_d3 = 0, stream_prime_issues = 0;
                 int final_epoch_dispatches = 0, final_lookahead = 0;
                 int64_t phase_boundary_issues = 0, stream_primary_issues = 0, stream_phase_issues = 0;
-                int64_t stream_phase_lane1_issues = 0, stream_phase_lane2_issues = 0, stream_phase_lane3_issues = 0, stream_phase_lane4_issues = 0, stream_phase_lane5_issues = 0, stream_phase_lane6_issues = 0, stream_phase_lane7_issues = 0, stream_phase_lane8_issues = 0, stream_phase_lane9_issues = 0, stream_phase_lane10_issues = 0, stream_phase_lane11_issues = 0, stream_phase_lane12_issues = 0, stream_phase_lane13_issues = 0, stream_phase_lane14_issues = 0, stream_phase_lane15_issues = 0, stream_phase_lane16_issues = 0, stream_phase_lane17_issues = 0, stream_phase_lane18_issues = 0, stream_phase_lane19_issues = 0, stream_phase_lane20_issues = 0, stream_phase_lane21_issues = 0, stream_phase_lane22_issues = 0, stream_phase_lane23_issues = 0, stream_phase_lane24_issues = 0, stream_phase_lane25_issues = 0, stream_phase_lane26_issues = 0, stream_phase_lane27_issues = 0, stream_phase_lane28_issues = 0, stream_phase_lane29_issues = 0, stream_phase_lane30_issues = 0, stream_phase_lane31_issues = 0, stream_phase_lane32_issues = 0, stream_phase_lane33_issues = 0, stream_phase_lane34_issues = 0, stream_phase_lane35_issues = 0, stream_phase_lane36_issues = 0, stream_phase_lane37_issues = 0, stream_phase_lane38_issues = 0, stream_phase_lane39_issues = 0, stream_phase_lane40_issues = 0, stream_phase_lane41_issues = 0, stream_phase_lane42_issues = 0, stream_phase_lane43_issues = 0, stream_phase_lane44_issues = 0, stream_phase_lane45_issues = 0, stream_phase_lane46_issues = 0, stream_phase_lane47_issues = 0, stream_phase_lane48_issues = 0, stream_phase_lane49_issues = 0, stream_phase_lane50_issues = 0, stream_phase_lane51_issues = 0, stream_phase_lane52_issues = 0, stream_phase_lane53_issues = 0, stream_phase_lane54_issues = 0, stream_phase_lane55_issues = 0, stream_phase_lane56_issues = 0, stream_phase_lane57_issues = 0, stream_phase_lane58_issues = 0, stream_phase_lane59_issues = 0, stream_phase_lane60_issues = 0, stream_phase_lane61_issues = 0, stream_phase_lane62_issues = 0, stream_phase_lane63_issues = 0, stream_phase_lane64_issues = 0, stream_phase_lane65_issues = 0, stream_phase_lane66_issues = 0;
+                int64_t stream_phase_lane1_issues = 0, stream_phase_lane2_issues = 0, stream_phase_lane3_issues = 0, stream_phase_lane4_issues = 0, stream_phase_lane5_issues = 0, stream_phase_lane6_issues = 0, stream_phase_lane7_issues = 0, stream_phase_lane8_issues = 0, stream_phase_lane9_issues = 0, stream_phase_lane10_issues = 0, stream_phase_lane11_issues = 0, stream_phase_lane12_issues = 0, stream_phase_lane13_issues = 0, stream_phase_lane14_issues = 0, stream_phase_lane15_issues = 0, stream_phase_lane16_issues = 0, stream_phase_lane17_issues = 0, stream_phase_lane18_issues = 0, stream_phase_lane19_issues = 0, stream_phase_lane20_issues = 0, stream_phase_lane21_issues = 0, stream_phase_lane22_issues = 0, stream_phase_lane23_issues = 0, stream_phase_lane24_issues = 0, stream_phase_lane25_issues = 0, stream_phase_lane26_issues = 0, stream_phase_lane27_issues = 0, stream_phase_lane28_issues = 0, stream_phase_lane29_issues = 0, stream_phase_lane30_issues = 0, stream_phase_lane31_issues = 0, stream_phase_lane32_issues = 0, stream_phase_lane33_issues = 0, stream_phase_lane34_issues = 0, stream_phase_lane35_issues = 0, stream_phase_lane36_issues = 0, stream_phase_lane37_issues = 0, stream_phase_lane38_issues = 0, stream_phase_lane39_issues = 0, stream_phase_lane40_issues = 0, stream_phase_lane41_issues = 0, stream_phase_lane42_issues = 0, stream_phase_lane43_issues = 0, stream_phase_lane44_issues = 0, stream_phase_lane45_issues = 0, stream_phase_lane46_issues = 0, stream_phase_lane47_issues = 0, stream_phase_lane48_issues = 0, stream_phase_lane49_issues = 0, stream_phase_lane50_issues = 0, stream_phase_lane51_issues = 0, stream_phase_lane52_issues = 0, stream_phase_lane53_issues = 0, stream_phase_lane54_issues = 0, stream_phase_lane55_issues = 0, stream_phase_lane56_issues = 0, stream_phase_lane57_issues = 0, stream_phase_lane58_issues = 0, stream_phase_lane59_issues = 0, stream_phase_lane60_issues = 0, stream_phase_lane61_issues = 0, stream_phase_lane62_issues = 0, stream_phase_lane63_issues = 0, stream_phase_lane64_issues = 0, stream_phase_lane65_issues = 0, stream_phase_lane66_issues = 0, stream_phase_lane67_issues = 0, stream_phase_lane68_issues = 0;
                 bool multi_stream_enabled = false, dual_stream_enabled = false, phase_aware_enabled = false;
                 uint64_t cache_used_bytes_max = 0;
                 bool ok = true;
@@ -2266,7 +2272,7 @@ int main(int argc, char** argv) {
                                 const std::vector<void*>& pinned, ExpertCache* cache,
                                 PrefetchCache* pcache, void* pf_stream, hipStream_t* pf_stream_phase,
                                 bool& counters_ok) -> bool {
-                // arm: 0 resident, 1 staged, 2 cached (cap-3 LRU), 3 prefetch (R79 adaptive lookahead/priming)
+                // arm: 0 resident, 1 staged, 2 cached (cap-3 LRU), 3 prefetch (R81 adaptive lookahead/priming)
                 bh.dctx.dequant_calls = bh.dctx.gemm_calls = bh.dctx.swiglu_calls = bh.dctx.resolve_calls = 0;
                 if (arm == 2 && cache) cache_reset_counters(*cache);
                 if (arm == 3 && pcache) prefetch_cache_reset_counters(*pcache);
@@ -2275,7 +2281,7 @@ int main(int argc, char** argv) {
                 int ddisp = 0;
                 int64_t di = 0;
                 if (arm == 3 && pcache) {
-                    // R79 stream priming: prime the initial adaptive lookahead window [0, lookahead) at decode
+                    // R81 stream priming: prime the initial adaptive lookahead window [0, lookahead) at decode
                     // start (inside the timed region so all H2D work is accounted for; overlapped via events).
                     for (int64_t wj = 0; wj < pcache->lookahead && wj < (int64_t) route.size(); ++wj) {
                         const std::pair<int64_t, int64_t>& w = route[(size_t) wj];
@@ -2346,7 +2352,7 @@ int main(int argc, char** argv) {
                                 const int64_t nps = di - pos + kPhaseLen;
                                 const int64_t dist_b = nps - di;
                                 bool handled = false;
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS)
                                 if (nps < n_route && pcache->phase_aware_enabled &&
                                     dist_b <= std::min<int64_t>((int64_t) la, kPhaseBoundaryWindow)) {
                                     const int boundary_index = (int) (nps / kPhaseLen) - 1;
@@ -2383,7 +2389,7 @@ int main(int argc, char** argv) {
                                 if (!handled) {
                                     const int64_t j = di + la;
                                     bool refill = j < n_route;
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PHASE_AWARENESS)
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PHASE_AWARENESS)
                                     refill = refill && j < std::min(nps, n_route);
 #endif
                                     if (refill) {
@@ -2519,6 +2525,8 @@ int main(int argc, char** argv) {
                     ar.stream_phase_lane64_issues = pcache->stream_phase_lane64_issues;
                     ar.stream_phase_lane65_issues = pcache->stream_phase_lane65_issues;
                     ar.stream_phase_lane66_issues = pcache->stream_phase_lane66_issues;
+                    ar.stream_phase_lane67_issues = pcache->stream_phase_lane67_issues;
+                    ar.stream_phase_lane68_issues = pcache->stream_phase_lane68_issues;
                     ar.multi_stream_enabled = pcache->multi_stream_enabled;
                     ar.dual_stream_enabled = pcache->dual_stream_enabled;
                     ar.phase_aware_enabled = pcache->phase_aware_enabled;
@@ -2614,7 +2622,7 @@ int main(int argc, char** argv) {
                 cache_destroy(cache);
                 for (void* p : pinned) if (p) { hipError_t he = hipHostFree(p); (void) he; }
             }
-            // ---- R79 viginti-sex-viginti-lane multi-stream phase-aware tuned prefetch arm (cap 3, O(1) direct-index + primed depth-3 window, tuned adaptive window [2,3] epochs [8,32], primary + 66 round-robin phase streams) ----
+            // ---- R81 viginti-octo-viginti-lane multi-stream phase-aware tuned prefetch arm (cap 3, O(1) direct-index + primed depth-3 window, tuned adaptive window [2,3] epochs [8,32], primary + 68 round-robin phase streams) ----
             {
                 const auto t0 = std::chrono::steady_clock::now();
                 bool ok = true;
@@ -2716,7 +2724,9 @@ int main(int argc, char** argv) {
                       pcache.stream_phase_lane64_issues == kExpPrefetchLane64Issues &&
                       pcache.stream_phase_lane65_issues == kExpPrefetchLane65Issues &&
                       pcache.stream_phase_lane66_issues == kExpPrefetchLane66Issues &&
-                      kPrefetchStreams == 67 && kPhaseStreams == 66 &&
+                      pcache.stream_phase_lane67_issues == kExpPrefetchLane67Issues &&
+                      pcache.stream_phase_lane68_issues == kExpPrefetchLane68Issues &&
+                      kPrefetchStreams == 69 && kPhaseStreams == 68 &&
                       kPhaseLen == 16 && kPhaseBoundaryWindow == 2,
                       "prefetch arm cap-3 multi-stream phase-aware adaptive lookahead/stream-priming slot config");
                 check(pfc.cache_used_bytes_max == (uint64_t) kCacheSlots * max_blob_bytes &&
@@ -2794,8 +2804,8 @@ int main(int argc, char** argv) {
                                 pfc.stream_phase_lane29_issues == kExpPrefetchLane29Issues &&
                                 pfc.stream_phase_lane30_issues == kExpPrefetchLane30Issues &&
                                 pfc.stream_phase_lane31_issues == kExpPrefetchLane31Issues &&
-                                pfc.stream_phase_lane32_issues == kExpPrefetchLane32Issues && pfc.stream_phase_lane33_issues == kExpPrefetchLane33Issues && pfc.stream_phase_lane34_issues == kExpPrefetchLane34Issues && pfc.stream_phase_lane35_issues == kExpPrefetchLane35Issues && pfc.stream_phase_lane36_issues == kExpPrefetchLane36Issues && pfc.stream_phase_lane37_issues == kExpPrefetchLane37Issues && pfc.stream_phase_lane38_issues == kExpPrefetchLane38Issues && pfc.stream_phase_lane39_issues == kExpPrefetchLane39Issues && pfc.stream_phase_lane40_issues == kExpPrefetchLane40Issues && pfc.stream_phase_lane41_issues == kExpPrefetchLane41Issues && pfc.stream_phase_lane42_issues == kExpPrefetchLane42Issues && pfc.stream_phase_lane43_issues == kExpPrefetchLane43Issues && pfc.stream_phase_lane44_issues == kExpPrefetchLane44Issues && pfc.stream_phase_lane45_issues == kExpPrefetchLane45Issues && pfc.stream_phase_lane46_issues == kExpPrefetchLane46Issues && pfc.stream_phase_lane47_issues == kExpPrefetchLane47Issues && pfc.stream_phase_lane48_issues == kExpPrefetchLane48Issues && pfc.stream_phase_lane49_issues == kExpPrefetchLane49Issues && pfc.stream_phase_lane50_issues == kExpPrefetchLane50Issues && pfc.stream_phase_lane51_issues == kExpPrefetchLane51Issues && pfc.stream_phase_lane52_issues == kExpPrefetchLane52Issues && pfc.stream_phase_lane53_issues == kExpPrefetchLane53Issues && pfc.stream_phase_lane54_issues == kExpPrefetchLane54Issues && pfc.stream_phase_lane55_issues == kExpPrefetchLane55Issues && pfc.stream_phase_lane56_issues == kExpPrefetchLane56Issues && pfc.stream_phase_lane57_issues == kExpPrefetchLane57Issues && pfc.stream_phase_lane58_issues == kExpPrefetchLane58Issues && pfc.stream_phase_lane59_issues == kExpPrefetchLane59Issues && pfc.stream_phase_lane60_issues == kExpPrefetchLane60Issues && pfc.stream_phase_lane61_issues == kExpPrefetchLane61Issues && pfc.stream_phase_lane62_issues == kExpPrefetchLane62Issues && pfc.stream_phase_lane63_issues == kExpPrefetchLane63Issues && pfc.stream_phase_lane64_issues == kExpPrefetchLane64Issues && pfc.stream_phase_lane65_issues == kExpPrefetchLane65Issues && pfc.stream_phase_lane66_issues == kExpPrefetchLane66Issues;
-#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R79_SKIP_PREFETCH_HIT_ACCOUNTING)
+                                pfc.stream_phase_lane32_issues == kExpPrefetchLane32Issues && pfc.stream_phase_lane33_issues == kExpPrefetchLane33Issues && pfc.stream_phase_lane34_issues == kExpPrefetchLane34Issues && pfc.stream_phase_lane35_issues == kExpPrefetchLane35Issues && pfc.stream_phase_lane36_issues == kExpPrefetchLane36Issues && pfc.stream_phase_lane37_issues == kExpPrefetchLane37Issues && pfc.stream_phase_lane38_issues == kExpPrefetchLane38Issues && pfc.stream_phase_lane39_issues == kExpPrefetchLane39Issues && pfc.stream_phase_lane40_issues == kExpPrefetchLane40Issues && pfc.stream_phase_lane41_issues == kExpPrefetchLane41Issues && pfc.stream_phase_lane42_issues == kExpPrefetchLane42Issues && pfc.stream_phase_lane43_issues == kExpPrefetchLane43Issues && pfc.stream_phase_lane44_issues == kExpPrefetchLane44Issues && pfc.stream_phase_lane45_issues == kExpPrefetchLane45Issues && pfc.stream_phase_lane46_issues == kExpPrefetchLane46Issues && pfc.stream_phase_lane47_issues == kExpPrefetchLane47Issues && pfc.stream_phase_lane48_issues == kExpPrefetchLane48Issues && pfc.stream_phase_lane49_issues == kExpPrefetchLane49Issues && pfc.stream_phase_lane50_issues == kExpPrefetchLane50Issues && pfc.stream_phase_lane51_issues == kExpPrefetchLane51Issues && pfc.stream_phase_lane52_issues == kExpPrefetchLane52Issues && pfc.stream_phase_lane53_issues == kExpPrefetchLane53Issues && pfc.stream_phase_lane54_issues == kExpPrefetchLane54Issues && pfc.stream_phase_lane55_issues == kExpPrefetchLane55Issues && pfc.stream_phase_lane56_issues == kExpPrefetchLane56Issues && pfc.stream_phase_lane57_issues == kExpPrefetchLane57Issues && pfc.stream_phase_lane58_issues == kExpPrefetchLane58Issues && pfc.stream_phase_lane59_issues == kExpPrefetchLane59Issues && pfc.stream_phase_lane60_issues == kExpPrefetchLane60Issues && pfc.stream_phase_lane61_issues == kExpPrefetchLane61Issues && pfc.stream_phase_lane62_issues == kExpPrefetchLane62Issues && pfc.stream_phase_lane63_issues == kExpPrefetchLane63Issues && pfc.stream_phase_lane64_issues == kExpPrefetchLane64Issues && pfc.stream_phase_lane65_issues == kExpPrefetchLane65Issues && pfc.stream_phase_lane66_issues == kExpPrefetchLane66Issues && pfc.stream_phase_lane67_issues == kExpPrefetchLane67Issues && pfc.stream_phase_lane68_issues == kExpPrefetchLane68Issues;
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R81_SKIP_PREFETCH_HIT_ACCOUNTING)
             pf_counts_ok = false;
 #endif
             check(res_counts_ok, "resident decode dequant-once counters + resolver path");
@@ -2822,7 +2832,7 @@ int main(int argc, char** argv) {
             const bool cache_cmp_ok = cch.decode_tok_s >= stg.decode_tok_s;
             const bool prefetch_cmp_ok = pfc.decode_tok_s >= stg.decode_tok_s;
             check(cache_cmp_ok, "cap-3 LRU cache decode arm not slower than staged baseline");
-            check(prefetch_cmp_ok, "R79 multi-stream phase-aware prefetch decode arm not slower than staged baseline");
+            check(prefetch_cmp_ok, "R81 multi-stream phase-aware prefetch decode arm not slower than staged baseline");
             const bool guards_again = guards_ok && sched_bounds_ok;
             const bool measure_ok = g_fails == 0 && guards_again && counters_ok && res_counts_ok &&
                                     stg_counts_ok && cache_counts_ok && pf_counts_ok && timing_ok &&
@@ -2930,6 +2940,8 @@ int main(int argc, char** argv) {
                           << ", \"stream_phase_lane64_issues\": " << (arm == 3 ? a.stream_phase_lane64_issues : 0)
                           << ", \"stream_phase_lane65_issues\": " << (arm == 3 ? a.stream_phase_lane65_issues : 0)
                           << ", \"stream_phase_lane66_issues\": " << (arm == 3 ? a.stream_phase_lane66_issues : 0)
+                          << ", \"stream_phase_lane67_issues\": " << (arm == 3 ? a.stream_phase_lane67_issues : 0)
+                          << ", \"stream_phase_lane68_issues\": " << (arm == 3 ? a.stream_phase_lane68_issues : 0)
                           << ", \"multi_stream\": " << (arm == 3 && a.multi_stream_enabled ? "true" : "false")
                           << ", \"dual_stream\": " << (arm == 3 && a.dual_stream_enabled ? "true" : "false")
                           << ", \"phase_aware\": " << (arm == 3 && a.phase_aware_enabled ? "true" : "false")
@@ -2941,7 +2953,7 @@ int main(int argc, char** argv) {
                           << ", \"prefetch\": " << (arm == 3 ? "true" : "false")
                           << ", \"ok\": " << (a.ok ? "true" : "false") << "}";
                     };
-                    r << "{\n \"kind\": \"exl3_expert_offload_decode_cache_prefetch_r79_probe\",\n \"mode\": \"measure\""
+                    r << "{\n \"kind\": \"exl3_expert_offload_decode_cache_prefetch_r81_probe\",\n \"mode\": \"measure\""
                       << ",\n \"pass_class\": \"MEASURE\""
                       << ",\n \"ok\": " << (measure_ok ? "true" : "false")
                       << ",\n \"checks\": " << g_checks << ",\n \"failed\": " << g_fails
@@ -3090,6 +3102,8 @@ int main(int argc, char** argv) {
                       << ", \"decode_stream_phase_lane64_issues\": " << pfc.stream_phase_lane64_issues
                       << ", \"decode_stream_phase_lane65_issues\": " << pfc.stream_phase_lane65_issues
                       << ", \"decode_stream_phase_lane66_issues\": " << pfc.stream_phase_lane66_issues
+                      << ", \"decode_stream_phase_lane67_issues\": " << pfc.stream_phase_lane67_issues
+                      << ", \"decode_stream_phase_lane68_issues\": " << pfc.stream_phase_lane68_issues
                       << ", \"used_bytes_max\": " << pfc.cache_used_bytes_max
                       << ", \"decode_hits\": " << pfc.decode_cache_hits
                       << ", \"decode_misses\": " << pfc.decode_cache_misses
@@ -3131,7 +3145,7 @@ int main(int argc, char** argv) {
                     r << "]\n}\n";
                 }
             }
-            std::printf("exl3_expert_offload_decode_cache_prefetch_r79_probe measure: checks=%d failed=%d "
+            std::printf("exl3_expert_offload_decode_cache_prefetch_r81_probe measure: checks=%d failed=%d "
                         "res(decode=%.3f tok/s load=%.4fs h2d=%llu) "
                         "stg(decode=%.3f tok/s load=%.4fs h2d=%llu) "
                         "cache(decode=%.3f tok/s load=%.4fs h2d=%llu hits=%lld miss=%lld evict=%lld) "
