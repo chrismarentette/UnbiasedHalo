@@ -37,11 +37,11 @@ node2 pack-queue; cold review before node2 BUILD/MEASURE.
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_expert_offload_decode_cache_prefetch_r12.py` | `f8889720e67a6876d6ab8d63674bbd3597fd09f783bc84883adff494f6570018` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r12.py` | `21b96f6495ac315c1d81c23a12c23366a55ad587377ae387d2de43224d701399` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r12_probe.cu` | `2ac8811232c5098d0232cfc50112bb68f3645cfc9ff0fd1b6230d74a0c591eae` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r12_phase.py` | `5d25c84e0e11ded36f8bd082fc1cb560c2356050f298e09dfb9e90116fdead8c` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r12_prereg.py` | `0e14444bf823ddcedee4e4753c27b370defd3c82cd17c4cd53317973dadf8b42` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r12_prevalidate.py` | `37b71582f5d817fc1c134e04a930ace1e21aa7b7e0f04baa9b953f804c691101` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r12_phase.py` | `142730b917521b3573ff2758386a3528e19c737af30cafecb4047d7f5e7469be` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r12_prereg.py` | `02eac9749b3f5a173dd65940e5d7dbbfac343290ae3141059e3ad4e4eb07562f` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r12_prevalidate.py` | `5bde2297ea3d8fb82fb8cf974137a7e725274abce62b03aa2c96662ca5ff90dd` |
 | `tools/test_exl3_expert_offload_decode_cache_prefetch_r12.py` | `a733c79ca8a0519bb71905bc56b60988abc201ebfb96aaa2242d87fc065ca989` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r8.py` | `a10bd2dc8ace2e099058fc4a22a18151d63d5dc9c6467febdfec26d830248546` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r8_probe.cu` | `becb6c88ab3588fbb1e3d298bafa7732fc4ece10ab8cda07b07ba467ecb4453b` |

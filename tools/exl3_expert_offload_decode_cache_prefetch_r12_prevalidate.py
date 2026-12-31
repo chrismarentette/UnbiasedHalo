@@ -72,7 +72,7 @@ PLANTED_MACROS = [
 
 
 def node3_prebuild(root: pathlib.Path, scratch: pathlib.Path) -> dict:
-    """Prebuild R12 probe + 9 planted negctl binaries + core objects on node3 devkit at -j<=6
+    """Prebuild R12 probe + 10 planted negctl binaries + core objects on node3 devkit at -j<=6
     (nice -n 19, leaves a core for nemo-speech), staged under <scratch>/prebuild for node2 link/verify."""
     sdk = NODE3_SDK
     hipcc = sdk / "bin" / "hipcc"
@@ -805,7 +805,7 @@ def main() -> int:
             "node3 compile-only hipcc pass recorded (hipcc_compile_only ok=true, probe sha bound, kit/arch/mode) + pinned SDK fields + runtime resolved libhipblas negctl ok",
             "parallel setup setup_s/threads recorded (fixture blob read threadpool + probe) ",
             "node3 cheap S1 (no heavy prebuild): host-only literal planted-macro rc1 smoke 10/10 + probe source guard check",
-            "node2 real W1 lfm3_q4.exl3pack source (frozen sha) -> deterministic real-blob QFN fixture (26 real EXL3 blobs byte-copied, no re-quantization, double-build equality + per-blob frozen sha); clean MEASURE isolation (driver-owned enter/HUD-stop -> measure -> exit/HUD-start), >=20% GPU floor, DECODE-ONLY perf of resident/staged baseline vs forged cached cap-3 LRU arm vs R12 adaptive epoch deeper-window/stream-priming arm load_s/decode/H2D separate, numeric parity exact/cross-arm/repeat bitwise rel<=0.02, dequant-once counters, frozen cap-3 LRU hit/miss/eviction accounting (448/64/61/512) + R12 adaptive epoch deeper-window/stream-priming accounting (hits=496, misses=16, evictions=93, lookups=512, prefetches=80, prefetch_hits=64, adaptive_switches=32, epoch_switches=32, issues d1=0/d2=30/d3=48, prime=2, h2d=96*blob=606339072), 15 runtime + 9 planted negctls rc1, switches 852/docs PASS, aggregate gate receipt validation",
+            "node2 real W1 lfm3_q4.exl3pack source (frozen sha) -> deterministic real-blob QFN fixture (26 real EXL3 blobs byte-copied, no re-quantization, double-build equality + per-blob frozen sha); clean MEASURE isolation (driver-owned enter/HUD-stop -> measure -> exit/HUD-start), >=20% GPU floor, DECODE-ONLY perf of resident/staged baseline vs forged cached cap-3 LRU arm vs R12 adaptive epoch deeper-window/stream-priming arm load_s/decode/H2D separate, numeric parity exact/cross-arm/repeat bitwise rel<=0.02, dequant-once counters, frozen cap-3 LRU hit/miss/eviction accounting (448/64/61/512) + R12 adaptive epoch deeper-window/stream-priming accounting (hits=496, misses=16, evictions=93, lookups=512, prefetches=80, prefetch_hits=64, adaptive_switches=32, epoch_switches=32, issues d1=0/d2=30/d3=48, prime=2, h2d=96*blob=606339072), 15 runtime + 10 planted negctls rc1, switches 852/docs PASS, aggregate gate receipt validation",
         ],
         "falsy_zero_checked": True,
         "no_silent_skips": True,

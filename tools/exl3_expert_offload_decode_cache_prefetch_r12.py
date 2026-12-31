@@ -17,7 +17,7 @@ side stream/event overlapped with current dispatch compute (deterministic decode
 96*6316032 B = 606339072 B).  Reports resident, staged, cached and prefetch arms separately:
 load_s / decode_tok_s / H2D bytes (decode-only perf); dequant-once counters unchanged (1 dequant / 2 GEMM /
 1 swiglu per dispatch); parity exact / cross-arm + repeat bitwise / rel<=0.02 (dequant<=1e-3); 15 runtime +
-9 planted (rc=1) negctls; switches 852, docs PASS; clean isolation floor>=20%; frozen PREREG + prevalidation receipt.
+10 planted (rc=1) negctls; switches 852, docs PASS; clean isolation floor>=20%; frozen PREREG + prevalidation receipt.
 
 Upstream design reference (no source copied; attribution header in probe .cu):
 vcruz305/exllamav3-amd README.strix-halo.md @e00ee9e2a (MIT, gfx1151 Strix Halo EXL3) and turboderp-org/exllamav3

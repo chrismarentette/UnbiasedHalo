@@ -3,7 +3,7 @@
 
 Phases:
   build   : parallel pinned-SDK hipcc gfx1151 compile of the MEASURE probe (object-level compile + link) and the
-            9 planted negative-control binaries; records sdk_root/hipcc/link flags and binary sha256.
+            10 planted negative-control binaries; records sdk_root/hipcc/link flags and binary sha256.
   parity  : run tools/exl3_expert_offload_decode_cache_prefetch_r12.py --phase parity on the real-W1-blob QFN fixture (device vs
             host reference parity, repeat/cross-arm bitwise, dequant-once counters, guards, runtime negctls).
   planted : run each planted negctl binary (--mode parity); each MUST exit rc=1.
@@ -121,7 +121,7 @@ def build(a):
         obj = objdir / (pathlib.Path(rel).stem + ".o")
         cmd = base + ["-c", str(root / rel), "-o", str(obj)]
         jobs_list.append(("core:" + rel, cmd))
-    # probe objects: normal + 9 planted
+    # probe objects: normal + 10 planted
     probe_obj = objdir / "probe.o"
     jobs_list.append(("probe", base + ["-c", str(root / PROBE_REL), "-o", str(probe_obj)]))
     for m in PLANTED:

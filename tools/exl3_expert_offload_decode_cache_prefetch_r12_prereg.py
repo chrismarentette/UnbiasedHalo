@@ -5,13 +5,13 @@ Frozen one-command pass (NO downloads): deterministic real-W1-blob QFN/qwen4exp 
 built from the real on-hand W1 lfm3_q4.exl3pack EXL3 matrix blobs (byte-copied, no re-quantization; uniform K=4
 mul1 layout) through the merged a2b5a8 canonical model attach/placement/uniform-layout guards; resident vs
 staged/offloaded expert blob streaming clean MEASURE on gfx1151 with fixed prompt/decode steps; numeric parity
-exact/cross-arm bitwise + rel<=0.02; dequant-once counters; fail-closed named runtime + 9 planted (rc=1) negctls
+exact/cross-arm bitwise + rel<=0.02; dequant-once counters; fail-closed named runtime + 10 planted (rc=1) negctls
 (+ probe) with S1 literal planted-macro rc1 smoke; switches 852; doc citations; driver-owned clean/exclusive
 MEASURE isolation boundary with sustained >=20% GPU floor; load_s/decode/H2D bytes reported separately (decode-only perf).
 
 Phases: fixture (deterministic real-W1-blob QFN pack) -> build (outside isolation: pinned-SDK hipcc gfx1151 probe
-+ 9 planted negctls) -> parity (outside isolation: device vs host reference parity/counters/guards/runtime negctls)
--> planted (outside isolation: 9 planted binaries each rc=1) -> measure (driver-owned isolation enter/HUD-stop ->
++ 10 planted negctls) -> parity (outside isolation: device vs host reference parity/counters/guards/runtime negctls)
+-> planted (outside isolation: 10 planted binaries each rc=1) -> measure (driver-owned isolation enter/HUD-stop ->
 measure -> exit/HUD-start; clean MEASURE) -> gate (aggregate receipt validated fail-closed).
 
 `--prevalidate` emits a full_compile prevalidation receipt binding frozen PREREG + live source identity +
@@ -418,7 +418,7 @@ def collect_prevalidation_block(root, gate_out, work, aborter, iso):
         "isolation": iso,
         "checks": ["parallel_setup ok (parity + measure setup_s>0, threads>=1)",
                    "hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound; pinned SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
-                   "build outside isolation (pinned-SDK hipcc gfx1151 probe + 9 planted negctls)",
+                   "build outside isolation (pinned-SDK hipcc gfx1151 probe + 10 planted negctls)",
                    "parity (real-W1-blob QFN fixture resident/staged/cached/prefetch expert blob device vs host reference, repeat/cross-arm bitwise, dequant-once, cache LRU + R12 adaptive epoch deeper-window/stream-priming eviction exercises, uniform-layout guards, 15 runtime negctls)",
                    "planted negctls rc1 (outside isolation)",
                    "measure (driver-owned clean MEASURE isolation enter/HUD-stop -> resident/staged baseline vs forged cached cap-3 LRU arm vs R12 adaptive epoch deeper-window/stream-priming arm -> exit/HUD-start; load_s/decode/H2D separate; >=20% GPU floor)",
