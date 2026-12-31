@@ -106,7 +106,6 @@ PREFETCH_CONFIG = {
     "decode_stream_phase_lane33_issues": 0,
     "decode_stream_phase_lane19_issues": 2,
     "decode_stream_phase_lane18_issues": 2,
-    "phase_boundary_stream_primary_issues": 2, "phase_boundary_stream_phase_issues": 6,
     "phase_boundary_stream_phase_lane1_issues": 2, "phase_boundary_stream_phase_lane2_issues": 2,
     "phase_boundary_stream_phase_lane3_issues": 2, "phase_boundary_stream_phase_lane4_issues": 0,
     "phase_boundary_stream_phase_lane5_issues": 0, "phase_boundary_stream_phase_lane6_issues": 0,
