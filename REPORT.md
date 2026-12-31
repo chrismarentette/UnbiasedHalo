@@ -100,3 +100,8 @@ No node3 compile; node2 BUILD slot full_compile prevalidation + device/host gate
   outer wrapper recorded in `outer_gpu_gate_receipt`; template passes `--prevalidation-receipt`); hashes re-frozen.
 - Lightweight checks (no compile): py_compile OK; prep unittest 2/2 OK; subset unittest 6/6 OK; switches 852==852
   PASS; doc citations PASS; prep prevalidate PASS (baseline table re-frozen).
+
+
+## 4. Rework 3 (build/bc7a5a)
+
+- `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` mixed_layout negctl: `Exl3DenseDesc` has no `bytes` member; use canonical descriptor fields (`blob_offset=0`, `blob_bytes=64`, rows/cols/shape) only. PREREG §1 test-file row and PREREG sha re-frozen; no threshold/PREREG-number change.

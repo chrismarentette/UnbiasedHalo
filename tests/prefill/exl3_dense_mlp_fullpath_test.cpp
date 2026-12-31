@@ -517,7 +517,7 @@ int main(int argc, char** argv) {
         p = pack;
         strata::exl3load::Exl3DenseDesc mix;
         mix.name = "model.layers.0.mlp.shared_expert.down_proj.weight"; mix.dtype = "F16";
-        mix.rows = 128; mix.cols = 256; mix.shape = {128, 256}; mix.blob_bytes = 64; mix.bytes.resize(64, 0x22);
+        mix.rows = 128; mix.cols = 256; mix.shape = {128, 256}; mix.blob_offset = 0; mix.blob_bytes = 64;
         p.dense.push_back(mix);
         ok = !exl3_dense_fullpath_check_mixed(p, 0, err) && !build_exl3_dense_loader_host(p, {{0, geom}}, h, err);
         record("mixed_layout", ok);
