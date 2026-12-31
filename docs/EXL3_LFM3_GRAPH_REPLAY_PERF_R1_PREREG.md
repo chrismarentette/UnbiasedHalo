@@ -1,7 +1,9 @@
 # FROZEN PREREG — UnbiasedHalo `88d1a3` [exl3-lfm3-graph-replay-perf-r1]
 
-Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only python checks + node3 -j6 devkit
-prebuild staging + planted-macro rc1 smoke + prevalidation receipt; NO node2/GPU/heavy node2 compile, NO real
+Status: **FROZEN PREREG (AMENDED R1 after cold review REWORK: node2 step-1 `--prevalidate` now validates the
+sha-bound node3 S1 receipt + node2 build outputs and no longer requires node3-only prebuild paths; node3 S1
+receipt re-issued) + prep landed on node3 (light edits + host-only python checks + node3 -j6 devkit prebuild
+staging + planted-macro rc1 smoke + prevalidation receipt; NO node2/GPU/heavy node2 compile, NO real
 weights/downloads, NO external clone, NO merge/done); node2 BUILD-slot full_compile prevalidation + clean
 MEASURE gate NOT RUN.** Branch `feat/88d1a3-lfm3-graph-replay-perf-r1` off UH main `f121894c4`; worktree
 `/home/ctmar/work/wt/unbiased-halo/88d1a3-lfm3-graph-replay-perf-r1`; scratch
@@ -24,10 +26,10 @@ PREREG + node3 prevalidation receipt (with S1 planted-macro rc1 smoke + S2 build
 |---|---|
 | `tools/exl3_lfm3_graph_replay_perf_r1.py` | `1321161e2811cb7d08e8133e87dc1c5b3610315c58e7c87d6043ff103a222836` |
 | `tools/exl3_lfm3_graph_replay_perf_r1_probe.cu` | `540bcb92fb6bd674bbc111ae35fcb905946d36a2433ef39dcf0dcc4ab479f446` |
-| `tools/exl3_lfm3_graph_replay_perf_r1_phase.py` | `96f2bfb38b5004232cb9b436442ee7a57ddc600323d70471fe1afc1d789ff942` |
-| `tools/exl3_lfm3_graph_replay_perf_r1_prereg.py` | `5c478e30b55a451c2fb9c097806b14bf544bee5b91224e35e2aea42102ca72db` |
-| `tools/exl3_lfm3_graph_replay_perf_r1_prevalidate.py` | `f59c4c93eb0025bed7973ed73cf8d33a45960af690bc2c22a3d844d2b6e925f5` |
-| `tools/test_exl3_lfm3_graph_replay_perf_r1.py` | `29b0b12170cdadc216ab9ed5587929ce74b70835b87b56844e7a5b194ce3013a` |
+| `tools/exl3_lfm3_graph_replay_perf_r1_phase.py` | `6d1a02978f4b5093f5cf958d51012550995c2c7d4e84ff6cc87c42ef8765428b` |
+| `tools/exl3_lfm3_graph_replay_perf_r1_prereg.py` | `19dbdc624912aabe27b7cc431b68757150beebae8ef7b0a30b8d29ee20b23781` |
+| `tools/exl3_lfm3_graph_replay_perf_r1_prevalidate.py` | `ce5765ff0618228bae2f2b3bfb67397fa2b07380b8c8270a9e987ef7bd699a7a` |
+| `tools/test_exl3_lfm3_graph_replay_perf_r1.py` | `eebb4b44cc903779d3a59b3991a13eb0277faf00ceb8cee26e184918f7c1c9c0` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |
@@ -175,6 +177,21 @@ precomputed CPU w16 cache, parallel setup; compiled by the driver `build` phase)
   `compile_cmd`/`compile_s`/`prebuild_s`/`jobs<=6`/staged bins.  Prevalidation receipt records `s1_receipt`
   (`ok:true`, probe/test/negctl results) and `s2_build_data` (`n_tu`, `est_wall_s`, `build_cmd`, `s1_receipt`).
   Node2 authoritative full_compile remains link/verify + clean MEASURE gate.
+- **Two-role prevalidation fix (cold-review REWORK amendment):** `prevalidate.py` is role-aware (`--host-role
+  auto|node3|node2`, auto = node2 on node2 host else node3).  Node3 role enforces the node3 -j6 prebuild
+  manifest, 14 staged binaries + SHA256SUMS and the literal planted-macro rc1 smoke.  **Node2 role** (frozen
+  step-1 `--prevalidate` on node2) does NOT require node3 scratch paths: it validates the sha-bound node3 S1
+  receipt (kind/host==node3/ok/prereg_sha256/tool+probe+phase+driver+prevalidate+test script shas, node3
+  prebuild 14 bins + jobs 1..6, 8/8 planted-macro rc1 + normal rc0, hipcc_compile_only, sdk_fields,
+  parallel_setup) AND the node2 build outputs (`build_phase.json`: ok=true, 14 binaries rc0 with on-disk
+  sha256 match, compile_s/prebuild_s/compile_cmd/jobs/sdk fields), plus running-node hipcc_compile_only/sdk
+  fields/unit tests/switches/docs.  The node3 S1 receipt is synced sha-bound to node2 at
+  `~/house/receipts/prevalidation/88d1a3-s1-<tool_sha[:8]>-node3.json` and
+  `~/scratch/unbiased-halo/88d1a3-lfm3-graph-replay-perf-r1/prevalidation/node3-s1-<tool_sha>.json` (or passed
+  via `--node3-s1-receipt` / `NODE3_S1_RECEIPT`); driver `run_prevalidate` passes
+  `--node2-build-receipt <gate_out>/build_phase.json` and accepts the receipt only when
+  `host_role/ok/s1_receipt/node3_s1_receipt/node2_build` are all true.  Phase `measure` also re-hashes the
+  `--pack` and refuses on `pack_sha256` mismatch against the frozen selection.
 
 ## 4. Upstream / forged-path comparison (design source, attribution, license)
 
@@ -263,6 +280,10 @@ ssh node2 'timeout --kill-after=5 3000 python3 ~/house/jigs/node2-run.py --mode 
   `~/scratch/unbiased-halo/88d1a3-lfm3-graph-replay-perf-r1/prevalidation/` +
   `~/house/receipts/prevalidation/` (`compile_mode:"lightweight_node3_prevalidation"`,
   `admission_ready:false`, `pass_class:"MEASURE"`, `s1_receipt` ok + `planted_macro_rc1_smoke` + `s2_build_data`).
+  Node2 step-1 `--prevalidate` invokes the same script in node2 role: it verifies the synced sha-bound node3 S1
+  receipt + node2 `build_phase.json` instead of node3-local prebuild paths (`node3_s1_receipt`,
+  `node2_build`, `planted_macro_rc1_smoke` copied from the verified node3 receipt; `s2_build_data` carries node2
+  compile_s/prebuild_s/jobs/build_cmd + node3 S1 receipt path/sha).
   Evidence: py_compile, unittest zero skips, switches 852, doc citations, frozen PREREG hashes,
   fixture determinism + selection, aggregate/probe receipt round-trip + falsy-zero + mutations, missing/truncated
   pack refusal, `hipcc_compile_only` auto-local, pinned `sdk_fields` + runtime-resolved libhipblas negctl,

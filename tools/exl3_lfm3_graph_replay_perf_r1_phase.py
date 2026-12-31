@@ -282,6 +282,18 @@ def measure(a):
             write_json(gate_out / "measure_phase.json", {"ok": False, "error": "select failed", "utc": now()})
             print(json.dumps({"phase": "measure", "ok": False, "error": "select failed"}))
             return 1
+    try:
+        sel_obj = json.loads(sel_json.read_text())
+        if sha256_file(pathlib.Path(a.pack)) != sel_obj.get("pack_sha256"):
+            write_json(gate_out / "measure_phase.json", {"ok": False, "error": "pack_sha256 mismatch at measure",
+                                                         "utc": now()})
+            print(json.dumps({"phase": "measure", "ok": False, "error": "pack_sha256 mismatch"}))
+            return 1
+    except Exception as e:
+        write_json(gate_out / "measure_phase.json", {"ok": False, "error": f"pack hash check failed: {e}",
+                                                     "utc": now()})
+        print(json.dumps({"phase": "measure", "ok": False, "error": "pack hash check failed"}))
+        return 1
     receipt = gate_out / "exl3_lfm3_graph_replay_perf_r1_measure.json"
     cmd = [sys.executable, str(tool), "--phase", "measure", "--pack", a.pack,
            "--probe", str(bindir / "exl3_lfm3_graph_replay_perf_r1_probe"),

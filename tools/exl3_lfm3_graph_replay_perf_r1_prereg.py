@@ -353,7 +353,7 @@ def build_plan(root, work, gate_out, pack):
             "outer_gpu_gate_receipt_role": OUTER_ROLE}
 
 
-def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
+def run_prevalidate(root, work, gate_out, pack, aborter, window_ack, node3_s1_receipt=""):
     plan = build_plan(root, work, gate_out, pack)
     rc = run_wrapped("build", "build", 1800, plan["commands"]["build"], gate_out, aborter)
     gok, gmsg = validate_gpu_receipt(gate_out, "build")
@@ -388,11 +388,21 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
                          str(root / "tools/test_exl3_lfm3_graph_replay_perf_r1.py")],
                         cwd=str(root), capture_output=True, text=True)
     ut_ok = ut.returncode == 0 and "skipped" not in (ut.stdout + ut.stderr).lower()
-    pvprep = subprocess.run([sys.executable, str(root / "tools/exl3_lfm3_graph_replay_perf_r1_prevalidate.py")],
-                            cwd=str(root), capture_output=True, text=True)
-    prep_ok = pvprep.returncode == 0
+    pv_cmd = [sys.executable, str(root / "tools/exl3_lfm3_graph_replay_perf_r1_prevalidate.py"),
+              "--node2-build-receipt", str(pathlib.Path(gate_out) / "build_phase.json")]
+    if node3_s1_receipt:
+        pv_cmd += ["--node3-s1-receipt", node3_s1_receipt]
+    pvprep = subprocess.run(pv_cmd, cwd=str(root), capture_output=True, text=True)
     pv_tool_sha = sha256_file(root / "tools/exl3_lfm3_graph_replay_perf_r1.py")
     pv_rec = load_json(SCRATCH / "prevalidation" / f"{pv_tool_sha}.json") or {}
+    host_role = pv_rec.get("host_role") if isinstance(pv_rec, dict) else None
+    node3_s1_rec = pv_rec.get("node3_s1_receipt") if isinstance(pv_rec, dict) else None
+    node2_build_rec = pv_rec.get("node2_build") if isinstance(pv_rec, dict) else None
+    s1_embedded = pv_rec.get("s1_receipt") if isinstance(pv_rec, dict) else None
+    prep_ok = bool(pvprep.returncode == 0 and isinstance(pv_rec, dict) and pv_rec.get("ok") is True and
+                   (host_role != "node2" or (isinstance(node3_s1_rec, dict) and node3_s1_rec.get("ok") is True and
+                                             isinstance(node2_build_rec, dict) and node2_build_rec.get("ok") is True)) and
+                   isinstance(s1_embedded, dict) and s1_embedded.get("ok") is True)
     hipcc_block = pv_rec.get("hipcc_compile_only") if isinstance(pv_rec, dict) else None
     sdk_block = pv_rec.get("sdk_fields") if isinstance(pv_rec, dict) else None
     hipcc_ok = bool(isinstance(hipcc_block, dict) and hipcc_block.get("ok") is True and
@@ -420,10 +430,14 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
                      ("test", "tools/test_exl3_lfm3_graph_replay_perf_r1.py")):
         scripts[key] = {"path": str(root / rel), "sha256": sha256_file(root / rel)}
     prereg_sha = sha256_file(root / PREREG_REL) if (root / PREREG_REL).is_file() else None
-    rec = {"kind": "exl3-lfm3-prefill-graph-replay-prevalidation", "ok": ok,
-           "compile_mode": "full_compile", "admission_ready": ok,
+    rec = {"kind": "exl3-lfm3-graph-replay-perf-r1-prevalidation",
+           "compile_mode": "full_compile", "ok": ok, "admission_ready": ok,
            "prereg_sha256": prereg_sha,
+           "host_role": host_role,
            "pass_class": "MEASURE", "throughput_claims": True,
+           "node3_s1_receipt": node3_s1_rec,
+           "node2_build": node2_build_rec,
+           "s1_receipt": s1_embedded,
            "script_sha256": sha256_file(pathlib.Path(__file__)),
            "scripts": scripts, "isolation": iso,
            "hipcc_compile_only": hipcc_block, "hipcc_compile_only_ok": hipcc_ok,
@@ -431,11 +445,13 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
            "parallel_setup": {"parity": par_setup, "graph": meas_setup, "ok": par_setup_ok},
            "parallel_setup_ok": par_setup_ok,
            "checks": ["parallel_setup ok (parity + graph setup_s>0, threads>=1)",
-                      "hipcc compile-only node3 pass (probe sha bound; SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
-                      "build outside isolation (parity probe + gfx1151 graph probe + 6 graph + 4 parity planted)",
+                      "node3 S1 receipt sha-bound to tool/probe/phase/driver/prevalidate/test + live PREREG (ok=true, 14 staged bins, 8 planted-macro rc1 smoke)",
+                      "node2 build outputs (build_phase.json ok=true, 14 binaries rc0 with sha256 file match, compile_s/prebuild_s/compile_cmd/jobs/sdk fields)",
+                      "hipcc compile-only pass on the running node (probe sha bound; SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
+                      "build outside isolation (parity probe + gfx1151 graph probe + 8 graph + 4 parity planted)",
                       "parity (real W1 pack, unchanged 30685a parity tool; merged 45513a perf_parity probe; selection frozen)",
-                      "planted negctls rc1 (isolated with parity+graph in one driver-owned span)",
-                      "graph capture/replay probe (isolated with parity+planted in one driver-owned span; enter/HUD-stop -> parity+planted+graph -> exit/HUD-start)",
+                      "planted negctls rc1 (isolated with parity+measure in one driver-owned span)",
+                      "measure probe (isolated with parity+planted in one driver-owned span; enter/HUD-stop -> parity+planted+measure -> exit/HUD-start; clean MEASURE GPU floor >=20%)",
                       "unittest", "prep-validator", "switches 852", "doc citations"],
            "unit_tests_ok": ut_ok, "prep_validator_ok": prep_ok,
            "switches_ok": bool(sw.returncode == 0 and "852" in sw.stdout),
@@ -599,6 +615,7 @@ def main():
     ap.add_argument("--gate-out", default=os.path.expanduser("~/scratch/house/node2-gpu-gates"))
     ap.add_argument("--pack", default=DEFAULT_PACK)
     ap.add_argument("--prevalidation-receipt", default="")
+    ap.add_argument("--node3-s1-receipt", default="")
     ap.add_argument("--prevalidate", action="store_true")
     ap.add_argument("--psi-abort", type=float, default=5.0)
     ap.add_argument("--mem-abort-gib", type=float, default=2.0)
@@ -632,7 +649,8 @@ def main():
     aborter.start()
     try:
         if a.prevalidate:
-            p = run_prevalidate(root, pathlib.Path(work), gate_out, a.pack, aborter, a.window_ack)
+            p = run_prevalidate(root, pathlib.Path(work), gate_out, a.pack, aborter, a.window_ack,
+                                a.node3_s1_receipt)
             return 0 if p else 1
         if "build" in phases:
             rc = run_wrapped("build", "build", 1800, plan["commands"]["build"], gate_out, aborter)

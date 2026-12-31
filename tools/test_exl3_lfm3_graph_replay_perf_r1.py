@@ -16,6 +16,8 @@ PREREG = os.path.join(ROOT, "docs", "EXL3_LFM3_GRAPH_REPLAY_PERF_R1_PREREG.md")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import exl3_lfm3_realprefill as B  # noqa: E402
 import exl3_lfm3_graph_replay_perf_r1 as A  # noqa: E402
+import exl3_lfm3_graph_replay_perf_r1_prevalidate as P  # noqa: E402
+import exl3_lfm3_graph_replay_perf_r1_phase as PH  # noqa: E402
 
 
 def good_receipt():
@@ -158,7 +160,80 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
         self.assertIn('ISOLATION_ENV = "EXL3_GRAPH_REPLAY_PERF_R1_ISOLATED"',
                       pathlib.Path(DRIVER).read_text())
         self.assertIn("GPU_FLOOR_PCT = 20.0", pathlib.Path(DRIVER).read_text())
-        self.assertIn("gpu_floor_enforced", pathlib.Path(DRIVER).read_text())
+        src = pathlib.Path(DRIVER).read_text()
+        self.assertIn("gpu_floor_enforced", src)
+        self.assertIn("--node2-build-receipt", src)
+        self.assertIn("--node3-s1-receipt", src)
+        self.assertIn("node3_s1_receipt", src)
+        self.assertIn("host_role", src)
+        self.assertIn("node3_s1_receipt_sha_bound", pathlib.Path(
+            os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1_prevalidate.py")).read_text())
+        self.assertIn("node2_build_outputs_ok", pathlib.Path(
+            os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1_prevalidate.py")).read_text())
+        self.assertIn("pack_sha256 mismatch at measure", pathlib.Path(PHASE).read_text())
+
+    def test_node2_prevalidate_role_validates_sha_bound_node3_s1_and_node2_build(self):
+        import hashlib
+        import tempfile
+        probe_sha = A.sha256_file(A.ROOT / A.BASELINE_FILES[1])
+        prereg_sha = A.sha256_file(A.PREREG)
+        tool_sha = A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1.py")
+        cases8 = [{"name": n, "rc": 1, "ok": True} for n in A.PLANTED_NEGCTLS]
+        bins14 = {f"b{i}": {"rc": 0, "sha256": "0" * 64, "path": "/tmp/x"} for i in range(14)}
+        s1 = {
+            "kind": "exl3-lfm3-graph-replay-perf-r1-prevalidation",
+            "host": "node3", "ok": True, "pass_class": "MEASURE", "throughput_claims": True,
+            "compile_mode": "lightweight_node3_prevalidation",
+            "prereg_sha256": prereg_sha,
+            "scripts": {
+                "tool": {"sha256": tool_sha}, "probe_cu": {"sha256": probe_sha},
+                "phase": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1_phase.py")},
+                "driver": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1_prereg.py")},
+                "prevalidate": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1_prevalidate.py")},
+                "test": {"sha256": A.sha256_file(A.ROOT / "tools/test_exl3_lfm3_graph_replay_perf_r1.py")},
+            },
+            "hipcc_compile_only": {"ok": True, "probe_sha256": probe_sha, "offload_arch": "gfx1151"},
+            "sdk_fields": {"negctl_runtime_resolved_libhipblas": {"ok": True},
+                           "source_prep_root_consistent": True},
+            "parallel_setup": {"ok": True},
+            "node3_prebuild": {"ok": True, "jobs": 6, "compile_s": 261.0, "prebuild_s": 261.1,
+                               "binaries": bins14, "sha256sums_ok": True},
+            "planted_macro_rc1_smoke": {"ok": True, "normal_probe_rc": 0, "cases": cases8},
+            "s1_receipt": {"ok": True, "prereg_sha256": prereg_sha, "probe_sha256": probe_sha},
+        }
+        ok, errs, _sum = P.validate_node3_s1_receipt_obj(s1, tool_sha, probe_sha, prereg_sha)
+        self.assertTrue(ok, errs)
+        for mut in (
+            lambda d: d.update(host="node2"),
+            lambda d: d.update(prereg_sha256="0" * 64),
+            lambda d: d["scripts"]["tool"].update(sha256="1" * 64),
+            lambda d: d["planted_macro_rc1_smoke"]["cases"][0].update(rc=0),
+            lambda d: d["node3_prebuild"].update(jobs=30),
+        ):
+            d = copy.deepcopy(s1)
+            mut(d)
+            self.assertFalse(P.validate_node3_s1_receipt_obj(d, tool_sha, probe_sha, prereg_sha)[0])
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            bins = {}
+            for nm in (["exl3_lfm3_realprefill_probe", "exl3_lfm3_graph_replay_perf_r1_probe"] +
+                       [f"negp_{m}" for m in PH.PARITY_PLANTED] + [f"neg_{m}" for m in PH.PLANTED]):
+                b = tdp / nm
+                b.write_bytes(b"bin-" + nm.encode())
+                h = hashlib.sha256(b.read_bytes()).hexdigest()
+                bins[nm] = {"rc": 0, "sha256": h, "path": str(b)}
+            nb = {"ok": True, "jobs": 30, "compile_s": 80.0, "prebuild_s": 81.0,
+                  "compile_cmd": "ROCM_PATH=/x BUILD_JOBS=30 python3 tools/exl3_lfm3_graph_replay_perf_r1_phase.py --phase build",
+                  "binaries": bins, "sdk_root": "/x", "hipcc": "/x/bin/hipcc", "gxx": "g++",
+                  "sha256sums": str(tdp / "SHA256SUMS")}
+            okb, errsb, _sum2 = P.validate_node2_build_obj(nb, probe_sha)
+            self.assertTrue(okb, errsb)
+            d = copy.deepcopy(nb)
+            d["binaries"]["exl3_lfm3_graph_replay_perf_r1_probe"]["rc"] = 1
+            self.assertFalse(P.validate_node2_build_obj(d, probe_sha)[0])
+            d = copy.deepcopy(nb)
+            d["binaries"]["exl3_lfm3_graph_replay_perf_r1_probe"]["sha256"] = "2" * 64
+            self.assertFalse(P.validate_node2_build_obj(d, probe_sha)[0])
 
     def test_phase_has_measure_and_planted(self):
         src = pathlib.Path(PHASE).read_text()

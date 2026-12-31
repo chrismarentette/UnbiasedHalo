@@ -22,6 +22,7 @@ admission_ready=false, requires_full_compile_for_admission=true, requires_node2_
 """
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import copy
 import hashlib
@@ -65,7 +66,161 @@ def run(cmd, timeout, cwd=None):
     return p.returncode, p.stdout or "", p.stderr or ""
 
 
-def main() -> int:
+def discover_node3_s1_receipt(tool_sha: str, explicit: str = "") -> str:
+    """Locate the sha-bound node3 S1 prevalidation receipt (used by node2 step-1 prevalidate)."""
+    cands = []
+    if explicit:
+        cands.append(explicit)
+    if os.environ.get("NODE3_S1_RECEIPT"):
+        cands.append(os.environ["NODE3_S1_RECEIPT"])
+    cands += [
+        str(SCRATCH / "prevalidation" / f"node3-s1-{tool_sha}.json"),
+        str(HERE / f"88d1a3-s1-{tool_sha[:8]}-node3.json"),
+        str(SCRATCH / "prevalidation" / f"{tool_sha}.json"),
+        str(HERE / f"{tool_sha}.json"),
+    ]
+    try:
+        for p in sorted(HERE.glob("88d1a3-s1-*-node3.json")):
+            cands.append(str(p))
+    except OSError:
+        pass
+    seen = set()
+    for c in cands:
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        pp = pathlib.Path(c)
+        if not pp.is_file():
+            continue
+        try:
+            d = json.loads(pp.read_text())
+        except Exception:
+            continue
+        if (isinstance(d, dict) and str(d.get("host", "")).startswith("node3") and
+                (d.get("scripts") or {}).get("tool", {}).get("sha256") == tool_sha):
+            return str(pp)
+    return ""
+
+
+def validate_node3_s1_receipt_obj(rec: dict, tool_sha: str, probe_sha: str, prereg_sha: str):
+    errs = []
+    if not isinstance(rec, dict):
+        return False, ["node3 S1 receipt not an object"], {}
+    if rec.get("kind") != "exl3-lfm3-graph-replay-perf-r1-prevalidation":
+        errs.append("node3 S1 kind mismatch")
+    if not str(rec.get("host", "")).startswith("node3"):
+        errs.append(f"node3 S1 host not node3: {rec.get('host')!r}")
+    if rec.get("ok") is not True or rec.get("pass_class") != "MEASURE" or rec.get("throughput_claims") is not True:
+        errs.append("node3 S1 ok/pass_class/throughput_claims invalid")
+    if rec.get("compile_mode") != "lightweight_node3_prevalidation":
+        errs.append("node3 S1 compile_mode mismatch")
+    if rec.get("prereg_sha256") != prereg_sha or not prereg_sha:
+        errs.append("node3 S1 prereg_sha256 does not match live PREREG")
+    scripts = rec.get("scripts") or {}
+    if (scripts.get("tool") or {}).get("sha256") != tool_sha:
+        errs.append("node3 S1 tool sha256 does not match current tool")
+    if (scripts.get("probe_cu") or {}).get("sha256") != probe_sha:
+        errs.append("node3 S1 probe sha256 does not match current probe")
+    if (scripts.get("phase") or {}).get("sha256") != sha256_file(PHASE):
+        errs.append("node3 S1 phase sha256 does not match current phase")
+    if (scripts.get("driver") or {}).get("sha256") != sha256_file(PREREG_DRIVER):
+        errs.append("node3 S1 driver sha256 does not match current driver")
+    if (scripts.get("prevalidate") or {}).get("sha256") != sha256_file(pathlib.Path(__file__).resolve()):
+        errs.append("node3 S1 prevalidate sha256 does not match current prevalidate")
+    if (scripts.get("test") or {}).get("sha256") != sha256_file(TEST):
+        errs.append("node3 S1 test sha256 does not match current test")
+    hc = rec.get("hipcc_compile_only") or {}
+    if hc.get("ok") is not True or hc.get("probe_sha256") != probe_sha or hc.get("offload_arch") != "gfx1151":
+        errs.append("node3 S1 hipcc_compile_only invalid")
+    sdk = rec.get("sdk_fields") or {}
+    if (sdk.get("negctl_runtime_resolved_libhipblas") or {}).get("ok") is not True or \
+            sdk.get("source_prep_root_consistent") is not True:
+        errs.append("node3 S1 sdk_fields invalid")
+    if (rec.get("parallel_setup") or {}).get("ok") is not True:
+        errs.append("node3 S1 parallel_setup invalid")
+    pb = rec.get("node3_prebuild") or {}
+    pbins = pb.get("binaries") if isinstance(pb.get("binaries"), dict) else {}
+    if not (pb.get("ok") is True and 1 <= int(pb.get("jobs") or 0) <= 6 and
+            isinstance(pb.get("compile_s"), (int, float)) and pb.get("compile_s") > 0 and
+            isinstance(pb.get("prebuild_s"), (int, float)) and pb.get("prebuild_s") > 0 and
+            len(pbins) == EXPECTED_PREBUILD_BINARIES and pb.get("sha256sums_ok") is True):
+        errs.append("node3 S1 node3_prebuild block invalid")
+    smoke = rec.get("planted_macro_rc1_smoke") or {}
+    scases = smoke.get("cases") if isinstance(smoke.get("cases"), list) else []
+    s1 = rec.get("s1_receipt") or {}
+    if s1.get("ok") is not True or s1.get("prereg_sha256") != prereg_sha or s1.get("probe_sha256") != probe_sha:
+        errs.append("node3 S1 s1_receipt block invalid")
+    if not smoke.get("ok") is True or smoke.get("normal_probe_rc") != 0 or len(scases) != 8 or \
+            any(not isinstance(c, dict) or c.get("rc") != 1 or c.get("ok") is not True for c in scases):
+        errs.append("node3 S1 planted_macro_rc1_smoke invalid")
+    summary = {
+        "kind": rec.get("kind"), "host": rec.get("host"), "tool_sha256": tool_sha,
+        "probe_sha256": probe_sha, "prereg_sha256": prereg_sha,
+        "node3_compile_s": pb.get("compile_s"), "node3_prebuild_s": pb.get("prebuild_s"),
+        "node3_jobs": pb.get("jobs"), "staged_binary_count": len(pbins),
+        "planted_macro_rc1_cases": len(scases), "planted_macro_rc1_ok": smoke.get("ok") is True,
+        "hipcc_compile_only_ok": hc.get("ok") is True,
+    }
+    return not errs, errs, summary
+
+
+def validate_node2_build_obj(rec: dict, probe_sha: str):
+    errs = []
+    if not isinstance(rec, dict):
+        return False, ["node2 build receipt not an object"], {}
+    if rec.get("ok") is not True:
+        errs.append("node2 build ok not true")
+    try:
+        jobs = int(rec.get("jobs") or 0)
+    except Exception:
+        jobs = 0
+    if jobs < 1 or jobs > 64:
+        errs.append(f"node2 build jobs invalid: {rec.get('jobs')!r}")
+    if not isinstance(rec.get("compile_s"), (int, float)) or rec.get("compile_s") <= 0:
+        errs.append("node2 build compile_s invalid")
+    if not isinstance(rec.get("prebuild_s"), (int, float)) or rec.get("prebuild_s") <= 0:
+        errs.append("node2 build prebuild_s invalid")
+    if not isinstance(rec.get("compile_cmd"), str) or "exl3_lfm3_graph_replay_perf_r1_phase.py" not in rec.get("compile_cmd", ""):
+        errs.append("node2 build compile_cmd invalid")
+    bins = rec.get("binaries") if isinstance(rec.get("binaries"), dict) else {}
+    import exl3_lfm3_graph_replay_perf_r1_phase as PHm
+    expected = {"exl3_lfm3_realprefill_probe", "exl3_lfm3_graph_replay_perf_r1_probe"}
+    expected |= {f"negp_{m}" for m in PHm.PARITY_PLANTED}
+    expected |= {f"neg_{m}" for m in PHm.PLANTED}
+    if set(bins.keys()) != expected:
+        errs.append(f"node2 build binaries set mismatch: {sorted(set(bins) ^ expected)}")
+    for name, b in bins.items():
+        if not isinstance(b, dict) or b.get("rc") != 0 or not b.get("sha256") or not b.get("path"):
+            errs.append(f"node2 build binary {name} invalid")
+            continue
+        bp = pathlib.Path(b["path"])
+        if not bp.is_file():
+            errs.append(f"node2 build binary {name} missing at path")
+        elif sha256_file(bp) != b.get("sha256"):
+            errs.append(f"node2 build binary {name} sha256 mismatch vs file")
+    if not rec.get("sdk_root") or not rec.get("hipcc"):
+        errs.append("node2 build sdk_root/hipcc missing")
+    summary = {
+        "ok": rec.get("ok") is True, "jobs": rec.get("jobs"),
+        "compile_s": rec.get("compile_s"), "prebuild_s": rec.get("prebuild_s"),
+        "compile_cmd": rec.get("compile_cmd"), "binaries_n": len(bins),
+        "sdk_root": rec.get("sdk_root"), "hipcc": rec.get("hipcc"),
+        "gxx": rec.get("gxx"), "sha256sums": rec.get("sha256sums"),
+    }
+    return not errs, errs, summary
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host-role", choices=["auto", "node3", "node2"], default="auto")
+    ap.add_argument("--node3-s1-receipt", default="")
+    ap.add_argument("--node2-build-receipt", default="")
+    args = ap.parse_args(argv)
+    host = os.uname().nodename
+    if args.host_role == "auto":
+        role = "node2" if host.startswith("node2") else "node3"
+    else:
+        role = args.host_role
     t_start = time.monotonic()
     sys.path.insert(0, str(ROOT / "tools"))
     import exl3_lfm3_realprefill as B  # noqa: E402
@@ -73,6 +228,7 @@ def main() -> int:
     import exl3_lfm3_graph_replay_perf_r1_phase as PH  # noqa: E402
     from test_exl3_lfm3_graph_replay_perf_r1 import good_receipt  # noqa: E402
 
+    script_sha = sha256_file(TOOL)
     checks = []
     ok_all = True
 
@@ -561,90 +717,148 @@ def main() -> int:
             f"setup_s={parallel_setup['setup_s']} single_core_est={parallel_setup['single_core_est']} "
             f"threads={p_threads} items={len(names)} feat_ok={feat_ok}")
 
-        # Manager directive: node3 full-width (-j6) prebuild staging manifest + S1 planted-macro rc1 smoke
+        # Node3 prebuild + S1 planted-macro rc1 smoke on node3; on node2 validate sha-bound node3 S1 receipt
+        # + node2 build outputs instead (frozen step-1 --prevalidate runs on node2; node3 paths are host-local).
         prebuild_manifest = SCRATCH / "prebuild" / "build_phase.json"
         prebuild_bin = SCRATCH / "prebuild" / "bin"
+        prereg_sha_live = sha256_file(PREREG) if PREREG.is_file() else None
+        probe_sha_live = sha256_file(PROBE_CU)
         node3_prebuild = {"present": False, "manifest": str(prebuild_manifest)}
+        node3_s1_receipt = {"present": False, "ok": False}
+        node2_build = {"present": False, "ok": False}
+        planted_macro_smoke = {"ok": False, "kind": "literal_planted_macro_rc1_smoke_host_only",
+                               "normal_probe_rc": None, "expected_planted_rc": 1, "cases": [], "cases_n": 0,
+                               "method": "staged -D<planted macro> binaries run --negctl-smoke (no pack/GPU access)",
+                               "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         prebuild_ok = False
+        smoke_ok = False
+        node3_s1_ok = False
+        node2_build_ok = False
         pb = {}
-        if prebuild_manifest.is_file():
-            try:
-                pb = json.loads(prebuild_manifest.read_text())
-            except Exception:
-                pb = {}
-            pbins = pb.get("binaries") if isinstance(pb.get("binaries"), dict) else {}
-            sums_path = SCRATCH / "prebuild" / "SHA256SUMS"
-            sums_ok = bool(sums_path.is_file() and
-                           all(f"{v.get('sha256')}  {k}" in sums_path.read_text().splitlines()
-                               for k, v in pbins.items()))
-            compile_cmd_ok = isinstance(pb.get("compile_cmd"), str) and "exl3_lfm3_graph_replay_perf_r1_phase.py" in pb.get("compile_cmd", "")
-            prebuild_ok = bool(pb.get("ok") is True and int(pb.get("jobs") or 0) in range(1, 7) and
-                               isinstance(pb.get("compile_s"), (int, float)) and pb.get("compile_s") > 0 and
-                               isinstance(pb.get("prebuild_s"), (int, float)) and pb.get("prebuild_s") > 0 and
-                               compile_cmd_ok and len(pbins) == EXPECTED_PREBUILD_BINARIES and sums_ok and
-                               all(isinstance(v, dict) and v.get("rc") == 0 and v.get("sha256") and
-                                   v.get("path") and pathlib.Path(v["path"]).is_file() and
-                                   sha256_file(pathlib.Path(v["path"])) == v["sha256"]
-                                   for v in pbins.values()))
-            node3_prebuild = {
-                "present": True, "ok": prebuild_ok, "manifest": str(prebuild_manifest),
-                "manifest_sha256": sha256_file(prebuild_manifest),
-                "compile_cmd": pb.get("compile_cmd"),
-                "sha256sums": str(sums_path), "sha256sums_ok": sums_ok,
-                "jobs": pb.get("jobs"), "compile_s": pb.get("compile_s"),
-                "prebuild_s": pb.get("prebuild_s"),
-                "build_dir": pb.get("build_dir"), "sdk_root": pb.get("sdk_root"),
-                "hipcc": pb.get("hipcc"), "gxx": pb.get("gxx"),
-                "binaries": {k: {"rc": v.get("rc"), "sha256": v.get("sha256"), "path": v.get("path")}
-                             for k, v in pbins.items()},
-                "staged_binary_count": len(pbins),
-            }
-            add("node3_prebuild_staged_j6", prebuild_ok,
-                f"jobs={pb.get('jobs')} compile_s={pb.get('compile_s')} prebuild_s={pb.get('prebuild_s')} "
-                f"binaries={len(pbins)}")
-        else:
-            add("node3_prebuild_staged_j6", False, "prebuild manifest missing (run node3 -j6 prebuild)")
-
-        # S1 planted-macro rc1 smoke on staged binaries (host-only --negctl-smoke, no GPU)
-        smoke_cases = []
-        normal_rc = None
-        smoke_ok = bool(prebuild_ok)
-        probe_bin_path = prebuild_bin / "exl3_lfm3_graph_replay_perf_r1_probe"
-        if prebuild_ok and probe_bin_path.is_file():
-            p = subprocess.run([str(probe_bin_path), "--negctl-smoke"], capture_output=True, text=True,
-                               timeout=60)
-            normal_rc = p.returncode
-            if normal_rc != 0:
-                smoke_ok = False
-            for macro in A.PLANTED_NEGCTLS:
-                exe = prebuild_bin / f"neg_{macro}"
-                if not exe.is_file():
-                    smoke_cases.append({"name": macro, "path": str(exe), "rc": None, "ok": False})
-                    smoke_ok = False
-                    continue
+        if role == "node3":
+            if prebuild_manifest.is_file():
                 try:
-                    q = subprocess.run([str(exe), "--negctl-smoke"], capture_output=True, text=True,
-                                       timeout=60)
-                    rc = q.returncode
-                    out = ((q.stdout or "") + (q.stderr or "")).strip()[-120:]
-                except Exception as ex:
-                    rc, out = 127, str(ex)
-                okc = rc == 1 and "planted_macro=1" in out
-                smoke_cases.append({"name": macro, "path": str(exe), "rc": rc, "expected_rc": 1,
-                                    "ok": bool(okc), "output": out})
-                smoke_ok = smoke_ok and okc
+                    pb = json.loads(prebuild_manifest.read_text())
+                except Exception:
+                    pb = {}
+                pbins = pb.get("binaries") if isinstance(pb.get("binaries"), dict) else {}
+                sums_path = SCRATCH / "prebuild" / "SHA256SUMS"
+                sums_ok = bool(sums_path.is_file() and
+                               all(f"{v.get('sha256')}  {k}" in sums_path.read_text().splitlines()
+                                   for k, v in pbins.items()))
+                compile_cmd_ok = isinstance(pb.get("compile_cmd"), str) and "exl3_lfm3_graph_replay_perf_r1_phase.py" in pb.get("compile_cmd", "")
+                prebuild_ok = bool(pb.get("ok") is True and int(pb.get("jobs") or 0) in range(1, 7) and
+                                   isinstance(pb.get("compile_s"), (int, float)) and pb.get("compile_s") > 0 and
+                                   isinstance(pb.get("prebuild_s"), (int, float)) and pb.get("prebuild_s") > 0 and
+                                   compile_cmd_ok and len(pbins) == EXPECTED_PREBUILD_BINARIES and sums_ok and
+                                   all(isinstance(v, dict) and v.get("rc") == 0 and v.get("sha256") and
+                                       v.get("path") and pathlib.Path(v["path"]).is_file() and
+                                       sha256_file(pathlib.Path(v["path"])) == v["sha256"]
+                                       for v in pbins.values()))
+                node3_prebuild = {
+                    "present": True, "ok": prebuild_ok, "manifest": str(prebuild_manifest),
+                    "manifest_sha256": sha256_file(prebuild_manifest),
+                    "compile_cmd": pb.get("compile_cmd"),
+                    "sha256sums": str(sums_path), "sha256sums_ok": sums_ok,
+                    "jobs": pb.get("jobs"), "compile_s": pb.get("compile_s"),
+                    "prebuild_s": pb.get("prebuild_s"),
+                    "build_dir": pb.get("build_dir"), "sdk_root": pb.get("sdk_root"),
+                    "hipcc": pb.get("hipcc"), "gxx": pb.get("gxx"),
+                    "binaries": {k: {"rc": v.get("rc"), "sha256": v.get("sha256"), "path": v.get("path")}
+                                 for k, v in pbins.items()},
+                    "staged_binary_count": len(pbins),
+                }
+                add("node3_prebuild_staged_j6", prebuild_ok,
+                    f"jobs={pb.get('jobs')} compile_s={pb.get('compile_s')} prebuild_s={pb.get('prebuild_s')} "
+                    f"binaries={len(pbins)}")
+            else:
+                add("node3_prebuild_staged_j6", False, "prebuild manifest missing (run node3 -j6 prebuild)")
+            # S1 planted-macro rc1 smoke on staged binaries (host-only --negctl-smoke, no GPU)
+            smoke_cases = []
+            normal_rc = None
+            smoke_ok = bool(prebuild_ok)
+            probe_bin_path = prebuild_bin / "exl3_lfm3_graph_replay_perf_r1_probe"
+            if prebuild_ok and probe_bin_path.is_file():
+                q = subprocess.run([str(probe_bin_path), "--negctl-smoke"], capture_output=True, text=True,
+                                   timeout=60)
+                normal_rc = q.returncode
+                if normal_rc != 0:
+                    smoke_ok = False
+                for macro in A.PLANTED_NEGCTLS:
+                    exe = prebuild_bin / f"neg_{macro}"
+                    if not exe.is_file():
+                        smoke_cases.append({"name": macro, "path": str(exe), "rc": None, "ok": False})
+                        smoke_ok = False
+                        continue
+                    try:
+                        q = subprocess.run([str(exe), "--negctl-smoke"], capture_output=True, text=True,
+                                           timeout=60)
+                        rc = q.returncode
+                        out = ((q.stdout or "") + (q.stderr or "")).strip()[-120:]
+                    except Exception as ex:
+                        rc, out = 127, str(ex)
+                    okc = rc == 1 and "planted_macro=1" in out
+                    smoke_cases.append({"name": macro, "path": str(exe), "rc": rc, "expected_rc": 1,
+                                        "ok": bool(okc), "output": out})
+                    smoke_ok = smoke_ok and okc
+            else:
+                smoke_ok = False
+            planted_macro_smoke.update({"ok": bool(smoke_ok), "normal_probe_rc": normal_rc,
+                                        "cases": smoke_cases, "cases_n": len(smoke_cases)})
+            add("planted_macro_rc1_smoke", smoke_ok,
+                f"cases={len(smoke_cases)} normal_rc={normal_rc} ok={smoke_ok}")
+            node3_s1_ok = bool(prebuild_ok and smoke_ok)
         else:
-            smoke_ok = False
-        planted_macro_smoke = {
-            "ok": bool(smoke_ok), "kind": "literal_planted_macro_rc1_smoke_host_only",
-            "normal_probe_rc": normal_rc, "expected_planted_rc": 1,
-            "cases": smoke_cases, "cases_n": len(smoke_cases),
-            "method": "staged -D<planted macro> binaries run --negctl-smoke (no pack/GPU access)",
-            "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        add("planted_macro_rc1_smoke", smoke_ok,
-            f"cases={len(smoke_cases)} normal_rc={normal_rc} ok={smoke_ok}")
-
+            # node2 role: validate sha-bound node3 S1 receipt + node2 build outputs; no node3 paths required.
+            s1_path = discover_node3_s1_receipt(script_sha, args.node3_s1_receipt)
+            s1rec = {}
+            if s1_path and pathlib.Path(s1_path).is_file():
+                try:
+                    s1rec = json.loads(pathlib.Path(s1_path).read_text())
+                except Exception:
+                    s1rec = {}
+                node3_s1_ok, s1errs, s1sum = validate_node3_s1_receipt_obj(
+                    s1rec, script_sha, probe_sha_live, prereg_sha_live)
+                node3_s1_receipt = {"present": True, "ok": node3_s1_ok, "path": s1_path,
+                                    "sha256": sha256_file(pathlib.Path(s1_path)),
+                                    "errors": s1errs, **s1sum}
+                if node3_s1_ok:
+                    node3_prebuild = dict(s1rec.get("node3_prebuild") or {})
+                    node3_prebuild["from_node3_s1_receipt"] = True
+                    node3_prebuild["node3_local_paths_not_executed_on_node2"] = True
+                    planted_macro_smoke = dict(s1rec.get("planted_macro_rc1_smoke") or {})
+                    planted_macro_smoke["from_node3_s1_receipt"] = True
+                    prebuild_ok = bool(node3_prebuild.get("ok"))
+                    smoke_ok = bool(planted_macro_smoke.get("ok"))
+            else:
+                node3_s1_receipt = {"present": False, "ok": False,
+                                    "errors": ["node3 S1 receipt not found"],
+                                    "searched_under": str(SCRATCH / "prevalidation"),
+                                    "searched_house": str(HERE)}
+            add("node3_s1_receipt_sha_bound", node3_s1_ok,
+                f"path={s1_path or 'missing'} errors={node3_s1_receipt.get('errors')}")
+            nb_path = args.node2_build_receipt
+            if not nb_path:
+                # default path written by driver build phase into gate_out next to this work
+                cands = [SCRATCH / "node2" / "build_phase.json"]
+                nb_path = next((str(c) for c in cands if c.is_file()), "")
+            if nb_path and pathlib.Path(nb_path).is_file():
+                try:
+                    nbrec = json.loads(pathlib.Path(nb_path).read_text())
+                except Exception:
+                    nbrec = {}
+                node2_build_ok, nberrs, nbsum = validate_node2_build_obj(nbrec, probe_sha_live)
+                node2_build = {"present": True, "ok": node2_build_ok, "path": str(nb_path),
+                               "sha256": sha256_file(pathlib.Path(nb_path)), "errors": nberrs, **nbsum}
+                pb = nbrec
+            else:
+                node2_build = {"present": False, "ok": False, "path": str(nb_path),
+                               "errors": ["node2 build receipt not provided/found"]}
+            add("node2_build_outputs_ok", node2_build_ok,
+                f"path={node2_build.get('path')} binaries={node2_build.get('binaries_n')} "
+                f"compile_s={node2_build.get('compile_s')} errors={node2_build.get('errors')}")
+            node3_s1_ok = bool(node3_s1_ok)
+            node2_build_ok = bool(node2_build_ok)
         if hipcc_json.is_file():
             try:
                 HERE.mkdir(parents=True, exist_ok=True)
@@ -682,27 +896,35 @@ def main() -> int:
         "exl3_lfm3_graph_replay_perf_r1_phase.py --phase build --root <NODE2_ROOT> "
         "--build-dir <node2-work>/bin --gate-out <NODE2_GATE_OUT>'")
     est_wall_s = float(pb.get("compile_s") or 0.0)
-    s1_ok = bool(ok_all and h_ok and smoke_ok and prebuild_ok)
+    if role == "node3":
+        s1_ok = bool(ok_all and h_ok and smoke_ok and prebuild_ok)
+    else:
+        s1_ok = bool(ok_all and h_ok and node3_s1_ok and node2_build_ok)
     pre_paths = []
     rec = {
         "kind": "exl3-lfm3-graph-replay-perf-r1-prevalidation",
         "validator_version": VALIDATOR_VERSION,
         "prereg_sha256": sha256_file(PREREG) if PREREG.is_file() else None,
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "host": os.uname().nodename, "root": str(ROOT),
+        "host": host, "host_role": role, "root": str(ROOT),
         "pass_class": "MEASURE", "throughput_claims": True,
         "hipcc_compile_only": h_ok_block,
         "sdk_fields": sdk_fields,
         "parallel_setup": parallel_setup,
-        "node3_prebuild": node3_prebuild,
         "planted_macro_rc1_smoke": planted_macro_smoke,
+        "node3_prebuild": node3_prebuild,
+        "node3_s1_receipt": node3_s1_receipt,
+        "node2_build": node2_build,
         "s1_receipt": {
             "ok": s1_ok,
+            "role": role,
             "hipcc_compile_only_ok": bool(h_ok),
             "unittest_ok": bool(any(c["name"] == "unittest_no_skips" and c["ok"] for c in checks)),
-            "planted_macro_rc1_smoke_ok": bool(smoke_ok),
-            "planted_macro_rc1_cases": len(smoke_cases),
+            "planted_macro_rc1_smoke_ok": bool(smoke_ok or node3_s1_ok),
+            "planted_macro_rc1_cases": len(planted_macro_smoke.get("cases") or []),
             "prebuild_ok": bool(prebuild_ok),
+            "node3_s1_receipt_ok": bool(node3_s1_ok),
+            "node2_build_ok": bool(node2_build_ok) if role == "node2" else None,
             "prereg_baseline_ok": bool(base_ok),
             "switches_ok": bool(any(c["name"] == "check_switches_852" and c["ok"] for c in checks)),
             "doc_citations_ok": bool(any(c["name"] == "check_doc_citations" and c["ok"] for c in checks)),
@@ -710,7 +932,22 @@ def main() -> int:
             "probe_sha256": sha256_file(PROBE_CU),
             "tool_sha256": script_sha,
         },
-        "s2_build_data": {
+        "s2_build_data": ({
+            "n_tu": n_tu,
+            "n_binaries": EXPECTED_PREBUILD_BINARIES,
+            "est_wall_s": round(est_wall_s, 3),
+            "node2_compile_s": pb.get("compile_s"),
+            "node2_prebuild_s": pb.get("prebuild_s"),
+            "node2_jobs": pb.get("jobs"),
+            "node3_compile_s": (node3_prebuild or {}).get("compile_s"),
+            "node3_prebuild_s": (node3_prebuild or {}).get("prebuild_s"),
+            "node3_jobs": (node3_prebuild or {}).get("jobs"),
+            "build_cmd": pb.get("compile_cmd") or build_cmd_s2,
+            "s1_receipt": node3_s1_receipt.get("path"),
+            "s1_receipt_sha256": node3_s1_receipt.get("sha256"),
+            "s1_receipt_ok": bool(node3_s1_ok),
+            "staged_bins": node2_build.get("binaries") if role == "node2" else (node3_prebuild or {}).get("binaries"),
+        } if role == "node2" else {
             "n_tu": n_tu,
             "n_binaries": EXPECTED_PREBUILD_BINARIES,
             "est_wall_s": round(est_wall_s, 3),
@@ -721,13 +958,15 @@ def main() -> int:
             "s1_receipt": None,
             "s1_receipt_ok": bool(s1_ok),
             "staged_bins": node3_prebuild.get("binaries"),
-        },
+        }),
         "scripts": {
             "tool": {"path": str(TOOL), "sha256": script_sha},
             "test": {"path": str(TEST), "sha256": sha256_file(TEST)},
             "driver": {"path": str(PREREG_DRIVER), "sha256": sha256_file(PREREG_DRIVER)},
             "phase": {"path": str(PHASE), "sha256": sha256_file(PHASE)},
             "probe_cu": {"path": str(PROBE_CU), "sha256": sha256_file(PROBE_CU)},
+            "prevalidate": {"path": str(pathlib.Path(__file__).resolve()),
+                            "sha256": sha256_file(pathlib.Path(__file__).resolve())},
             "prereg": {"path": str(PREREG), "sha256": sha256_file(PREREG) if PREREG.is_file() else None},
         },
         "checks": checks,
@@ -759,7 +998,8 @@ def main() -> int:
     for d in (SCRATCH / "prevalidation", HERE):
         d.mkdir(parents=True, exist_ok=True)
         p = d / f"{script_sha}.json"
-        rec["s2_build_data"]["s1_receipt"] = str(out_paths[0] if out_paths else p)
+        if role == "node3":
+            rec["s2_build_data"]["s1_receipt"] = str(out_paths[0] if out_paths else p)
         p.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
         out_paths.append(p)
     parsed = json.loads(pathlib.Path(out_paths[0]).read_text())
@@ -776,6 +1016,10 @@ def main() -> int:
              (parsed.get("parallel_setup") or {}).get("ok") is True and
              (parsed.get("planted_macro_rc1_smoke") or {}).get("ok") is True and
              (parsed.get("s1_receipt") or {}).get("ok") is True and
+             ((parsed.get("host_role") == "node2" and
+               (parsed.get("node3_s1_receipt") or {}).get("ok") is True and
+               (parsed.get("node2_build") or {}).get("ok") is True) or
+              (parsed.get("host_role") != "node2")) and
              isinstance((parsed.get("parallel_setup") or {}).get("setup_s"), (int, float)) and
              (parsed.get("parallel_setup") or {}).get("setup_s") > 0 and
              isinstance((parsed.get("parallel_setup") or {}).get("threads"), int) and
