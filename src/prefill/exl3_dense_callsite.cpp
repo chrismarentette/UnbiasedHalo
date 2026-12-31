@@ -35,6 +35,9 @@ bool try_dispatch_dense_callsite(const Exl3DensePrefillHost* host, int64_t layer
               ") are unsupported for EXL3 dense projections";
         return false;
     }
+#else
+    (void) ldx;
+    (void) ldy;
 #endif
     const int ridx = (int) role;
     if (ridx < 0 || (size_t) ridx >= kDenseProjectionRoles || !binding->present[(size_t) ridx]) {
