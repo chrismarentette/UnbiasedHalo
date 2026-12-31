@@ -306,8 +306,16 @@ Findings:
   Fixed with dynamic `std::string` formatting in `tests/hip/exl3_wave32_bench_json.hpp` (serialization only; no
   kernel/measurement change). Host regression test `tests/kernels/exl3_wave32_bench_json_test.cpp` compiles the
   exact writer, asserts `json.loads` on 7-rep output (>512 B, 7 samples) and `evaluate_bench` PASS.
-- `check_switches.py .`: 852==852 PASS; `check_doc_citations.py`: PASS; prereg unit tests 16 OK (incl. bench-JSON
-  regression); `--dry-run` rc=0.
+- Receipt integrity rework: removed all tail truncation from runner receipts (full stdout/stderr/log/report
+  stored), all JSON receipts written via dynamic `json.dumps(allow_nan=False)` + parse/readback self-check,
+  every receipt parsed with fail-closed `invalid-receipt:missing|short|truncated|json|not-object|missing-fields`
+  classification; pass record `verdict`/`failure_class` distinguishes `receipt-defect` from `gate-fail` (exit 4
+  for receipt-defect); `validate_max_rel_receipt` handles falsy zero (0.0 pass, >threshold fail, None defect);
+  host parity tool validates its JSON receipt loudly. `tools/exl3_wave32_prevalidate.py` emits/parses-back a
+  full prevalidation receipt with synthetic 7-rep round-trip, falsy-zero checks and truncated/short/invalid/
+  missing/missing-field negctls; saved under `~/scratch/unbiased-halo/726569-w2c-g5-margin-r3/prevalidation/`.
+- `check_switches.py .`: 852==852 PASS; `check_doc_citations.py`: PASS; prereg unit tests 22 OK (incl. bench-JSON
+  regression + receipt-integrity/falsy-zero/verdict tests); `--dry-run` rc=0; prevalidation receipt OK.
 - Prebuilt node3 artifacts are hash-frozen in root `PREREG-node2.md` §2 and embedded in
   `tools/exl3_wave32_node2_prereg.py::PREBUILT_EXPECTED`; node2 verifies exact bytes (no node2 compile).
 

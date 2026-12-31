@@ -17,6 +17,29 @@ asserts `json.loads` on the exact 7-rep writer output (>512 B, 7 samples) and `e
 rebuild: parity/device.s/fatbin hashes unchanged (kernel untouched), bench hash now `9393fbed…`; new commit keeps
 old commit ancestry. No node2 GPU/perf claim here.
 
+**Class-level receipt integrity audit/fixes (second rework):**
+- Root cause: one fixed `char buf[512]` in bench case JSON truncated the 7-rep object; class audit found sibling
+  truncation in the runner (`stdout_tail`/`stderr_tail`/`diag_tail`/`log_tail`/report stderr `[-N:]`) and silent
+  JSON parse failure paths (`json.loads` caught -> None/placeholder) in `internal_microbench`/`internal_kernel_build`
+  and outer receipt parsing.
+- Fixes: `tools/exl3_wave32_node2_prereg.py` now stores full outputs (no slicing), writes all receipts through
+  `write_json_receipt` (`allow_nan=False`, pre-write parse, readback equality), parses every receipt via
+  `parse_receipt_text`/`parse_receipt_file` with explicit `invalid-receipt:missing|short|truncated|json|not-object`
+  defects, validates required fields for bench/gpu_gate/phase receipts, distinguishes `receipt-defect` from
+  `gate-fail` in phase and top-level pass record (`verdict`, `failure_class`, `receipt_defects`, exit 4 for
+  receipt-defect), and adds `validate_max_rel_receipt` falsy-zero safe (0.0 pass, >threshold gate-fail,
+  None/missing receipt-defect). `tools/exl3_wave32_parity.py` validates its host parity JSON receipt loudly.
+- Sibling audit: `tests/hip/exl3_wave32_bench.cu` uses dynamic `exl3_wave32_bench_json.hpp` (no fixed char
+  buffers); `tests/kernels/exl3_wave32_parity.cpp` uses direct `fprintf` (no buffer); `tools/exl3_wave32_parity.py`
+  full capture/no slice; `~/house/jigs/gpu_gate.py` uses full `json.dump` (no fixed buffer/truncation); no
+  `gpu_pass.py`/`gpu_pipeline.py`/prevalidation jig exists on node3.
+- Prevalidation: `tools/exl3_wave32_prevalidate.py` added and run — full receipt round-trip (synthetic 7-rep
+  bench receipt emitted -> parsed back -> every required field + complete JSON), falsy-zero max_rel/zero-PSI
+  checks, truncated/short/invalid/missing-file/missing-field/verdict negctls; writes script-sha256-keyed
+  prevalidation receipt and parses it back. Receipt saved under
+  `~/scratch/unbiased-halo/726569-w2c-g5-margin-r3/prevalidation/<script_sha256>.json` (and
+  `~/house/receipts/prevalidation/<script_sha256>.json`).
+
 ## 1. Context and RO/asm gap analysis (aabe48 `8efbcc090` vs main)
 
 Node2 handoff: aabe48 (pipelined xhat LDS staging + K4 T1 `TX=1` + register FP32 accumulators) passed parity/kernel
@@ -76,7 +99,7 @@ MemoryMax=16G nice -n 19):
 | ASAN/UBSAN parity build + run | `g++ -O1 -g -std=c++17 -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -I include -I tests/kernels tests/kernels/exl3_wave32_parity.cpp` | build rc=0, run rc=0, `HOST PARITY OK`, no sanitizer report |
 | Switch ceiling | `python3 tools/check_switches.py .` | rc=0, `PASS: 852 registered switches == 852 literal env reads, ceiling 852` |
 | Doc citations | `python3 tools/check_doc_citations.py "$PWD"` | rc=0, `PASS: 42 symbol anchors resolve, from 90 citations in 11 files` |
-| Prereg unit tests incl. 7-rep bench-JSON writer `json.loads`+`evaluate_bench` selftest | `python3 -m unittest tools/test_exl3_wave32_node2_prereg.py` | rc=0, 16 tests OK |
+| Prereg unit tests incl. 7-rep bench-JSON writer, receipt integrity/fail-closed/falsy-zero/verdict tests | `python3 -m unittest tools/test_exl3_wave32_node2_prereg.py` | rc=0, 22 tests OK |
 | Prereg dry-run (prebuilt plan) | `python3 tools/exl3_wave32_node2_prereg.py --dry-run --stage all --prebuilt-dir /tmp/exl3_w32_prebuilt --work /tmp/exl3_w32_node2` | rc=0, 3 wrapped phases |
 | Node3 devkit compile-only + fatbin | `node3-build.sh exl3-kernel "$PWD" <scratch>/prebuilt 4` | rc=0, 53/53, max VGPR 53, 0 spills, wave32, ScratchSize 0 |
 
@@ -85,6 +108,10 @@ Logs in scratch `checks/`, `asan/`, `prebuilt/build.log`, `ro/`.
 ## 4. Firewall / handoff
 
 - **No node2 execution:** zero perf claims for r3. Main W2c v2/aabe48 node2 records above are handoff context only.
+- Sibling-audit/prevalidation evidence: `python3 tools/exl3_wave32_prevalidate.py --prebuilt-dir <scratch>/prebuilt`
+  → rc=0 `PREVALIDATION OK`, all checks true (selftest_unit, host_parity, check_switches, doc_citations, dry_run,
+  prebuilt_manifest, synthetic_roundtrip, falsy_zero, negctl), receipt parsed back complete, full receipt bytes
+  >26 KB (no truncation).
 - No merge/done; branch `feat/726569-w2c-g5-margin-r3` is review-ready. Files changed/added:
   `src/kernels/exl3_wave32.cu`, `tests/hip/exl3_wave32_bench.cu` (v2 protocol ported from aabe48 review line),
   `tools/exl3_wave32_node2_prereg.py` (v2 evaluator + prebuilt manifest for r3), `tools/test_exl3_wave32_node2_prereg.py`,

@@ -19,8 +19,10 @@ missed at 0.653; aabe48 `8efbcc090` missed at **T1 large 188.5 vs stream 228.4 G
 | `tests/hip/exl3_wave32_bench.cu` | `4b6e16ad16b60227b65cbdad19d66227e27949d139535c9e808f634d2b02133f` |
 | `tests/hip/exl3_wave32_bench_json.hpp` | `51fab1e685280d89591b481e572ea3a754ab700308dc56cf2f6dfc4e8b8a21c5` |
 | `tests/hip/exl3_wave32_parity.cu` | `9d9db1c7f6618e5f543d717a55312aa79426aba3908b548d391419c871f0c858` |
-| `tools/exl3_wave32_node2_prereg.py` | `8a777eb48a9ad74b80cbf3fc8827c203e6703c158df562976df802369472b9bc` |
-| `tools/test_exl3_wave32_node2_prereg.py` | `057b9cde99bf45b8321cac9b1b88581d46462d3fb4b0f16a333857c37a3bf775` |
+| `tools/exl3_wave32_node2_prereg.py` | `85ca28a07f47a7212f9aa3dc776d6a7632ec902c535079efca33f28f62467200` |
+| `tools/exl3_wave32_parity.py` | `0728fcf0eeea05d1ac1c6dff4d593db8eaeab6790a633b9922a22d070e694841` |
+| `tools/exl3_wave32_prevalidate.py` | `06d968e7ec9f1fe79f40ca36bd7b7025d0e7c4cc8a6e9dfa7ca156aad7dd7d4f` |
+| `tools/test_exl3_wave32_node2_prereg.py` | `e40ad4bb1512380902a10881bd0af1b21273b1434fef64d27334ee7b99bae8f0` |
 
 Candidate vs main `1921b6ade` (W2c v2) and vs aabe48 `8efbcc090`: bit-preserving only —
 1. **CB=2 packed-index decode**: each byte sum is in `[0,1020]` (`<0x400`), so
@@ -39,7 +41,7 @@ Candidate vs main `1921b6ade` (W2c v2) and vs aabe48 `8efbcc090`: bit-preserving
 
 Decode values, lane states, FP16x2 `__hfma2` accumulation order, chunk widening, xor reductions, `choose_splits`,
 deterministic split-order reduction and the T=4==T=1 bitwise contract are unchanged; no API/threshold/gate change.
-**Bench JSON writer rework (post node2 NO VERDICT):** the node2 runner returned rc1
+**Bench JSON writer + receipt-integrity rework (post node2 NO VERDICT):** the node2 runner returned rc1
 `missing_or_invalid_bench_json` because the v2 7-rep case object exceeded the old fixed `char buf[512]` in
 `tests/hip/exl3_wave32_bench.cu` and truncated mid-string (kernel-build/parity passed and bench stdout printed v2
 PASS ratio 0.8844, but no gate verdict could be recorded). The bench now formats all JSON via the dynamic
@@ -48,6 +50,22 @@ PASS ratio 0.8844, but no gate verdict could be recorded). The bench now formats
 regression test (`tests/kernels/exl3_wave32_bench_json_test.cpp`, run by
 `tools/test_exl3_wave32_node2_prereg.py`) compiles the exact header writer, asserts `json.loads` on the 7-rep
 output (`>512` bytes, 7 samples) and asserts `evaluate_bench` PASS.
+
+**Class-level receipt integrity audit/fixes:** all truncating `[-N:]` tail slices were removed from
+`tools/exl3_wave32_node2_prereg.py` (build/parity/bench stdout+stderr, assembly diag, monitor log, gpu_gate
+report) and full outputs are stored; all receipt writes go through `write_json_receipt` (`allow_nan=False`,
+pre-write parse, readback equality) and `write_phase_json`; `parse_receipt_text`/`parse_receipt_file` fail loudly
+on `invalid-receipt:missing|short|truncated|json|not-object`; `validate_required_fields`,
+`validate_gpu_gate_receipt`, `validate_phase_receipt`, `evaluate_bench` (receipt-defect vs gate-fail), and
+`validate_max_rel_receipt` (falsy-zero: 0.0 passes, >threshold fails, None/missing is receipt-defect) are
+fail-closed. Pass record carries `verdict`/`failure_class` (`receipt-defect` distinct from `gate-fail`,
+exit code 4 for receipt-defect) and `receipt_defects`. `tools/exl3_wave32_parity.py` also validates its host
+parity JSON receipt loudly. New `tools/exl3_wave32_prevalidate.py` runs selftest/host parity/switches/docs/
+dry-run/prebuilt manifest + synthetic full-receipt round-trip (emits full 7-rep receipt, parses it back, asserts
+complete JSON + every required field), falsy-zero checks and truncated/short/invalid/missing/missing-field
+negctls, saves a prevalidation receipt (script sha256-keyed), and parses that receipt back before writing.
+Audit note: `~/house/jigs/gpu_gate.py` has no fixed-buffer/truncating JSON formatter (full `json.dump`); no
+`gpu_pass.py`/`gpu_pipeline.py`/prevalidation jig exists on node3.
 
 ## 2. Frozen node3-compiled artifacts (prebuilt; node2 verifies hashes, no node2 compile)
 
