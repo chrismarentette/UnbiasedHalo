@@ -1,0 +1,108 @@
+{
+  "schema": "gpu_pipeline.plan/v1",
+  "script_root": "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-gate-plan-prep}",
+  "execution": {
+    "receipts_dirs": [
+      "/home/ctmar/scratch/house/prevalidation/bc7a5a",
+      "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-gate-plan-prep}/deploy/prevalidation/receipts"
+    ],
+    "gate_out": "/home/ctmar/scratch/house/node2-gpu-gates",
+    "remote_run_root": "/home/ctmar/scratch/house/gpu-pass-runs"
+  },
+  "passes": [
+    {
+      "id": "bc7a5a-build",
+      "title": "bc7a5a dense-EXL3 MLP full-path MODE BUILD: full-width 32c/-j30/full RAM/no nice compile of host+8 negctls+device gate + full_compile prevalidation receipt binding source/binary",
+      "order": 10,
+      "mode": "BUILD",
+      "enabled": true,
+      "require_gpu": false,
+      "throughput_claims": false,
+      "max_wall_s": 1500,
+      "scripts": [
+        "tools/exl3_dense_mlp_fullpath_prereg.py"
+      ],
+      "phases": [
+        {
+          "id": "build-fullwidth",
+          "gate": "exl3-dense-mlp-fullpath",
+          "phase": "build",
+          "mode": "build",
+          "timeout": 1200,
+          "max_jobs": 30,
+          "allow_loaded": true,
+          "min_avail_gib": null,
+          "wrap": true,
+          "argv": [
+            "bash", "-c", "BUILD_JOBS=30 exec \"$@\"", "_",
+            "{stage}/tools/exl3_dense_mlp_fullpath_prereg.py",
+            "--prevalidate",
+            "--window-ack", "${BC7A5A_WINDOW_ACK:-GO-REQUIRED}",
+            "--work", "{out}/work",
+            "--gate-out", "{gate_out}"
+          ],
+          "result_json": "{gate_out}/prevalidation_receipt.json"
+        }
+      ],
+      "notes": "BUILD records no performance; full-width node2 BUILD mode (32c/-j30/full RAM/no nice; node3 stays light). Admission requires gpu_pass pre-validation receipt for tools/exl3_dense_mlp_fullpath_prereg.py; --prevalidate writes full_compile receipt (admission_ready=true) binding PREREG/source hashes + compiled binary sha256."
+    },
+    {
+      "id": "bc7a5a-functional",
+      "title": "bc7a5a FUNCTIONAL correctness gate: tiny synthetic host/device MLP full-path parity, named runtime+planted negctls, conditional real LFM3 subset skip/pass, deterministic checks, isolation, NO throughput claims",
+      "order": 20,
+      "mode": "FUNCTIONAL",
+      "enabled": true,
+      "require_gpu": true,
+      "throughput_claims": false,
+      "max_wall_s": 2100,
+      "scripts": [
+        "tools/exl3_dense_mlp_fullpath_prereg.py"
+      ],
+      "phases": [
+        {
+          "id": "functional-all",
+          "gate": "exl3-dense-mlp-fullpath",
+          "phase": "functional-all",
+          "mode": "bench",
+          "timeout": 1800,
+          "max_jobs": 4,
+          "allow_loaded": false,
+          "wrap": true,
+          "argv": [
+            "bash", "-c", "exec \"$@\"", "_",
+            "{stage}/tools/exl3_dense_mlp_fullpath_prereg.py",
+            "--window-ack", "${BC7A5A_WINDOW_ACK:-GO-REQUIRED}",
+            "--stage", "all",
+            "--work", "{out}/work",
+            "--gate-out", "{gate_out}",
+            "--prevalidation-receipt", "${BC7A5A_PREVALIDATION_RECEIPT:-/home/ctmar/scratch/house/node2-gpu-gates/prevalidation_receipt.json}"
+          ],
+          "result_json": "{gate_out}/exl3-dense-mlp-fullpath-gate-receipt.json"
+        }
+      ],
+      "notes": "pass_class FUNCTIONAL: deterministic correctness product; no throughput claims; GPU liveness floor not enforced (gpu_pass class contract); isolation envelope (node2 test-mode enter/exit + node1 HUD stop/start) handled by gpu_pass; final gate receipt validated against frozen PREREG schema (host dequant<=1e-3/GEMM<=2e-2, device<=5e-3, dequant_calls==gemm_calls==M*C, repeat bitwise, non-EXL3 bit-identical, 16 named runtime + 8 planted negctls, switches 852==852, doc citations, gpu_gate PSI/mem)."
+    },
+    {
+      "id": "bc7a5a-measure-throughput",
+      "title": "OPTIONAL separate MEASURE pass (placeholder until throughput claim intended): sustained workload >=20% GPU floor; NOT part of this FUNCTIONAL gate",
+      "order": 30,
+      "mode": "MEASURE",
+      "enabled": false,
+      "placeholder": true,
+      "require_gpu": true,
+      "throughput_claims": true,
+      "gpu_floor_pct": 20.0,
+      "max_wall_s": 1800,
+      "scripts": [
+        "tools/exl3_dense_mlp_fullpath_prereg.py"
+      ],
+      "phases": [
+        {
+          "id": "measure-sustained",
+          "placeholder": true
+        }
+      ],
+      "notes": "Only enable with a separate PERF/MEASURE PREREG (sustained >=20% GPU floor, clean/exclusive isolation, fixed repeated measurement) if a throughput claim is intended. This card makes no throughput/performance claim; do not enable as part of the correctness gate."
+    }
+  ]
+}
