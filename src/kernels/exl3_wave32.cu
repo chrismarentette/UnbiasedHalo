@@ -179,11 +179,14 @@ __device__ __forceinline__ uint32_t mul1_bytesum_dev(uint32_t state) {
 template <int CB>
 __device__ __forceinline__ __half2 decode2h_dev(uint32_t s0, uint32_t s1) {
     if constexpr (CB == 2) {
-        const uint32_t a = 0x6400u + mul1_bytesum_dev(s0);
-        const uint32_t b = 0x6400u + mul1_bytesum_dev(s1);
-        const __half2 h = __halves2half2(__ushort_as_half((unsigned short) a),
-                                         __ushort_as_half((unsigned short) b));
-        return __hfma2(h, __half2half2(__ushort_as_half(0x1eee)),
+        // CB==2 bit-preserving pack: each byte-sum is in [0, 1020] (< 0x400), so the two 16-bit
+        // codebook indices (0x6400 + sum) fit in the low/high halves with no carry between them. One
+        // 32-bit `sum0 | (sum1 << 16)` plus 0x64006400 is bit-identical to packing two 16-bit adds
+        // and lets the compiler emit one add per pair instead of two adds + masks.
+        const uint32_t lo = mul1_bytesum_dev(s0);
+        const uint32_t hi = mul1_bytesum_dev(s1);
+        const uint32_t packed = (lo | (hi << 16)) + 0x64006400u;
+        return __hfma2(u2h(packed), __half2half2(__ushort_as_half(0x1eee)),
                        __half2half2(__ushort_as_half(0xc931)));
     } else {
         uint32_t x0 = CB == 1 ? s0 * 0xCBAC1FEDu : s0 * 89226354u + 64248484u;
@@ -318,12 +321,15 @@ __global__ void __launch_bounds__(kThreads) wave32_gemv_xhat_kernel(Wave32Args a
     dst[lane * 2 + 1] = __floats2half2_rn(v[2], v[3]);
 }
 
-template <int K, int CB>
+template <int K, int CB, int TX = 0>
 __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a, float* partial, int splits) {
     __shared__ __align__(16) BlockSmem sm;
     const int lane = (int) (threadIdx.x & 31u);
     const int warp = (int) (threadIdx.x >> 5);
-    const int T = a.T;
+    // TX==1 is the compile-time single-token specialization (decode path); TX==0 keeps the runtime T=1..4
+    // verify window. The tok=0 arithmetic/order/bits are identical between both instantiations.
+    constexpr int kTMax = (TX == 1) ? 1 : kMaxVerifyT;
+    const int T = (TX == 1) ? 1 : a.T;
     const int n_tiles = a.m.ld != 0 ? a.m.ld : a.m.n / kTile;
     constexpr int W = 8 * K;
     const size_t slice_stride = (size_t) n_tiles * W;
@@ -335,34 +341,97 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a, 
     const int chunk_begin = (int) ((long long) total_chunks * split / splits);
     const int chunk_end = (int) ((long long) total_chunks * (split + 1) / splits);
 
-    __half2 hacc_a[kMaxVerifyT], hacc_b[kMaxVerifyT];
+    __half2 hacc_a[kTMax], hacc_b[kTMax];
+    // TX==1 keeps the two per-token FP32 chunk accumulators in registers (bit-identical __fadd_rn order) and
+    // never touches the T-token LDS facc array; TX==0 keeps the T-token LDS facc array for the verify window.
+    float facc_reg_a = 0.0f, facc_reg_b = 0.0f;
 #pragma unroll
-    for (int tok = 0; tok < kMaxVerifyT; ++tok) {
+    for (int tok = 0; tok < kTMax; ++tok) {
         hacc_a[tok] = __float2half2_rn(0.0f);
         hacc_b[tok] = __float2half2_rn(0.0f);
-        sm.facc[warp][tok][0][lane] = 0.0f;
-        sm.facc[warp][tok][1][lane] = 0.0f;
+        if constexpr (TX != 1) {
+            sm.facc[warp][tok][0][lane] = 0.0f;
+            sm.facc[warp][tok][1][lane] = 0.0f;
+        }
     }
 
+    // Pipelined xhat staging: each chunk's pre-rotated 128-input row is loaded into registers (one 64-bit
+    // coalesced load per lane by the warp<T token owners) while the PREVIOUS chunk decodes, then stored into the
+    // opposite LDS parity buffer after decode. The single barrier per chunk therefore waits only on an LDS store,
+    // not on xhat global-load latency; decoded xhat bits and all arithmetic are unchanged. Misaligned caller hook
+    // buffers fall back to scalar half loads.
+    const bool xhat8 = ((reinterpret_cast<uintptr_t>(a.xhat) & 7u) == 0) && (a.xhat_stride % 4 == 0);
+    uint32_t xn0 = 0, xn1 = 0;
+    auto load_xchunk = [&](int k0) {
+        if (warp < T) {
+            const uint16_t* src = a.xhat + (size_t) warp * a.xhat_stride + k0 + lane * 4;
+            if (xhat8) {
+                const uint2 v = *reinterpret_cast<const uint2*>(src);
+                xn0 = v.x;
+                xn1 = v.y;
+            } else {
+                xn0 = (uint32_t) src[0] | ((uint32_t) src[1] << 16);
+                xn1 = (uint32_t) src[2] | ((uint32_t) src[3] << 16);
+            }
+        }
+    };
+    auto store_xchunk = [&](int par) {
+        if (warp < T) {
+            uint16_t* dst = reinterpret_cast<uint16_t*>(sm.xhat[par]) + warp * kChunkInputs + lane * 4;
+            if (xhat8) {
+                uint2 v;
+                v.x = xn0;
+                v.y = xn1;
+                *reinterpret_cast<uint2*>(dst) = v;
+            } else {
+                dst[0] = (uint16_t) (xn0 & 0xffffu);
+                dst[1] = (uint16_t) (xn0 >> 16);
+                dst[2] = (uint16_t) (xn1 & 0xffffu);
+                dst[3] = (uint16_t) (xn1 >> 16);
+            }
+        }
+    };
+    if (chunk_begin < chunk_end) {
+        load_xchunk(chunk_begin * kChunkInputs);
+        store_xchunk(0);
+    }
+    __syncthreads();
     int parity = 0;
-    for (int k0 = chunk_begin * kChunkInputs; k0 < chunk_end * kChunkInputs; k0 += kChunkInputs) {
-        // K=4: issue all 8 slice tile-word loads up front so their latency overlaps the xhat copy/barrier and
-        // the warp has 8 loads in flight instead of one dependent load per slice.
-        uint32_t wpre[8];
-        if constexpr (K == 4) {
+    // TX==1 K==4 prefetches trellis words one chunk ahead: the first chunk's eight slice words are loaded
+    // before the loop, and each slice's next-chunk load is issued after the current slice consumes its word
+    // (so the next chunk's loads are already in flight across the xhat store + barrier). Load timing only; the
+    // trellis words and arithmetic order are unchanged.
+    uint32_t wpre[8];
+    const uint32_t* k4_base = nullptr;
+    const size_t k4_chunk_step = (size_t) 8 * slice_stride;
+    if constexpr (K == 4 && TX == 1) {
+        k4_base = a.m.trellis + (size_t) (chunk_begin * 8) * slice_stride + (size_t) tc * W + lane;
+        if (chunk_begin < chunk_end) {
+#pragma unroll
+            for (int s = 0; s < 8; ++s) wpre[s] = __ldg(k4_base + (size_t) s * slice_stride);
+        }
+    }
+    for (int ci = chunk_begin; ci < chunk_end; ++ci) {
+        const int k0 = ci * kChunkInputs;
+        const bool has_next = ci + 1 < chunk_end;
+        // K=4 TX==0: issue all 8 slice tile-word loads up front so their latency overlaps decode; next-chunk
+        // xhat load is issued here too and only consumed by store_xchunk after this chunk's decode.
+        const uint32_t* k4_next_base = nullptr;
+        if constexpr (K == 4 && TX == 1) {
+            // Clamp to the current chunk on the final iteration so the per-slice prefetch load is
+            // unconditional (no per-slice branch); the redundant last-chunk reads hit cache and are unused.
+            k4_next_base = k4_base + (has_next ? k4_chunk_step : (size_t) 0);
+        } else if constexpr (K == 4) {
             const uint32_t* base =
                 a.m.trellis + (size_t) (k0 / kTile) * slice_stride + (size_t) tc * W + lane;
 #pragma unroll
             for (int s = 0; s < 8; ++s) wpre[s] = __ldg(base + (size_t) s * slice_stride);
         }
-        // One wave per token copies that token's pre-rotated 128-input chunk into this parity's LDS buffer.
-        if (warp < T) {
-            const uint16_t* src = a.xhat + (size_t) warp * a.xhat_stride + k0;
-            uint16_t* dst = reinterpret_cast<uint16_t*>(sm.xhat[parity]) + warp * kChunkInputs;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = src[lane * 4 + i];
+        if constexpr (K == 4 && TX == 1) {
+            load_xchunk(k0 + (has_next ? kChunkInputs : 0));
+        } else if (has_next) {
+            load_xchunk((ci + 1) * kChunkInputs);
         }
-        __syncthreads();
 
         // Eight 16-row slices = the 128 inputs of this chunk.
         const __half* xbuf = sm.xhat[parity];
@@ -384,8 +453,8 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a, 
             const __half2 w2 = u2h(f[2]);   // col g+8,   rows 2t4, 2t4+1
             const __half2 w3 = u2h(f[3]);   // col g+8,   rows 2t4+8, 2t4+9
 #pragma unroll
-            for (int tok = 0; tok < kMaxVerifyT; ++tok) {
-                if (tok < T) {
+            for (int tok = 0; tok < kTMax; ++tok) {
+                if (TX == 1 || tok < T) {
                     const __half2* xh =
                         reinterpret_cast<const __half2*>(xbuf + tok * kChunkInputs + s * kTile);
                     const __half2 x0 = xh[t4];       // rows 2*t4, 2*t4+1
@@ -399,7 +468,15 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a, 
         };
         // K=4's register/shuffle slice path stays fully unrolled; staging K != 4 paths run unrolled-by-1 so
         // the compiler does not pipeline eight separate LDS-stage/decode iterations across each other.
-        if constexpr (K == 4) {
+        if constexpr (K == 4 && TX == 1) {
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                do_slice(s);
+                wpre[s] = __ldg(k4_next_base + (size_t) s * slice_stride);
+                // Keep the compiler from interleaving all 8 unrolled slices (VGPR 96 -> 37); no code emitted.
+                asm volatile("" : "+v"(hacc_a[0]), "+v"(hacc_b[0]));
+            }
+        } else if constexpr (K == 4) {
 #pragma unroll
             for (int s = 0; s < 8; ++s) do_slice(s);
         } else {
@@ -409,28 +486,44 @@ __global__ void __launch_bounds__(kThreads, 4) wave32_gemv_kernel(Wave32Args a, 
 
         // Widen the FP16x2 accumulators to F32 once per 128-input chunk.
 #pragma unroll
-        for (int tok = 0; tok < kMaxVerifyT; ++tok) {
-            if (tok < T) {
+        for (int tok = 0; tok < kTMax; ++tok) {
+            if (TX == 1 || tok < T) {
                 const __half2 za = hacc_a[tok];
                 const __half2 zb = hacc_b[tok];
-                sm.facc[warp][tok][0][lane] = __fadd_rn(
-                    sm.facc[warp][tok][0][lane], __fadd_rn(__low2float(za), __high2float(za)));
-                sm.facc[warp][tok][1][lane] = __fadd_rn(
-                    sm.facc[warp][tok][1][lane], __fadd_rn(__low2float(zb), __high2float(zb)));
+                if constexpr (TX == 1) {
+                    facc_reg_a = __fadd_rn(facc_reg_a, __fadd_rn(__low2float(za), __high2float(za)));
+                    facc_reg_b = __fadd_rn(facc_reg_b, __fadd_rn(__low2float(zb), __high2float(zb)));
+                } else {
+                    sm.facc[warp][tok][0][lane] = __fadd_rn(
+                        sm.facc[warp][tok][0][lane], __fadd_rn(__low2float(za), __high2float(za)));
+                    sm.facc[warp][tok][1][lane] = __fadd_rn(
+                        sm.facc[warp][tok][1][lane], __fadd_rn(__low2float(zb), __high2float(zb)));
+                }
                 hacc_a[tok] = __float2half2_rn(0.0f);
                 hacc_b[tok] = __float2half2_rn(0.0f);
             }
         }
-        parity ^= 1;
+        if (has_next) {
+            store_xchunk(parity ^ 1);
+            __syncthreads();
+            parity ^= 1;
+            if constexpr (K == 4 && TX == 1) k4_base = k4_next_base;
+        }
     }
 
     // Sum the four input-row quartets (lanes with the same g = lane >> 2, differing in t4 = lane & 3) and
     // write this split's partial output (one raw sum per output column per token) to global workspace.
 #pragma unroll
-    for (int tok = 0; tok < kMaxVerifyT; ++tok) {
-        if (tok < T) {
-            float sa = sm.facc[warp][tok][0][lane];
-            float sb = sm.facc[warp][tok][1][lane];
+    for (int tok = 0; tok < kTMax; ++tok) {
+        if (TX == 1 || tok < T) {
+            float sa, sb;
+            if constexpr (TX == 1) {
+                sa = facc_reg_a;
+                sb = facc_reg_b;
+            } else {
+                sa = sm.facc[warp][tok][0][lane];
+                sb = sm.facc[warp][tok][1][lane];
+            }
             sa = __fadd_rn(sa, strata::kernels::w32::xor_float(sa, 1));
             sa = __fadd_rn(sa, strata::kernels::w32::xor_float(sa, 2));
             sb = __fadd_rn(sb, strata::kernels::w32::xor_float(sb, 1));
@@ -593,7 +686,15 @@ bool launch_gemv_k(const Wave32Args& a, cudaStream_t stream) {
     }
     const dim3 grid((unsigned) (a.m.n / kBand), (unsigned) splits);
     const dim3 block(kThreads);
-    wave32_gemv_kernel<K, CB><<<grid, block, 0, stream>>>(ga, partial, splits);
+    if constexpr (K == 4) {
+        if (a.T == 1) {
+            wave32_gemv_kernel<K, CB, 1><<<grid, block, 0, stream>>>(ga, partial, splits);
+        } else {
+            wave32_gemv_kernel<K, CB, 0><<<grid, block, 0, stream>>>(ga, partial, splits);
+        }
+    } else {
+        wave32_gemv_kernel<K, CB, 0><<<grid, block, 0, stream>>>(ga, partial, splits);
+    }
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "exl3_wave32 gemv K=%d cb=%d launch: %s\n", K, CB,

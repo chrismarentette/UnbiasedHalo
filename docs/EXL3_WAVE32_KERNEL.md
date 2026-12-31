@@ -1,13 +1,25 @@
-# EXL3 Wave32 kernel on gfx1151 (card `54aa90`, workstream c)
+# EXL3 Wave32 kernel on gfx1151 (card `54aa90`, workstream c; margin r3 card `726569`)
 
-Status (node3, 2026-12-31): **W2c v1 node2 device gate passed G0/G1-G4 and T4==T1 bitwise, but failed fail-closed
-at G5 perf** — large 16384x8192 K4 T=1 was 171.16 GB/s = **0.7492x** the 228.46 GB/s stream baseline (gate
->=0.85x, not relaxed), while T=4 was 624.74 GB/s (2.744x). W2c v1 (`feat/w2c-t1-bandwidth` off `8a780bba6`,
-`e427a81b1`) added the deterministic contiguous split-K partition (5 splits for the large matrix on a 40-SM
-device → 320 blocks, two full 160-block waves) and the split-order reduction kernel, lifting T=1 from W2b's
-103.48 GB/s (0.4523x). The remaining gap is instruction/latency overhead in the GEMV hot loop: each slice issued
-one dependent global_load path and ~10 scalar instructions per `mul1_bytesum`, plus every (band, split) block
-re-ran the same xhat rotation behind two block barriers per 128-input chunk. **W2c v2** (branch
+Status (node3, 2026-12-31, card `726569` r3 prep; node2 execution NOT RUN here):
+**W2c v2 (`ea9f945fd`) is merged; PASS4A on main `ed156ab1a` failed the unrelaxed G5 perf gate on the single-sample
+stream roofline (ratio 0.8304/0.8273 < 0.85; PASS3 0.8566).** Card `c48f90` candidate `292b159a5` regressed to
+**0.653** (148.5 vs 227.5 GB/s, under protocol v2 `v2-paired-median`). Card `aabe48` candidate `8efbcc090`
+(pipelined xhat LDS staging + K4 T1 `TX=1` specialization + register FP32 chunk accumulators) passed parity/kernel
+build on node2 but **missed G5 at 188.5 vs stream 228.4 GB/s = ratio 0.8255 / median per-rep 0.8260**, spreads
+0.008/0.006 (stable <0.05) — i.e. ~3% short of the unrelaxed 0.85 gate. Card `726569` r3 on branch
+`feat/726569-w2c-g5-margin-r3` keeps the same frozen unrelaxed v2 protocol and prebuilt-manifest scheme, adds a
+node3 RO/asm analysis of `aabe48` vs main, and implements a further bit-preserving candidate: **CB=2 packed-index
+decode (one 32-bit add per decoded pair instead of two adds + masks, bit-identical integer packing)** plus **TX=1
+K=4 per-slice one-chunk-ahead trellis prefetch with hoisted chunk pointer** on top of `aabe48`'s pipelined xhat
+staging/TX=1 path. Node3 devkit compile-only: 53/53 wave32 kernels, max VGPR 53, 0 spills, ScratchSize 0, LDS
+12288 B; K4CB2 TX1 **41 VGPR, 1006 static instr, loop body 447 instr/chunk (-12.9% vs aabe48 513, vs main ~1410
+static / 42 VGPR)**. No node2 perf is claimed; the candidate must pass protocol v2 in an approved window, and if it
+misses, stop/report negative — 0.85 is NEVER relaxed.
+
+Historical W2c v1 (`feat/w2c-t1-bandwidth` off `8a780bba6`, `e427a81b1`) added the deterministic contiguous split-K
+partition (5 splits for the large matrix on a 40-SM device → 320 blocks, two full 160-block waves) and the
+split-order reduction kernel, lifting T=1 from W2b's 103.48 GB/s (0.4523x). W2c v1 node2 passed G0/G1–G4 and
+T4==T1 bitwise but failed G5 at 171.16 GB/s (0.7492x of 228.46; T=4 624.74 GB/s). **W2c v2** (branch
 `feat/a12540-rework-v2` off `e427a81b1`) keeps the split-K arithmetic tree and same-device T=4==T=1 bitwise
 contract and changes only device-internal execution:
 
@@ -182,7 +194,8 @@ Tolerance rationale: FP16 weight codebook, FP16 xhat, and FP16×2 accumulation p
 documented kernel arithmetic; the float64 reference ignores those roundings, so 5e-3 relative is the declared
 output gate, while lane state/placement and the T=4/T=1 verify contract are exact-bit gates.
 
-## 4. Node2 build/bench PREREG (ready, NOT RUN)
+## 4. Node2 build/bench PREREG (amended: root `PREREG-node2.md` freezes protocol v2 `v2-paired-median` +
+node3 prebuilt manifest; NOT RUN)
 
 The node2 runner is `tools/exl3_wave32_node2_prereg.py`; `--dry-run` on node3 prints the plan without compiling.
 It refuses non-node2 hosts and requires `--window-ack <GO-id>`; it does not stop/restart any service or model.
@@ -240,13 +253,73 @@ min-avail-gib checks); PSI/memory abort monitor + `/tmp` teardown as above; do n
 Expected footprint: ~67 MB trellis buffers for the large bench (~70 MB GPU + host vectors), tens of seconds compile +
 bench — node2 workhorse RAM headroom is ample.
 
+## 4b. `726569` r3 RO/asm gap analysis + bit-preserving margin candidate (node3 prep only)
+
+### RO/asm analysis of `aabe48` (`8efbcc090`) vs main on K=4 cb=2 `TX=1`
+Parsed from the frozen/prebuilt gfx1151 device assembly (node3 devkit TheRock 7.14.1, no GPU). Node2 aabe48
+numbers from the card handoff: T=1 large 188.5 vs stream 228.4 GB/s, ratio 0.8255 / median per-rep 0.8260,
+spreads 0.008/0.006; goal `>=0.85` -> needs ~+3% (~+6 GB/s, ~10 us on the ~356 us GEMV loop).
+
+| K4 cb2 TX1 kernel | main W2c v2 `<4,2>` | aabe48 `<4,2,1>` | r3 `<4,2,1>` |
+|---|---|---|---|
+| VGPR / LDS | 42 / 12288 B | 37 / 12288 B | **41** / 12288 B |
+| static instructions | 1410 | 1029 | **1006** |
+| chunk loop body instr | — | 513 | **447 (-12.9%)** |
+| `v_add_nc_u32_e32` (loop) | 68 static | 64 (2/pair) | **32 (1/pair)** |
+| `v_and_b32_e32` (loop) | 50 static | 48 | **16** |
+| `s_delay_alu` (loop) | 147 static | 26 | 27 |
+| `s_waitcnt` / barriers static | 53 / 1 | 31 / 2 | 31 / 2 |
+| slice trellis `global_load_b32` | 8 upfront/chunk | 8 upfront/chunk | 8 (one per slice, prefetched 1 chunk ahead) |
+
+Findings:
+- `aabe48`'s hot loop is dominated by CB=2 decode ALU: per 128-input chunk 64 `v_mul_lo_u32` + 64 `v_dot4_u32_u8`
+  (8 states × 8 slices) plus 64 `v_add_nc_u32` + 48 masks from packing `0x6400 + byte_sum` per state. Each byte sum
+  is in `[0,1020]` (`<0x400`), so the two 16-bit indices fit low/high halves with no carry: `(lo | hi<<16) +
+  0x64006400` is bit-identical to the two 16-bit adds and removes 32 adds + 32 masks per chunk (the compiler emits
+  one `v_add_nc_u32 0x64006400` per decoded pair).
+- `aabe48` issues all 8 trellis `__ldg`s at the top of each chunk after the barrier and waits `vmcnt(7..0)`
+  per slice. r3 prefetches each slice's next-chunk word into the same `wpre[s]` register right after that slice
+  consumes it, with a hoisted chunk base pointer (`k4_base += 8*slice_stride`) instead of recomputing a 64-bit
+  multiply per chunk; on the final iteration the pointer clamps to the current chunk so the prefetch is
+  unconditional (no per-slice branch) and the redundant last-chunk reads are unused. `__syncthreads` (with its
+  compiler `vmcnt(0)` fence) completes the prefetched words before the next chunk decodes, so load latency overlaps
+  the previous chunk's decode rather than stalling after the barrier. Load timing only; trellis words identical.
+- Absolute gap attribution (node3 estimate, no node2 measurement): main/aabe48 remain DRAM-roofline-limited
+  (188.5/228.4 = 0.8255), so the ~46 us over the 294 us stream time is split between per-block decode/issue
+  overhead and the auxiliary xhat+reduce kernel launches/gaps. r3 removes ~13% of the GEMV loop instructions and
+  spreads trellis requests across decode; it is expected to move the ratio upward but **may still miss 0.85** —
+  that is why the node2 window and stop/negative rule remain unchanged.
+- Bit-exactness: CB=2 packed add is exact integer equivalence (no carry between halves by byte-sum bound 1020);
+  trellis prefetch/pointer hoist only changes load timing. Lane states, FP16x2 `__hfma2` accumulation, chunk
+  widening, xor reductions, `choose_splits`, deterministic split-order reduce, and T=4==T=1 bitwise contract are
+  unchanged. `TX=0` retains the aabe48 runtime path; only its CB2 decode also gets the exact packed add.
+
+### Node3 verification (no GPU)
+- Devkit compile-only: **53/53** wave32 `gemv|reconstruct` kernels, `wave32=true`, max VGPR **53** (K7 cb0/1/2),
+  **K4CB2 TX1 41 VGPR**, K4CB2 TX0 44 VGPR, **0 VGPR/SGPR spills**, `ScratchSize 0`, no dynamic stack, LDS 12288 B;
+  fatbin `spill_bound=[]`, `near_cliff=[]`.
+- Host parity full + negctls (`python3 tools/exl3_wave32_parity.py`): rc=0, `HOST PARITY OK` (all rows incl. T4==T1
+  bitwise, hooks, golden, negctls). ASAN/UBSAN parity build rc=0, run rc=0, `HOST PARITY OK`.
+- `check_switches.py .`: 852==852 PASS; `check_doc_citations.py`: PASS; prereg unit tests 15 OK; `--dry-run` rc=0.
+- Prebuilt node3 artifacts are hash-frozen in root `PREREG-node2.md` §2 and embedded in
+  `tools/exl3_wave32_node2_prereg.py::PREBUILT_EXPECTED`; node2 verifies exact bytes (no node2 compile).
+
+### Earlier aabe48 candidate (now folded into r3)
+Pipelined xhat LDS staging (load next chunk's 128-half row into registers during current decode, store opposite
+LDS parity before the barrier) + K=4 T=1 `TX=1` specialization + register FP32 chunk accumulators + zero-code
+slice fence (VGPR 96→37). Node2 measured it at 0.8255/0.8260, below 0.85. Rejected earlier: direct per-slice
+xhat global loads (`292b159a5`, 0.653 regression), register-shuffle xhat (80–96 VGPR > 64 gate), in-kernel xhat
+recompute (redundant had128 per block), threshold relaxation (forbidden).
+
 ## 5. Open items / handoff
 
-- **Not done:** node2/gfx1151 W2c v2 GPU parity/verify/negctls/microbench re-run (needs scheduled exclusive
-  window), which is required before any promotion. The G0 resource gate is pre-verified on node3 devkit
-  compile-only (max VGPR 51, 0 spills, 50/50 kernels incl. the split-K reduction and xhat kernels) and must still
-  be reproduced by the node2 W2 runner; the G5 T=1 ratio must clear >=0.85x stream. No node2 perf was measured for
-  v2; if the batched node2 gate still misses >=0.85x, stop and report the data rather than relaxing the gate.
+- **Not done (`726569` r3):** node2/gfx1151 protocol-v2 rerun of the r3 candidate with frozen node3 prebuilt
+  binaries (`PREREG-node2.md`); no perf claim until measured; if medians miss 0.85 stop/report negative. Earlier
+  c48f90 failed at 0.653, W2c v2 PASS4A missed at 0.8304, and aabe48 missed at 0.8255 (med-rep 0.8260). The G0
+  resource gate is pre-verified on node3 devkit compile-only (53/53 wave32 kernels, max VGPR 53, 0 spills, LDS
+  12288 B) and must still be reproduced by the node2 W2 runner; the G5 T=1 gate stays `median(gbs) >= 0.85 *
+  median(stream)` AND `median(per-rep ratio) >= 0.85` with spread <= 0.05. If the batched node2 gate still misses,
+  stop and report the data rather than relaxing the gate.
 - Interface (b): `PackedExpertHook` now matches pack v1 §5/§8.1 exactly (per-expert gu/d types, transposed down,
   align64 padding, mixed-rate/half-step representable); half-step `k2` native kernel specialization is a follow-up
   if (b) emits 1.5/2.5/3.5 bpw production packs.

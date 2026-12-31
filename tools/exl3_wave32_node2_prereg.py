@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Node2/gfx1151 build+bench PREREG runner for the Wave32 EXL3 kernel (card 54aa90, workstream c).
+"""Node2/gfx1151 build+bench PREREG runner for the Wave32 EXL3 kernel (card 726569 w2c-g5-margin-r3).
 
 Runs ON node2 inside an orchestrator-approved exclusive window; `--dry-run` prints the wrapper plan from any host
 without compiling or touching the GPU. Every phase is wrapped by the mandatory `node2-run.py` + `gpu_gate.py`
@@ -13,8 +13,10 @@ Phases (PHASE names used with gpu_gate.py):
               wave32 mode) plus device assembly parse (ScratchSize, spills, VGPR<=64); fail-closed if unparsed.
   parity      : run tests/hip/exl3_wave32_parity (G1 shape/codebook K=1..8 + rectangular, G2 T=4==T=1 bitwise,
               G3 reconstruct hook, G4 negative controls).
-  microbench  : run tests/hip/exl3_wave32_bench; PREREG perf gate T=1 large-matrix achieved GB/s >= 0.85 of the
-              same-buffer stream-read roofline kernel; QFN 2560x640 L2 and T=4 rows recorded.
+  microbench  : run tests/hip/exl3_wave32_bench (protocol v2 paired-median: 7 alternating-order paired reps of
+              30-iter GEMV vs 30-iter same-buffer stream read, 4096-byte aligned fixed buffers/seed); PREREG perf
+              gate T=1 large-matrix median GB/s >= 0.85 * median stream GB/s AND median per-rep ratio >= 0.85,
+              with per-kernel spread <= 0.05 (fail-closed if unstable); QFN 2560x640 L2 and T=4 rows recorded.
 
 Approved-window invocation (outer SSH timeout mandatory; the runner invokes node2-run+gpu_gate per phase):
   ssh node2 'timeout --kill-after=5 1800 python3 <worktree>/tools/exl3_wave32_node2_prereg.py \
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import pathlib
@@ -37,8 +40,8 @@ import threading
 import time
 
 PREREG = {
-    "card": "54aa90",
-    "workstream": "c",
+    "card": "726569",
+    "workstream": "w2c-g5-margin-r3",
     "arch": "gfx1151",
     "geom": "wave32 tile16x16 block256(8 waves) outputs128 band",
     "instrumentation": "node2-run.py + gpu_gate.py --gate exl3-w2 --phase {kernel-build,parity,microbench}"
@@ -52,9 +55,90 @@ PREREG = {
         "G2_verify": "T=4 outputs bitwise equal T=1 per token",
         "G3_prompt_hook": "reconstruct_inner FP16 bits exact",
         "G4_negctls": "svh*2 >0.1, trellis corrupt >1e-3, invalid shape/k2/T rejected",
-        "G5_perf": "T=1 large-matrix achieved GB/s >= 0.85 * same-buffer stream-read baseline GB/s",
+        "G5_perf": "bench protocol v2 paired-median: 7 reps alternating order, 4096B-aligned fixed buffers/seed, "
+                   "30-iter each; T=1 large median GB/s >= 0.85 * same-buffer stream median GB/s AND median "
+                   "per-rep ratio >= 0.85, per-kernel spread <= 0.05; threshold never relaxed",
     },
 }
+
+
+# Frozen node3 ROCm-devkit (TheRock 7.14.1) compiled artifacts for the 726569 r3 protocol-v2 + margin kernel
+# candidate (branch feat/726569-w2c-g5-margin-r3). The outer runner verifies every byte against these digests
+# before any phase; any mismatch fails closed (no node2 compile).
+PREBUILT_EXPECTED = {
+    "exl3_wave32_parity": "d557e0418e646fe8e2579a8573e6f8713c9522ec2869ce3b970367d011d7d4b0",
+    "exl3_wave32_bench": "3f72df3ca41edd101d645ce37316994b969dabc4b2e870aa7c08edbb7fd38ee0",
+    "exl3_wave32_device.s": "3b178997c27d0c05f953555150700e81d500dd487e0de3ac644d54da49bcfe35",
+    "fatbin_wave32.json": "908f7246cd2aae7549317892842735589f36a41efae26edeb416579ae6492e18",
+}
+PREBUILT_FILES = ("exl3_wave32_parity", "exl3_wave32_bench", "exl3_wave32_device.s",
+                  "fatbin_wave32.json", "BUILD_RECEIPT")
+
+
+def sha256_file(path: pathlib.Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def evaluate_prebuilt_dir(path: pathlib.Path, expected: dict | None = None) -> dict:
+    """Fail-closed hash + resource receipt check for the frozen node3 prebuilt artifact directory."""
+    exp = PREBUILT_EXPECTED if expected is None else expected
+    path = pathlib.Path(path)
+    sha = {}
+    missing, mismatched = [], []
+    for name, want in exp.items():
+        f = path / name
+        if not f.is_file():
+            missing.append(name)
+            sha[name] = None
+            continue
+        got = sha256_file(f)
+        sha[name] = got
+        if got != want:
+            mismatched.append({"name": name, "expected": want, "actual": got})
+    checks = {"files_present": not missing, "sha256_exact": not mismatched}
+    checks["build_receipt_present"] = (path / "BUILD_RECEIPT").is_file()
+    fatbin_ev, asm_ev, receipt = {}, {}, ""
+    if not missing and not mismatched:
+        try:
+            receipt = (path / "BUILD_RECEIPT").read_text(errors="replace")
+        except OSError:
+            receipt = ""
+        checks["build_receipt_kit"] = ("kit=TheRock-7.14.1" in receipt and "source_rev=" in receipt)
+        try:
+            fb = json.loads((path / "fatbin_wave32.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            fb = None
+        fatbin_ev = evaluate_fatbin_receipt(fb)
+        try:
+            asm_text = (path / "exl3_wave32_device.s").read_text(errors="replace")
+        except OSError:
+            asm_text = ""
+        asm_res = parse_resources(asm_text)
+        asm_ev = evaluate_asm_resources(asm_res)
+        checks["fatbin_gate"] = bool(fatbin_ev.get("ok"))
+        checks["assembly_gate"] = bool(asm_ev.get("ok"))
+    ok = all(bool(v) for v in checks.values()) and not missing and not mismatched
+    return {"ok": ok, "dir": str(path), "sha256": sha, "expected": exp, "missing": missing,
+            "mismatched": mismatched, "checks": checks, "fatbin_eval": fatbin_ev, "asm_eval": asm_ev}
+
+
+def stage_prebuilt(src_dir: pathlib.Path, work: pathlib.Path) -> list[str]:
+    copied = []
+    work.mkdir(parents=True, exist_ok=True)
+    for name in PREBUILT_FILES:
+        src = pathlib.Path(src_dir) / name
+        if src.is_file():
+            dst = work / name
+            shutil.copy2(src, dst)
+            copied.append(str(dst))
+    return copied
 
 
 # ---------------------------------------------------------------- host sensors / window checks
@@ -360,7 +444,8 @@ def build_cmds(root: pathlib.Path, work: pathlib.Path, hipcc: str, rocm: str) ->
 
 
 def wrapper_command(root: pathlib.Path, work: pathlib.Path, rocm: str, hipcc: str, gate: str,
-                    gate_out: pathlib.Path, phase: str, timeout: int, window_ack: str) -> list[str]:
+                    gate_out: pathlib.Path, phase: str, timeout: int, window_ack: str,
+                    prebuilt_dir: pathlib.Path | None = None) -> list[str]:
     """The mandatory node2-run.py + gpu_gate.py wrapper around one internal phase."""
     jigs = pathlib.Path(os.path.expanduser("~/house/jigs"))
     node2_run = jigs / "node2-run.py"
@@ -372,6 +457,8 @@ def wrapper_command(root: pathlib.Path, work: pathlib.Path, rocm: str, hipcc: st
              "--rocm", rocm, "--hipcc", hipcc, "--timeout", str(inner_timeout),
              "--window-ack", window_ack,
              "--phase-json", str(work / f"phase_{phase}.json")]
+    if prebuilt_dir is not None:
+        inner += ["--prebuilt-dir", str(prebuilt_dir)]
     gate_cmd = [sys.executable, str(gpu_gate), "--gate", gate, "--phase", phase,
                 "--out", str(gate_out), "--"] + inner
     return [sys.executable, str(node2_run), "--mode", mode, "--max-jobs", "4",
@@ -389,8 +476,19 @@ def write_phase_json(path: pathlib.Path, obj: dict) -> None:
 
 # ---------------------------------------------------------------- internal phase bodies
 def internal_kernel_build(a, root: pathlib.Path, work: pathlib.Path) -> int:
-    cmds = build_cmds(root, work, a.hipcc, a.rocm)
     out = {"phase": "kernel-build", "ok": False, "gates": {}}
+    if getattr(a, "prebuilt_dir", None):
+        src = pathlib.Path(a.prebuilt_dir).resolve()
+        ev = evaluate_prebuilt_dir(src)
+        staged = stage_prebuilt(src, work)
+        out["gates"]["prebuilt_manifest"] = ev
+        out["gates"]["staged"] = staged
+        out["ok"] = bool(ev.get("ok") and len(staged) == len(PREBUILT_FILES))
+        print(f"PREBUILT RESOURCE GATE: ok={out['ok']} checks={ev.get('checks')} "
+              f"missing={ev.get('missing')} mismatched={[m['name'] for m in ev.get('mismatched', [])]}")
+        write_phase_json(pathlib.Path(a.phase_json), out)
+        return 0 if out["ok"] else 1
+    cmds = build_cmds(root, work, a.hipcc, a.rocm)
     # 1) compile parity + bench binaries
     for name in ("parity", "bench"):
         r = run_cmd(cmds[name], root, a.timeout)
@@ -450,10 +548,66 @@ def internal_parity(a, root: pathlib.Path, work: pathlib.Path) -> int:
     return 0 if r.returncode == 0 else 1
 
 
+def evaluate_bench(bj, threshold: float = 0.85, max_spread: float = 0.05) -> dict:
+    """Fail-closed evaluator for the v2 paired-median bench JSON (never relaxes the 0.85 threshold)."""
+    if not isinstance(bj, dict):
+        return {"ok": False, "reason": "missing_or_invalid_bench_json"}
+    missing = []
+    for f in ("ok", "bench_protocol", "threshold", "max_spread", "reps", "iters", "stream_iters",
+              "alignment_bytes", "gate_ratio", "gate_median_ratio", "gate_gbs", "gate_stream_gbs",
+              "gate_gbs_spread", "gate_stream_spread", "cases"):
+        if f not in bj or bj.get(f) is None:
+            missing.append(f)
+    if missing:
+        return {"ok": False, "reason": "missing_fields", "missing": missing}
+    if bj.get("bench_protocol") != "v2-paired-median":
+        return {"ok": False, "reason": "wrong_protocol", "bench_protocol": bj.get("bench_protocol")}
+    try:
+        th = float(bj["threshold"])
+        ms = float(bj["max_spread"])
+        gr = float(bj["gate_ratio"])
+        grm = float(bj["gate_median_ratio"])
+        gg = float(bj["gate_gbs"])
+        gs = float(bj["gate_stream_gbs"])
+        gsp = float(bj["gate_gbs_spread"])
+        ssp = float(bj["gate_stream_spread"])
+        reps = int(bj["reps"])
+        iters = int(bj["iters"])
+        siters = int(bj["stream_iters"])
+        align = int(bj["alignment_bytes"])
+    except (TypeError, ValueError) as e:
+        return {"ok": False, "reason": f"non_numeric_field:{e}"}
+    cases = bj.get("cases")
+    gate_cases = [c for c in cases if isinstance(c, dict) and c.get("gate") is True] if isinstance(cases, list) else []
+    gate_case = gate_cases[0] if len(gate_cases) == 1 else None
+    checks = {
+        "reported_ok": bj.get("ok") is True,
+        "threshold_frozen": abs(th - threshold) < 1e-12,
+        "max_spread_frozen": 0.0 < ms <= max_spread,
+        "reps_ge_5": reps >= 5,
+        "iters_ge_20": iters >= 20 and siters >= 20,
+        "alignment_4096": align == 4096,
+        "median_gbs_vs_stream": gg > 0.0 and gs > 0.0 and gg >= threshold * gs,
+        "median_ratio_gate": grm >= threshold,
+        "ratio_of_medians_gate": gr >= threshold,
+        "gbs_spread_ok": 0.0 <= gsp <= max_spread,
+        "stream_spread_ok": 0.0 <= ssp <= max_spread,
+        "gate_case_present_ok": gate_case is not None and gate_case.get("ok") is True and
+                                gate_case.get("stable") is True and
+                                int(gate_case.get("tr_align_ok", 0)) == 1 and
+                                gate_case.get("reps", 0) == reps and
+                                len(gate_case.get("samples", [])) == reps,
+    }
+    return {"ok": all(checks.values()), "checks": checks, "reason": None if all(checks.values()) else "gate_failed",
+            "gate_ratio": gr, "gate_median_ratio": grm, "gate_gbs": gg, "gate_stream_gbs": gs,
+            "gate_gbs_spread": gsp, "gate_stream_spread": ssp}
+
+
 def internal_microbench(a, root: pathlib.Path, work: pathlib.Path) -> int:
     exe = work / "exl3_wave32_bench"
     jp = work / "bench.json"
-    r = run_cmd([str(exe), "--json", str(jp), "--iters", "30"], root, a.timeout)
+    cmd = [str(exe), "--json", str(jp), "--iters", "30", "--stream-iters", "30", "--reps", "7"]
+    r = run_cmd(cmd, root, a.timeout)
     print(r.stdout)
     if r.stderr:
         print(r.stderr, file=sys.stderr)
@@ -463,12 +617,14 @@ def internal_microbench(a, root: pathlib.Path, work: pathlib.Path) -> int:
             bj = json.loads(jp.read_text())
         except json.JSONDecodeError:
             bj = None
-    ok = bool(r.returncode == 0 and bj and bj.get("ok") and bj.get("gate_ratio", 0.0) >= 0.85)
-    out = {"phase": "microbench", "ok": ok, "cmd": [str(exe), "--json", str(jp), "--iters", "30"],
-           "rc": r.returncode, "bench": bj, "stdout_tail": r.stdout[-3000:]}
+    ev = evaluate_bench(bj)
+    ok = bool(r.returncode == 0 and ev.get("ok"))
+    out = {"phase": "microbench", "ok": ok, "cmd": cmd, "rc": r.returncode, "bench": bj,
+           "bench_eval": ev, "stdout_tail": r.stdout[-3000:]}
     write_phase_json(pathlib.Path(a.phase_json), out)
-    if bj:
-        print(f"PERF GATE: ratio={bj.get('gate_ratio')} (>=0.85) -> {'PASS' if ok else 'FAIL'}")
+    if ev:
+        print(f"PERF GATE v2: ratio={ev.get('gate_ratio')} med_ratio={ev.get('gate_median_ratio')} "
+              f"checks={ev.get('checks')} -> {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
 
@@ -545,6 +701,8 @@ def main() -> int:
     ap.add_argument("--json", default=None)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--keep-work", action="store_true", help="do not remove /tmp work dir after run")
+    ap.add_argument("--prebuilt-dir", default=None,
+                    help="use frozen node3-compiled binaries (verified against embedded sha256); no node2 compile")
     ap.add_argument("--psi-abort", type=float, default=5.0)
     ap.add_argument("--mem-abort-gib", type=float, default=2.0)
     # internal phase mode (invoked inside gpu_gate wrapper)
@@ -582,6 +740,7 @@ def main() -> int:
         return internal_microbench(a, root, work)
 
     gate_out = pathlib.Path(a.gate_out).resolve()
+    prebuilt_dir = pathlib.Path(a.prebuilt_dir).resolve() if a.prebuilt_dir else None
     phase_map = {"build": ["kernel-build"], "kernel-build": ["kernel-build"], "compile": ["kernel-build"],
                  "parity": ["parity"], "bench": ["microbench"], "microbench": ["microbench"],
                  "all": ["kernel-build", "parity", "microbench"]}
@@ -595,7 +754,8 @@ def main() -> int:
         print("DRY RUN - no compile, no GPU work; exact node2-run + gpu_gate wrapper plan:")
         print(json.dumps(PREREG, indent=2))
         for ph in phases:
-            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout, a.window_ack or "<GO-id>")
+            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout,
+                                  a.window_ack or "<GO-id>", prebuilt_dir)
             print(f"\n# phase {ph}\n{' '.join(cmd)}")
         print(f"\nreport: {gate_out}/{a.gate}--prereg-report.json")
         print(f"teardown: {'keep ' + str(work) if a.keep_work else 'remove ' + str(work) + ' (if under /tmp)'}")
@@ -628,11 +788,20 @@ def main() -> int:
 
     gate_out.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
+    if prebuilt_dir is not None:
+        pre_ev = evaluate_prebuilt_dir(prebuilt_dir)
+        report["prebuilt_preflight"] = pre_ev
+        if not pre_ev.get("ok"):
+            print(f"PREREG ABORT: prebuilt manifest check failed checks={pre_ev.get('checks')} "
+                  f"missing={pre_ev.get('missing')} mismatched={pre_ev.get('mismatched')}", file=sys.stderr)
+            return 2
+        stage_prebuilt(prebuilt_dir, work)
+        print(f"PREBUILT OK: verified {len(PREBUILT_FILES)} frozen artifacts from {prebuilt_dir}")
     ok = True
     abort = False
     try:
         for ph in phases:
-            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout, a.window_ack)
+            cmd = wrapper_command(root, work, rocm, hipcc, a.gate, gate_out, ph, a.timeout, a.window_ack, prebuilt_dir)
             log_path = work / f"wrap_{ph}.log"
             print(f"PHASE {ph}: launching node2-run+gpu_gate wrapper")
             m = _monitor_phase(cmd, log_path, a.timeout + 30, a.psi_abort, a.mem_abort_gib)

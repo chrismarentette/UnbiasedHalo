@@ -225,5 +225,84 @@ class WrapperPlanTests(unittest.TestCase):
         self.assertIn("remove /tmp/exl3_w32_teardown_test", text)
 
 
+def good_bench_json():
+    case = {"name": "large_16384x8192_K4_T1", "k": 16384, "n": 8192, "K": 4, "T": 1, "gate": True,
+            "ok": True, "stable": True, "reps_ok": True, "reps": 7, "ms": 10.0, "gbs": 192.0,
+            "stream_ms": 10.0, "stream_gbs": 225.0, "ratio": 0.8533, "median_rep_ratio": 0.8533,
+            "gbs_spread": 0.01, "stream_spread": 0.01, "tr_align_ok": 1,
+            "samples": [{"rep": i} for i in range(7)]}
+    return {"ok": True, "bench_protocol": "v2-paired-median",
+            "gate": "T1_large_median_gbs>=0.85*median_stream_gbs AND median_rep_ratio>=0.85",
+            "threshold": 0.85, "max_spread": 0.05, "reps": 7, "iters": 30, "stream_iters": 30,
+            "warmup_iters": 5, "alignment_bytes": 4096, "gate_ratio": 0.8533,
+            "gate_median_ratio": 0.8533, "gate_gbs": 192.0, "gate_stream_gbs": 225.0,
+            "gate_gbs_spread": 0.01, "gate_stream_spread": 0.01, "cases": [case]}
+
+
+class BenchProtocolTests(unittest.TestCase):
+    def test_good_bench_passes(self):
+        ev = P.evaluate_bench(good_bench_json())
+        self.assertTrue(ev["ok"], ev)
+
+    def test_threshold_never_relaxed_and_fail_closed(self):
+        for mutate in (
+            lambda b: b.update({"threshold": 0.80}),
+            lambda b: b.update({"gate_ratio": 0.8499}),
+            lambda b: b.update({"gate_median_ratio": 0.8499}),
+            lambda b: b.update({"gate_stream_spread": 0.06}),
+            lambda b: b.update({"gate_gbs_spread": 0.06}),
+            lambda b: b.update({"bench_protocol": "v1"}),
+            lambda b: b.update({"reps": 3}),
+            lambda b: b.update({"ok": False}),
+            lambda b: b["cases"][0].update({"stable": False}),
+            lambda b: b["cases"][0].update({"tr_align_ok": 0}),
+            lambda b: b["cases"][0].update({"samples": []}),
+            lambda b: b.update({"alignment_bytes": 256}),
+        ):
+            bj = good_bench_json()
+            mutate(bj)
+            ev = P.evaluate_bench(bj)
+            self.assertFalse(ev["ok"], f"expected fail: {ev}")
+        self.assertFalse(P.evaluate_bench(None)["ok"])
+        bj = good_bench_json()
+        del bj["gate_median_ratio"]
+        self.assertFalse(P.evaluate_bench(bj)["ok"])
+
+
+class PrebuiltManifestTests(unittest.TestCase):
+    def _tree(self, td):
+        d = pathlib.Path(td)
+        (d / "exl3_wave32_parity").write_bytes(b"parity")
+        (d / "exl3_wave32_bench").write_bytes(b"bench")
+        (d / "exl3_wave32_device.s").write_text(METADATA_S)
+        import json as _json
+        (d / "fatbin_wave32.json").write_text(_json.dumps(fatbin_receipt()))
+        (d / "BUILD_RECEIPT").write_text("source_rev=test\nkit=TheRock-7.14.1 sha256=x\n")
+        exp = {n: P.sha256_file(d / n) for n in P.PREBUILT_FILES}
+        return d, exp
+
+    def test_prebuilt_manifest_good_and_tamper(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            d, exp = self._tree(td)
+            ev = P.evaluate_prebuilt_dir(d, exp)
+            self.assertTrue(ev["ok"], ev)
+            self.assertEqual(len(P.stage_prebuilt(d, pathlib.Path(td) / "work")), len(P.PREBUILT_FILES))
+            (d / "exl3_wave32_bench").write_bytes(b"tampered")
+            ev2 = P.evaluate_prebuilt_dir(d, exp)
+            self.assertFalse(ev2["ok"])
+            self.assertEqual([m["name"] for m in ev2["mismatched"]], ["exl3_wave32_bench"])
+            (d / "exl3_wave32_bench").unlink()
+            ev3 = P.evaluate_prebuilt_dir(d, exp)
+            self.assertFalse(ev3["ok"])
+            self.assertIn("exl3_wave32_bench", ev3["missing"])
+
+    def test_wrapper_prebuilt_arg(self):
+        cmd = P.wrapper_command(pathlib.Path("/repo"), pathlib.Path("/tmp/w"), "/rocm", "hipcc",
+                                "exl3-w2", pathlib.Path("/scratch/gates"), "microbench", 900, "GO-1",
+                                pathlib.Path("/tmp/pre"))
+        self.assertIn("--prebuilt-dir /tmp/pre", " ".join(cmd))
+
+
 if __name__ == "__main__":
     unittest.main()
