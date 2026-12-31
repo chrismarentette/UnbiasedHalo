@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -19,6 +20,8 @@ import exl3_lfm3_graph_replay_cached_decode_perf_r3 as A  # noqa: E402
 import exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate as P  # noqa: E402
 import exl3_lfm3_graph_replay_cached_decode_perf_r3_phase as PH  # noqa: E402
 import exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg as DR  # noqa: E402
+
+ASSEMBLER_NEGCTL_CASES = 23
 
 
 def cached_block(M, tokens):
@@ -156,6 +159,133 @@ def good_receipt():
         "outer_gpu_gate_receipt": f"{A.EXPECTED_GATE}--driver-all.json",
         "outer_gpu_gate_receipt_role": A.OUTER_ROLE,
     }
+
+
+def _probe_raw(M=13):
+    tokens = A.DECODE_TOKENS * A.DECODE_STEPS
+    return {
+        "kind": "exl3_lfm3_graph_replay_cached_decode_perf_r3_probe", "ok": True, "checks": 90,
+        "failed": 0, "error": "",
+        "selection": {"decode_tokens": A.DECODE_TOKENS, "decode_steps": A.DECODE_STEPS,
+                      "graph_steps": A.GRAPH_STEPS, "replay_repeats": A.REPLAY_REPEATS, "matrices": M},
+        "prompt": {"ids": list(A.DECODE_PROMPT_IDS)},
+        "setup_s": 1.0, "threads": 8,
+        "setup": {"threads": 8, "setup_s": 1.0, "host_pack_load_s": 0.4, "device_load_s": 0.4,
+                  "scheduled_blobs_resolved": M, "scheduled_blob_bytes": 1000,
+                  "scheduled_blob_max_bytes": 100, "prepare_zone_ok": True},
+        "graph": {
+            "ok": True, "capture_safe": True, "node_cap": A.NODE_CAP,
+            "hang_guard_nodes": A.HANG_GUARD_NODES, "chunk_target": A.CHUNK_TARGET,
+            "graph_steps": A.GRAPH_STEPS,
+            "planned_nodes": A.GRAPH_STEPS * (A.DEQUANT_NODES + A.GEMM_NODES) * M, "planned_chunks": 1,
+            "captured_nodes": 3 * A.GRAPH_STEPS * M, "nodes_within_cap": True, "node_guard_ok": True,
+            "graph_nodes_query_ok": True, "graph_instantiate_ok": True,
+            "pointer_stability_verified": True, "scheduled_blobs_ok": True,
+            "eager_vs_replay_bitwise": True, "replay_repeat_bitwise": True,
+            "eager_repeat_bitwise": True, "replay_repeats": A.REPLAY_REPEATS, "elapsed_s": 0.2,
+            "capture_zone": {"host_ops_inside_capture": 0, "capture_ops_refused_all": True,
+                             "capture_safe": True},
+            "hooks": {"eager_dequant_calls": 2 * A.GRAPH_STEPS * M,
+                      "eager_gemm_calls": 2 * A.GRAPH_STEPS * M,
+                      "capture_dequant_calls": A.GRAPH_STEPS * M,
+                      "capture_gemm_calls": A.GRAPH_STEPS * M,
+                      "replay_dequant_calls": 0, "replay_gemm_calls": 0},
+        },
+        "parity": {"matrices": M, "tokens": A.DECODE_TOKENS, "steps": A.GRAPH_STEPS,
+                   "max_rel": 0.0, "tolerance": 2e-2,
+                   "finite": True, "repeat_bitwise": True, "eager_vs_replay_bitwise": True,
+                   "replay_repeat_bitwise": True, "eager_repeat_bitwise": True,
+                   "dequant_once": True, "dequant_calls_per_matrix_per_pass": 1,
+                   "gemm_calls_per_matrix_per_pass": 1},
+        "cached": cached_block(M, tokens),
+        "measure": {"decode_tokens": A.DECODE_TOKENS, "decode_steps": A.DECODE_STEPS,
+                    "graph_steps": A.GRAPH_STEPS, "tokens": tokens,
+                    "eager_s": 1.0, "graph_replay_s": 0.9,
+                    "eager_tok_s": tokens / 1.0, "graph_replay_tok_s": tokens / 0.9,
+                    "speedup": (tokens / 0.9) / (tokens / 1.0),
+                    "min_speedup": A.MIN_SPEEDUP, "speedup_ok": True, "throughput_ok": True,
+                    "eager_dequant_calls": M * A.DECODE_STEPS,
+                    "eager_gemm_calls": M * A.DECODE_STEPS,
+                    "graph_replay_dequant_calls": 0, "graph_replay_gemm_calls": 0},
+        "negctls": {"ok": True,
+                    "cases": [{"name": n, "ok": True} for n in A.RUNTIME_NEGCTLS]},
+    }
+
+
+def _synthetic_inputs():
+    """Synthetic gate_out phase JSON objects that assemble into a valid frozen gate receipt."""
+    M = 13
+    pack_sha, sel_sha = "0" * 64, "1" * 64
+    prereg_sha = A.sha256_file(A.PREREG)
+    model_config = {"model_type": "lfm3", "n_embd": 128, "q_dim": 128, "kv_dim": 128,
+                    "n_ff": 128, "num_hidden_layers": 2}
+    fixed_prompt = {"text": A.FIXED_PROMPT_TEXT, "ids": list(A.FIXED_PROMPT_IDS),
+                    "length": len(A.FIXED_PROMPT_IDS),
+                    "sha256": A.sha256_text(json.dumps(A.FIXED_PROMPT_IDS))}
+    perf_prompt = {"text": A.FIXED_PROMPT_TEXT, "ids": list(A.DECODE_PROMPT_IDS),
+                   "ids_sha256": A.DECODE_PROMPT_SHA256,
+                   "decode_tokens": A.DECODE_TOKENS, "decode_steps": A.DECODE_STEPS,
+                   "graph_steps": A.GRAPH_STEPS, "replay_repeats": A.REPLAY_REPEATS,
+                   "prompt_sha256": A.DECODE_PROMPT_SHA256, "prompt_len": len(A.DECODE_PROMPT_IDS)}
+    prefill = {
+        "ok": True, "executed": True, "pack_sha256": pack_sha,
+        "accept_mode": "token_parity", "token_parity": True, "logits_rel": 0.0,
+        "logits_rel_tol": 1e-3, "finite_exl3": True, "finite_bf16": True,
+        "repeat_bitwise": True, "matrices": M, "expected_matrices": M,
+        "dequant_calls": M, "gemm_calls": M, "scheduled_rows": 4,
+        "tokens_exl3": [1, 2, 3, 4, 5], "tokens_bf16": [1, 2, 3, 4, 5],
+        "probe_negctls": {
+            "ok": True,
+            "runtime": [{"name": n, "ok": True} for n in B.RUNTIME_NEGCTLS],
+            "planted": [{"name": n, "rc": 1, "ok": True} for n in B.PLANTED_NEGCTLS],
+        },
+    }
+    par = {
+        "ok": True, "pack_sha256": pack_sha, "model_config": model_config,
+        "fixed_prompt": fixed_prompt, "setup_s": 1.0, "threads": 8, "prefill": prefill,
+        "parallel_setup": {"setup_s": 1.0, "threads": 8, "ok": True},
+    }
+    meas = {
+        "ok": True, "probe_rc": 0, "pack_sha256": pack_sha, "selection_sha256": sel_sha,
+        "model_config": model_config, "fixed_prompt": fixed_prompt, "perf_prompt": perf_prompt,
+        "selection": {"decode_tokens": A.DECODE_TOKENS, "decode_steps": A.DECODE_STEPS,
+                      "graph_steps": A.GRAPH_STEPS, "replay_repeats": A.REPLAY_REPEATS,
+                      "matrices": M},
+        "setup_s": 1.0, "threads": 8, "probe": _probe_raw(M),
+    }
+    pl = {
+        "ok": True,
+        "planted": [{"name": n, "rc": 1, "ok": True} for n in A.PLANTED_NEGCTLS],
+        "parity_planted": [{"name": n, "rc": 1, "ok": True} for n in B.PLANTED_NEGCTLS],
+    }
+    iso = {
+        "driver_owned": True, "phase_scope": "parity_planted_measure",
+        "covered_phases": ["parity", "planted", "measure"], "isolation_verified": True,
+        "cleanup_verified": True, "hud_paused": True, "hud_restored": True,
+        "enter_rc": 0, "status_rc": 0, "targets_clear": True, "hud_stop_rc": 0,
+        "exit_rc": 0, "hud_start_rc": 0,
+        "stopped_services": ["open-webui", "cookiegate.service"],
+        "psi_max": 0.1, "window_ack": "GO-340399-test", "utc": "2026-12-31T18:00:00Z",
+    }
+    pv = {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
+          "script_sha256": "0" * 64, "prereg_sha256": prereg_sha}
+    gg = {"exit_code": 0, "samples_n": 20, "psi_mem_avg10_max": 0.1,
+          "mem_available_min_gib": 50.0, "gpu_busy_pct": {"mean": 55.0},
+          "gpu_active_ratio": 0.9, "flags": []}
+    return {"par": par, "meas": meas, "pl": pl, "iso": iso, "pv": pv, "gg": gg}
+
+
+def _write_synthetic_gate_out(td, inputs):
+    td = pathlib.Path(td)
+    td.mkdir(parents=True, exist_ok=True)
+    (td / "parity_phase.json").write_text(json.dumps(inputs["par"], indent=1, sort_keys=True))
+    (td / "exl3_lfm3_graph_replay_cached_decode_perf_r3_measure.json").write_text(
+        json.dumps(inputs["meas"], indent=1, sort_keys=True))
+    (td / "planted_phase.json").write_text(json.dumps(inputs["pl"], indent=1, sort_keys=True))
+    (td / "isolation.json").write_text(json.dumps(inputs["iso"], indent=1, sort_keys=True))
+    (td / "prevalidation_receipt.json").write_text(json.dumps(inputs["pv"], indent=1, sort_keys=True))
+    (td / f"{DR.GATE}--measure.json").write_text(json.dumps(inputs["gg"], indent=1, sort_keys=True))
+    return td
 
 
 class GraphReplayPerfR1Tests(unittest.TestCase):
@@ -331,6 +461,80 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
         self.assertTrue(any("graph.graph_steps" in e for e in missing["errors"]))
         bad_cached = DR.driver_self_check({"graph": {"graph_steps": 4}, "cached": {}}, A)
         self.assertFalse(bad_cached["ok"])
+
+    def test_assembler_contract_fixture_and_negatives(self):
+        cases = [
+            ("rec_top_level", lambda d: d["meas"]["perf_prompt"].pop("replay_repeats"),
+             "perf_prompt.replay_repeats"),
+            ("graph", lambda d: d["meas"]["probe"]["graph"].pop("graph_steps"), "graph.graph_steps"),
+            ("graph_setup", lambda d: d["meas"]["probe"]["setup"].pop("prepare_zone_ok"),
+             "graph.setup.prepare_zone_ok"),
+            ("graph_capture_zone",
+             lambda d: d["meas"]["probe"]["graph"]["capture_zone"].pop("capture_safe"),
+             "graph.capture_zone.capture_safe"),
+            ("graph_hooks",
+             lambda d: d["meas"]["probe"]["graph"]["hooks"].pop("replay_gemm_calls"),
+             "graph.hooks.replay_gemm_calls"),
+            ("graph_parity", lambda d: d["meas"]["probe"]["parity"].pop("steps"), "graph.parity.steps"),
+            ("graph_probe", lambda d: d["meas"]["probe"].pop("checks"), "graph.probe.checks"),
+            ("graph_probe_negctls",
+             lambda d: d["meas"]["probe"]["negctls"].pop("ok"), "measure_phase.probe.negctls.ok"),
+            ("cached", lambda d: d["meas"]["probe"]["cached"].pop("graph_steps"), "cached.graph_steps"),
+            ("cached_hooks",
+             lambda d: d["meas"]["probe"]["cached"]["hooks"].pop("capture_gemm_calls"),
+             "cached.hooks.capture_gemm_calls"),
+            ("cached_measure",
+             lambda d: d["meas"]["probe"]["cached"]["measure"].pop("cached_gemm_calls"),
+             "cached.measure.cached_gemm_calls"),
+            ("measure", lambda d: d["meas"]["probe"]["measure"].pop("graph_steps"), "measure.graph_steps"),
+            ("numeric_parity", lambda d: d["par"]["prefill"].pop("scheduled_rows"),
+             "numeric_parity.scheduled_rows"),
+            ("isolation", lambda d: d["iso"].pop("enter_rc"), "isolation.enter_rc"),
+            ("prevalidation", lambda d: d["pv"].pop("compile_mode"), "prevalidation.compile_mode"),
+            ("gpu_gate_receipt", lambda d: d["gg"]["gpu_busy_pct"].pop("mean"),
+             "gpu_gate_receipt.gpu_busy_pct.mean"),
+            ("parity_phase", lambda d: d["par"]["prefill"].pop("finite_exl3"),
+             "numeric_parity.finite_exl3"),
+            ("planted_phase", lambda d: d["pl"].pop("planted"), "planted_phase.planted"),
+            ("parity_probe_negctls",
+             lambda d: d["par"]["prefill"]["probe_negctls"].pop("runtime"),
+             "parity_phase.prefill.probe_negctls.runtime"),
+            ("measure_phase", lambda d: d["meas"].pop("probe_rc"), "measure_phase.probe_rc"),
+            ("isolation_phase", lambda d: d["iso"].pop("phase_scope"), "isolation_phase.phase_scope"),
+            ("prevalidation_phase", lambda d: d["pv"].pop("ok"), "prevalidation_phase.ok"),
+            ("gpu_gate_phase", lambda d: d["gg"].pop("exit_code"), "gpu_gate_phase.exit_code"),
+        ]
+        self.assertEqual(len(cases), ASSEMBLER_NEGCTL_CASES)
+        self.assertGreaterEqual(len(cases), len(DR.assembly_contract_groups()) - 2)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            inputs = _synthetic_inputs()
+            _write_synthetic_gate_out(tdp, inputs)
+            out, ok = DR.assemble_gate_receipt(str(tdp), A.ROOT,
+                                               str(tdp / "prevalidation_receipt.json"))
+            self.assertTrue(ok, pathlib.Path(out).read_text()[:2000])
+            rec = json.loads(pathlib.Path(out).read_text())
+            contract = rec["assembly_contract"]
+            self.assertTrue(contract["ok"])
+            self.assertTrue(contract["validator_ok"])
+            self.assertEqual(contract["blocks_validated"], len(DR.assembly_contract_groups()))
+            self.assertEqual(contract["missing_paths"], [])
+            self.assertEqual(rec["validation_errors"], [])
+            vok, verrs = A.validate_gate_receipt_obj(rec)
+            self.assertTrue(vok, verrs)
+            for name, mut, expected in cases:
+                neg = _synthetic_inputs()
+                mut(neg)
+                _write_synthetic_gate_out(tdp, neg)
+                nout, nok = DR.assemble_gate_receipt(str(tdp), A.ROOT,
+                                                     str(tdp / "prevalidation_receipt.json"))
+                self.assertFalse(nok, name)
+                nrec = json.loads(pathlib.Path(nout).read_text())
+                self.assertFalse(nrec["assembly_contract"]["ok"], name)
+                needle = f"assemble: {expected} missing"
+                self.assertIn(needle, nrec["validation_errors"], (name, nrec["validation_errors"]))
+                self.assertLess(nrec["assembly_contract"]["blocks_validated"],
+                                len(DR.assembly_contract_groups()), name)
 
     def test_probe_receipt_roundtrip(self):
         M = 13

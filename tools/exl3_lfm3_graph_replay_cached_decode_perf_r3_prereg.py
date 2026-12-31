@@ -489,6 +489,220 @@ def _planted_ok(pl, names):
     return set(seen) == set(names)
 
 
+ASSEMBLY_REC_GROUPS = [
+    ("rec_top_level", [
+        "ok", "gate", "prereg_sha256", "mode", "pass_class", "throughput_claims",
+        "pack_sha256", "selection_sha256", "model_config.model_type", "model_config.n_embd",
+        "model_config.q_dim", "model_config.kv_dim", "model_config.n_ff", "model_config.num_hidden_layers",
+        "fixed_prompt.ids", "fixed_prompt.length", "fixed_prompt.text", "fixed_prompt.sha256",
+        "perf_prompt.ids", "perf_prompt.ids_sha256", "perf_prompt.decode_tokens",
+        "perf_prompt.decode_steps", "perf_prompt.graph_steps", "perf_prompt.replay_repeats",
+        "perf_prompt.prompt_sha256", "perf_prompt.prompt_len", "isolation_verified",
+        "outer_gpu_gate_receipt", "outer_gpu_gate_receipt_role", "driver_self_check.ok",
+    ]),
+    ("graph", [
+        "graph.ok", "graph.mode", "graph.isolation_verified", "graph.setup_s", "graph.threads",
+        "graph.matrices", "graph.elapsed_s", "graph.node_cap", "graph.hang_guard_nodes",
+        "graph.chunk_target", "graph.graph_steps", "graph.planned_nodes", "graph.planned_chunks",
+        "graph.captured_nodes", "graph.capture_safe", "graph.nodes_within_cap", "graph.node_guard_ok",
+        "graph.graph_nodes_query_ok", "graph.graph_instantiate_ok", "graph.pointer_stability_verified",
+        "graph.scheduled_blobs_ok", "graph.eager_vs_replay_bitwise", "graph.replay_repeat_bitwise",
+        "graph.eager_repeat_bitwise", "graph.replay_repeats",
+    ]),
+    ("graph_setup", [
+        "graph.setup.threads", "graph.setup.setup_s", "graph.setup.host_pack_load_s",
+        "graph.setup.device_load_s", "graph.setup.scheduled_blobs_resolved",
+        "graph.setup.scheduled_blob_bytes", "graph.setup.scheduled_blob_max_bytes",
+        "graph.setup.prepare_zone_ok",
+    ]),
+    ("graph_capture_zone", [
+        "graph.capture_zone.host_ops_inside_capture", "graph.capture_zone.capture_ops_refused_all",
+        "graph.capture_zone.capture_safe",
+    ]),
+    ("graph_hooks", [
+        "graph.hooks.eager_dequant_calls", "graph.hooks.eager_gemm_calls",
+        "graph.hooks.capture_dequant_calls", "graph.hooks.capture_gemm_calls",
+        "graph.hooks.replay_dequant_calls", "graph.hooks.replay_gemm_calls",
+    ]),
+    ("graph_parity", [
+        "graph.parity.matrices", "graph.parity.tokens", "graph.parity.steps", "graph.parity.max_rel",
+        "graph.parity.tolerance", "graph.parity.finite", "graph.parity.repeat_bitwise",
+        "graph.parity.eager_vs_replay_bitwise", "graph.parity.replay_repeat_bitwise",
+        "graph.parity.eager_repeat_bitwise", "graph.parity.dequant_once",
+        "graph.parity.dequant_calls_per_matrix_per_pass", "graph.parity.gemm_calls_per_matrix_per_pass",
+    ]),
+    ("graph_probe", [
+        "graph.probe.ok", "graph.probe.rc", "graph.probe.checks", "graph.probe.failed",
+    ]),
+    ("graph_probe_negctls", [
+        "graph.probe_negctls.ok", "graph.probe_negctls.runtime", "graph.probe_negctls.planted",
+    ]),
+    ("cached", [
+        "cached.ok", "cached.materialize_dequant_calls", "cached.cache_materialize_ok",
+        "cached.cache_bytes_total", "cached.eager_vs_cached_bitwise", "cached.cache_repeat_bitwise",
+        "cached.cached_eager_repeat_bitwise", "cached.cached_max_rel", "cached.cached_finite",
+        "cached.node_cap", "cached.hang_guard_nodes", "cached.chunk_target", "cached.graph_steps",
+        "cached.planned_nodes", "cached.planned_chunks", "cached.captured_nodes",
+        "cached.nodes_within_cap", "cached.node_guard_ok", "cached.graph_nodes_query_ok",
+        "cached.graph_instantiate_ok", "cached.pointer_stability_verified", "cached.capture_safe",
+        "cached.replay_repeats", "cached.cached_graph_vs_cached_bitwise",
+        "cached.cached_replay_repeat_bitwise", "cached.cached_replay_finite",
+        "cached.cached_replay_max_rel", "cached.elapsed_s",
+    ]),
+    ("cached_hooks", [
+        "cached.hooks.materialize_dequant_calls", "cached.hooks.cached_eager_dequant_calls",
+        "cached.hooks.cached_eager_gemm_calls", "cached.hooks.capture_dequant_calls",
+        "cached.hooks.capture_gemm_calls", "cached.hooks.replay_dequant_calls",
+        "cached.hooks.replay_gemm_calls",
+    ]),
+    ("cached_measure", [
+        "cached.measure.cached_s", "cached.measure.cached_graph_replay_s",
+        "cached.measure.cached_tok_s", "cached.measure.cached_graph_replay_tok_s",
+        "cached.measure.cached_speedup", "cached.measure.min_speedup",
+        "cached.measure.cached_speedup_ok", "cached.measure.cache_vs_eager",
+        "cached.measure.cache_not_slower_ok", "cached.measure.cached_throughput_ok",
+        "cached.measure.cached_dequant_calls", "cached.measure.cached_gemm_calls",
+        "cached.measure.cached_graph_replay_dequant_calls",
+        "cached.measure.cached_graph_replay_gemm_calls",
+    ]),
+    ("measure", [
+        "measure.decode_tokens", "measure.decode_steps", "measure.graph_steps", "measure.tokens",
+        "measure.eager_s", "measure.graph_replay_s", "measure.eager_tok_s",
+        "measure.graph_replay_tok_s", "measure.speedup", "measure.min_speedup",
+        "measure.speedup_ok", "measure.throughput_ok", "measure.eager_dequant_calls",
+        "measure.eager_gemm_calls", "measure.graph_replay_dequant_calls",
+        "measure.graph_replay_gemm_calls",
+    ]),
+    ("numeric_parity", [
+        "numeric_parity.ok", "numeric_parity.executed", "numeric_parity.pack_sha256",
+        "numeric_parity.accept_mode", "numeric_parity.token_parity", "numeric_parity.logits_rel",
+        "numeric_parity.logits_rel_tol", "numeric_parity.finite_exl3", "numeric_parity.finite_bf16",
+        "numeric_parity.repeat_bitwise", "numeric_parity.matrices",
+        "numeric_parity.expected_matrices", "numeric_parity.dequant_calls",
+        "numeric_parity.gemm_calls", "numeric_parity.scheduled_rows", "numeric_parity.tokens_exl3",
+        "numeric_parity.tokens_bf16", "numeric_parity.probe_negctls.ok",
+        "numeric_parity.probe_negctls.runtime", "numeric_parity.probe_negctls.planted",
+        "numeric_parity.setup_s", "numeric_parity.threads",
+    ]),
+    ("isolation", [
+        "isolation.driver_owned", "isolation.phase_scope", "isolation.covered_phases",
+        "isolation.isolation_verified", "isolation.cleanup_verified", "isolation.hud_paused",
+        "isolation.hud_restored", "isolation.enter_rc", "isolation.status_rc",
+        "isolation.targets_clear", "isolation.hud_stop_rc", "isolation.exit_rc",
+        "isolation.hud_start_rc", "isolation.stopped_services", "isolation.psi_max",
+        "isolation.window_ack", "isolation.utc",
+    ]),
+    ("switches", ["switches.pass", "switches.registered", "switches.ceiling"]),
+    ("doc_citations", ["doc_citations.pass"]),
+    ("prevalidation", [
+        "prevalidation.ok", "prevalidation.admission_ready", "prevalidation.compile_mode",
+        "prevalidation.script_sha256", "prevalidation.prereg_sha256",
+    ]),
+    ("gpu_gate_receipt", [
+        "gpu_gate_receipt.exit_code", "gpu_gate_receipt.samples_n",
+        "gpu_gate_receipt.psi_mem_avg10_max", "gpu_gate_receipt.mem_available_min_gib",
+        "gpu_gate_receipt.gpu_busy_pct.mean", "gpu_gate_receipt.gpu_active_ratio",
+        "gpu_gate_receipt.flags",
+    ]),
+]
+
+ASSEMBLY_INPUT_GROUPS = [
+    ("parity_phase", [
+        "parity_phase.ok", "parity_phase.pack_sha256", "parity_phase.model_config.model_type",
+        "parity_phase.fixed_prompt.ids", "parity_phase.fixed_prompt.sha256", "parity_phase.setup_s",
+        "parity_phase.threads", "parity_phase.prefill.ok", "parity_phase.prefill.executed",
+        "parity_phase.prefill.finite_exl3", "parity_phase.prefill.finite_bf16",
+        "parity_phase.prefill.repeat_bitwise", "parity_phase.prefill.token_parity",
+        "parity_phase.prefill.logits_rel", "parity_phase.prefill.logits_rel_tol",
+        "parity_phase.prefill.accept_mode", "parity_phase.prefill.matrices",
+        "parity_phase.prefill.expected_matrices", "parity_phase.prefill.dequant_calls",
+        "parity_phase.prefill.gemm_calls", "parity_phase.prefill.scheduled_rows",
+        "parity_phase.prefill.tokens_exl3", "parity_phase.prefill.tokens_bf16",
+        "parity_phase.prefill.probe_negctls.ok", "parity_phase.prefill.probe_negctls.runtime",
+        "parity_phase.prefill.probe_negctls.planted",
+    ]),
+    ("planted_phase", [
+        "planted_phase.ok", "planted_phase.planted", "planted_phase.parity_planted",
+    ]),
+    ("measure_phase", [
+        "measure_phase.ok", "measure_phase.probe_rc", "measure_phase.pack_sha256",
+        "measure_phase.selection_sha256", "measure_phase.model_config.model_type",
+        "measure_phase.fixed_prompt.ids", "measure_phase.perf_prompt.ids",
+        "measure_phase.perf_prompt.graph_steps", "measure_phase.setup_s", "measure_phase.threads",
+        "measure_phase.probe.ok", "measure_phase.probe.kind", "measure_phase.probe.graph.graph_steps",
+        "measure_phase.probe.cached.graph_steps", "measure_phase.probe.measure.graph_steps",
+        "measure_phase.probe.negctls.ok",
+    ]),
+    ("isolation_phase", [
+        "isolation_phase.driver_owned", "isolation_phase.phase_scope",
+        "isolation_phase.covered_phases", "isolation_phase.isolation_verified",
+        "isolation_phase.cleanup_verified", "isolation_phase.hud_paused", "isolation_phase.hud_restored",
+        "isolation_phase.enter_rc", "isolation_phase.status_rc", "isolation_phase.targets_clear",
+        "isolation_phase.hud_stop_rc", "isolation_phase.exit_rc", "isolation_phase.hud_start_rc",
+        "isolation_phase.stopped_services", "isolation_phase.window_ack", "isolation_phase.utc",
+    ]),
+    ("prevalidation_phase", [
+        "prevalidation_phase.ok", "prevalidation_phase.admission_ready",
+        "prevalidation_phase.compile_mode", "prevalidation_phase.script_sha256",
+        "prevalidation_phase.prereg_sha256",
+    ]),
+    ("gpu_gate_phase", [
+        "gpu_gate_phase.exit_code", "gpu_gate_phase.samples_n",
+        "gpu_gate_phase.psi_mem_avg10_max", "gpu_gate_phase.mem_available_min_gib",
+        "gpu_gate_phase.gpu_busy_pct.mean", "gpu_gate_phase.gpu_active_ratio",
+        "gpu_gate_phase.flags",
+    ]),
+]
+
+
+def assembly_contract_groups():
+    return list(ASSEMBLY_REC_GROUPS) + list(ASSEMBLY_INPUT_GROUPS)
+
+
+def _contract_get(obj, dotted):
+    cur = obj
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def assembly_contract_check(rec, V, inputs):
+    """Fail-closed block-presence sweep over every assembled block + raw phase block, then validator call."""
+    missing = []
+    block_ok = {}
+    for name, paths in ASSEMBLY_REC_GROUPS:
+        good = True
+        for path in paths:
+            present, val = _contract_get(rec, path)
+            if not present or val is None:
+                missing.append(path)
+                good = False
+        block_ok[name] = good
+    for name, paths in ASSEMBLY_INPUT_GROUPS:
+        good = True
+        for path in paths:
+            present, val = _contract_get(inputs, path)
+            if not present or val is None:
+                missing.append(path)
+                good = False
+        block_ok[name] = good
+    vok, verrs = V.validate_gate_receipt_obj(rec)
+    total = len(ASSEMBLY_REC_GROUPS) + len(ASSEMBLY_INPUT_GROUPS)
+    validated = sum(1 for v in block_ok.values() if v)
+    return {
+        "ok": bool(not missing and vok),
+        "blocks_validated": validated,
+        "blocks_total": total,
+        "blocks": block_ok,
+        "missing_paths": missing,
+        "missing_messages": [f"assemble: {p} missing" for p in missing],
+        "validator_ok": bool(vok),
+        "validator_errors": list(verrs),
+    }
+
+
 def driver_self_check(rec, V):
     """Fail-closed driver-side self-check of assembled blocks (catches dropped probe fields before validator)."""
     errs = []
@@ -615,11 +829,26 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
     }
     selfcheck = driver_self_check(rec, V)
     rec["driver_self_check"] = selfcheck
-    vok, errs = V.validate_gate_receipt_obj(rec)
+    input_blocks = {
+        "parity_phase": par, "planted_phase": pl, "measure_phase": meas,
+        "isolation_phase": iso, "prevalidation_phase": pv or {}, "gpu_gate_phase": gg or {},
+    }
+    contract = assembly_contract_check(rec, V, input_blocks)
+    rec["assembly_contract"] = contract
+    errs = list(contract["missing_messages"]) + list(contract["validator_errors"])
     if not selfcheck["ok"]:
-        errs = list(errs) + ["driver_self_check: " + e for e in selfcheck["errors"]]
-    rec["ok"] = bool(rec["ok"] and vok and selfcheck["ok"])
+        errs = errs + ["driver_self_check: " + e for e in selfcheck["errors"]]
+    # de-dup preserving order
+    seen = set()
+    errs = [e for e in errs if not (e in seen or seen.add(e))]
+    rec["ok"] = bool(rec["ok"] and contract["ok"] and selfcheck["ok"])
     rec["validation_errors"] = errs
+    if not contract["ok"]:
+        print(f"[{GATE}] ASSEMBLY CONTRACT FAIL blocks={contract['blocks_validated']}/{contract['blocks_total']} "
+              f"missing={contract['missing_paths']} validator_ok={contract['validator_ok']}", flush=True)
+    else:
+        print(f"[{GATE}] ASSEMBLY CONTRACT OK blocks_validated={contract['blocks_validated']}/"
+              f"{contract['blocks_total']} validator_ok=true", flush=True)
     out = pathlib.Path(gate_out) / f"{GATE}-gate-receipt.json"
     out.write_text(json.dumps(rec, indent=1, sort_keys=True, allow_nan=False) + "\n")
     print(f"gate receipt={out} ok={rec['ok']} errors={rec.get('validation_errors')}")

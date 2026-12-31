@@ -231,7 +231,9 @@ def main(argv=None) -> int:
     import exl3_lfm3_realprefill as B  # noqa: E402
     import exl3_lfm3_graph_replay_cached_decode_perf_r3 as A  # noqa: E402
     import exl3_lfm3_graph_replay_cached_decode_perf_r3_phase as PH  # noqa: E402
-    from test_exl3_lfm3_graph_replay_cached_decode_perf_r3 import cached_block, good_receipt  # noqa: E402
+    import exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg as DR  # noqa: E402
+    from test_exl3_lfm3_graph_replay_cached_decode_perf_r3 import (  # noqa: E402
+        cached_block, good_receipt, ASSEMBLER_NEGCTL_CASES)
 
     script_sha = sha256_file(TOOL)
     checks = []
@@ -251,6 +253,15 @@ def main(argv=None) -> int:
     combined = (out or "") + (err or "")
     add("unittest_no_skips", rc == 0 and "skipped" not in combined.lower(),
         combined.strip().splitlines()[-1] if combined.strip() else "")
+    rc_ac, out_ac, err_ac = run([
+        sys.executable, "-m", "unittest", "-v",
+        "test_exl3_lfm3_graph_replay_cached_decode_perf_r3.GraphReplayPerfR1Tests."
+        "test_assembler_contract_fixture_and_negatives"], 240, cwd=(ROOT / "tools"))
+    ac_comb = (out_ac or "") + (err_ac or "")
+    ac_blocks = len(DR.assembly_contract_groups())
+    add("assembler_contract_fixture_selftest",
+        rc_ac == 0 and "test_assembler_contract_fixture_and_negatives" in ac_comb and "OK" in ac_comb,
+        f"blocks={ac_blocks} negctl_cases={ASSEMBLER_NEGCTL_CASES} rc={rc_ac}")
     rc, out, err = run([sys.executable, str(ROOT / "tools/check_switches.py"), "."], 60)
     add("check_switches_852", rc == 0 and "PASS:" in out and "852" in out,
         out.strip().splitlines()[-1] if out.strip() else err[-200:])
