@@ -1,10 +1,10 @@
 # FROZEN PREREG-node2 DRAFT — UnbiasedHalo `ea35cb-dense-mlp-fullpath` [Dense-EXL3 MLP full-path integration]
 
-Status: **FROZEN PREP/DRAFT — implementation card pending; NOT RUN on node2 (no implementation, no compile, no GPU/
-weights/downloads/merge/done).**  Baseline commit `5185101ab` (`ea35cb` rework); branch
-`feat/ea35cb-dense-mlp-fullpath` off `5185101ab`; worktree
-`/home/ctmar/work/wt/unbiased-halo/ea35cb-dense-mlp-fullpath`; scratch
-`/home/ctmar/scratch/unbiased-halo/ea35cb-dense-mlp-fullpath`.  No `.codegraph/` (targeted `rg`/reads).  This card
+Status: **FROZEN PREREG for implementation card `bc7a5a` (exl3-dense-mlp-fullpath-impl); implementation landed on node3
+(light edits only, NO node3 compile); NOT RUN on node2 (BUILD/GPU/prevalidation later).**  Branch
+`feat/bc7a5a-mlp-fullpath-impl` off main `382e7ef58` (includes spec/PREREG `d5ded95dc`); worktree
+`/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl`; scratch
+`/home/ctmar/scratch/unbiased-halo/bc7a5a-mlp-fullpath-impl`.  No `.codegraph/` (targeted `rg`/reads).  This card
 delivers spec (`docs/EXL3_DENSE_MLP_FULLPATH_SPEC.md`), this PREREG draft, and prep driver/prevalidation
 (`tools/exl3_dense_mlp_fullpath.py`, `tools/test_exl3_dense_mlp_fullpath.py`); all code/test/device/real-pack gates
 below are **frozen criteria for the follow-up implementation card**, not claims of this prep card.
@@ -13,21 +13,32 @@ below are **frozen criteria for the follow-up implementation card**, not claims 
 
 | File | sha256 |
 |---|---|
-| `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
+| `include/strata/prefill/exl3_dense_wiring.hpp` | `0d9181678619bf4fdc986643c61038f2cf4ff0f1c4db20312eebcd9c4f203316` |
 | `src/prefill/exl3_dense_wiring.cpp` | `65038984677271f5e3a7bd97568d396f279fc3f2234e2c4fd36ceeedfc1ecebd` |
-| `include/strata/prefill/exl3_dense_callsite.hpp` | `0e7aea27763c9db845980aeebe71b46183ca2d067b8410af63add0f72721cfea` |
-| `src/prefill/exl3_dense_callsite.cpp` | `cc7ea6251f9dd6465d7b2a3273da0c3adc1316bad4acfc0445a129b8b7a2882c` |
-| `src/prefill/prefill.cpp` | `401e137a2c72fccf4d0bb29e625f52e0fdae18fb33dcec7d11238dc07a80769a` |
+| `include/strata/prefill/exl3_dense_callsite.hpp` | `0909a1914c4371a9eadd815042e1559960229ba7f04969d7782d53bd673355a5` |
+| `src/prefill/exl3_dense_callsite.cpp` | `1bccc91056014a251c2886e41463a683dc1e111a7262ac25642998a74bcb7b4b` |
+| `src/prefill/prefill.cpp` | `bcad00fe516993987f6481ae78a4a98aeb58e31a2a75696149e4c11c7dc9214d` |
 | `tests/prefill/exl3_dense_callsite_test.cpp` | `4b7064b2e30288bff507bfce19fcb0e9b93b77bc7338ea82f0fc06bf82337053` |
 | `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
 | `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
 | `tools/exl3_dense_mlp_fullpath.py` | `84064a037718464f4f39c47d0222762d3d6f2844e47b83ce6d8de185ba28c99b` |
 | `tools/test_exl3_dense_mlp_fullpath.py` | `7f3eba73901f81730d39495416d68259def87e9f4394713e622e56bfcbc7e81f` |
+| `include/strata/prefill/exl3_dense_loader_host.hpp` | `1724de26f1847691f5e428e81167dba17bfa805ab208b8e2c3053e236d4e5f97` |
+| `src/prefill/exl3_dense_loader_host.cpp` | `de87a994797c0474ad4a06fca7212e495a281bbe99f2118c8b2640680acd7c5a` |
+| `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `62126f8f47129206518dbd4e810cdd383f51ea2046277d18c19e9cbcaf93dac7` |
+| `src/kernels/exl3_dense_dequant_f16.cu` | `49021390bc565bfe0b961f6c297f00ef61a8a9f222c8a1337751063730be3878` |
+| `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `328fb2c03ea18fd38211c2a0ec6b054c6df15f84814d9b769130f3ccbcb7dbea` |
+| `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `ba08337b24c7cc5525ad256f98ff63f85df69e116016efed8bb677956fa51c93` |
+| `tools/exl3_dense_mlp_fullpath_phase.py` | `55d20d99dd4cad2e697623f11149089037824121a00aaf983f98c75da7a21986` |
+| `tools/exl3_dense_mlp_fullpath_prereg.py` | `99f7e4c83b0bd2d83ded01ec2a56778961bf25b8b7a6ad76373e1f5cd7649ccc` |
 
-Planned implementation files (pending; hashes frozen at implementation commit and verified before gate):
-`include/strata/prefill/exl3_dense_loader_host.hpp`, `src/prefill/exl3_dense_loader_host.cpp`,
+Implementation files delivered (see table above): `include/strata/prefill/exl3_dense_loader_host.hpp`,
+`src/prefill/exl3_dense_loader_host.cpp`, `include/strata/kernels/exl3_dense_dequant_f16.hpp`,
 `src/kernels/exl3_dense_dequant_f16.cu`, `tests/prefill/exl3_dense_mlp_fullpath_test.cpp`,
-`tests/hip/exl3_dense_mlp_fullpath_gate.cu`, `tools/exl3_dense_mlp_fullpath_prereg.py`.
+`tests/hip/exl3_dense_mlp_fullpath_gate.cu`, `tools/exl3_dense_mlp_fullpath_phase.py`,
+`tools/exl3_dense_mlp_fullpath_prereg.py`; `src/prefill/prefill.cpp` passes loader-host `scheduled_dense_blob` into
+`try_dispatch_dense_callsite`; `src/prefill/exl3_dense_callsite.cpp` accepts FULLPATH planted macro aliases; device
+hook `src/kernels/exl3_dense_dequant_f16.cu` implements Wave32 + Hadamard finish into FP16 engine row layout.
 
 ## 2. Frozen thresholds / invariants (NEVER relaxed; fix lands in code)
 
