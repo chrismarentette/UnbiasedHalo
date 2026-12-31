@@ -465,8 +465,7 @@ class TestExpertOffloadBench(unittest.TestCase):
             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane11_issues=5),
             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane12_issues=5),
             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane13_issues=5),
-            ("prefetch_decode_lane14_refused",
-             lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane14_issues=5)),
+            lambda d: d["measure"]["prefetch_cache"].update(decode_stream_phase_lane14_issues=5),
             lambda d: d["parity"]["parity_block"].update(
                 prefetch_phase_boundary_stream_phase_lane7_issues=1),
             lambda d: d["parity"]["parity_block"].update(
@@ -481,9 +480,8 @@ class TestExpertOffloadBench(unittest.TestCase):
                 prefetch_phase_boundary_stream_phase_lane12_issues=1),
             lambda d: d["parity"]["parity_block"].update(
                 prefetch_phase_boundary_stream_phase_lane13_issues=1),
-            ("prefetch_phase_boundary_lane14_refused",
-             lambda d: d["parity"]["parity_block"].update(
-                prefetch_phase_boundary_stream_phase_lane14_issues=1)),
+            lambda d: d["parity"]["parity_block"].update(
+                prefetch_phase_boundary_stream_phase_lane14_issues=1),
             lambda d: d["measure"]["prefetch_cache"].update(decode_misses=1),
             lambda d: d["measure"]["prefetch_cache"].update(hitpath="linear_scan"),
             lambda d: d["measure"]["prefetch_cache"].update(prefetch_stream=False),
