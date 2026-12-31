@@ -8,8 +8,11 @@ to prove the shared fatbin_triage parser itself on its host tests.
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -223,6 +226,237 @@ class WrapperPlanTests(unittest.TestCase):
         for ph in ("kernel-build", "parity", "microbench"):
             self.assertIn(f"--phase {ph}", text)
         self.assertIn("remove /tmp/exl3_w32_teardown_test", text)
+
+
+def good_bench_json():
+    sample = lambda i: {"rep": i, "gemv_first": (i % 2 == 0), "ms": 10.0, "gbs": 192.0,
+                        "stream_ms": 10.0, "stream_gbs": 225.0, "ratio": 0.8533}
+    case = {"name": "large_16384x8192_K4_T1", "k": 16384, "n": 8192, "K": 4, "T": 1, "gate": True,
+            "ok": True, "stable": True, "reps_ok": True, "reps": 7, "ms": 10.0, "gbs": 192.0,
+            "stream_ms": 10.0, "stream_gbs": 225.0, "ratio": 0.8533, "median_rep_ratio": 0.8533,
+            "gbs_spread": 0.01, "stream_spread": 0.01, "tr_align_ok": 1,
+            "samples": [sample(i) for i in range(7)]}
+    return {"ok": True, "bench_protocol": "v2-paired-median",
+            "gate": "T1_large_median_gbs>=0.85*median_stream_gbs AND median_rep_ratio>=0.85",
+            "threshold": 0.85, "max_spread": 0.05, "reps": 7, "iters": 30, "stream_iters": 30,
+            "warmup_iters": 5, "alignment_bytes": 4096, "gate_ratio": 0.8533,
+            "gate_median_ratio": 0.8533, "gate_gbs": 192.0, "gate_stream_gbs": 225.0,
+            "gate_gbs_spread": 0.01, "gate_stream_spread": 0.01, "cases": [case]}
+
+
+class BenchProtocolTests(unittest.TestCase):
+    def test_good_bench_passes(self):
+        ev = P.evaluate_bench(good_bench_json())
+        self.assertTrue(ev["ok"], ev)
+
+    def test_threshold_never_relaxed_and_fail_closed(self):
+        for mutate in (
+            lambda b: b.update({"threshold": 0.80}),
+            lambda b: b.update({"gate_ratio": 0.8499}),
+            lambda b: b.update({"gate_median_ratio": 0.8499}),
+            lambda b: b.update({"gate_stream_spread": 0.06}),
+            lambda b: b.update({"gate_gbs_spread": 0.06}),
+            lambda b: b.update({"bench_protocol": "v1"}),
+            lambda b: b.update({"reps": 3}),
+            lambda b: b.update({"ok": False}),
+            lambda b: b["cases"][0].update({"stable": False}),
+            lambda b: b["cases"][0].update({"tr_align_ok": 0}),
+            lambda b: b["cases"][0].update({"samples": []}),
+            lambda b: b.update({"alignment_bytes": 256}),
+        ):
+            bj = good_bench_json()
+            mutate(bj)
+            ev = P.evaluate_bench(bj)
+            self.assertFalse(ev["ok"], f"expected fail: {ev}")
+        self.assertFalse(P.evaluate_bench(None)["ok"])
+        bj = good_bench_json()
+        del bj["gate_median_ratio"]
+        self.assertFalse(P.evaluate_bench(bj)["ok"])
+
+
+class BenchJsonWriterTests(unittest.TestCase):
+    def test_v2_7rep_writer_emits_parseable_json(self):
+        """Regression: the bench's fixed char[512] case buffer truncated the 7-rep v2 JSON mid-string."""
+        src = ROOT / "tests/kernels/exl3_wave32_bench_json_test.cpp"
+        with tempfile.TemporaryDirectory() as td:
+            exe = pathlib.Path(td) / "bench_json_test"
+            cc = subprocess.run(["g++", "-O1", "-std=c++17", "-I", str(ROOT / "tests/hip"),
+                                 str(src), "-o", str(exe)],
+                                capture_output=True, text=True, timeout=60)
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        raw = run.stdout
+        self.assertGreater(len(raw), 512, "7-rep v2 report must exceed the old fixed 512-byte case buffer")
+        bj = json.loads(raw)
+        self.assertEqual(bj["bench_protocol"], "v2-paired-median")
+        self.assertEqual(bj["reps"], 7)
+        self.assertEqual(len(bj["cases"]), 1)
+        case = bj["cases"][0]
+        self.assertEqual(len(case["samples"]), 7)
+        self.assertEqual(case["name"], "large_16384x8192_K4_T1")
+        for s in case["samples"]:
+            for f in ("rep", "gemv_first", "ms", "gbs", "stream_ms", "stream_gbs", "ratio"):
+                self.assertIn(f, s)
+        ev = P.evaluate_bench(bj)
+        self.assertTrue(ev["ok"], ev)
+
+
+class ReceiptIntegrityTests(unittest.TestCase):
+    def _good_gpu(self, **over):
+        rec = {"gate": "exl3-w2", "phase": "microbench", "command": ["x"],
+               "started_utc": "2026-12-31T00:00:00Z", "ended_utc": "2026-12-31T00:00:01Z",
+               "wall_s": 1.0, "exit_code": 0, "samples_n": 3,
+               "mem_available_min_gib": 10.0, "psi_mem_avg10_max": 0.0, "flags": []}
+        rec.update(over)
+        return rec
+
+    def test_parse_receipt_defects_loud_and_classified(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            p = d / "r.json"
+            p.write_text('{"ok": true, "cases": [')
+            ev = P.parse_receipt_file(p, "truncated test")
+            self.assertTrue(ev["defect"])
+            self.assertEqual(ev["code"], "invalid-receipt:truncated")
+            self.assertIn("invalid-receipt", ev["message"])
+            ev_short = P.parse_receipt_text("", "short test")
+            self.assertTrue(ev_short["defect"])
+            self.assertEqual(ev_short["code"], "invalid-receipt:short")
+            ev_bad = P.parse_receipt_text('{"a": [1,, 2]}', "invalid test")
+            self.assertTrue(ev_bad["defect"])
+            self.assertEqual(ev_bad["code"], "invalid-receipt:json")
+            ev_missing = P.parse_receipt_file(d / "missing.json", "missing test")
+            self.assertTrue(ev_missing["defect"])
+            self.assertEqual(ev_missing["code"], "invalid-receipt:missing")
+            ev_obj = P.parse_receipt_text("[1,2]", "not object")
+            self.assertTrue(ev_obj["defect"])
+            self.assertEqual(ev_obj["code"], "invalid-receipt:not-object")
+
+    def test_write_json_receipt_roundtrip_full_no_truncation(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "out.json"
+            obj = {"ok": True, "long": "x" * 20000, "rows": [{"i": i} for i in range(100)]}
+            n = P.write_json_receipt(p, obj)
+            self.assertGreater(n, 20000)
+            ev = P.parse_receipt_file(p, "roundtrip")
+            self.assertFalse(ev["defect"])
+            self.assertEqual(ev["obj"], obj)
+            with self.assertRaises(RuntimeError):
+                P.write_json_receipt(pathlib.Path(td) / "nan.json", {"bad": float("nan")})
+
+    def test_evaluate_bench_receipt_defect_vs_gate_fail(self):
+        bj = good_bench_json()
+        bj["gate_gbs"] = 10.0
+        ev = P.evaluate_bench(bj)
+        self.assertEqual(ev["status"], "gate-fail")
+        self.assertFalse(ev["defect"])
+        bj = good_bench_json()
+        del bj["gate_median_ratio"]
+        ev = P.evaluate_bench(bj)
+        self.assertEqual(ev["status"], "receipt-defect")
+        self.assertEqual(ev["code"], "invalid-receipt:missing-fields")
+        self.assertIn("gate_median_ratio", ev["missing"])
+        bj = good_bench_json()
+        bj["cases"][0]["samples"][0] = {"rep": 0}
+        ev = P.evaluate_bench(bj)
+        self.assertEqual(ev["status"], "receipt-defect")
+        self.assertEqual(ev["code"], "invalid-receipt:missing-fields")
+        ev_none = P.evaluate_bench(None)
+        self.assertEqual(ev_none["status"], "receipt-defect")
+        self.assertEqual(ev_none["code"], "invalid-receipt:missing")
+
+    def test_gpu_gate_receipt_zero_is_valid_none_is_defect(self):
+        ev = P.validate_gpu_gate_receipt(self._good_gpu(psi_mem_avg10_max=0.0))
+        self.assertTrue(ev["ok"])
+        self.assertEqual(ev["status"], "pass")
+        ev_none = P.validate_gpu_gate_receipt(self._good_gpu(psi_mem_avg10_max=None))
+        self.assertFalse(ev_none["ok"])
+        self.assertEqual(ev_none["status"], "receipt-defect")
+        self.assertEqual(ev_none["code"], "invalid-receipt:missing-fields")
+        ev_miss = P.validate_gpu_gate_receipt({k: v for k, v in self._good_gpu().items() if k != "flags"})
+        self.assertEqual(ev_miss["status"], "receipt-defect")
+        self.assertEqual(ev_miss["code"], "invalid-receipt:missing-fields")
+        ev_psi = P.validate_gpu_gate_receipt(self._good_gpu(psi_mem_avg10_max=6.0))
+        self.assertEqual(ev_psi["status"], "gate-fail")
+        self.assertFalse(ev_psi["defect"])
+        ev_flag = P.validate_gpu_gate_receipt(self._good_gpu(flags=["ABORT_USER"]))
+        self.assertEqual(ev_flag["status"], "gate-fail")
+
+    def test_phase_receipt_and_verdict_distinction(self):
+        bj = good_bench_json()
+        good_phase = {"phase": "microbench", "ok": True, "cmd": ["x"], "rc": 0, "bench": bj,
+                      "bench_eval": P.evaluate_bench(bj)}
+        ev = P.validate_phase_receipt("microbench", good_phase)
+        self.assertTrue(ev["ok"])
+        ev_miss = P.validate_phase_receipt("microbench", {"phase": "microbench", "ok": True})
+        self.assertEqual(ev_miss["status"], "receipt-defect")
+        self.assertEqual(ev_miss["code"], "invalid-receipt:missing-fields")
+        bad_phase = dict(good_phase)
+        bad_phase["bench_eval"] = {"ok": False, "status": "receipt-defect", "defect": True,
+                                   "code": "invalid-receipt:truncated", "message": "truncated"}
+        ev_bad = P.validate_phase_receipt("microbench", bad_phase)
+        self.assertEqual(ev_bad["status"], "receipt-defect")
+        gv_ok = P.validate_gpu_gate_receipt(self._good_gpu())
+        v, c = P.classify_phase_verdict(ev_bad, ev, 0, None)
+        self.assertEqual((v, c), ("receipt-defect", "receipt-defect"))
+        v, c = P.classify_phase_verdict(gv_ok, ev, 1, None)
+        self.assertEqual((v, c), ("gate-fail", "gate-fail"))
+        v, c = P.classify_phase_verdict(gv_ok, ev, 0, None)
+        self.assertEqual((v, c), ("pass", None))
+
+    def test_falsy_zero_max_rel_validator(self):
+        thr = 5e-3
+        self.assertTrue(P.validate_max_rel_receipt({"max_rel": 0.0}, thr)["ok"])
+        self.assertEqual(P.validate_max_rel_receipt({"max_rel": 0.0}, thr)["status"], "pass")
+        self.assertEqual(P.validate_max_rel_receipt({"max_rel": thr}, thr)["status"], "pass")
+        ev_hi = P.validate_max_rel_receipt({"max_rel": thr + 1e-6}, thr)
+        self.assertFalse(ev_hi["ok"])
+        self.assertEqual(ev_hi["status"], "gate-fail")
+        ev_none = P.validate_max_rel_receipt({"max_rel": None}, thr)
+        self.assertFalse(ev_none["ok"])
+        self.assertEqual(ev_none["status"], "receipt-defect")
+        self.assertEqual(ev_none["code"], "invalid-receipt:missing-fields")
+        ev_miss = P.validate_max_rel_receipt({}, thr)
+        self.assertEqual(ev_miss["status"], "receipt-defect")
+        for rec in ({"max_rel": "bad"}, {"max_rel": False}, {"max_rel": -1.0}, {"max_rel": float("nan")}):
+            ev = P.validate_max_rel_receipt(rec, thr)
+            self.assertEqual(ev["status"], "receipt-defect", rec)
+
+
+class PrebuiltManifestTests(unittest.TestCase):
+    def _tree(self, td):
+        d = pathlib.Path(td)
+        (d / "exl3_wave32_parity").write_bytes(b"parity")
+        (d / "exl3_wave32_bench").write_bytes(b"bench")
+        (d / "exl3_wave32_device.s").write_text(METADATA_S)
+        import json as _json
+        (d / "fatbin_wave32.json").write_text(_json.dumps(fatbin_receipt()))
+        (d / "BUILD_RECEIPT").write_text("source_rev=test\nkit=TheRock-7.14.1 sha256=x\n")
+        exp = {n: P.sha256_file(d / n) for n in P.PREBUILT_FILES}
+        return d, exp
+
+    def test_prebuilt_manifest_good_and_tamper(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            d, exp = self._tree(td)
+            ev = P.evaluate_prebuilt_dir(d, exp)
+            self.assertTrue(ev["ok"], ev)
+            self.assertEqual(len(P.stage_prebuilt(d, pathlib.Path(td) / "work")), len(P.PREBUILT_FILES))
+            (d / "exl3_wave32_bench").write_bytes(b"tampered")
+            ev2 = P.evaluate_prebuilt_dir(d, exp)
+            self.assertFalse(ev2["ok"])
+            self.assertEqual([m["name"] for m in ev2["mismatched"]], ["exl3_wave32_bench"])
+            (d / "exl3_wave32_bench").unlink()
+            ev3 = P.evaluate_prebuilt_dir(d, exp)
+            self.assertFalse(ev3["ok"])
+            self.assertIn("exl3_wave32_bench", ev3["missing"])
+
+    def test_wrapper_prebuilt_arg(self):
+        cmd = P.wrapper_command(pathlib.Path("/repo"), pathlib.Path("/tmp/w"), "/rocm", "hipcc",
+                                "exl3-w2", pathlib.Path("/scratch/gates"), "microbench", 900, "GO-1",
+                                pathlib.Path("/tmp/pre"))
+        self.assertIn("--prebuilt-dir /tmp/pre", " ".join(cmd))
 
 
 if __name__ == "__main__":
