@@ -1,7 +1,7 @@
 # bc7a5a coordinator gate-plan entry / checklist (`gpu_pipeline.plan/v1`)
 
-Card: `bc7a5a` [exl3-dense-mlp-fullpath-impl], baseline commit `554831a25` (docs-only branch; runtime gate tree = 10fc5ebcc) (branch
-`feat/bc7a5a-gate-plan-prep` off `554831a25`; worktree
+Card: `bc7a5a` [exl3-dense-mlp-fullpath-impl], baseline commit `c0d1171bc` (docs-only branch; runtime gate tree = c0d1171bc) (branch
+`feat/bc7a5a-gate-plan-prep` off `c0d1171bc`; worktree
 `/home/ctmar/work/wt/unbiased-halo/bc7a5a-gate-plan-prep`, scratch
 `~/scratch/unbiased-halo/bc7a5a-gate-plan-prep`).  Light node3 edits/RO only; NO node2 launch/compile/GPU/weights;
 NO threshold/PREREG changes (PREREG-node2.md untouched).  No `.codegraph/` (targeted rg/reads).
@@ -27,14 +27,14 @@ dependency; coordinator can merge passes into `node2-uh.yaml`/ledger or run dire
 
 ## 2. Binding: PREREG shas / prevalidation receipts / gate driver (unchanged thresholds)
 
-- PREREG frozen baseline: `PREREG-node2.md` @ `10fc5ebcc` (clean one-row-per-file table; no threshold/PREREG-number
-  changes, PREREG-node2.md sha `b91812df...`).  All shas frozen at implementation rework commit `10fc5ebcc`; verify
+- PREREG frozen baseline: `PREREG-node2.md` @ `c0d1171bc` (clean one-row-per-file table; no threshold/PREREG-number
+  changes, PREREG-node2.md sha `c91e45f7...`).  All shas frozen at implementation rework commit `c0d1171bc`; verify
   `sha256sum` against PREREG §1 before gate (fix code, never thresholds).  This gate-plan worktree carries only
   docs (`docs/`); `script_root` default points at `/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl`
-  (10fc5ebcc tree) and coordinator may set `BC7A5A_ROOT` to the merged equivalent — verify driver sha `6de5f3ea`
-  and PREREG sha `b91812df` before running (fail closed on mismatch).
-- Key implementation frozen sha256 (`10fc5ebcc`):
-  - `tests/prefill/exl3_dense_mlp_fullpath_test.cpp`: `a80144f60c108ab2ae6892eed2ac8454becd995372b53f77b4cc129eb0c5da4c`
+  (c0d1171bc tree) and coordinator may set `BC7A5A_ROOT` to the merged equivalent — verify driver sha `6de5f3ea`
+  and PREREG sha `c91e45f7` before running (fail closed on mismatch).
+- Key implementation frozen sha256 (`c0d1171bc`):
+  - `tests/prefill/exl3_dense_mlp_fullpath_test.cpp`: `89f2c8f5f5001e99e979ff6c4254982f0941de46995727a038a84b7a4a69f824`
   - `tests/hip/exl3_dense_mlp_fullpath_gate.cu`: `d514ee40edfb20e6fb60fdb57b39d4f1c2cabc03126d0e0d237eb130b04b7edf`
   - `src/kernels/exl3_dense_dequant_f16.cu`: `49021390bc565bfe0b961f6c297f00ef61a8a9f222c8a1337751063730be3878`
   - `src/prefill/exl3_dense_loader_host.cpp`: `3f3e24327f4d31181bf26752fe7cbe845499624486a5d7af0d3b05ee5005f61c`
@@ -44,7 +44,7 @@ dependency; coordinator can merge passes into `node2-uh.yaml`/ledger or run dire
   - `tools/exl3_dense_lfm3_subset_probe.cpp`: `87fd915b01f9b2281934e4036535e114f6a47f8975a45a7a9d6ed4834e2d5b77`
   - `tools/exl3_dense_mlp_fullpath.py`: `9b507d212b2e4113f44773cda93d48e1d395bf0b31d3258c51731e2f655fae26`
   - `tools/test_exl3_dense_mlp_fullpath.py`: `b56fea3101dbb67aaf0bcada678fa7a494011a7059877a240e6b712a5b72f041`
-  - `PREREG-node2.md`: `b91812df1d19a15eb2e4b51274ce77f73dec3f6e325c43da08d7872fb30f9961`
+  - `PREREG-node2.md`: `c91e45f7cdede98b646945b39eb774795cca74ca49a08d9645776408e779f5ac`
 - Prevalidation receipts:
   1. Node2/coordinator `gpu_pass` pre-validation receipt for declared script
      `tools/exl3_dense_mlp_fullpath_prereg.py` (sha `6de5f3ea`) via
@@ -61,19 +61,19 @@ dependency; coordinator can merge passes into `node2-uh.yaml`/ledger or run dire
   switches 852==852, doc citations).  Outer gpu_gate phase should use `driver-all` or the plan's declared
   `functional-all` (distinct from inner `gate` to avoid receipt-name collision); plan embeds inner gate receipt as
   `gpu_gate_receipt`.
-- Wrapper commands (coordinator/operator; set `BC7A5A_ROOT` to tree containing `10fc5ebcc` or merged equivalent; verify `driver`/`PREREG` sha match; default `BC7A5A_WINDOW_ACK=HOLD` is refused; clean stale inner receipts under `gate_out` before admission):
+- Wrapper commands (coordinator/operator; set `BC7A5A_ROOT` to tree containing `c0d1171bc` or merged equivalent; verify `driver`/`PREREG` sha match; default `BC7A5A_WINDOW_ACK=HOLD` is refused; clean stale inner receipts under `gate_out` before admission):
   - BUILD slot: `BC7A5A_ROOT=/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl BC7A5A_WINDOW_ACK=<GO-id> python3 ~/house/jigs/gpu_pipeline.py --plan docs/bc7a5a-gpu-pipeline-plan.json --passes bc7a5a-build --out <DIR>` (node2 BUILD mode; full-width 32c/-j30/full RAM/no nice; 1500s max).
   - FUNCTIONAL gate: `BC7A5A_ROOT=/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl BC7A5A_WINDOW_ACK=<GO-id> BC7A5A_PREVALIDATION_RECEIPT=/home/ctmar/scratch/house/node2-gpu-gates/prevalidation_receipt.json python3 ~/house/jigs/gpu_pipeline.py --plan docs/bc7a5a-gpu-pipeline-plan.json --passes bc7a5a-functional --out <DIR>` (isolation per gpu_pass; 2100s max; deterministic checks, no throughput claims).
 - Do NOT change: PREREG thresholds (`host dequant<=1e-3`, `GEMM<=2e-2`, `device<=5e-3`, `dequant_calls==gemm_calls==M*C`, `repeat_bitwise`, `non_exl3_bit_identical`, negctl names/counts, switches 852==852, doc citations), PREREG schema/counter units, or driver validation semantics.  Any failure fixes code, not thresholds.
 
 ## 3. Coordinator checklist
 
-- [ ] Verify worktree commit `10fc5ebcc` (or merged equivalent; bc7a5a rework 2) and PREREG §1 sha256s match; PREREG-node2.md unchanged by this card (bind 10fc5ebcc sha `b91812df`).
+- [ ] Verify worktree commit `c0d1171bc` (or merged equivalent; bc7a5a rework 2) and PREREG §1 sha256s match; PREREG-node2.md unchanged by this card (bind c0d1171bc sha `c91e45f7`).
 - [ ] Run `gpu_pass.py --validate-script` on `tools/exl3_dense_mlp_fullpath_prereg.py` (sha `6de5f3ea`) into
       receipts dir `/home/ctmar/scratch/house/prevalidation/bc7a5a`; confirm PASS receipt matching current sha.
 - [ ] Plan dry-run: `BC7A5A_ROOT=/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl python3 ~/house/jigs/gpu_pipeline.py --plan docs/bc7a5a-gpu-pipeline-plan.json --passes bc7a5a-build,bc7a5a-functional --dry-run`
       -> schema valid, passes ordered [10 BUILD, 20 FUNCTIONAL], placeholder MEASURE skipped, admission resolves
-      receipt/driver sha `6de5f3ea`; with env unset plan default points at 10fc5ebcc tree; missing `BC7A5A_WINDOW_ACK`
+      receipt/driver sha `6de5f3ea`; with env unset plan default points at c0d1171bc tree; missing `BC7A5A_WINDOW_ACK`
       leaves default `HOLD` which driver refuses (no fake GO).
 - [ ] BUILD pass executed in node2 MODE BUILD full-width (32c/-j30/full RAM/no nice, `allow_loaded=true`,
       `min_avail_gib` not clamped) OUTSIDE any measured window; capture `prevalidation_receipt.json`
