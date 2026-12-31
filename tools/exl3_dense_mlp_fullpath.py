@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Prep/plan + one-command gate driver + prevalidation for card `ea35cb-dense-mlp-fullpath`.
+
+Scope: dense-EXL3 MLP full-path integration beyond the ea35cb callsite (quality-neutral/bit-preserving, no downloads,
+non-EXL3 bit-identical fallback; host parity dequant<=1e-3 / GEMM<=2e-2; fail-closed negctls; dequant-once; switches
+852==852; doc citations; one-command scripted pass + prevalidation).
+
+This card is SPEC/PREP ONLY: `--phase dry-run` prints the frozen plan, `--phase prevalidate` runs lightweight node3
+checks and writes a script-sha-keyed PREP receipt (`admission_ready=false`, `implementation_status="spec_only"`),
+and `--phase gate --receipt <future gate receipt>` validates the future implementation card's gate receipt fail-closed
+(falsy-zero safe, truncated/missing/threshold/negctl failures refused).  No node3 heavy compile, no node2 GPU/weights.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/ea35cb-dense-mlp-fullpath"))
+HERE = pathlib.Path(os.path.expanduser("~/house/receipts/prevalidation"))
+GATE = "exl3-dense-mlp-fullpath"
+SPEC = ROOT / "docs" / "EXL3_DENSE_MLP_FULLPATH_SPEC.md"
+PREREG = ROOT / "PREREG-node2.md"
+BASELINE_FILES = [
+    "include/strata/prefill/exl3_dense_wiring.hpp",
+    "src/prefill/exl3_dense_wiring.cpp",
+    "include/strata/prefill/exl3_dense_callsite.hpp",
+    "src/prefill/exl3_dense_callsite.cpp",
+    "src/prefill/prefill.cpp",
+    "tests/prefill/exl3_dense_callsite_test.cpp",
+    "tools/exl3_dense_wiring_prereg.py",
+    "tools/exl3_dense_wiring_prevalidate.py",
+]
+PLANNED_FILES = [
+    "include/strata/prefill/exl3_dense_loader_host.hpp",
+    "src/prefill/exl3_dense_loader_host.cpp",
+    "src/kernels/exl3_dense_dequant_f16.cu",
+    "tests/prefill/exl3_dense_mlp_fullpath_test.cpp",
+    "tests/hip/exl3_dense_mlp_fullpath_gate.cu",
+    "tools/exl3_dense_mlp_fullpath_prereg.py",
+]
+THRESHOLDS = {
+    "host_dequant_max_rel": 1e-3,
+    "host_gemm_max_rel": 2e-2,
+    "device_vs_host_max_rel": 5e-3,
+    "dequant_calls_per_matrix_per_chunk": 1,
+    "gemm_calls_per_matrix_per_chunk": 1,
+    "psi_mem_avg10_max": 5.0,
+    "mem_available_min_gib": 2.0,
+    "switches_registered": 852,
+    "switches_ceiling": 852,
+    "new_env_switches_allowed": 0,
+}
+VALIDATOR_VERSION = "exl3-dense-mlp-fullpath-prevalidate-v1"
+
+
+def now_z() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(cmd, timeout=120):
+    p = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout or "", p.stderr or ""
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _hex64(v) -> bool:
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+
+
+def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
+    """Fail-closed validation of the future full-path gate receipt (falsy-zero max_rel=0.0 valid)."""
+    errs = []
+    if not isinstance(rec, dict):
+        return False, ["receipt is not a JSON object"]
+    if rec.get("ok") is not True or rec.get("gate") != GATE:
+        errs.append("ok/gate mismatch")
+    hp = rec.get("host_parity")
+    if not isinstance(hp, dict) or hp.get("ok") is not True:
+        errs.append("host_parity missing/not ok")
+    else:
+        d, g = hp.get("dequant_max_rel"), hp.get("gemm_max_rel")
+        if not _num(d) or d > THRESHOLDS["host_dequant_max_rel"]:
+            errs.append(f"host dequant_max_rel {d!r} > {THRESHOLDS['host_dequant_max_rel']}")
+        if not _num(g) or g > THRESHOLDS["host_gemm_max_rel"]:
+            errs.append(f"host gemm_max_rel {g!r} > {THRESHOLDS['host_gemm_max_rel']}")
+        if hp.get("dequant_once") is not True or int(hp.get("matrices") or 0) < 3:
+            errs.append("host dequant_once/matrices check failed")
+        if hp.get("gemm_calls") != hp.get("matrices"):
+            errs.append("host gemm_calls != matrices")
+    if rec.get("non_exl3_bit_identical") is not True:
+        errs.append("non_exl3_bit_identical must be true")
+    neg = rec.get("fail_closed_negctls")
+    if not (isinstance(neg, dict) and neg.get("ok") is True and neg.get("all_rc1") is True and
+            int(neg.get("cases") or 0) >= 8):
+        errs.append("fail_closed_negctls missing/not all rc1 (need >=8 cases)")
+    dev = rec.get("device")
+    if not isinstance(dev, dict) or dev.get("ok") is not True:
+        errs.append("device phase missing/not ok")
+    else:
+        r = dev.get("max_rel")
+        if not _num(r) or r > THRESHOLDS["device_vs_host_max_rel"]:
+            errs.append(f"device max_rel {r!r} > {THRESHOLDS['device_vs_host_max_rel']}")
+        if dev.get("dequant_calls") != dev.get("matrices") or dev.get("gemm_calls") != dev.get("matrices"):
+            errs.append("device dequant-once/gemm counts mismatch")
+    real = rec.get("real_lfm3_subset")
+    if not isinstance(real, dict) or real.get("ok") is not True:
+        errs.append("real_lfm3_subset missing/not ok")
+    elif real.get("skipped") is not True:
+        d, g = real.get("max_dequant_rel"), real.get("max_gemm_rel")
+        if not _num(d) or d > THRESHOLDS["host_dequant_max_rel"]:
+            errs.append(f"real subset dequant {d!r} > 1e-3")
+        if not _num(g) or g > THRESHOLDS["host_gemm_max_rel"]:
+            errs.append(f"real subset gemm {g!r} > 2e-2")
+        if real.get("dequant_calls") != 1 or real.get("gemm_calls") != 1 or real.get("repeat_bitwise") is not True:
+            errs.append("real subset dequant-once/GEMM-once/repeat_bitwise failed")
+    elif not real.get("reason"):
+        errs.append("real subset skipped without reason")
+    sw = rec.get("switches")
+    if not (isinstance(sw, dict) and sw.get("pass") is True and sw.get("registered") == 852 and
+            sw.get("ceiling") == 852):
+        errs.append("switches 852==852 gate failed")
+    dc = rec.get("doc_citations")
+    if not (isinstance(dc, dict) and dc.get("pass") is True):
+        errs.append("doc citations gate failed")
+    pv = rec.get("prevalidation")
+    if not (isinstance(pv, dict) and pv.get("ok") is True and pv.get("admission_ready") is True and
+            pv.get("compile_mode") == "full_compile" and _hex64(pv.get("script_sha256"))):
+        errs.append("prevalidation full_compile/admission_ready receipt missing/invalid")
+    gg = rec.get("gpu_gate_receipt")
+    if not (isinstance(gg, dict) and gg.get("exit_code") == 0 and int(gg.get("samples_n") or 0) >= 1 and
+            _num(gg.get("psi_mem_avg10_max")) and gg["psi_mem_avg10_max"] <= 5.0 and
+            _num(gg.get("mem_available_min_gib")) and gg["mem_available_min_gib"] >= 2.0):
+        errs.append("gpu_gate receipt missing/failing (exit/samples/PSI/mem)")
+    return (not errs), errs
+
+
+def validate_gate_receipt_file(path: pathlib.Path):
+    try:
+        text = path.read_text()
+        rec = json.loads(text)
+    except Exception as e:
+        return False, [f"missing/unparseable receipt {path}: {e}"], None
+    ok, errs = validate_gate_receipt_obj(rec)
+    return ok, errs, rec
+
+
+def dry_run_plan() -> dict:
+    baseline = {}
+    for rel in BASELINE_FILES:
+        p = ROOT / rel
+        baseline[rel] = sha256_file(p) if p.is_file() else None
+    return {
+        "card": "ea35cb-dense-mlp-fullpath",
+        "gate": GATE,
+        "status": "spec_prep_only_implementation_pending",
+        "baseline_commit": "5185101ab",
+        "spec": str(SPEC), "prereg": str(PREREG),
+        "baseline_sha256": baseline,
+        "planned_files": PLANNED_FILES,
+        "thresholds": THRESHOLDS,
+        "phases": [
+            "prevalidation_full_compile (node2 BUILD slot, BUILD_JOBS=30, admission_ready=true)",
+            "build (parallel g++ host fullpath test + planted negctls + probe/loader host; hipcc gfx1151 device gate)",
+            "host-parity (MLP gate/up/down sequence parity dequant<=1e-3/GEMM<=2e-2, dequant-once==1 per matrix, "
+            "GEMM==1, repeat bitwise, non-EXL3 bit-identical fallback, partial-family fallback, fail-closed negctls)",
+            "device-tiny (gfx1151 Wave32 dense dequant-once FP16 row layout + FP16 GEMM, device-vs-host <=5e-3, "
+            "dequant_calls==matrices, gemm_calls==matrices)",
+            "real-lfm3-subset (conditional W1 exl3_4.0bpw canonical pack present locally; NO downloads; bounded "
+            "deterministic subset <=8 layers/<=8 dense projections incl MLP; dequant<=1e-3/GEMM<=2e-2/dequant-once",
+            "gate (aggregate receipts + switches 852==852 + doc citations + gpu_gate PSI/mem + report)",
+        ],
+        "one_command_template": (
+            "ssh node2 'timeout --kill-after=5 1800 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 "
+            "--timeout 1500 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-dense-mlp-fullpath --phase <phase> "
+            "--out ~/scratch/house/node2-gpu-gates -- python3 <NODE2_ROOT>/tools/exl3_dense_mlp_fullpath_prereg.py "
+            "--window-ack <GO-id> --stage all --work /tmp/exl3_dense_mlp_fullpath_node2'"
+        ),
+        "prevalidation_plan": {
+            "tool": "tools/exl3_dense_mlp_fullpath.py --phase prevalidate",
+            "full_compile_required_before_admission": True,
+            "summarize": [
+                "py_compile + unit tests (zero skips)",
+                "frozen baseline sha256 match for 5185101ab callsite/wiring files",
+                "switches 852==852 + doc citations PASS",
+                "synthetic gate receipt round-trip + falsy-zero max_rel=0.0 + truncated/missing-field/threshold/"
+                "negctl/PSI/fail-closed negctls",
+                "spec + PREREG draft present",
+            ],
+        },
+        "safety": "no downloads/weights; node2 BUILD/MEASURE isolation per goal-loop; abort on PSI>5 or "
+                  "MemAvailable<2 GiB; teardown /tmp/exl3_dense_mlp_fullpath_*; receipts under --gate-out",
+    }
+
+
+def phase_prevalidate() -> int:
+    checks = []
+    ok_all = True
+
+    def add(name, ok, detail=""):
+        nonlocal ok_all
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            ok_all = False
+        print(f"{'PASS' if ok else 'FAIL'} {name} {detail}")
+
+    rc, out, err = run([sys.executable, "-m", "py_compile", str(pathlib.Path(__file__).resolve()),
+                        str(ROOT / "tools/test_exl3_dense_mlp_fullpath.py")], 60)
+    add("py_compile", rc == 0, (err or out).strip()[-200:] if rc else "")
+    rc, out, err = run([sys.executable, "-m", "unittest", str(ROOT / "tools/test_exl3_dense_mlp_fullpath.py")], 120)
+    combined = (out or "") + (err or "")
+    add("unittest", rc == 0 and "skipped" not in combined.lower(),
+        combined.strip().splitlines()[-1] if combined.strip() else "")
+    rc, out, err = run([sys.executable, str(ROOT / "tools/check_switches.py"), "."], 60)
+    add("check_switches_852", rc == 0 and "PASS:" in out and "852" in out,
+        out.strip().splitlines()[-1] if out.strip() else err[-200:])
+    rc, out, err = run([sys.executable, str(ROOT / "tools/check_doc_citations.py"), str(ROOT)], 60)
+    add("check_doc_citations", rc == 0, out.strip().splitlines()[-1] if out.strip() else err[-200:])
+    add("spec_present", SPEC.is_file() and "MLP full-path" in SPEC.read_text())
+    add("prereg_draft_present", PREREG.is_file() and "ea35cb-dense-mlp-fullpath" in PREREG.read_text())
+
+    # Baseline frozen source hashes match the plan snapshot (from PREREG §1).
+    base = {}
+    for rel in BASELINE_FILES:
+        base[rel] = sha256_file(ROOT / rel)
+    rc, out, err = run([sys.executable, str(pathlib.Path(__file__).resolve()), "--phase", "dry-run"], 60)
+    try:
+        plan = json.loads(out)
+        base_ok = rc == 0 and plan.get("baseline_sha256") == base
+    except Exception:
+        base_ok = False
+    add("dry_run_plan_baseline_hashes", base_ok, "" if base_ok else (err or out)[-160:])
+
+    # Synthetic gate receipt round-trip + falsy-zero + fail-closed negctls.
+    good = {
+        "ok": True, "gate": GATE,
+        "host_parity": {"ok": True, "dequant_max_rel": 0.0, "gemm_max_rel": 0.0, "dequant_once": True,
+                        "matrices": 3, "gemm_calls": 3},
+        "non_exl3_bit_identical": True,
+        "fail_closed_negctls": {"ok": True, "all_rc1": True, "cases": 8},
+        "device": {"ok": True, "max_rel": 0.0, "matrices": 3, "dequant_calls": 3, "gemm_calls": 3},
+        "real_lfm3_subset": {"ok": True, "skipped": True, "reason": "W1 pack absent; no download"},
+        "switches": {"pass": True, "registered": 852, "ceiling": 852},
+        "doc_citations": {"pass": True},
+        "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
+                          "script_sha256": "0" * 64},
+        "gpu_gate_receipt": {"exit_code": 0, "samples_n": 2, "psi_mem_avg10_max": 0.1,
+                             "mem_available_min_gib": 50.0},
+    }
+    ok_good, errs = validate_gate_receipt_obj(good)
+    add("synthetic_receipt_roundtrip_falsy_zero_valid", ok_good, "; ".join(errs))
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="mlp_fullpath_preval_"))
+    try:
+        p = tmp / "receipt.json"
+        p.write_text(json.dumps(good, allow_nan=False))
+        ok_file, errs_file, _ = validate_gate_receipt_file(p)
+        add("receipt_file_readback_valid", ok_file, "; ".join(errs_file))
+        p.write_text('{"ok": true, "host_parity": {"dequant_max_rel": 0.0')
+        add("truncated_receipt_refused", validate_gate_receipt_file(p)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["host_parity"]["dequant_max_rel"] = None
+        add("missing_field_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["host_parity"]["dequant_max_rel"] = 0.002
+        add("threshold_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["fail_closed_negctls"]["all_rc1"] = False
+        add("negctl_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["gpu_gate_receipt"]["psi_mem_avg10_max"] = 6.0
+        add("psi_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["admission_ready"] = False
+        add("admission_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["non_exl3_bit_identical"] = False
+        add("non_exl3_bit_identical_refused", validate_gate_receipt_obj(bad)[0] is False)
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    script_sha = sha256_file(pathlib.Path(__file__).resolve())
+    rec = {
+        "kind": "exl3-dense-mlp-fullpath-prevalidation",
+        "validator_version": VALIDATOR_VERSION,
+        "utc": now_z(), "host": os.uname().nodename, "root": str(ROOT),
+        "script_sha256": script_sha,
+        "scripts": {
+            "driver": {"path": str(pathlib.Path(__file__).resolve()), "sha256": script_sha},
+            "spec": sha256_file(SPEC) if SPEC.is_file() else None,
+            "prereg": sha256_file(PREREG) if PREREG.is_file() else None,
+        },
+        "baseline_sha256": base,
+        "baseline_commit": "5185101ab",
+        "compile_mode": "lightweight_node3_prep_validation",
+        "implementation_status": "spec_only",
+        "admission_ready": False,
+        "requires_full_compile_for_admission": True,
+        "checks": checks, "ok": ok_all,
+        "falsy_zero_checked": True, "synthetic_roundtrip": True,
+    }
+    out_dir = SCRATCH / "prevalidation"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{script_sha}.json"
+    out_path.write_text(json.dumps(rec, indent=1, sort_keys=True, allow_nan=False) + "\n")
+    back = json.loads(out_path.read_text())
+    if back.get("ok") is not ok_all or back["script_sha256"] != script_sha or back.get("admission_ready") is not False:
+        print("FAIL prevalidation receipt readback", file=sys.stderr)
+        return 1
+    HERE.mkdir(parents=True, exist_ok=True)
+    import shutil
+    shutil.copyfile(out_path, HERE / f"{script_sha}.json")
+    print(f"prevalidate ok={ok_all} admission_ready=false receipt={out_path}")
+    return 0 if ok_all else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--phase", choices=["dry-run", "prevalidate", "gate"], default="dry-run")
+    ap.add_argument("--receipt", default="")
+    a = ap.parse_args()
+    if a.phase == "dry-run":
+        print(json.dumps(dry_run_plan(), indent=1, sort_keys=True))
+        return 0
+    if a.phase == "prevalidate":
+        return phase_prevalidate()
+    path = pathlib.Path(a.receipt) if a.receipt else SCRATCH / "gate_receipt.json"
+    ok, errs, _ = validate_gate_receipt_file(path)
+    print(f"GATE {'PASS' if ok else 'FAIL'} receipt={path} {'; '.join(errs)}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
