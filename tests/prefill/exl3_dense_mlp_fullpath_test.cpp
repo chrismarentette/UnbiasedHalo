@@ -441,17 +441,26 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < w.size(); ++i) w[i] = strata::kernels::f16_from_f32(0.09f * std::cos((float) i * 1.7f));
         std::vector<float> y_ref((size_t) Tn * Nn), y((size_t) Tn * Nn);
         baseline_proj(x.data(), w.data(), y_ref.data(), Tn, Nn, Kn);
-        // Partial-family: binding only MLP; attention role inactive -> dense_callsite_role_active false -> fallback.
+        // Partial-family: binding only MLP; attention role inactive -> prefill dense_proj gate falls back
+        // bit-identically to baseline with EXL3 hooks untouched (call only when dense_callsite_role_active).
         DenseLayerBinding partial = loader.layers[0];
         partial.present[(size_t) DenseProjectionRole::AttnQ] = false;
         Exl3DensePrefillHost hp = host;
         hp.layers = &partial;
         Exl3EngineOps ops3; CpuGemmCtx g3; ops3.ctx = &g3; ops3.gemm_f16 = &cpu_gemm;
         DenseRunStats st; bool handled = true; std::string e;
-        const bool active = dense_callsite_role_active(&partial, DenseProjectionRole::AttnQ);
-        const bool ok_call = !active &&
-            (handled = false, baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn), true);
-        (void) ok_call; (void) hp; (void) ops3; (void) st; (void) e; (void) active;
+        const bool active_q = dense_callsite_role_active(&partial, DenseProjectionRole::AttnQ);
+        bool call_ok = true;
+        if (!active_q) {
+            handled = false;
+            baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn);
+        } else {
+            call_ok = try_dispatch_dense_callsite(&hp, 0, DenseProjectionRole::AttnQ, x.data(), y.data(), Tn, 0, 0,
+                                                  w16.data(), w16.size() * 2u, nullptr, ops3, &st, &handled, e);
+        }
+        check(call_ok && !active_q && !handled && g3.calls == 0 &&
+                  std::memcmp(y.data(), y_ref.data(), y.size() * sizeof(float)) == 0,
+              "partial-family inactive attention role falls back bit-identical with EXL3 hooks untouched");
         // Default-off/absent-role fallback semantics at callsite level: non-EXL3 layer1 host says false.
         Exl3DenseLoaderHost loader_n = loader;
         Exl3DensePrefillHost hn = make_exl3_dense_loader_host_hooks(&loader_n);

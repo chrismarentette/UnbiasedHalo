@@ -82,15 +82,19 @@ def subset(a):
     out = pathlib.Path(a.gate_out); out.mkdir(parents=True, exist_ok=True)
     pack = pathlib.Path(a.pack)
     tool = pathlib.Path(a.root) / "tools/exl3_dense_lfm3_subset.py"
-    if not pack.is_file() or not tool.is_file():
-        reason = (f"real W1 pack absent ({pack});" if not pack.is_file() else f"subset tool absent ({tool});") + \
-                 " conditional real-LFM3 subset skipped, NO download performed"
-        rec = {"ok": True, "skipped": True, "reason": reason, "utc": now()}
+    probe = pathlib.Path(a.build_dir) / "exl3_dense_lfm3_subset_probe"
+    if not pack.is_file():
+        rec = {"ok": True, "skipped": True,
+               "reason": f"real W1 pack absent ({pack}); conditional real-LFM3 subset skipped, NO download performed",
+               "utc": now()}
+    elif not tool.is_file() or not probe.is_file():
+        rec = {"ok": False, "skipped": False, "utc": now(),
+               "error": f"pack present ({pack}) but subset tool/probe missing: tool={tool.is_file()} probe={probe.is_file()} (fail-closed, NO download)"}
     else:
         work = out / "subset_work"; work.mkdir(parents=True, exist_ok=True)
         sub_receipt = out / "subset_raw.json"
         rc = run([sys.executable, str(tool), "--phase", "parity", "--pack", str(pack), "--probe",
-                  str(pathlib.Path(a.build_dir) / "exl3_dense_lfm3_subset_probe"), "--workdir", str(work),
+                  str(probe), "--workdir", str(work),
                   "--gate-out", str(out), "--receipt", str(sub_receipt)], out / "subset.log", 1500)
         try: raw = json.loads(sub_receipt.read_text())
         except Exception: raw = {}

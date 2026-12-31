@@ -82,3 +82,21 @@ bitwise, non-EXL3 bit-identical, 16 named runtime + 8 planted FULLPATH negctls, 
 Node3 lightweight checks: py_compile new tools OK; prep unittest 2/2 OK; switches 852==852 PASS; doc citations PASS;
 driver `--dry-run --stage all` valid; prep prevalidate checks PASS (baseline table re-frozen to implementation files).
 No node3 compile; node2 BUILD slot full_compile prevalidation + device/host gate remain NOT RUN (no GPU/perf claim).
+
+
+## 3. Rework after cold review (bc7a5a)
+
+- Real-LFM3 subset tool/probe/tests/prevalidate copied from `2ec34d284`; driver build compiles
+  `exl3_dense_lfm3_subset_probe`; subset phase skips only when pack absent, fails closed when pack present and
+  tool/probe missing.
+- `--prevalidate` now runs build + host-parity + device-tiny + driver/subset unit tests + prep synthetic
+  round-trip/falsy-zero checks + switches 852 + doc citations, writes full_compile `prevalidation_receipt.json`
+  (`ok/admission_ready=true`); `--stage all` requires/inherits `--prevalidation-receipt` and refuses invalid/missing.
+- Device gate writes measured dequant/gemm/repeat/negctl counters, validates 4 device negctls; loader host gains
+  `exl3_dense_loader_stage_device_blob` (device pointer scheduled hook, preferred over host staged copy); device
+  gate proves scheduled hook returns staged device pointers through callsite dispatch.
+- Host partial-family fallback test now actually executes inactive-role fallback (bit-identical, zero EXL3 hooks).
+- PREREG/schema wording fixed (no DRAFT/`>=8` stale text; embedded `gpu_gate_receipt` is inner gate receipt,
+  outer wrapper recorded in `outer_gpu_gate_receipt`; template passes `--prevalidation-receipt`); hashes re-frozen.
+- Lightweight checks (no compile): py_compile OK; prep unittest 2/2 OK; subset unittest 6/6 OK; switches 852==852
+  PASS; doc citations PASS; prep prevalidate PASS (baseline table re-frozen).

@@ -113,7 +113,12 @@ def build_plan(root, work, gate_out, hipcc, gxx, pack):
     dev_cmd = (f"{h} --offload-arch=gfx1151 -O3 -std=c++20 -ffp-contract=off -Wno-unknown-pragmas "
                f"-I{root}/include -I{root}/include/strata/hip_compat -I{root}/tests/prefill {dev_srcs} "
                f"-o {work}/bin/exl3_dense_mlp_fullpath_gate")
-    build_cmd = ["bash", "-c", f"set -euo pipefail; mkdir -p {work}/bin; " + "; ".join([host_cmd, dev_cmd] + neg_cmds)]
+    subset_probe_srcs = (f"{root}/tools/exl3_dense_lfm3_subset_probe.cpp {root}/src/prefill/exl3_dense_wiring.cpp "
+                         f"{root}/src/prefill/exl3_dense_dispatch.cpp {root}/src/core/exl3_loader.cpp "
+                         f"{root}/src/core/exl3_pack.cpp")
+    subset_probe_cmd = (f"{g} -std=c++20 -O2 -Wall -Wextra -Werror -I{root}/include {subset_probe_srcs} "
+                        f"-o {work}/bin/exl3_dense_lfm3_subset_probe")
+    build_cmd = ["bash", "-c", f"set -euo pipefail; mkdir -p {work}/bin; " + "; ".join([host_cmd, dev_cmd, subset_probe_cmd] + neg_cmds)]
     py = str(root / "tools/exl3_dense_mlp_fullpath_phase.py")
     phase_common = ["--root", str(root), "--build-dir", f"{work}/bin", "--gate-out", gate_out]
     cmds = {
@@ -137,24 +142,42 @@ def run_prevalidate(root, work, gate_out, hipcc, gxx, pack, aborter):
     hp = load_json(pathlib.Path(gate_out) / "host_phase.json") or {}
     if rc != 0 or not g_ok or hp.get("ok") is not True:
         print("prevalidate: host-parity failed"); return None
-    rc_s, o_s, _ = (lambda p: (p.returncode, p.stdout, p.stderr))(
-        subprocess.run([sys.executable, str(root / "tools/check_switches.py"), str(root)], capture_output=True, text=True))
-    rc_d, o_d, _ = (lambda p: (p.returncode, p.stdout, p.stderr))(
-        subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)], capture_output=True, text=True))
-    ok = rc_s == 0 and "852" in o_s and rc_d == 0
+    # device tiny compile/run (PREREG §3): tiny device gate required before admission
+    rc = run_wrapped("device-tiny", "bench", 600, plan["commands"]["device-tiny"], gate_out, aborter)
+    g_ok, _ = validate_gpu_receipt(gate_out, "device-tiny")
+    dv = load_json(pathlib.Path(gate_out) / "device_phase.json") or {}
+    if rc != 0 or not g_ok or dv.get("ok") is not True:
+        print("prevalidate: device-tiny failed"); return None
+    # PREREG §3 unit tests (host driver + lfm3 subset tests, zero skips) and prep synthetic validator checks
+    ut = subprocess.run([sys.executable, "-m", "unittest", str(root / "tools/test_exl3_dense_mlp_fullpath.py"),
+                         str(root / "tools/test_exl3_dense_lfm3_subset.py")], capture_output=True, text=True)
+    ut_ok = ut.returncode == 0 and "skipped" not in (ut.stdout + ut.stderr).lower()
+    pvprep = subprocess.run([sys.executable, str(root / "tools/exl3_dense_mlp_fullpath.py"), "--phase", "prevalidate"],
+                            capture_output=True, text=True)
+    prep_ok = pvprep.returncode == 0
+    sw = subprocess.run([sys.executable, str(root / "tools/check_switches.py"), str(root)], capture_output=True, text=True)
+    dc = subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)], capture_output=True, text=True)
+    ok = ut_ok and prep_ok and sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0
     rec = {"kind": "exl3-dense-mlp-fullpath-prevalidation", "ok": bool(ok),
            "compile_mode": "full_compile", "admission_ready": bool(ok),
            "script_sha256": sha256_file(pathlib.Path(__file__)),
-           "checks": ["build", "host-parity", "switches 852", "doc citations"], "utc": now_z()}
+           "checks": ["build", "host-parity", "device-tiny", "unittest-driver+subset", "synthetic-roundtrip",
+                      "switches 852", "doc citations"],
+           "unit_tests_ok": ut_ok, "synthetic_roundtrip_ok": prep_ok,
+           "switches_ok": bool(sw.returncode == 0 and "852" in sw.stdout),
+           "doc_citations_ok": dc.returncode == 0, "utc": now_z()}
     p = pathlib.Path(gate_out) / "prevalidation_receipt.json"
     p.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
     print(f"prevalidate receipt={p} ok={ok}")
-    return p
+    return p if ok else None
 
 def assemble_gate_receipt(gate_out, root, prevalidation_path):
     hp = load_json(pathlib.Path(gate_out) / "host_phase.json") or {}
     dv = load_json(pathlib.Path(gate_out) / "device_phase.json") or {}
     sb = load_json(pathlib.Path(gate_out) / "subset_phase.json") or {}
+    if not prevalidation_path:
+        candidate = pathlib.Path(gate_out) / "prevalidation_receipt.json"
+        prevalidation_path = str(candidate) if candidate.is_file() else ""
     pv = load_json(prevalidation_path) if prevalidation_path else None
     gg = load_json(pathlib.Path(gate_out) / f"{GATE}--gate.json") or {}
     # switches/doc citations

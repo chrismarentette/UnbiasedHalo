@@ -37,6 +37,14 @@ struct StagedDenseBlob {
     std::vector<uint8_t> bytes;
 };
 
+struct StagedDeviceDenseBlob {
+    int64_t layer = -1;
+    DenseProjectionRole role = DenseProjectionRole::AttnQ;
+    std::string name;
+    const uint8_t* ptr = nullptr;   ///< caller/engine-owned device blob valid through dequant on compute stream
+    uint64_t bytes = 0;
+};
+
 struct CachedDenseBlob {
     std::string name;
     std::vector<uint8_t> bytes;
@@ -46,6 +54,7 @@ struct Exl3DenseLoaderHost {
     strata::exl3load::Exl3Pack pack;
     std::vector<DenseLayerBinding> layers;
     std::vector<StagedDenseBlob> staged;
+    std::vector<StagedDeviceDenseBlob> staged_device;
     std::vector<CachedDenseBlob> cache;
     /// Optional engine/device dequant override (e.g. exl3_dense_dequant_f16_device hook). Null = CPU reference.
     bool (*dequant_hook)(void* ctx, const uint8_t* blob, const DenseDequantLayout& lay, uint16_t* w16,
@@ -73,6 +82,12 @@ Exl3DensePrefillHost make_exl3_dense_loader_host_hooks(Exl3DenseLoaderHost* host
 /// for that role and exact byte count (short/long/null refused fail-closed).
 bool exl3_dense_loader_stage_blob(Exl3DenseLoaderHost* host, int64_t layer, DenseProjectionRole role,
                                   const uint8_t* blob, uint64_t bytes, std::string& err);
+
+/// Stages a caller/engine-owned DEVICE blob pointer for (layer, role) (no copy).  Ownership contract: caller keeps
+/// the device allocation valid until the dequant kernel completes on the compute stream; exact layout blob_bytes
+/// required.  Scheduled/resolve hooks return this device pointer (preferred over host staged blobs) for device hooks.
+bool exl3_dense_loader_stage_device_blob(Exl3DenseLoaderHost* host, int64_t layer, DenseProjectionRole role,
+                                         const uint8_t* device_blob, uint64_t bytes, std::string& err);
 
 /// Scheduled blob lookup for a layer/role: returns true with *blob=nullptr,*bytes=0 when none staged; false only
 /// on malformed arguments.
