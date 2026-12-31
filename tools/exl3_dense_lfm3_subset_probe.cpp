@@ -358,7 +358,8 @@ int main(int argc, char** argv) {
         const DenseLayerBinding* b = binding_of(mr.layer);
         bool short_refused = false;
         if (b) {
-            std::vector<uint16_t> xx((size_t) mr.k, 0x3c00), ww((size_t) mr.n * (size_t) mr.k, 0), yy((size_t) mr.n, 0.0f);
+            std::vector<uint16_t> xx((size_t) mr.k, 0x3c00), ww((size_t) mr.n * (size_t) mr.k, 0);
+            std::vector<float> yy((size_t) mr.n, 0.0f);
             HostCtx sctx;
             sctx.pack = &pack;
             sctx.layer = mr.layer;
