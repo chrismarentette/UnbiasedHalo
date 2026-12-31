@@ -37,7 +37,7 @@ HIPCC_JIG = pathlib.Path(os.environ.get("HIPCC_PREP_CHECK_JIG") or
                          os.path.expanduser("~/house/jigs/hipcc-prep-check.py"))
 PROBE_CU_REL = "tools/exl3_expert_offload_decode_cache_prefetch_r56_probe.cu"
 VALIDATOR_VERSION = "exl3-expert-offload-decode-cache-prefetch-r56-prevalidate-v1"
-BASE_MAIN_SHA = "fa99370ad5c9086cbf33286fee7a603070129003"
+BASE_MAIN_SHA = "de47ae66be0c6b6b039ea3d7b714f6341fcd86d3"
 
 
 def _git_head_sha() -> str:
