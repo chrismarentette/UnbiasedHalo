@@ -735,7 +735,7 @@ def main() -> int:
             "prefetch_phase_boundary_ok",
             "kPrefetchInitialLookahead = 3", "kPrefetchMinLookahead = 2",
             "kPrefetchMaxLookahead = 3", "kPrefetchAdaptiveEpoch = 16",
-            "R24_SKIP_PHASE_AWARENESS", "R24_SKIP_DUAL_STREAM", "R24_SKIP_MULTI_STREAM",
+            "R25_SKIP_PHASE_AWARENESS", "R25_SKIP_DUAL_STREAM", "R25_SKIP_MULTI_STREAM",
             "prefetch_issues_d3", "h2d_bytes_exact",
             "multi_stream_enabled", "dual_stream_enabled", "phase_aware_enabled",
             "stream_primary_issues", "stream_phase_issues", "prefetch_streams",
