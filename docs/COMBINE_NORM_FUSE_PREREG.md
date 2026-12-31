@@ -227,3 +227,19 @@ Then `python3 ~/house/jigs/gpu_gate.py --report ~/scratch/house/node2-gpu-gates`
   this prep task).
 - The compile-time opt-in (rather than a runtime env switch) is deliberate: the closed-world `switches.h` ceiling is
   a ratchet at 852 and may not be raised for a new knob.
+
+## 8. Node2 result (2026-12-30 EST) — FAIL G3, closed negative
+
+Node2 device gate (`gate=754b96`, wrapped by `node2-run.py` + `gpu_gate.py`; report `REPORT.md` archived at
+`~/archive/dead/20261231-done-cards/754b96-qwen4-combine-norm/results/REPORT.md`):
+
+- **G0 build PASS:** base `sha256 87ee26dc...`, fused `db39cc58...`; fused binary contains `moe_combine_norm_rs`.
+- **G1 spill PASS:** `moe_combine_norm_rs` VGPR76 SGPR46, 0/0 spills, LDS128.
+- **G2 bitwise parity PASS:** `output_sha_match` and R dump 3,277,600 B identical.
+- **G3 ABBA FAIL (no promotion):** 4-round ABBA long-prompt prefill mean **-2.12%** / median **-1.51%** vs required
+  **>= +1.0%**; `combine` phase median base **409.0 ms** vs fused **481.5 ms** = **+17.7% slower** vs required
+  **>= 10% lower**; decode and short-prompt prefill passed; output SHA matched every prompt/round; GPU timeline
+  3772 ms (base) vs 3837 ms (fused). Likely one-block/token serialization of the 4 HC streams / occupancy loss.
+- **Disposition:** closed-negative; branch `feat/754b96-qwen4-combine-norm` unmerged and archived (no kernel merge,
+  no live/default change). Exact-span rework NOT approved (max ~2.0-2.2% prefill upside, fused arm already slower).
+  The separately batched `99c337` tiny GPU unit gate PASSED in the same W4 window.

@@ -181,3 +181,13 @@ Changes implemented, measured on Radeon 8060S (`gfx1151`, 32 MB MALL), and **rej
     sometimes win with different solutions (f16 2388/2389, bf16 1174/1175/1176) than the big
     buckets' 2390/1177 - which the snapped-to-2047 rows could never express.
     `tuning_table_coverage_test` (host-only) pins the six shapes at all eight buckets.
+18. **Qwen4 `moe_combine` + `gr_write_norm_rs` exact fusion (`754b96`) node2 gate — FAIL G3, closed negative (2026-12-30):**
+    PREREG `docs/COMBINE_NORM_FUSE_PREREG.md`; compile-time opt-in `STRATA_COMBINE_NORM_FUSE` (default OFF) implemented
+    on `feat/754b96-qwen4-combine-norm` (`2b252af53`), not merged. Node2: G0 build PASS, G1 spill PASS
+    (`moe_combine_norm_rs` VGPR76, 0/0 spills, LDS128), G2 bitwise parity PASS (output SHA + 3,277,600 B R dump
+    identical), but **G3 ABBA FAIL**: long-prompt prefill mean **-2.12%** / median **-1.51%** vs required **>= +1.0%**;
+    `combine` phase median base **409.0 ms** vs fused **481.5 ms** = **+17.7% slower** vs required **>= 10% lower**;
+    decode/short-prompt passed, output SHA matched every round; GPU timeline 3772 vs 3837 ms (likely one-block/token
+    serialization of 4 HC streams / occupancy loss). Closed-negative: no merge/promotion/rework approved; branch and
+    evidence archived (`~/archive/dead/20261231-done-cards/754b96-qwen4-combine-norm/`). The batched `99c337` tiny GPU
+    unit gate PASSED in the same W4 window and its fix was merged earlier at `22d2c6c57`.
