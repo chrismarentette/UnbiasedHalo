@@ -1,121 +1,73 @@
-# REPORT — UnbiasedHalo `726569` [w2c-g5-margin-r3] (node3 prep + bench-JSON rework)
+# REPORT — UnbiasedHalo `40a95b` [exl3-dense-prefill-wiring] (node3 prep)
 
-Branch: `feat/726569-w2c-g5-margin-r3` off main `1921b6ade`
-Worktree: `/home/ctmar/work/wt/unbiased-halo/726569-w2c-g5-margin-r3`
-Scratch: `/home/ctmar/scratch/unbiased-halo/726569-w2c-g5-margin-r3`
-Scope: **node3 only** — NO node2 GPU/commands, NO weights, NO live/prod change, NO merge/done, no sudo, no agy,
-no background waits. Repo has **no `.codegraph/`** → targeted `rg`/reads + node3 devkit compile-only.
+Branch: `feat/40a95b-exl3-dense-wiring` off main `960b6e030`
+Worktree: `/home/ctmar/work/wt/unbiased-halo/40a95b-exl3-dense-wiring`
+Scratch: `/home/ctmar/scratch/unbiased-halo/40a95b-exl3-dense-wiring`
+Scope: **node3 prep only** — NO node2 GPU/commands, NO downloads/weights, NO live/prod change, NO merge/done,
+no sudo, no agy, no background waits.  No `.codegraph/` in this repo → targeted `rg`/reads flagged.
+Node3 g++ compiles were paused by manager during prevalidation (single-core crawl incident); further full
+compile validation runs in the node2 CPU BUILD slot (`BUILD_JOBS=30`, parallel ThreadPoolExecutor).  No node2
+GPU/performance claim is made here.
 
-**Rework (post node2 NO VERDICT):** node2 window verified the prebuilt, passed kernel-build rc0 and parity rc0
-(G1–G4 PASS), and bench stdout printed protocol-v2 PASS ratio 0.8844 (203.3 vs 229.9 GB/s, spreads .015/.007,
-T4 3.245), **but the runner returned rc1 `missing_or_invalid_bench_json`**: the 7-rep v2 case object is > the old
-fixed `char buf[512]` in `tests/hip/exl3_wave32_bench.cu`, so it truncated mid-string and the JSON was unparseable.
-Fix (serialization only; no kernel/measurement behavior change): JSON now built with dynamically sized
-`std::string` via `tests/hip/exl3_wave32_bench_json.hpp`; added host regression test
-`tests/kernels/exl3_wave32_bench_json_test.cpp` compiled/run by `tools/test_exl3_wave32_node2_prereg.py`, which
-asserts `json.loads` on the exact 7-rep writer output (>512 B, 7 samples) and `evaluate_bench` PASS. Node3 devkit
-rebuild: parity/device.s/fatbin hashes unchanged (kernel untouched), bench hash now `9393fbed…`; new commit keeps
-old commit ancestry. No node2 GPU/perf claim here.
+## 1. Delivered (bounded production wiring seam + tests + frozen PREREG)
 
-**Class-level receipt integrity audit/fixes (second rework):**
-- Root cause: one fixed `char buf[512]` in bench case JSON truncated the 7-rep object; class audit found sibling
-  truncation in the runner (`stdout_tail`/`stderr_tail`/`diag_tail`/`log_tail`/report stderr `[-N:]`) and silent
-  JSON parse failure paths (`json.loads` caught -> None/placeholder) in `internal_microbench`/`internal_kernel_build`
-  and outer receipt parsing.
-- Fixes: `tools/exl3_wave32_node2_prereg.py` now stores full outputs (no slicing), writes all receipts through
-  `write_json_receipt` (`allow_nan=False`, pre-write parse, readback equality), parses every receipt via
-  `parse_receipt_text`/`parse_receipt_file` with explicit `invalid-receipt:missing|short|truncated|json|not-object`
-  defects, validates required fields for bench/gpu_gate/phase receipts, distinguishes `receipt-defect` from
-  `gate-fail` in phase and top-level pass record (`verdict`, `failure_class`, `receipt_defects`, exit 4 for
-  receipt-defect), and adds `validate_max_rel_receipt` falsy-zero safe (0.0 pass, >threshold gate-fail,
-  None/missing receipt-defect). `tools/exl3_wave32_parity.py` validates its host parity JSON receipt loudly.
-- Sibling audit: `tests/hip/exl3_wave32_bench.cu` uses dynamic `exl3_wave32_bench_json.hpp` (no fixed char
-  buffers); `tests/kernels/exl3_wave32_parity.cpp` uses direct `fprintf` (no buffer); `tools/exl3_wave32_parity.py`
-  full capture/no slice; `~/house/jigs/gpu_gate.py` uses full `json.dump` (no fixed buffer/truncation); no
-  `gpu_pass.py`/`gpu_pipeline.py`/prevalidation jig exists on node3.
-- Prevalidation: `tools/exl3_wave32_prevalidate.py` added and run — full receipt round-trip (synthetic 7-rep
-  bench receipt emitted -> parsed back -> every required field + complete JSON), falsy-zero max_rel/zero-PSI
-  checks, truncated/short/invalid/missing-file/missing-field/verdict negctls; writes script-sha256-keyed
-  prevalidation receipt and parses it back. Receipt saved under
-  `~/scratch/unbiased-halo/726569-w2c-g5-margin-r3/prevalidation/<script_sha256>.json` (and
-  `~/house/receipts/prevalidation/<script_sha256>.json`).
+| File | Role |
+|---|---|
+| `include/strata/prefill/exl3_dense_wiring.hpp` | production dense non-expert EXL3 projection seam: role geometry, layer/role binding, `Exl3DensePrefillHost`, `dispatch_dense_projection` |
+| `src/prefill/exl3_dense_wiring.cpp` | strict role/name resolver (LFM3 `feed_forward.w{1,2,3}` / `mlp.{gate,up,down}_proj`, attention q/k/v/o; optional `.weight`), fail-closed mixed/partial/ambiguous/bias/geometry/legacy refusals, resolve -> dequant-once -> existing FP16 GEMM (`Exl3EngineOps::gemm_f16` / `Gemm::f16` contract), scheduled-blob path, default-off non-EXL3 |
+| `tests/prefill/exl3_dense_wiring_test.cpp` | host tests (103 checks) + 6 planted negctls + independent reference dequant/GEMM parity + raw-dense bit-identical check |
+| `tools/exl3_dense_wiring_probe.cpp` | bounded real-pack host probe (loads canonical pack, resolves one layer, dispatches smallest dense EXL3 role, compares bitwise to direct CPU dequant+GEMM) |
+| `tools/exl3_dense_wiring_prereg.py` | one-command node2 PREREG phaserunner (`build`/`tiny-parity`/conditional `subset`/`gate`) wrapping `node2-run.py` + `gpu_gate.py`, PSI/mem abort monitor, receipt validation, teardown, report |
+| `tools/exl3_dense_wiring_phase.py` | inner phase script: host test + 6 negctls (rc=1) + tiny synthetic device gate; conditional W1 real-LFM3 subset (convert/oracle + probe, explicit skip when stage absent, NO download); gate rerun |
+| `tools/exl3_dense_wiring_prevalidate.py` | node3 prevalidation receipt generator; **parallel compiles** via `ThreadPoolExecutor(max_workers=int(os.environ.get("BUILD_JOBS","30")))` (edited per manager: 9 g++ compiles parallel on node2 BUILD slot, ~30-60s), plus host/dispatch tests, 6 negctls, py_compile/unittest, switches/docs gates, dry-run plans, synthetic receipt round-trip/falsy-zero/truncated negctls; `--from-existing` reuses existing node3 binaries when compile is paused |
+| `tools/test_exl3_dense_wiring_prereg.py` | 6 host unit tests for dry-run/refusal/receipt validation including falsy-zero and subset-skip |
+| `docs/EXL3_DENSE_WIRING.md` | contract/evidence record |
+| `PREREG-node2.md` | frozen node2 PREREG (frozen file sha256s, phases/gates, exact one-command pass, PSI/mem safety, teardown, conditional W1 subset no-download) |
+| `CMakeLists.txt` | registers `exl3_dense_wiring_test`; adds dispatch+wiring host sources to `strata_prefill` |
 
-## 1. Context and RO/asm gap analysis (aabe48 `8efbcc090` vs main)
+`src/prefill/prefill.cpp` is deliberately untouched (existing non-EXL3 paths bit-identical by construction);
+the wiring seam provides the engine call-site contract (`dispatch_dense_projection` + `make_exl3_dense_engine_hooks`
+compatible FP16 GEMM callback).  No new environment switch (`check_switches.py` PASS 852==852).
 
-Node2 handoff: aabe48 (pipelined xhat LDS staging + K4 T1 `TX=1` + register FP32 accumulators) passed parity/kernel
-build but **G5 failed at T=1 large 188.5 vs stream 228.4 GB/s = ratio 0.8255 / median per-rep 0.8260**, spreads
-0.008/0.006 (stable <0.05); gate is 0.85 unrelaxed, so the gap is ~3% (~+6 GB/s, ~10 us on the ~356 us GEMV loop).
-c48f90 `292b159a5` was worse at 0.653 (root-caused in `docs/EXL3_WAVE32_KERNEL.md` §4b: direct per-slice xhat
-global loads blew up loads/VGPR).
+## 2. Host evidence on node3 (before manager compile pause)
 
-RO inputs: archived `aabe48` prebuilt `exl3_wave32_device.s` and `ro/main.s`/`ro/c48f90.s`, plus fresh node3 devkit
-compiles of candidate variants in scratch `ro/` (`cand.s`, `cand.log`). K=4 cb=2 `TX=1` GEMV kernel comparison:
+- `exl3_dense_wiring_test` (g++ `-std=c++20 -O2 -Wall -Wextra -Werror`): **103 checks, 0 failed**.
+  Positive layer-0 roles (q 128x256 K4 mul1, k 128x128 K3 3inst, v 128x128 K4 mul1, o 256x128 K2 mcg,
+  gate/up 128x256 K4/K8, down 256x128 K1):
+  dequant `max_rel` **3.45e-4 .. 3.76e-4** (gate ≤1e-3; expected ≤1e-3), GEMM `max_rel`
+  **1.46e-4 .. 2.50e-4** (gate ≤2e-2; expected ≤1e-3); `dequant_calls==1`, `gemm_calls==1`, hook counts 1/1/1
+  per role; repeat dispatch bitwise equal; zero rows does no work; scheduled-blob path bypasses host resolve and
+  refuses a one-byte-short scheduled blob; raw-dense layer-1 default-off and raw dense bytes bit-identical;
+  mixed/partial/alias/overlap/bias/duplicate/legacy/geometry/half-step/missing-hook refusals fail closed.
+- Existing `exl3_dense_dispatch_test`: **141 checks, 0 failed** (unchanged).
+- Planted negctls (each compiled separately, all **rc=1**):
+  `ALLOW_BAD_GEOM` 2 fails, `ALLOW_MIXED` 3, `ALLOW_AMBIGUOUS` 2, `SKIP_HOST_HOOKS` 2, `SKIP_BIAS` 1,
+  `DEQUANT_PER_ROW` 15.
+- `tools/check_switches.py .` PASS (852 registered == 852 literal reads, ceiling 852);
+  `tools/check_doc_citations.py "$PWD"` PASS (42 anchors / 90 citations).
+- `python3 -m unittest tools/test_exl3_dense_wiring_prereg.py`: 6 tests PASS.
+- Runner `--dry-run --stage tiny|all`: plans emit valid JSON with expected phases/wrappers; conditional subset
+  phase emits explicit skip receipt when W1 stage absent (`skipped=true`, reason names both paths, NO download).
+- `tools/exl3_dense_wiring_probe.cpp` compiled to object cleanly before the pause (`probe.o`); full link runs in
+  node2 `build` phase.
+- Prevalidation receipt (script-sha-keyed; mode `from_existing_node3_binaries`, compile paused by manager):
+  `~/scratch/unbiased-halo/40a95b-exl3-dense-wiring/prevalidation/9bfbf81159152e3267a8d29a6159c4a44e86ad02cd190f529832f2af971b5619.json`
+  (copied to `~/house/receipts/prevalidation/9bfbf811...json`), `ok=true`, includes rerun of existing binaries
+  (host/dispatch/negctls), py_compile/unittest, switches/docs, dry-run, synthetic receipt round-trip and
+  falsy-zero (`max_rel=0.0`) checks.
 
-| K4 cb2 TX1 | main W2c v2 `<4,2>` | aabe48 `<4,2,1>` | r3 `<4,2,1>` |
-|---|---|---|---|
-| VGPR / LDS | 42 / 12288 B | 37 / 12288 B | **41** / 12288 B |
-| static instructions | 1410 | 1029 | **1006** |
-| chunk loop body instr | — | 513 | **447 (-12.9%)** |
-| `v_add_nc_u32_e32` loop | 68 static | 64 (2/pair) | **32 (1/pair)** |
-| `v_and_b32_e32` loop | 50 static | 48 | **16** |
-| `s_waitcnt` / barriers static | 53 / 1 | 31 / 2 | 31 / 2 |
-| slice trellis `global_load_b32` | 8 upfront/chunk | 8 upfront/chunk | 8 per slice, 1 chunk ahead |
+## 3. Deferred to node2 BUILD/window (NOT RUN on node3)
 
-Exact gap findings and candidate:
-1. **CB=2 packed-index decode (exact integer):** each byte sum `mul1_bytesum_dev` is in `[0,1020]` (<0x400), so
-   `(lo | (hi << 16)) + 0x64006400u` is bit-identical to `(0x6400+lo) | ((0x6400+hi)<<16)`. The compiler had emitted
-   two 32-bit adds + masks per decoded pair; the packed form emits one add per pair. Loop body loses 32 `v_add_nc`
-   and 32 `v_and_b32` per chunk (`64/48 -> 32/16`).
-2. **TX=1 K=4 per-slice one-chunk-ahead trellis prefetch + hoisted chunk pointer:** each slice consumes `wpre[s]`
-   then immediately `__ldg`s the next chunk's slice word into the same register; `k4_base += 8*slice_stride`
-   replaces a per-chunk 64-bit multiply. Final-iteration pointer clamps to the current chunk so the prefetch is
-   unconditional (no per-slice branches); redundant last-chunk reads are unused. All 8 next-chunk loads are in
-   flight during the current decode and complete at the compiler's pre-`__syncthreads` `vmcnt(0)` fence, so load
-   latency overlaps decode rather than stalling after the barrier. Load timing only; trellis words identical.
-3. aabe48's pipelined xhat LDS double-buffer, TX=1 specialization, register FP32 chunk accumulators and zero-code
-   slice fence are retained; TX=0/other K paths keep aabe48 behavior (CB2 decode also gets the exact packed add).
+1. Full compile-mode prevalidation on node2 CPU BUILD slot:
+   `BUILD_JOBS=30 python3 tools/exl3_dense_wiring_prevalidate.py` (parallel compiles; fresh receipt).
+2. Frozen node2 GPU gate via `PREREG-node2.md` §3 one-command script: build, tiny synthetic dense parity
+   (device ≤5e-3, dequant-once, negctls rc1), conditional W1 `exl3_4.0bpw` subset parity (only if locally
+   present, no downloads), aggregate gate + gpu_gate report.
+3. Attach the seam to the production engine loader/call site in a follow-up card if full `prefill.cpp` dense
+   projection integration is scheduled (bounded seam + tests delivered here; full engine loader/hook is large).
 
-Bit-exactness argument: packed add has no carry between halves by the 1020 byte-sum bound; prefetch/pointer hoist
-changes only load issue timing; lane states, FP16x2 `__hfma2` accumulation, chunk widening, xor reductions,
-`choose_splits`, deterministic split-order reduction, and T=4==T=1 bitwise contract are unchanged. No thresholds or
-API changed. **No node2 perf claim:** the ~3% gap may still not be fully closed; if the node2 window misses 0.85,
-close negative with full data — do not relax.
+## 4. Handoff
 
-## 2. Node3 devkit compile-only / fatbin gate (no GPU)
-
-`node3-rocm-devkit/node3-build.sh exl3-kernel "$PWD" <scratch>/prebuilt 4` (TheRock 7.14.1 gfx1151, bounded
-MemoryMax=16G nice -n 19):
-- **53/53** wave32 `wave32_(gemv|reconstruct)` kernels: `wave32=true`, **max VGPR 53** (K7 cb0/1/2),
-  K4CB2 TX1 **41 VGPR**, K4CB2 TX0 44 VGPR, **0 VGPR/SGPR spills**, **ScratchSize 0**, no dynamic stack,
-  **LDS 12288 B**; `fatbin_triage` `spill_bound=[]`, `near_cliff=[]`.
-- Frozen prebuilt digests in `PREREG-node2.md` §2 and embedded in `tools/exl3_wave32_node2_prereg.py::PREBUILT_EXPECTED`:
-  parity `d557e041…`, bench `9393fbed…`, device.s `3b178997…`, fatbin `908f7246…` (rework: only bench changed).
-
-## 3. Verification evidence (node3, raw outputs)
-
-| Check | Command | Result |
-|---|---|---|
-| Host parity + negctls (full rows, pack hook, half-step, bootstrap golden, xhat hook model) | `python3 tools/exl3_wave32_parity.py --json <scratch>/checks/host_parity.json` | rc=0, `HOST PARITY OK` |
-| ASAN/UBSAN parity build + run | `g++ -O1 -g -std=c++17 -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -I include -I tests/kernels tests/kernels/exl3_wave32_parity.cpp` | build rc=0, run rc=0, `HOST PARITY OK`, no sanitizer report |
-| Switch ceiling | `python3 tools/check_switches.py .` | rc=0, `PASS: 852 registered switches == 852 literal env reads, ceiling 852` |
-| Doc citations | `python3 tools/check_doc_citations.py "$PWD"` | rc=0, `PASS: 42 symbol anchors resolve, from 90 citations in 11 files` |
-| Prereg unit tests incl. 7-rep bench-JSON writer, receipt integrity/fail-closed/falsy-zero/verdict tests | `python3 -m unittest tools/test_exl3_wave32_node2_prereg.py` | rc=0, 22 tests OK |
-| Prereg dry-run (prebuilt plan) | `python3 tools/exl3_wave32_node2_prereg.py --dry-run --stage all --prebuilt-dir /tmp/exl3_w32_prebuilt --work /tmp/exl3_w32_node2` | rc=0, 3 wrapped phases |
-| Node3 devkit compile-only + fatbin | `node3-build.sh exl3-kernel "$PWD" <scratch>/prebuilt 4` | rc=0, 53/53, max VGPR 53, 0 spills, wave32, ScratchSize 0 |
-
-Logs in scratch `checks/`, `asan/`, `prebuilt/build.log`, `ro/`.
-
-## 4. Firewall / handoff
-
-- **No node2 execution:** zero perf claims for r3. Main W2c v2/aabe48 node2 records above are handoff context only.
-- Sibling-audit/prevalidation evidence: `python3 tools/exl3_wave32_prevalidate.py --prebuilt-dir <scratch>/prebuilt`
-  → rc=0 `PREVALIDATION OK`, all checks true (selftest_unit, host_parity, check_switches, doc_citations, dry_run,
-  prebuilt_manifest, synthetic_roundtrip, falsy_zero, negctl), receipt parsed back complete, full receipt bytes
-  >26 KB (no truncation).
-- No merge/done; branch `feat/726569-w2c-g5-margin-r3` is review-ready. Files changed/added:
-  `src/kernels/exl3_wave32.cu`, `tests/hip/exl3_wave32_bench.cu` (v2 protocol ported from aabe48 review line),
-  `tools/exl3_wave32_node2_prereg.py` (v2 evaluator + prebuilt manifest for r3), `tools/test_exl3_wave32_node2_prereg.py`,
-  `docs/EXL3_WAVE32_KERNEL.md`, `PREREG-node2.md`, `REPORT.md`.
-- Next actionable step: cold review, then orchestrator-scheduled node2 exclusive window (`:8086` unloaded) with a
-  GO id syncing frozen prebuilt + runner per `PREREG-node2.md` §3–§4 (GPU-exclusive bench, ~1 min GPU phase, no
-  node2 compile); if G5 misses 0.85, close negative with full medians/spreads/receipts.
+Commit on `feat/40a95b-exl3-dense-wiring`; no merge/done.  Task note/state set to `review`; manager + orchestrator
+notified OOB.  Reap: scratch/build evidence retained under card scratch; no worker panes/worktrees removed by this
+card (manager reaps on close).
