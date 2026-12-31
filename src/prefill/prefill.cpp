@@ -3547,10 +3547,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= MoE =======================
                     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                                           *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
-                                          *wsg = need(v, "ffn_gate_shexp.weight", err),
-                                          *wsu = need(v, "ffn_up_shexp.weight", err),
-                                          *wsd = need(v, "ffn_down_shexp.weight", err);
-                    if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
+                                          *wsg = need_proj("ffn_gate_shexp.weight", exl3::DenseProjectionRole::MlpGate),
+                                          *wsu = need_proj("ffn_up_shexp.weight", exl3::DenseProjectionRole::MlpUp),
+                                          *wsd = need_proj("ffn_down_shexp.weight", exl3::DenseProjectionRole::MlpDown);
+                    if (!wr || !wgi || !req_proj(wsg, exl3::DenseProjectionRole::MlpGate) ||
+                        !req_proj(wsu, exl3::DenseProjectionRole::MlpUp) ||
+                        !req_proj(wsd, exl3::DenseProjectionRole::MlpDown)) return false;
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
@@ -3617,12 +3619,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the shared expert and its scalar gate
                     auto shared_expert = [&]() -> bool {
-                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                        if (!dense_proj(exl3::DenseProjectionRole::MlpGate, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sgate, (int) g.n_ff, pass, l, strata::kernels::LoopTarget::kShGate, (int) T, m.cs);
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                        if (!dense_proj(exl3::DenseProjectionRole::MlpUp, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, (int) g.n_ff, pass, l, strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                        if (!dense_proj(exl3::DenseProjectionRole::MlpDown, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.sh_h, (int) g.n_ff, m.shared, (int) N, pass, l, strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);

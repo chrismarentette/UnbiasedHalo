@@ -1,8 +1,8 @@
-# REPORT — UnbiasedHalo `exl3-dense-callsite` [Dense EXL3 wiring call-path integration]
+# REPORT — UnbiasedHalo `exl3-dense-mlp-callsite` [Dense EXL3 call-path integration: MLP up/gate/down alongside QSA O]
 
-Branch: `feat/exl3-dense-callsite` off `29ad7b3b0` (40a95b)
-Worktree: `/home/ctmar/work/wt/unbiased-halo/exl3-dense-callsite`
-Scratch: `/home/ctmar/scratch/unbiased-halo/exl3-dense-callsite`
+Branch: `feat/exl3-dense-mlp-callsite` off `c337ccb8d` (d27fd4 callsite rework-2)
+Worktree: `/home/ctmar/work/wt/unbiased-halo/exl3-dense-mlp-callsite`
+Scratch: `/home/ctmar/scratch/unbiased-halo/exl3-dense-mlp-callsite`
 Scope: **node3 prep, light edits only** — NO heavy compile/g++ on node3 (manager single-core crawl pause), NO
 node2 GPU/commands, NO downloads/weights, NO live/prod change, NO merge/done, no sudo, no agy, no background
 waits.  No `.codegraph/` in this repo → targeted `rg`/reads flagged.  No node2 GPU/perf claim.
@@ -12,13 +12,13 @@ waits.  No `.codegraph/` in this repo → targeted `rg`/reads flagged.  No node2
 | File | Role |
 |---|---|
 | `include/strata/prefill/exl3_dense_callsite.hpp` | call-site adapter contract `try_dispatch_dense_callsite` (default-off non-EXL3; EXL3 dense role -> validate/resolve -> refuse padded strides -> dequant-once -> existing FP16 GEMM; fail-closed) |
-| `src/prefill/exl3_dense_callsite.cpp` | adapter implementation + 4 planted negctls (`FALLBACK_ON_EXL3`, `ALLOW_STRIDES`, `DEQUANT_PER_ROW`, `SKIP_HOST_VALIDATE`) |
+| `src/prefill/exl3_dense_callsite.cpp` | adapter implementation + 5 planted negctls (`FALLBACK_ON_EXL3`, `ALLOW_STRIDES`, `DEQUANT_PER_ROW`, `SKIP_HOST_VALIDATE`) |
 | `tests/prefill/exl3_dense_callsite_test.cpp` | host tests: positive q/k/v/o parity vs independent reference (dequant ≤1e-3 / GEMM ≤2e-2), dequant-once/hook counts, non-EXL3 fallback bit-identical + EXL3 hooks untouched, default-off null host, fail-closed strides/missing role/hooks/binding/scratch/null buffers, zero rows, raw-dense bytes unchanged, prefill.cpp source-wiring check |
 | `include/strata/prefill/prefill.hpp` + `src/prefill/prefill.cpp` | `Prefill::set_exl3_dense_prefill` + default-off `exl3_dense_host_` preserved across reset/init; per-layer dense host validation/resolution; `dense_proj` wrapper; QSA attention `attn_k/attn_v/attn_q/attn_output.weight` routed through `try_dispatch_dense_callsite` (roles AttnK/AttnV/AttnQ/AttnO) with untouched `native_proj(m.gemm, w, X, Y, TT, nm, e, ldy, ldx)` fallback when `handled=false`; `need_proj`/`req_proj` avoid requiring native WeightRefs on EXL3 dense roles |
 | `CMakeLists.txt` | registers `exl3_dense_callsite_test` (runs source check against `prefill.cpp`); adds `exl3_dense_callsite.cpp` to `strata_prefill` |
 | `docs/EXL3_DENSE_CALLSITE.md` | contract + tests + gate record |
 | `PREREG-node2.md` | updated frozen PREREG: callsite test + 4 negctls added to build/tiny-parity; frozen sha256s; one-command runner unchanged (NOT RUN) |
-| `tools/exl3_dense_wiring_prereg.py` / `_phase.py` / `_prevalidate.py` / `tests/test_exl3_dense_wiring_prereg.py` | build compiles callsite test + 4 callsite negctls in parallel (`BUILD_JOBS=30`); tiny-parity runs callsite test + all 10 negctls (rc=1) + tiny device gate; prevalidate compiles/runs callsite test/negctls (full mode) and unit tests updated |
+| `tools/exl3_dense_wiring_prereg.py` / `_phase.py` / `_prevalidate.py` / `tests/test_exl3_dense_wiring_prereg.py` | build compiles callsite test + 5 callsite negctls in parallel (`BUILD_JOBS=30`); tiny-parity runs callsite test + all 11 negctls (rc=1) + tiny device gate; prevalidate compiles/runs callsite test/negctls (full mode) and unit tests updated |
 
 ## 1b. Rework after cold review d27fd4 (REWORK)
 
@@ -43,6 +43,25 @@ waits.  No `.codegraph/` in this repo → targeted `rg`/reads flagged.  No node2
   `ok=true`, `admission_ready=true`.
 - **P3 fixed:** removed stray `dev_ok = dev_ok`; `validate_tiny_phase` now requires nonzero host/callsite check
   counts via summary regex and `device_tiny.failed==0` + `checks>0`; unit tests extended.
+
+## 1c. Task4 changes (exl3-dense-mlp-callsite)
+
+- **MLP classifier extended** in `src/prefill/exl3_dense_wiring.cpp`: canonical qwen4exp names
+  `mlp.shared_expert.{gate,up,down}_proj` (+ optional `.weight`) now classify to MlpGate/MlpUp/MlpDown alongside
+  `feed_forward.w{1,3,2}` and `mlp.{gate,up,down}_proj`; `mlp.shared_expert_gate` scalar gate remains unclassified.
+- **prefill.cpp MLP call path wired:** MoE shared-expert dense projections `ffn_gate_shexp.weight` ->
+  MlpGate, `ffn_up_shexp.weight` -> MlpUp, `ffn_down_shexp.weight` -> MlpDown now resolve via `need_proj`/`req_proj`
+  and dispatch through the same `dense_proj` wrapper (`try_dispatch_dense_callsite` -> dequant-once -> Gemm::f16)
+  alongside QSA attention O; non-EXL3 fallback remains the untouched `native_proj(m.gemm, w, X, Y, TT, nm, e, ldy,
+  ldx)` bit-identical path.
+- **New planted negctl** `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_MLP_FALLBACK` (silently returns handled=false for MLP
+  roles); callsite test fixture now includes complete layer-0 attention + shared-expert MLP matrices and positive
+  parity/dequant-once/GEMM checks for all 7 roles, plus missing-MLP-role fail-closed + source-wiring checks for
+  MLP gate/up/down dispatch and preserved fallback. Negctl count 6 wiring + 5 callsite = 11; runner/phase/prevalidate
+  lists updated.
+- Switches 852==852 PASS; doc citations PASS; prereg unit tests 6/6 OK. No node3 compile (callsite test + 5 negctls
+  deferred to node2 BUILD slot); no fresh prevalidation receipt yet keyed to new runner sha (node2 BUILD pending).
+- Docs/PREREG re-frozen for new branch/worktree/source shas.
 
 ## 2. Evidence on node3 (lightweight only; no new build)
 

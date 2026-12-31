@@ -98,6 +98,10 @@ bool write_fixture_pack(const std::string& path, std::string& err) {
     w.add_matrix(make_matrix(rng, "model.layers.0.self_attn.k_proj", 128, 128, 6, 0));
     w.add_matrix(make_matrix(rng, "model.layers.0.self_attn.v_proj", 128, 128, 8, 2));
     w.add_matrix(make_matrix(rng, "model.layers.0.self_attn.o_proj", 256, 128, 4, 1));
+    // Layer 0: complete MLP dense projections via canonical qwen4exp shared-expert names.
+    w.add_matrix(make_matrix(rng, "model.layers.0.mlp.shared_expert.gate_proj", 128, 256, 8, 2));
+    w.add_matrix(make_matrix(rng, "model.layers.0.mlp.shared_expert.up_proj", 128, 256, 16, 1));
+    w.add_matrix(make_matrix(rng, "model.layers.0.mlp.shared_expert.down_proj", 256, 128, 2, 2));
     // Layer 1: non-EXL3 raw dense projection (default-off path must stay bit-identical).
     DenseInput raw;
     raw.name = kRawDenseName;
@@ -306,6 +310,9 @@ const std::vector<RoleSpec>& role_specs() {
         {DenseProjectionRole::AttnK, "model.layers.0.self_attn.k_proj", 128, 128, 6, 0},
         {DenseProjectionRole::AttnV, "model.layers.0.self_attn.v_proj", 128, 128, 8, 2},
         {DenseProjectionRole::AttnO, "model.layers.0.self_attn.o_proj", 256, 128, 4, 1},
+        {DenseProjectionRole::MlpGate, "model.layers.0.mlp.shared_expert.gate_proj", 128, 256, 8, 2},
+        {DenseProjectionRole::MlpUp, "model.layers.0.mlp.shared_expert.up_proj", 128, 256, 16, 1},
+        {DenseProjectionRole::MlpDown, "model.layers.0.mlp.shared_expert.down_proj", 256, 128, 2, 2},
     };
     return specs;
 }
@@ -482,7 +489,18 @@ void test_fail_closed(const strata::exl3load::Exl3Pack& pack, const DenseLayerBi
         check(!try_dispatch_dense_callsite(&h, 0, DenseProjectionRole::AttnO, x.data(), y.data(), 1, 0, 0,
                                            w16.data(), w16.size() * 2u, nullptr, ops, &st, &handled, err) &&
                   err.find("no EXL3 dense binding") != std::string::npos && !handled,
-              "missing EXL3 role binding refused fail-closed [" + err + "]");
+              "missing EXL3 attention role binding refused fail-closed [" + err + "]");
+        DenseLayerBinding missing_mlp = binding;
+        missing_mlp.present[(size_t) DenseProjectionRole::MlpDown] = false;
+        Exl3DensePrefillHost hm = host;
+        hm.layers = &missing_mlp;
+        DenseRunStats stm;
+        bool handled_m = false;
+        err.clear();
+        check(!try_dispatch_dense_callsite(&hm, 0, DenseProjectionRole::MlpDown, x.data(), y.data(), 1, 0, 0,
+                                           w16.data(), w16.size() * 2u, nullptr, ops, &stm, &handled_m, err) &&
+                  err.find("no EXL3 dense binding") != std::string::npos && !handled_m,
+              "missing EXL3 MLP role binding refused fail-closed [" + err + "]");
     }
 
     // Missing host hook refused even for non-EXL3 layer (default-off host must be well-formed once attached).
@@ -599,6 +617,17 @@ void test_prefill_source_wiring(const char* prefill_path) {
     check(src.find("exl3_dense_host_") != std::string::npos &&
               src.find("exl3_dense_host = exl3_dense_host_") != std::string::npos,
           "Prefill stores dense host across reset/init");
+    check(src.find("DenseProjectionRole::MlpGate") != std::string::npos &&
+              src.find("DenseProjectionRole::MlpUp") != std::string::npos &&
+              src.find("DenseProjectionRole::MlpDown") != std::string::npos,
+          "prefill.cpp routes shared-expert MLP dense projections through dense_proj seam");
+    check(src.find("need_proj(\"ffn_gate_shexp.weight\"") != std::string::npos &&
+              src.find("need_proj(\"ffn_up_shexp.weight\"") != std::string::npos &&
+              src.find("need_proj(\"ffn_down_shexp.weight\"") != std::string::npos &&
+              src.find("dense_proj(exl3::DenseProjectionRole::MlpGate, wsg") != std::string::npos &&
+              src.find("dense_proj(exl3::DenseProjectionRole::MlpUp, wsu") != std::string::npos &&
+              src.find("dense_proj(exl3::DenseProjectionRole::MlpDown, wsd") != std::string::npos,
+          "QSA O + shared-expert MLP gate/up/down dispatched by dense_proj (native_proj fallback preserved)");
 }
 
 }  // namespace

@@ -42,6 +42,14 @@ bool try_dispatch_dense_callsite(const Exl3DensePrefillHost* host, int64_t layer
               dense_projection_role_name(role);
         return false;
     }
+#if defined(STRATA_NEGCTL_EXL3_DENSE_CALLSITE_MLP_FALLBACK)
+    // Planted negative control: silently fall back to the native path for MLP dense roles.
+    if (role == DenseProjectionRole::MlpGate || role == DenseProjectionRole::MlpUp ||
+        role == DenseProjectionRole::MlpDown) {
+        if (handled) *handled = false;
+        return true;
+    }
+#endif
     DenseProjectionRun run;
     run.layer = layer;
     run.role = role;

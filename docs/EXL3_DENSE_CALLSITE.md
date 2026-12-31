@@ -58,9 +58,10 @@ K=2 mcg / rectangular) and layer 1 raw `kind="dense"`.
 ## 2b. Scope and fail-closed constraints (d27fd4 review)
 
 - **Call-site scope:** prefill.cpp wires QSA attention dense projections `attn_k/v/q/output.weight` (roles
-  AttnK/AttnV/AttnQ/AttnO) only.  `resolve_dense_layer_binding` validates complete attention/MLP EXL3 families
-  when present, but MLP dense roles are not dispatched by this call site yet (follow-up card); a layer with
-  EXL3-only MLP weights is not supported by prefill.cpp here.
+  AttnK/AttnV/AttnQ/AttnO) and the MLP dense projections `ffn_gate_shexp.weight` / `ffn_up_shexp.weight` /
+  `ffn_down_shexp.weight` (roles MlpGate/MlpUp/MlpDown; canonical pack names `mlp.shared_expert.{gate,up,down}_proj[.weight]`
+  added to the classifier alongside `feed_forward.w{1,3,2}` / `mlp.{gate,up,down}_proj`).  Other dense weights
+  (conv/ssm/indexer/norms/router/attn gate_proj) remain native/bf16 and are not dense EXL3 projection roles.
 - **Padded strides:** nonzero `ldx`/`ldy` are refused fail-closed.  With `STRATA_PF_PAD=1` + `STRATA_PF_GEMM=1` at
   `T>=64`, `attn_output` passes `ldx=ld_a=ZV+ZV_PAD`; an EXL3 dense layer aborts with the explicit padded-stride
   error (no native fallback for EXL3 dense weights).  Contiguous-copy handling is a follow-up; these opt-in

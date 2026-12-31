@@ -1,9 +1,9 @@
-# FROZEN PREREG-node2 — UnbiasedHalo `exl3-dense-callsite` [Dense EXL3 wiring call-path integration]
+# FROZEN PREREG-node2 — UnbiasedHalo `exl3-dense-mlp-callsite` [Dense EXL3 call-path integration: MLP up/gate/down alongside QSA O]
 
 Status: **frozen node3 prep; NOT RUN on node2. Requires an orchestrator-approved node2 exclusive window + GO id.**
-Branch `feat/exl3-dense-callsite` off `29ad7b3b0`; worktree
-`/home/ctmar/work/wt/unbiased-halo/exl3-dense-callsite`; node3 scratch
-`/home/ctmar/scratch/unbiased-halo/exl3-dense-callsite`. No `.codegraph/` in this repo (targeted `rg`/reads
+Branch `feat/exl3-dense-mlp-callsite` off `c337ccb8d`; worktree
+`/home/ctmar/work/wt/unbiased-halo/exl3-dense-mlp-callsite`; node3 scratch
+`/home/ctmar/scratch/unbiased-halo/exl3-dense-mlp-callsite`. No `.codegraph/` in this repo (targeted `rg`/reads
 flagged). Node3 heavy compiles are paused by manager (single-core crawl incident); all compiles/prevalidation
 run in the node2 CPU BUILD slot / gate window below. This card did NO node2 GPU/commands, NO downloads/weights,
 NO live/prod change, NO merge/done.
@@ -12,17 +12,17 @@ NO live/prod change, NO merge/done.
 
 | File | sha256 |
 |---|---|
-| `include/strata/prefill/exl3_dense_callsite.hpp` | `7eb1263d49c86ff5c42dec5b9029da7febc138e850352425ceb12abf1478eb4c` |
-| `src/prefill/exl3_dense_callsite.cpp` | `4e7c868b2a9472a05a95ef803f165c251fc5b0525ee39e8d03dbc2cf6c516cb3` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `82d3b28a07fea6c63d4d5ccb1c71ecfebf7c42974160086baf013ba7c72f1b65` |
+| `include/strata/prefill/exl3_dense_callsite.hpp` | `94e0326e885ccb8be085c37e84e03e705de3e5cb1b5ff52a88d1649b582084d8` |
+| `src/prefill/exl3_dense_callsite.cpp` | `cc7ea6251f9dd6465d7b2a3273da0c3adc1316bad4acfc0445a129b8b7a2882c` |
+| `tests/prefill/exl3_dense_callsite_test.cpp` | `8ffa31d684b58c1fac5ab1892e6369949b64da9a70e613e91e9ecd154e7f023e` |
 | `include/strata/prefill/prefill.hpp` | `0aa3b8f4ba8587f91b0af7896243769f027c011563631bf1286254ba8244b9a4` |
-| `src/prefill/prefill.cpp` | `79cb9467107be2fd77128230b07387995840ff85e325395db212c7f96e57029e` |
-| `tools/exl3_dense_wiring_prereg.py` | `7d80a523d1c355b71864a243ff1bcdb3afe074cceefc4290dd528e3c6892cc59` |
-| `tools/exl3_dense_wiring_phase.py` | `890527b8fb0e652a9ce118e1e9ccbaa89bf6d7f9f6c24e9423c38210bb712f77` |
-| `tools/exl3_dense_wiring_prevalidate.py` | `8b59a955ca2c6a86e03b390981b025925e8afa443ddfc38f72045066f4d7a48b` |
+| `src/prefill/prefill.cpp` | `fd4e5896d0d459abe7e59411c77fe7b68e416936bd7680986375731d83a05e34` |
+| `tools/exl3_dense_wiring_prereg.py` | `659ce30bfd403ccd0df071719f3b4ab67c9438be5a09a50c4478ac40e1ed533b` |
+| `tools/exl3_dense_wiring_phase.py` | `15c80a56fe35ce08a2a3b83e9bf375baa7fcf34b41f84a5a491ac60397436b86` |
+| `tools/exl3_dense_wiring_prevalidate.py` | `f46438592a37a982af41eb6575a97729efe236c90629d509a0f541777aaa3bc6` |
 | `tools/test_exl3_dense_wiring_prereg.py` | `8efa4a7058f68a8750bbcf88d113d188b92e04ffd653930c0e43c51369b3d9a8` |
 | `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
-| `src/prefill/exl3_dense_wiring.cpp` | `441c385e2d808fa40c4c6886b1dbd53036cdc445ab7ab736163c9fc55b81a5c2` |
+| `src/prefill/exl3_dense_wiring.cpp` | `65038984677271f5e3a7bd97568d396f279fc3f2234e2c4fd36ceeedfc1ecebd` |
 | `tests/prefill/exl3_dense_wiring_test.cpp` | `48b5e79b5d044200ada6d08cc189dae9bde8662e20f6b0ec9b15ea7937407944` |
 
 Pre-window sync: copy the committed branch tree to node2 `<NODE2_ROOT>` (e.g.
@@ -31,10 +31,10 @@ Pre-window sync: copy the committed branch tree to node2 `<NODE2_ROOT>` (e.g.
 ## 2. Prevalidation / dry-run receipt
 
 `tools/exl3_dense_wiring_prevalidate.py` (parallel ThreadPoolExecutor, `BUILD_JOBS` default 30) now also
-compiles/runs `exl3_dense_callsite_test` (with `src/prefill/prefill.cpp` source-wiring arg) and the 4 callsite
+compiles/runs `exl3_dense_callsite_test` (with `src/prefill/prefill.cpp` source-wiring arg) and the 5 callsite
 negctls alongside the 40a95b wiring/dispatch tests, 6 wiring negctls, probe, switches/docs gates, dry-run plans
 and synthetic receipt round-trip/falsy-zero/truncated negctls.  **Admission requires a fresh `full_compile`
-receipt (`compile_mode=full_compile`, `ok=true`, `admission_ready=true`, callsite test + 4 callsite negctls
+receipt (`compile_mode=full_compile`, `ok=true`, `admission_ready=true`, callsite test + 5 callsite negctls
 compiled/run) from the node2 CPU BUILD slot**; `--from-existing` sets `admission_ready=false` and fails
 (`ok=false`) whenever any compile/run check is deferred.
 
@@ -58,7 +58,7 @@ Every phase wrapped as `python3 ~/house/jigs/node2-run.py --mode <build|bench|sc
 /home/ctmar/scratch/house/node2-gpu-gates -- <phase command>`.
 
 - **build** (`build`, 1200s): parallel g++ compiles of `exl3_dense_wiring_test`, `exl3_dense_callsite_test`,
-  10 planted negctl binaries (6 wiring + 4 callsite), `exl3_dense_wiring_probe`, plus
+  11 planted negctl binaries (6 wiring + 5 callsite), `exl3_dense_wiring_probe`, plus
   `hipcc --offload-arch=gfx1151 -O3 -std=c++20 -ffp-contract=off` compile of
   `tests/hip/exl3_dense_tiny_gate.cu` + `src/kernels/exl3_wave32.cu` + dispatch/loader/pack.  Gate: exit 0;
   gpu_gate receipt `exit_code==0`, `samples_n>=1`, `psi_mem_avg10_max<=5.0`, `mem_available_min_gib>=2.0`.
@@ -66,7 +66,7 @@ Every phase wrapped as `python3 ~/house/jigs/node2-run.py --mode <build|bench|sc
   - `exl3_dense_wiring_test`: 0 failed (dequant parity `<=1e-3`, GEMM parity `<=2e-2`, dequant-once);
   - `exl3_dense_callsite_test`: 0 failed (call-site dequant `<=1e-3`/GEMM `<=2e-2`, non-EXL3 fallback
     bit-identical, fail-closed strides/missing role/hooks/scratch, source wiring check);
-  - all 10 planted negctls exit **rc=1**;
+  - all 11 planted negctls exit **rc=1**;
   - device tiny gate `--stage tiny` exit 0: receipt `ok=true`, `failed=0`, `checks>0`, device-vs-host
     **`max_rel<=5e-3`**, `dequant_calls==matrices`, `gemm_calls==matrices`, device negctls `>=4`;
   - phase receipt `dense_tiny_phase.json` `ok=true` (includes both host tests + all negctl rcs).
@@ -76,15 +76,18 @@ Every phase wrapped as `python3 ~/house/jigs/node2-run.py --mode <build|bench|sc
   `selected_n>=2`) + bounded host wiring probe (real layer, smallest role `<=24M` elems, rows=2:
   dispatch-vs-direct bitwise scratch, `max_rel<=2e-2`, dequant_calls==1, gemm_calls==1).
 - **gate** (`script`, 300s): aggregate — `phase_gate` reruns BOTH `exl3_dense_wiring_test` and
-  `exl3_dense_callsite_test` (with `prefill.cpp`) and all 10 planted negctls (expect rc=1), writes
+  `exl3_dense_callsite_test` (with `prefill.cpp`) and all 11 planted negctls (expect rc=1), writes
   `dense_gate_phase.json`; every phase gpu_gate receipt `exit_code==0`, `samples_n>=1`, `PSI<=5.0`,
   `MemAvailable_min>=2.0 GiB`; tiny-parity receipt valid (nonzero host/callsite check counts, device failed=0,
   checks>0); subset receipt valid or explicit skip; runner writes `exl3_dense_wiring--prereg-report.json` and
   calls `gpu_gate.py --report` for `exl3_dense_wiring--report.md`.
 
-Documented scope / fail-closed constraints (cold review d27fd4): prefill.cpp wires QSA attention dense
-projections `attn_k/v/q/output.weight` only (MLP dense roles are validated by the wiring seam but not dispatched
-by this call site yet — follow-up card); nonzero padded strides (`STRATA_PF_PAD=1` + `STRATA_PF_GEMM=1` at
+Documented scope / fail-closed constraints (updated by exl3-dense-mlp-callsite): prefill.cpp wires QSA attention
+dense projections `attn_k/v/q/output.weight` (roles AttnK/AttnV/AttnQ/AttnO) AND the MLP dense projections
+`ffn_gate_shexp.weight` / `ffn_up_shexp.weight` / `ffn_down_shexp.weight` -> MlpGate/MlpUp/MlpDown; the wiring
+classifier now recognizes canonical qwen4exp `mlp.shared_expert.{gate,up,down}_proj[.weight]` names alongside
+`feed_forward.w{1,3,2}` and `mlp.{gate,up,down}_proj`; other dense weights (conv/ssm/indexer/norms/router/attn
+gate_proj) remain native/bf16; nonzero padded strides (`STRATA_PF_PAD=1` + `STRATA_PF_GEMM=1` at
 `T>=64`, `attn_output` `ldx=ZV+ZV_PAD`) are refused fail-closed on EXL3 dense layers; FP16 scratch is
 `m.gemm.scratch()`/`scratch_elems()*2` (64 MiB at GEMM_SCRATCH=32M) with a hard fail-closed error above that
 (no dynamic fallback), and the dequant hook must write in stream order on `m.cs` (shared scratch with

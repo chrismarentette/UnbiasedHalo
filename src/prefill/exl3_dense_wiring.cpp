@@ -35,6 +35,9 @@ bool classify_dense_suffix(const std::string& suffix, DenseProjectionRole& role)
         {"mlp.gate_proj", DenseProjectionRole::MlpGate},
         {"mlp.up_proj", DenseProjectionRole::MlpUp},
         {"mlp.down_proj", DenseProjectionRole::MlpDown},
+        {"mlp.shared_expert.gate_proj", DenseProjectionRole::MlpGate},
+        {"mlp.shared_expert.up_proj", DenseProjectionRole::MlpUp},
+        {"mlp.shared_expert.down_proj", DenseProjectionRole::MlpDown},
     };
     for (const auto& e : table) {
         const std::string base(e.base);

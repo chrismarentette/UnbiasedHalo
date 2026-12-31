@@ -11,9 +11,11 @@
 //   * EXL3 layer with a missing role/hook/scratch fails closed (never silently falls back to native).
 //
 // Scope / integration constraints (documented per cold review d27fd4):
-//   * prefill.cpp currently wires ONLY the QSA attention dense projections attn_k/v/q/output.weight (roles
-//     AttnK/AttnV/AttnQ/AttnO).  Dense MLP roles resolved by exl3_dense_wiring are NOT dispatched by this
-//     call-site integration yet; wiring MLP (or relaxing complete-family validation) is a follow-up card.
+//   * prefill.cpp wires the QSA attention dense projections attn_k/v/q/output.weight (roles
+//     AttnK/AttnV/AttnQ/AttnO) AND the MLP dense projections ffn_gate/up/down_shexp.weight -> MlpGate/MlpUp/
+//     MlpDown (canonical pack names `mlp.shared_expert.{gate,up,down}_proj[.weight]` and `feed_forward.w{1,3,2}`
+//     / `mlp.{gate,up,down}_proj`).  Other dense weights (conv/ssm/indexer/norms/router/attn gate_proj) remain
+//     native/bf16 and are not classified as dense EXL3 projection roles.
 //   * Padded strides are refused fail-closed: with STRATA_PF_PAD=1 && STRATA_PF_GEMM=1 at T>=64 prefill.cpp passes
 //     ld_a = ZV+ZV_PAD as ldx for attn_output; an EXL3 dense layer aborts with the explicit padded-stride error
 //     (no fallback to native, which is absent for EXL3 dense weights).  Those opt-in switches are unsupported for
@@ -27,6 +29,7 @@
 //   -DSTRATA_NEGCTL_EXL3_DENSE_CALLSITE_ALLOW_STRIDES    (accepts nonzero ldx/ldy padded strides)
 //   -DSTRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW  (dispatches one row at a time)
 //   -DSTRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE (skips dense host hook validation)
+//   -DSTRATA_NEGCTL_EXL3_DENSE_CALLSITE_MLP_FALLBACK     (returns handled=false for MLP dense roles)
 #pragma once
 
 #include <cstdint>
