@@ -123,6 +123,29 @@ def main() -> int:
         z["parity"]["parity_block"]["gemm_max_rel"] = 0.0
         z["parity"]["parity_block"]["cross_arm_max_rel"] = 0.0
         add("receipt_zero_metrics_valid", A.validate_gate_receipt_obj(z)[0])
+        par_mg = copy.deepcopy(g["mixed_family_guards"])
+        meas_mg_incomplete = {k: v for k, v in par_mg.items() if not k.startswith("v8_")}
+        merged_mg = A.merge_mixed_family_guards(par_mg, meas_mg_incomplete)
+        gm = copy.deepcopy(g)
+        gm["mixed_family_guards"] = merged_mg
+        add("guard_merge_measure_missing_v8_valid",
+            all(merged_mg.get(k) is True for k in ("v8_peer_refusal_nonempty", "v8_uniform_open_refused",
+                                                   "v8_sized_open_allowed")) and
+            A.validate_gate_receipt_obj(gm)[0])
+        try:
+            A.merge_mixed_family_guards(meas_mg_incomplete, meas_mg_incomplete)
+            incomplete_refused = False
+        except ValueError:
+            incomplete_refused = True
+        add("guard_merge_incomplete_fail_closed", incomplete_refused)
+        conflict = copy.deepcopy(par_mg)
+        conflict["peer_mode_refused"] = False
+        try:
+            A.merge_mixed_family_guards(par_mg, conflict)
+            conflict_refused = False
+        except ValueError:
+            conflict_refused = True
+        add("guard_merge_conflict_fail_closed", conflict_refused)
         mutations = [
             ("dequant_threshold_refused", lambda d: d["parity"]["parity_block"].update(dequant_max_rel=0.0011)),
             ("gemm_threshold_refused", lambda d: d["parity"]["parity_block"].update(gemm_max_rel=0.0201)),
@@ -134,6 +157,12 @@ def main() -> int:
             ("peer_guard_false_refused", lambda d: d["mixed_family_guards"].update(peer_mode_refused=False)),
             ("uniform_guard_false_refused", lambda d: d["mixed_family_guards"].update(uniform_cache_refused=False)),
             ("engine_staging_false_refused", lambda d: d["mixed_family_guards"].update(engine_staging_refused=False)),
+            ("v8_peer_guard_missing_refused",
+             lambda d: d["mixed_family_guards"].pop("v8_peer_refusal_nonempty")),
+            ("v8_uniform_guard_missing_refused",
+             lambda d: d["mixed_family_guards"].pop("v8_uniform_open_refused")),
+            ("v8_sized_guard_missing_refused",
+             lambda d: d["mixed_family_guards"].pop("v8_sized_open_allowed")),
             ("scheduled_cap_false_refused",
              lambda d: d["mixed_family_guards"]["scheduled_bounds"].update(staged_matrices=99)),
             ("prefill_h2d_refused", lambda d: d["measure"]["prefill"]["staged"].update(h2d_bytes_prefill=1)),

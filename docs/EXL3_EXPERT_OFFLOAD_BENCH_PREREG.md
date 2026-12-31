@@ -17,12 +17,12 @@ exact/cross-arm bitwise + rel<=0.02, dequant-once semantics recorded, fail-close
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_expert_offload_bench.py` | `b7b9c435d429b831dd360ea63e907cd8d580d298ddf8fed25b801164e08c91b0` |
+| `tools/exl3_expert_offload_bench.py` | `eeb70010af4114b2539447a3b58822c68dc75ee98b90229dfd614365f1c0ffa7` |
 | `tools/exl3_expert_offload_bench_probe.cu` | `e3ba05ebf7526dbca463be07ec3637feecc13eafd2c0901466b721d0c1f6d3cf` |
 | `tools/exl3_expert_offload_bench_phase.py` | `66c750c286a8c08a38ea578d2a773aff6e4531bfa57c256f512b38570ba307d0` |
-| `tools/exl3_expert_offload_bench_prereg.py` | `f51a9cb457987c1f1147e7662f8f52723a14a02b39f45a6df8efb40d4edb1787` |
-| `tools/exl3_expert_offload_bench_prevalidate.py` | `140f4f8391e2a9a4244ed558e1562e6684997c85e69923b79acde6385c4db464` |
-| `tools/test_exl3_expert_offload_bench.py` | `bef49d13ffca3a0655ef3f3f667d4de343844a1b5f35ce5a771d147c7c1e4b41` |
+| `tools/exl3_expert_offload_bench_prereg.py` | `b4915617d588657974d4b05b097f8e0c2c4bba377aadcd6d04d2bf09c6b46f61` |
+| `tools/exl3_expert_offload_bench_prevalidate.py` | `b95f876e89b386b00f9400d6684414614d1377ef83d9406e5eb7a4286b3c945c` |
+| `tools/test_exl3_expert_offload_bench.py` | `9c3a7e7a3e09273e7a6fbd06a84f78009ab07fefbb3e0b4c92be6125f8da714d` |
 | `include/strata/prefill/exl3_qfn_model_attach.hpp` | `76244afc905f9b733ce251cdb45b7632f976e223d89d52301b431b2fb7db305c` |
 | `src/prefill/exl3_qfn_model_attach.cpp` | `89504570a325fcb0c00f5ab9fb06982abcdbcc654f17ede802a266782dd21021` |
 | `include/strata/prefill/exl3_prefill_wiring.hpp` | `ea999eaae80d68dfacbf9a32202a8452de83fbcedb37c0dd081ce399497c79ff` |

@@ -195,6 +195,9 @@ class TestExpertOffloadBench(unittest.TestCase):
             lambda d: d["mixed_family_guards"].update(uniform_cache_refused=False),
             lambda d: d["mixed_family_guards"].update(sized_cache_allowed=False),
             lambda d: d["mixed_family_guards"].update(engine_staging_refused=False),
+            lambda d: d["mixed_family_guards"].pop("v8_peer_refusal_nonempty"),
+            lambda d: d["mixed_family_guards"].pop("v8_uniform_open_refused"),
+            lambda d: d["mixed_family_guards"].pop("v8_sized_open_allowed"),
             lambda d: d["mixed_family_guards"]["scheduled_bounds"].update(staged_matrices=99),
             lambda d: d["measure"]["prefill"]["staged"].update(h2d_bytes_prefill=1),
             lambda d: d["measure"]["decode"]["staged"].update(h2d_bytes_decode=1),
@@ -280,6 +283,40 @@ class TestExpertOffloadBench(unittest.TestCase):
         trunc.write_bytes(self.pack.read_bytes()[:512])
         with self.assertRaises(Exception):
             V.select_subset(trunc)
+
+    def test_guard_merge_measure_missing_v8_and_fail_closed(self):
+        g = good_receipt()
+        par_mg = g["mixed_family_guards"]
+        meas_mg_incomplete = {k: v for k, v in par_mg.items() if not k.startswith("v8_")}
+        merged = V.merge_mixed_family_guards(par_mg, meas_mg_incomplete)
+        self.assertTrue(merged is not None)
+        self.assertTrue(all(merged.get(k) is True for k in
+                            ("v8_peer_refusal_nonempty", "v8_uniform_open_refused", "v8_sized_open_allowed")))
+        gm = good_receipt()
+        gm["mixed_family_guards"] = merged
+        ok, errs = V.validate_gate_receipt_obj(gm)
+        self.assertTrue(ok, errs)
+        # incomplete in BOTH blocks fails closed (raises, never silently drops)
+        with self.assertRaises(ValueError):
+            V.merge_mixed_family_guards(meas_mg_incomplete, meas_mg_incomplete)
+        # missing v8 in the gate receipt itself is refused fail-closed
+        bad = good_receipt()
+        bad["mixed_family_guards"].pop("v8_peer_refusal_nonempty")
+        self.assertFalse(V.validate_gate_receipt_obj(bad)[0])
+        # conflicting overlapping values fail closed
+        conflict = copy.deepcopy(par_mg)
+        conflict["peer_mode_refused"] = False
+        with self.assertRaises(ValueError):
+            V.merge_mixed_family_guards(par_mg, conflict)
+        # measure block missing v8 fields is still valid on its own (measure probe shape) and aggregate merge works
+        raw_meas = {
+            "ok": True, "mode": "measure", "setup_s": 0.03, "threads": 8,
+            "mixed_family_guards": meas_mg_incomplete,
+            "load_s": g["measure"]["load_s"], "prefill": g["measure"]["prefill"],
+            "decode": g["measure"]["decode"], "h2d_bytes": g["measure"]["h2d_bytes"],
+            "expert_blobs": V.EXPECTED_BLOBS,
+        }
+        self.assertTrue(V.validate_measure_receipt_obj(raw_meas)[0])
 
     def test_dry_run_plan(self):
         plan = V.dry_run_plan(self.pack)

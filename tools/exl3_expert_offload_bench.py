@@ -242,6 +242,74 @@ def select_subset(pack_path) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------
+# mixed-family guard block validation + fail-closed parity/measure merge
+MIXED_FAMILY_GUARD_KEYS = (
+    "ok", "peer_mode_refused", "uniform_cache_refused", "sized_cache_allowed", "engine_staging_refused",
+    "v8_peer_refusal_nonempty", "v8_uniform_open_refused", "v8_sized_open_allowed",
+    "mixed_family_layers", "non_uniform_expert_layers", "scheduled_bounds",
+)
+_MISSING = object()
+
+
+def validate_mixed_family_guards_obj(mg, prefix: str = "mixed_family_guards") -> tuple[bool, str]:
+    errs = []
+    def req(c, m):
+        if not c:
+            errs.append(m)
+    if not isinstance(mg, dict):
+        return False, f"{prefix} missing"
+    for k in ("ok", "peer_mode_refused", "uniform_cache_refused", "sized_cache_allowed",
+              "engine_staging_refused", "v8_peer_refusal_nonempty", "v8_uniform_open_refused",
+              "v8_sized_open_allowed"):
+        req(mg.get(k) is True, f"{prefix}.{k} must be true")
+    req(isinstance(mg.get("mixed_family_layers"), int) and not isinstance(mg.get("mixed_family_layers"), bool)
+        and mg.get("mixed_family_layers", 0) >= 1, f"{prefix}.mixed_family_layers must be >= 1")
+    req(isinstance(mg.get("non_uniform_expert_layers"), int) and
+        not isinstance(mg.get("non_uniform_expert_layers"), bool) and
+        mg.get("non_uniform_expert_layers", 0) >= 1, f"{prefix}.non_uniform_expert_layers must be >= 1")
+    sb = mg.get("scheduled_bounds")
+    if not isinstance(sb, dict):
+        errs.append(f"{prefix}.scheduled_bounds missing")
+    else:
+        req(sb.get("ok") is True, f"{prefix}.scheduled_bounds.ok must be true")
+        req(_int_pos(sb.get("max_matrices")) and _int_pos(sb.get("max_bytes")),
+            f"{prefix}.scheduled_bounds caps invalid")
+        req(isinstance(sb.get("staged_matrices"), int) and not isinstance(sb.get("staged_matrices"), bool) and
+            0 < sb.get("staged_matrices", 0) <= sb.get("max_matrices", 0),
+            f"{prefix}.scheduled_bounds staged_matrices out of cap")
+        req(isinstance(sb.get("staged_bytes"), int) and not isinstance(sb.get("staged_bytes"), bool) and
+            0 < sb.get("staged_bytes", 0) <= sb.get("max_bytes", 0),
+            f"{prefix}.scheduled_bounds staged_bytes out of cap")
+    return (not errs), "; ".join(errs)
+
+
+def merge_mixed_family_guards(par_mg, meas_mg) -> dict:
+    """Fail-closed union of parity + measure mixed_family_guards blocks.
+
+    The measure probe records the runtime placement/scheduling guards but not the attach-time v8 policy summary
+    booleans (v8_peer_refusal_nonempty/v8_uniform_open_refused/v8_sized_open_allowed), which are emitted by the
+    parity phase on the same attach.  Merge all required keys from both blocks: every key must be present in at
+    least one block, overlapping values must agree, and the merged block must pass validate_mixed_family_guards_obj.
+    Missing keys in BOTH blocks or any conflicting value raise ValueError (fail closed, never silently drop).
+    """
+    if not isinstance(par_mg, dict) or not isinstance(meas_mg, dict):
+        raise ValueError("mixed_family_guards missing in parity or measure phase receipt")
+    merged = {}
+    for k in MIXED_FAMILY_GUARD_KEYS:
+        pv = par_mg.get(k, _MISSING)
+        mv = meas_mg.get(k, _MISSING)
+        if pv is _MISSING and mv is _MISSING:
+            raise ValueError(f"mixed_family_guards key '{k}' missing from both parity and measure blocks")
+        if pv is not _MISSING and mv is not _MISSING and pv != mv:
+            raise ValueError(f"mixed_family_guards key '{k}' conflicts parity={pv!r} measure={mv!r}")
+        merged[k] = pv if pv is not _MISSING else mv
+    ok, err = validate_mixed_family_guards_obj(merged)
+    if not ok:
+        raise ValueError(f"merged mixed_family_guards invalid: {err}")
+    return merged
+
+
+# ------------------------------------------------------------------------------------------------
 # receipt validators
 def _num_finite_pos(v):
     return _num(v) and float(v) > 0.0
@@ -261,30 +329,9 @@ def validate_parity_receipt_obj(rec: dict) -> tuple[bool, str]:
     req(isinstance(rec.get("threads"), int) and not isinstance(rec.get("threads"), bool) and
         rec.get("threads") >= 1, "parity threads must be >= 1")
     mg = rec.get("mixed_family_guards")
-    if not isinstance(mg, dict):
-        errs.append("parity mixed_family_guards missing")
-    else:
-        for k in ("ok", "peer_mode_refused", "uniform_cache_refused", "sized_cache_allowed",
-                  "engine_staging_refused", "v8_peer_refusal_nonempty", "v8_uniform_open_refused",
-                  "v8_sized_open_allowed"):
-            req(mg.get(k) is True, f"mixed_family_guards.{k} must be true")
-        req(isinstance(mg.get("mixed_family_layers"), int) and mg.get("mixed_family_layers") >= 1,
-            "mixed_family_layers must be >= 1")
-        req(isinstance(mg.get("non_uniform_expert_layers"), int) and
-            mg.get("non_uniform_expert_layers") >= 1, "non_uniform_expert_layers must be >= 1")
-        sb = mg.get("scheduled_bounds") or {}
-        if not isinstance(sb, dict):
-            errs.append("scheduled_bounds missing")
-        else:
-            req(sb.get("ok") is True, "scheduled_bounds.ok must be true")
-            req(_int_pos(sb.get("max_matrices")) and _int_pos(sb.get("max_bytes")),
-                "scheduled_bounds caps invalid")
-            req(isinstance(sb.get("staged_matrices"), int) and
-                0 < sb.get("staged_matrices", 0) <= sb.get("max_matrices", 0),
-                "scheduled_bounds staged_matrices out of cap")
-            req(isinstance(sb.get("staged_bytes"), int) and
-                0 < sb.get("staged_bytes", 0) <= sb.get("max_bytes", 0),
-                "scheduled_bounds staged_bytes out of cap")
+    mg_ok, mg_err = validate_mixed_family_guards_obj(mg, "mixed_family_guards")
+    if not mg_ok:
+        errs.append(mg_err)
     p = rec.get("parity")
     if not isinstance(p, dict):
         errs.append("parity block missing")
@@ -489,19 +536,11 @@ def validate_gate_receipt_obj(rec, check_prereg: bool = False) -> tuple[bool, st
             "h2d_bytes": meas.get("h2d_bytes"), "expert_blobs": eb,
         })
         req(mok, f"measure block invalid: {merr}")
-    # mixed_family_guards top-level complete
+    # mixed_family_guards top-level complete (incl. attach-time v8 policy booleans)
     mg = rec.get("mixed_family_guards")
-    if not isinstance(mg, dict):
-        errs.append("mixed_family_guards missing")
-    else:
-        for k in ("ok", "peer_mode_refused", "uniform_cache_refused", "sized_cache_allowed",
-                  "engine_staging_refused"):
-            req(mg.get(k) is True, f"mixed_family_guards.{k} must be true")
-        req(isinstance(mg.get("mixed_family_layers"), int) and mg.get("mixed_family_layers", 0) >= 1,
-            "mixed_family_layers must be >= 1")
-        req(isinstance(mg.get("non_uniform_expert_layers"), int) and
-            mg.get("non_uniform_expert_layers", 0) >= 1, "non_uniform_expert_layers must be >= 1")
-        req((mg.get("scheduled_bounds") or {}).get("ok") is True, "scheduled_bounds.ok must be true")
+    mg_ok, mg_err = validate_mixed_family_guards_obj(mg, "mixed_family_guards")
+    if not mg_ok:
+        errs.append(mg_err)
 
     nc = rec.get("fail_closed_negctls")
     if not isinstance(nc, dict):
@@ -875,6 +914,31 @@ def phase_prevalidate(a) -> int:
         for r in z["parity"]["parity_block"]["rows_detail"]:
             r["dequant_rel"] = 0.0; r["gemm_rel"] = 0.0; r["cross_arm_rel"] = 0.0
         add("receipt_zero_metrics_valid", validate_gate_receipt_obj(z)[0])
+        # regression: measure probe mg lacks v8_* fields; driver must merge/complete from parity fail-closed
+        par_mg = copy.deepcopy(g["mixed_family_guards"])
+        meas_mg_incomplete = {k: v for k, v in par_mg.items() if not k.startswith("v8_")}
+        merged_mg = merge_mixed_family_guards(par_mg, meas_mg_incomplete)
+        gm = copy.deepcopy(g)
+        gm["mixed_family_guards"] = merged_mg
+        add("guard_merge_measure_missing_v8_valid",
+            all(merged_mg.get(k) is True for k in ("v8_peer_refusal_nonempty", "v8_uniform_open_refused",
+                                                   "v8_sized_open_allowed")) and
+            validate_gate_receipt_obj(gm)[0])
+        par_mg_missing = {k: v for k, v in meas_mg_incomplete.items()}
+        try:
+            merge_mixed_family_guards(par_mg_missing, meas_mg_incomplete)
+            incomplete_refused = False
+        except ValueError:
+            incomplete_refused = True
+        add("guard_merge_incomplete_fail_closed", incomplete_refused)
+        meas_conflict = copy.deepcopy(par_mg)
+        meas_conflict["peer_mode_refused"] = False
+        try:
+            merge_mixed_family_guards(par_mg, meas_conflict)
+            conflict_refused = False
+        except ValueError:
+            conflict_refused = True
+        add("guard_merge_conflict_fail_closed", conflict_refused)
         mutations = [
             ("dequant_threshold_refused", lambda d: d["parity"]["parity_block"].update(dequant_max_rel=0.0011)),
             ("gemm_threshold_refused", lambda d: d["parity"]["parity_block"].update(gemm_max_rel=0.0201)),
@@ -886,6 +950,12 @@ def phase_prevalidate(a) -> int:
             ("peer_guard_false_refused", lambda d: d["mixed_family_guards"].update(peer_mode_refused=False)),
             ("uniform_guard_false_refused", lambda d: d["mixed_family_guards"].update(uniform_cache_refused=False)),
             ("engine_staging_false_refused", lambda d: d["mixed_family_guards"].update(engine_staging_refused=False)),
+            ("v8_peer_guard_missing_refused",
+             lambda d: d["mixed_family_guards"].pop("v8_peer_refusal_nonempty")),
+            ("v8_uniform_guard_missing_refused",
+             lambda d: d["mixed_family_guards"].pop("v8_uniform_open_refused")),
+            ("v8_sized_guard_missing_refused",
+             lambda d: d["mixed_family_guards"].pop("v8_sized_open_allowed")),
             ("scheduled_cap_false_refused",
              lambda d: d["mixed_family_guards"]["scheduled_bounds"].update(staged_matrices=99)),
             ("prefill_h2d_refused", lambda d: d["measure"]["prefill"]["staged"].update(h2d_bytes_prefill=1)),

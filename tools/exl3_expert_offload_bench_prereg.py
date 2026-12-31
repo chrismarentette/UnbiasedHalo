@@ -510,6 +510,12 @@ def assemble_gate_receipt(gate_out, root, work, prevalidation_path):
     par_p = par.get("parity") or {}
     parity_block = dict(par_p.get("parity_block") or {})
     parity_block["ok"] = bool(par_p.get("ok") is True and par.get("ok") is True)
+    mg_errors = []
+    try:
+        mg = V.merge_mixed_family_guards(par.get("mixed_family_guards"), meas.get("mixed_family_guards"))
+    except Exception as e:
+        mg = None
+        mg_errors.append(f"mixed_family_guards merge failed: {e}")
     rec = {
         "ok": bool(par.get("ok") is True and meas.get("ok") is True and pl.get("ok") is True and
                    iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True),
@@ -520,7 +526,7 @@ def assemble_gate_receipt(gate_out, root, work, prevalidation_path):
         "model_config": meas.get("model_config") or par.get("model_config"),
         "fixed_config": meas.get("fixed_config") or V.FIXED_CONFIG,
         "expert_blobs": meas.get("expert_blobs") or par.get("expert_blobs"),
-        "mixed_family_guards": meas.get("mixed_family_guards") or par.get("mixed_family_guards"),
+        "mixed_family_guards": mg,
         "parity": {
             "ok": bool(par.get("ok") is True),
             "setup_s": par.get("setup_s"), "threads": par.get("threads"),
@@ -566,10 +572,11 @@ def assemble_gate_receipt(gate_out, root, work, prevalidation_path):
     }
     try:
         vok, errs = V.validate_gate_receipt_obj(rec, check_prereg=True)
-        rec["ok"] = bool(rec["ok"] and vok)
-        rec["validation_errors"] = errs
+        all_errs = list(mg_errors) + ([errs] if errs else [])
+        rec["ok"] = bool(rec["ok"] and vok and not mg_errors)
+        rec["validation_errors"] = "; ".join(all_errs)
     except Exception as e:
-        rec["validation_errors"] = [f"validator unavailable: {e}"]
+        rec["validation_errors"] = "; ".join(mg_errors + [f"validator unavailable: {e}"])
         rec["ok"] = False
     out = pathlib.Path(gate_out) / f"{GATE}-gate-receipt.json"
     out.write_text(json.dumps(rec, indent=1, sort_keys=True, allow_nan=False) + "\n")
