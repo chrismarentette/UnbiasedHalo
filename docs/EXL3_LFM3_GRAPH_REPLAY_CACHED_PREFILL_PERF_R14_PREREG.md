@@ -39,8 +39,8 @@ pack-queue (source head `ab4bcf6b6...`).
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r14_probe.cu` | `f911c8d066d04426bd40771954b63360e91483b9529abe93b9e14b514e7bd66e` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r14_phase.py` | `e2d09266fa88ccf424f56353d8d4956854cad0cf1fff7fec5d8c814fb131a354` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r14_prereg.py` | `2fd455fd665a4cc6dab2886fdcaf1f974e60bcc46ac34694a4330d3207db8a05` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r14_prevalidate.py` | `3ed8876771e221657c0a53ec4e56673ad0d6cf10ec56457f891e41fe351cc83b` |
-| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r14.py` | `1752ac44469227f0a03c65c337160e2d5bdf23b5ca01fd31429d9cb86d80a127` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r14_prevalidate.py` | `087b0cc1f26684e3a880536d491bd2766b7a0599871c16229d741b5126e5e616` |
+| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r14.py` | `2fe6c540663b18bf2a03d7ca5d4d17e2fddffd8bb6a7ae9f5bfd15d8d58c14cc` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |
@@ -183,7 +183,7 @@ the cache is device-memory only in this probe (no disk cache, no weights changed
 ## 3. Frozen numeric / invariant gates (NEVER relaxed; fix lands in code)
 
 - **Batch-prompt family/layout + distinctness parity:** `prompt_count == 4`, `prompt_lengths == [256,512,1024,2048]`,
-  `batch_prompt_family == true`, `batch_prompt_layout == true`, `batch_prompt_offsets == [0,128,384,896,3840]`, `batch_prompt_base_ids` == frozen A/B/C/D, `batch_prompt_base_sha256s` ==
+  `batch_prompt_family == true`, `batch_prompt_layout == true`, `batch_prompt_offsets == [0,256,768,1792,3840]`, `batch_prompt_base_ids` == frozen A/B/C/D, `batch_prompt_base_sha256s` ==
   frozen base shas, `batch_prompt_distinct == true`, `no_prefix_sharing == true`, every prompt equals its
   frozen base family modulo-cycled to its length (`batch_prompt.batch_prompt_layout == true`, `batch_prompt.batch_prompt_family == true`,
   `batch_prompt.no_prefix_sharing == true`, `batch_prompt.prompt_count == 4`,

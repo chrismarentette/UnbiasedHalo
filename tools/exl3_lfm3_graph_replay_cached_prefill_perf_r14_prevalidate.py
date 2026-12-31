@@ -269,6 +269,15 @@ def main(argv=None) -> int:
     actual = {rel: (sha256_file(ROOT / rel) if (ROOT / rel).is_file() else None) for rel in A.BASELINE_FILES}
     base_ok, base_errs = A.validate_baseline_hashes(pm, actual) if pm else (False, ["PREREG missing/unparsed"])
     add("prereg_baseline_matches", base_ok, "; ".join(base_errs))
+    prereg_text = PREREG.read_text() if PREREG.is_file() else ""
+    off_lits = re.findall(r"batch_prompt_offsets == \[([0-9, ]+)\]", prereg_text)
+    len_lits = re.findall(r"prompt_lengths == \[([0-9, ]+)\]", prereg_text)
+    def _int_list(s):
+        return [int(x.strip()) for x in s.split(",") if x.strip()]
+    off_ok = bool(off_lits and all(_int_list(x) == A.BATCH_PROMPT_OFFSETS for x in off_lits))
+    len_ok = bool(len_lits and all(_int_list(x) == A.PROMPT_LENGTHS for x in len_lits))
+    add("prereg_section3_literals_match_tool", off_ok and len_ok,
+        f"offsets_lits={off_lits} lengths_lits={len_lits} tool_offsets={A.BATCH_PROMPT_OFFSETS} tool_lengths={A.PROMPT_LENGTHS}")
     plan = A.dry_run_plan()
     add("dry_run_plan", plan["gate"] == A.EXPECTED_GATE and
         plan["thresholds"]["logits_rel"] == 1e-3 and

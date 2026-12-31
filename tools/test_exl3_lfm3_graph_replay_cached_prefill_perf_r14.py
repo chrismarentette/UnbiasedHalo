@@ -216,6 +216,18 @@ class GraphReplayCachedPrefillR14Tests(unittest.TestCase):
         for rel in A.BASELINE_FILES:
             self.assertEqual(len(plan["baseline_sha256"][rel] or ""), 64, rel)
 
+    def test_prereg_section3_literals_match_tool(self):
+        import re
+        txt = pathlib.Path(PREREG).read_text()
+        off = re.findall(r"batch_prompt_offsets == \[([0-9, ]+)\]", txt)
+        lens = re.findall(r"prompt_lengths == \[([0-9, ]+)\]", txt)
+        to_int = lambda s: [int(x.strip()) for x in s.split(",") if x.strip()]
+        self.assertTrue(off)
+        self.assertTrue(all(to_int(x) == A.BATCH_PROMPT_OFFSETS for x in off), off)
+        self.assertTrue(lens)
+        self.assertTrue(all(to_int(x) == A.PROMPT_LENGTHS for x in lens), lens)
+        self.assertNotIn("[0,128,384,896", txt)
+
     def test_select_pack_perf_prompt_bridges_validator(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
