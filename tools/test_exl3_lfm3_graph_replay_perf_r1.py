@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Lightweight tests for tools/exl3_lfm3_graph_replay_perf_r1.py + frozen PREREG (card 88d1a3; no GPU)."""
+import copy
+import json
+import os
+import pathlib
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOL = os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1.py")
+PROBE = os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1_probe.cu")
+DRIVER = os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1_prereg.py")
+PHASE = os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1_phase.py")
+PREREG = os.path.join(ROOT, "docs", "EXL3_LFM3_GRAPH_REPLAY_PERF_R1_PREREG.md")
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import exl3_lfm3_realprefill as B  # noqa: E402
+import exl3_lfm3_graph_replay_perf_r1 as A  # noqa: E402
+import exl3_lfm3_graph_replay_perf_r1_prevalidate as P  # noqa: E402
+import exl3_lfm3_graph_replay_perf_r1_phase as PH  # noqa: E402
+
+
+def good_receipt():
+    M = 13
+    tokens = A.PP_TOKENS * A.PREFILL_REPEATS
+    eager_s, graph_s = 1.0, 0.9
+    eager_tok = tokens / eager_s
+    graph_tok = tokens / graph_s
+    return {
+        "ok": True, "gate": A.EXPECTED_GATE,
+        "mode": "MEASURE", "pass_class": "MEASURE", "throughput_claims": True,
+        "model_config": {"model_type": "lfm3", "n_embd": 128, "q_dim": 128, "kv_dim": 128, "n_ff": 128,
+                         "num_hidden_layers": 2},
+        "fixed_prompt": {"text": A.FIXED_PROMPT_TEXT, "ids": list(A.FIXED_PROMPT_IDS),
+                         "length": len(A.FIXED_PROMPT_IDS),
+                         "sha256": A.sha256_text(json.dumps(A.FIXED_PROMPT_IDS))},
+        "perf_prompt": {
+            "text": A.FIXED_PROMPT_TEXT, "ids": list(A.FIXED_PROMPT_IDS),
+            "ids_sha256": A.sha256_text(json.dumps(A.FIXED_PROMPT_IDS)),
+            "pp_tokens": A.PP_TOKENS, "prefill_repeats": A.PREFILL_REPEATS,
+            "replay_repeats": A.REPLAY_REPEATS,
+            "prompt_sha256": A.PERF_PROMPT_SHA256, "prompt_len": len(A.PERF_PROMPT_IDS),
+            "prompt_ids_sha256": A.PERF_PROMPT_SHA256,
+        },
+        "pack_sha256": "0" * 64, "selection_sha256": "0" * 64,
+        "prereg_sha256": A.sha256_file(A.PREREG) if A.PREREG.is_file() else "0" * 64,
+        "graph": {
+            "ok": True, "mode": "MEASURE", "isolation_verified": True,
+            "setup_s": 1.5, "threads": 8, "matrices": M, "elapsed_s": 0.25,
+            "node_cap": A.NODE_CAP, "hang_guard_nodes": A.HANG_GUARD_NODES,
+            "chunk_target": A.CHUNK_TARGET,
+            "planned_nodes": (A.DEQUANT_NODES + A.GEMM_NODES) * M, "planned_chunks": 1,
+            "captured_nodes": 3 * M, "capture_safe": True, "nodes_within_cap": True,
+            "node_guard_ok": True, "graph_nodes_query_ok": True, "graph_instantiate_ok": True,
+            "pointer_stability_verified": True, "scheduled_blobs_ok": True,
+            "eager_vs_replay_bitwise": True, "replay_repeat_bitwise": True, "eager_repeat_bitwise": True,
+            "replay_repeats": A.REPLAY_REPEATS,
+            "capture_zone": {"host_ops_inside_capture": 0, "capture_ops_refused_all": True,
+                             "capture_safe": True},
+            "hooks": {"eager_dequant_calls": 2 * M, "eager_gemm_calls": 2 * M,
+                      "capture_dequant_calls": M, "capture_gemm_calls": M,
+                      "replay_dequant_calls": 0, "replay_gemm_calls": 0},
+            "setup": {"threads": 8, "setup_s": 1.5, "host_pack_load_s": 0.5, "device_load_s": 0.5,
+                      "scheduled_blobs_resolved": M, "scheduled_blob_bytes": 1000,
+                      "scheduled_blob_max_bytes": 100, "prepare_zone_ok": True},
+            "parity": {"matrices": M, "tokens": A.PP_TOKENS, "max_rel": 0.0, "tolerance": 2e-2,
+                       "finite": True, "repeat_bitwise": True, "eager_vs_replay_bitwise": True,
+                       "replay_repeat_bitwise": True, "eager_repeat_bitwise": True,
+                       "dequant_once": True, "dequant_calls_per_matrix_per_pass": 1,
+                       "gemm_calls_per_matrix_per_pass": 1},
+            "probe": {"ok": True, "rc": 0, "checks": 90, "failed": 0},
+            "probe_negctls": {
+                "ok": True,
+                "runtime": [{"name": n, "ok": True} for n in A.RUNTIME_NEGCTLS],
+                "planted": [{"name": n, "rc": 1, "ok": True} for n in A.PLANTED_NEGCTLS],
+            },
+        },
+        "measure": {
+            "pp_tokens": A.PP_TOKENS, "prefill_repeats": A.PREFILL_REPEATS, "tokens": tokens,
+            "eager_s": eager_s, "graph_replay_s": graph_s,
+            "eager_tok_s": eager_tok, "graph_replay_tok_s": graph_tok,
+            "speedup": graph_tok / eager_tok, "min_speedup": A.MIN_SPEEDUP,
+            "speedup_ok": True, "throughput_ok": True,
+            "eager_dequant_calls": M * A.PREFILL_REPEATS,
+            "eager_gemm_calls": M * A.PREFILL_REPEATS,
+            "graph_replay_dequant_calls": 0, "graph_replay_gemm_calls": 0,
+        },
+        "numeric_parity": {
+            "ok": True, "executed": True, "pack_sha256": "0" * 64, "accept_mode": "token_parity",
+            "token_parity": True, "logits_rel": 0.0, "logits_rel_tol": 1e-3,
+            "finite_exl3": True, "finite_bf16": True, "repeat_bitwise": True,
+            "matrices": M, "expected_matrices": M, "dequant_calls": M, "gemm_calls": M,
+            "scheduled_rows": 4, "tokens_exl3": [1, 2, 3, 4, 5], "tokens_bf16": [1, 2, 3, 4, 5],
+            "probe_negctls": {
+                "ok": True,
+                "runtime": [{"name": n, "ok": True} for n in B.RUNTIME_NEGCTLS],
+                "planted": [{"name": n, "rc": 1, "ok": True} for n in B.PLANTED_NEGCTLS],
+            },
+        },
+        "isolation_verified": True,
+        "isolation": {
+            "driver_owned": True, "phase_scope": "parity_planted_measure",
+            "covered_phases": ["parity", "planted", "measure"], "isolation_verified": True,
+            "cleanup_verified": True, "hud_paused": True, "hud_restored": True,
+            "enter_rc": 0, "status_rc": 0, "targets_clear": True, "hud_stop_rc": 0,
+            "exit_rc": 0, "hud_start_rc": 0,
+            "stopped_services": ["open-webui", "cookiegate.service"],
+            "psi_max": 0.1, "window_ack": "GO-88d1a3-test", "utc": "2026-12-31T18:00:00Z",
+        },
+        "switches": {"pass": True, "registered": 852, "ceiling": 852},
+        "doc_citations": {"pass": True},
+        "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
+                          "script_sha256": "0" * 64,
+                          "prereg_sha256": A.sha256_file(A.PREREG) if A.PREREG.is_file() else "0" * 64},
+        "gpu_gate_receipt": {"exit_code": 0, "samples_n": 20, "psi_mem_avg10_max": 0.1,
+                             "mem_available_min_gib": 50.0, "gpu_busy_pct": {"mean": 55.0},
+                             "gpu_active_ratio": 0.9, "flags": []},
+        "outer_gpu_gate_receipt": f"{A.EXPECTED_GATE}--driver-all.json",
+        "outer_gpu_gate_receipt_role": A.OUTER_ROLE,
+    }
+
+
+class GraphReplayPerfR1Tests(unittest.TestCase):
+    def test_frozen_constants_and_prereg(self):
+        self.assertEqual(A.FIXED_PROMPT_IDS, [597, 5205, 302, 3980, 355])
+        self.assertEqual(A.PP_TOKENS, 250)
+        self.assertEqual(A.PREFILL_REPEATS, 16)
+        self.assertEqual(A.REPLAY_REPEATS, 8)
+        self.assertEqual(len(A.PERF_PROMPT_IDS), 250)
+        self.assertEqual(A.sha256_text(json.dumps(A.PERF_PROMPT_IDS)), A.PERF_PROMPT_SHA256)
+        self.assertEqual(A.NODE_CAP, 4096)
+        self.assertEqual(A.HANG_GUARD_NODES, 8192)
+        self.assertEqual(A.CHUNK_TARGET, 3072)
+        self.assertEqual(A.MIN_SPEEDUP, 0.95)
+        self.assertEqual(A.LOGITS_REL_TOL, 1e-3)
+        self.assertEqual(A.GEMM_REL_TOL, 2e-2)
+        self.assertEqual(len(A.RUNTIME_NEGCTLS), 19)
+        self.assertEqual(len(A.PLANTED_NEGCTLS), 8)
+        plan = A.dry_run_plan()
+        self.assertEqual(plan["gate"], A.EXPECTED_GATE)
+        self.assertTrue(plan["prereg"]["frozen_hashes_ok"], plan["prereg"]["errors"])
+        for rel in A.BASELINE_FILES:
+            self.assertEqual(len(plan["baseline_sha256"][rel] or ""), 64, rel)
+
+    def test_probe_contains_named_negctls_and_design_markers(self):
+        src = pathlib.Path(PROBE).read_text()
+        for macro in A.PLANTED_NEGCTLS:
+            self.assertIn(macro, src)
+        for name in A.RUNTIME_NEGCTLS:
+            self.assertIn(f'"{name}"', src)
+        for marker in ("hipStreamBeginCapture", "hipStreamEndCapture", "hipGraphGetNodes",
+                       "hipGraphInstantiateWithFlags", "hipGraphLaunch", "scheduled_blob_valid",
+                       "pointer_stability_ok", "plan_exl3_graph_zone", "validate_exl3_captured_nodes",
+                       "speedup_gate_ok", "throughput_positive_ok", "negctl-smoke",
+                       "eager_tok_s", "graph_replay_tok_s", "prefill_repeats"):
+            self.assertIn(marker, src)
+
+    def test_driver_plan_is_clean_measure(self):
+        self.assertIn('GATE = "exl3-lfm3-graph-replay-perf-r1"', pathlib.Path(DRIVER).read_text())
+        self.assertIn('ISOLATION_ENV = "EXL3_GRAPH_REPLAY_PERF_R1_ISOLATED"',
+                      pathlib.Path(DRIVER).read_text())
+        self.assertIn("GPU_FLOOR_PCT = 20.0", pathlib.Path(DRIVER).read_text())
+        src = pathlib.Path(DRIVER).read_text()
+        self.assertIn("gpu_floor_enforced", src)
+        self.assertIn("--node2-build-receipt", src)
+        self.assertIn("--node3-s1-receipt", src)
+        self.assertIn("node3_s1_receipt", src)
+        self.assertIn("host_role", src)
+        self.assertIn("node3_s1_receipt_sha_bound", pathlib.Path(
+            os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1_prevalidate.py")).read_text())
+        self.assertIn("node2_build_outputs_ok", pathlib.Path(
+            os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_perf_r1_prevalidate.py")).read_text())
+        self.assertIn("pack_sha256 mismatch at measure", pathlib.Path(PHASE).read_text())
+
+    def test_node2_prevalidate_role_validates_sha_bound_node3_s1_and_node2_build(self):
+        import hashlib
+        import tempfile
+        probe_sha = A.sha256_file(A.ROOT / A.BASELINE_FILES[1])
+        prereg_sha = A.sha256_file(A.PREREG)
+        tool_sha = A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1.py")
+        cases8 = [{"name": n, "rc": 1, "ok": True} for n in A.PLANTED_NEGCTLS]
+        bins14 = {f"b{i}": {"rc": 0, "sha256": "0" * 64, "path": "/tmp/x"} for i in range(14)}
+        s1 = {
+            "kind": "exl3-lfm3-graph-replay-perf-r1-prevalidation",
+            "host": "node3", "ok": True, "pass_class": "MEASURE", "throughput_claims": True,
+            "compile_mode": "lightweight_node3_prevalidation",
+            "prereg_sha256": prereg_sha,
+            "scripts": {
+                "tool": {"sha256": tool_sha}, "probe_cu": {"sha256": probe_sha},
+                "phase": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1_phase.py")},
+                "driver": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1_prereg.py")},
+                "prevalidate": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_perf_r1_prevalidate.py")},
+                "test": {"sha256": A.sha256_file(A.ROOT / "tools/test_exl3_lfm3_graph_replay_perf_r1.py")},
+            },
+            "hipcc_compile_only": {"ok": True, "probe_sha256": probe_sha, "offload_arch": "gfx1151"},
+            "sdk_fields": {"negctl_runtime_resolved_libhipblas": {"ok": True},
+                           "source_prep_root_consistent": True},
+            "parallel_setup": {"ok": True},
+            "node3_prebuild": {"ok": True, "jobs": 6, "compile_s": 261.0, "prebuild_s": 261.1,
+                               "binaries": bins14, "sha256sums_ok": True},
+            "planted_macro_rc1_smoke": {"ok": True, "normal_probe_rc": 0, "cases": cases8},
+            "s1_receipt": {"ok": True, "prereg_sha256": prereg_sha, "probe_sha256": probe_sha},
+        }
+        ok, errs, _sum = P.validate_node3_s1_receipt_obj(s1, tool_sha, probe_sha, prereg_sha)
+        self.assertTrue(ok, errs)
+        for mut in (
+            lambda d: d.update(host="node2"),
+            lambda d: d.update(prereg_sha256="0" * 64),
+            lambda d: d["scripts"]["tool"].update(sha256="1" * 64),
+            lambda d: d["planted_macro_rc1_smoke"]["cases"][0].update(rc=0),
+            lambda d: d["node3_prebuild"].update(jobs=30),
+        ):
+            d = copy.deepcopy(s1)
+            mut(d)
+            self.assertFalse(P.validate_node3_s1_receipt_obj(d, tool_sha, probe_sha, prereg_sha)[0])
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            bins = {}
+            for nm in (["exl3_lfm3_realprefill_probe", "exl3_lfm3_graph_replay_perf_r1_probe"] +
+                       [f"negp_{m}" for m in PH.PARITY_PLANTED] + [f"neg_{m}" for m in PH.PLANTED]):
+                b = tdp / nm
+                b.write_bytes(b"bin-" + nm.encode())
+                h = hashlib.sha256(b.read_bytes()).hexdigest()
+                bins[nm] = {"rc": 0, "sha256": h, "path": str(b)}
+            nb = {"ok": True, "jobs": 30, "compile_s": 80.0, "prebuild_s": 81.0,
+                  "compile_cmd": "ROCM_PATH=/x BUILD_JOBS=30 python3 tools/exl3_lfm3_graph_replay_perf_r1_phase.py --phase build",
+                  "binaries": bins, "sdk_root": "/x", "hipcc": "/x/bin/hipcc", "gxx": "g++",
+                  "sha256sums": str(tdp / "SHA256SUMS")}
+            okb, errsb, _sum2 = P.validate_node2_build_obj(nb, probe_sha)
+            self.assertTrue(okb, errsb)
+            d = copy.deepcopy(nb)
+            d["binaries"]["exl3_lfm3_graph_replay_perf_r1_probe"]["rc"] = 1
+            self.assertFalse(P.validate_node2_build_obj(d, probe_sha)[0])
+            d = copy.deepcopy(nb)
+            d["binaries"]["exl3_lfm3_graph_replay_perf_r1_probe"]["sha256"] = "2" * 64
+            self.assertFalse(P.validate_node2_build_obj(d, probe_sha)[0])
+
+    def test_phase_has_measure_and_planted(self):
+        src = pathlib.Path(PHASE).read_text()
+        self.assertIn("exl3_lfm3_graph_replay_perf_r1_probe", src)
+        self.assertIn("EXL3_GRAPH_REPLAY_PERF_R1_ISOLATED", src)
+        for macro in A.PLANTED_NEGCTLS:
+            self.assertIn(macro, src)
+
+    def test_gate_receipt_roundtrip_and_mutations(self):
+        g = good_receipt()
+        ok, errs = A.validate_gate_receipt_obj(g)
+        self.assertTrue(ok, errs)
+        gz = copy.deepcopy(g)
+        gz["numeric_parity"].update(token_parity=False, accept_mode="logits_rel", logits_rel=0.0)
+        self.assertTrue(A.validate_gate_receipt_obj(gz)[0])
+        bad = [
+            ("mode", lambda d: d.update(mode="FUNCTIONAL")),
+            ("throughput_claims", lambda d: d.update(throughput_claims=False)),
+            ("node_cap", lambda d: d["graph"].update(node_cap=8192)),
+            ("captured_nodes", lambda d: d["graph"].update(captured_nodes=A.NODE_CAP + 1)),
+            ("eager_bitwise", lambda d: d["graph"].update(eager_vs_replay_bitwise=False)),
+            ("measure_speedup", lambda d: d["measure"].update(speedup_ok=False)),
+            ("measure_hooks", lambda d: d["measure"].update(graph_replay_dequant_calls=1)),
+            ("floor_mean", lambda d: d["gpu_gate_receipt"].update(gpu_busy_pct={"mean": 5.0})),
+            ("floor_flag", lambda d: d["gpu_gate_receipt"].update(flags=["LOW_GPU_UTIL"])),
+            ("isolation_scope", lambda d: d["isolation"].update(phase_scope="measure_only")),
+            ("perf_prompt_sha", lambda d: d["perf_prompt"].update(prompt_sha256="0" * 64)),
+        ]
+        for name, mut in bad:
+            d = copy.deepcopy(g)
+            mut(d)
+            self.assertFalse(A.validate_gate_receipt_obj(d)[0], name)
+
+    def test_probe_receipt_roundtrip(self):
+        M = 13
+        tokens = A.PP_TOKENS * A.PREFILL_REPEATS
+        raw = {
+            "kind": "exl3_lfm3_graph_replay_perf_r1_probe", "ok": True, "checks": 90, "failed": 0,
+            "error": "",
+            "selection": {"pp_tokens": A.PP_TOKENS, "prefill_repeats": A.PREFILL_REPEATS,
+                          "replay_repeats": A.REPLAY_REPEATS, "matrices": M},
+            "prompt": {"ids": list(A.PERF_PROMPT_IDS)},
+            "setup_s": 1.0, "threads": 8,
+            "setup": {"threads": 8, "setup_s": 1.0, "host_pack_load_s": 0.4, "device_load_s": 0.4,
+                      "scheduled_blobs_resolved": M, "scheduled_blob_bytes": 1000,
+                      "scheduled_blob_max_bytes": 100, "prepare_zone_ok": True},
+            "graph": {
+                "ok": True, "capture_safe": True, "node_cap": A.NODE_CAP,
+                "hang_guard_nodes": A.HANG_GUARD_NODES, "chunk_target": A.CHUNK_TARGET,
+                "planned_nodes": (A.DEQUANT_NODES + A.GEMM_NODES) * M, "planned_chunks": 1,
+                "captured_nodes": 3 * M, "nodes_within_cap": True, "node_guard_ok": True,
+                "graph_nodes_query_ok": True, "graph_instantiate_ok": True,
+                "pointer_stability_verified": True, "scheduled_blobs_ok": True,
+                "eager_vs_replay_bitwise": True, "replay_repeat_bitwise": True,
+                "eager_repeat_bitwise": True, "replay_repeats": A.REPLAY_REPEATS, "elapsed_s": 0.2,
+                "capture_zone": {"host_ops_inside_capture": 0, "capture_ops_refused_all": True,
+                                 "capture_safe": True},
+                "hooks": {"eager_dequant_calls": 2 * M, "eager_gemm_calls": 2 * M,
+                          "capture_dequant_calls": M, "capture_gemm_calls": M,
+                          "replay_dequant_calls": 0, "replay_gemm_calls": 0},
+            },
+            "parity": {"matrices": M, "tokens": A.PP_TOKENS, "max_rel": 0.0, "tolerance": 2e-2,
+                       "finite": True, "repeat_bitwise": True, "eager_vs_replay_bitwise": True,
+                       "replay_repeat_bitwise": True, "eager_repeat_bitwise": True,
+                       "dequant_once": True, "dequant_calls_per_matrix_per_pass": 1,
+                       "gemm_calls_per_matrix_per_pass": 1},
+            "measure": {"pp_tokens": A.PP_TOKENS, "prefill_repeats": A.PREFILL_REPEATS,
+                        "tokens": tokens, "eager_s": 1.0, "graph_replay_s": 0.9,
+                        "eager_tok_s": tokens / 1.0, "graph_replay_tok_s": tokens / 0.9,
+                        "speedup": (tokens / 0.9) / (tokens / 1.0),
+                        "min_speedup": A.MIN_SPEEDUP, "speedup_ok": True, "throughput_ok": True,
+                        "eager_dequant_calls": M * A.PREFILL_REPEATS,
+                        "eager_gemm_calls": M * A.PREFILL_REPEATS,
+                        "graph_replay_dequant_calls": 0, "graph_replay_gemm_calls": 0},
+            "negctls": {"ok": True,
+                        "cases": [{"name": n, "ok": True} for n in A.RUNTIME_NEGCTLS]},
+        }
+        ok, errs = A.validate_probe_obj(raw)
+        self.assertTrue(ok, errs)
+        d = copy.deepcopy(raw)
+        d["measure"]["eager_s"] = 0.0
+        self.assertFalse(A.validate_probe_obj(d)[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
