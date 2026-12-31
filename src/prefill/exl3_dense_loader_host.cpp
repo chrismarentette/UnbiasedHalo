@@ -361,6 +361,43 @@ bool exl3_dense_loader_stage_blob(Exl3DenseLoaderHost* host, int64_t layer, Dens
     return true;
 }
 
+bool exl3_dense_loader_stage_device_blob(Exl3DenseLoaderHost* host, int64_t layer, DenseProjectionRole role,
+                                         const uint8_t* device_blob, uint64_t bytes, std::string& err) {
+    err.clear();
+    if (!host || !device_blob) {
+        err = "exl3 dense loader stage_device: null host/device blob";
+        return false;
+    }
+    const DenseLayerBinding* b = find_layer_binding(host, layer);
+    const int ridx = (int) role;
+    if (!b || ridx < 0 || (size_t) ridx >= kDenseProjectionRoles || !b->present[(size_t) ridx]) {
+        err = "exl3 dense loader stage_device: no EXL3 dense layout for layer " + std::to_string(layer) + " role " +
+              dense_projection_role_name(role);
+        return false;
+    }
+    const DenseDequantLayout& lay = b->layouts[(size_t) ridx];
+#if defined(STRATA_NEGCTL_EXL3_DENSE_FULLPATH_SKIP_SHORT_BLOB)
+    if (bytes > lay.blob_bytes) {
+        err = "exl3 dense loader stage_device: staged blob longer than layout";
+        return false;
+    }
+#else
+    if (bytes != lay.blob_bytes) {
+        err = "exl3 dense loader stage_device: staged device bytes " + std::to_string(bytes) + " != layout " +
+              std::to_string(lay.blob_bytes);
+        return false;
+    }
+#endif
+    for (auto& s : host->staged_device) {
+        if (s.layer == layer && s.role == role) {
+            s.name = lay.name; s.ptr = device_blob; s.bytes = bytes;
+            return true;
+        }
+    }
+    host->staged_device.push_back(StagedDeviceDenseBlob{layer, role, lay.name, device_blob, bytes});
+    return true;
+}
+
 bool exl3_dense_loader_scheduled_blob(const Exl3DenseLoaderHost* host, int64_t layer, DenseProjectionRole role,
                                       const uint8_t** blob, uint64_t* bytes, std::string& err) {
     err.clear();
@@ -371,6 +408,13 @@ bool exl3_dense_loader_scheduled_blob(const Exl3DenseLoaderHost* host, int64_t l
         return false;
     }
     const_cast<Exl3DenseLoaderHost*>(host)->scheduled_lookup_calls++;
+    for (const auto& d : host->staged_device) {
+        if (d.layer == layer && d.role == role) {
+            *blob = d.ptr;
+            *bytes = d.bytes;
+            return true;
+        }
+    }
     for (const auto& s : host->staged) {
         if (s.layer == layer && s.role == role) {
             *blob = s.bytes.data();
@@ -402,7 +446,14 @@ bool exl3_dense_loader_resolve_blob(Exl3DenseLoaderHost* host, const char* name,
         err = "exl3 dense loader resolve: matrix '" + std::string(name) + "' missing/ambiguous";
         return false;
     }
-    // Scheduled blob preferred (engine-staged pointer valid through dequant on compute stream).
+    // Scheduled blob preferred (device engine-staged pointer, then host staged copy).
+    for (const auto& d : host->staged_device) {
+        if (d.layer == b->layer && d.role == (DenseProjectionRole) ridx) {
+            *blob = d.ptr;
+            *bytes = d.bytes;
+            return true;
+        }
+    }
     for (const auto& s : host->staged) {
         if (s.layer == b->layer && s.role == (DenseProjectionRole) ridx) {
             *blob = s.bytes.data();

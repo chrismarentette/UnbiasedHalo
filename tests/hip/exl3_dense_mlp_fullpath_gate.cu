@@ -275,6 +275,13 @@ int main(int argc, char** argv) {
             alloc_ok = hip_ok(hipMemcpy(d_blobs[i], blobs[i].data(), blobs[i].size(), hipMemcpyHostToDevice),
                               "copy blob");
     }
+    bool stage_ok = true;
+    for (size_t i = 0; i < roles().size(); ++i) {
+        std::string serr;
+        stage_ok = stage_ok && exl3_dense_loader_stage_device_blob(&dloader, 0, roles()[i].role, d_blobs[i],
+                                                                   blobs[i].size(), serr);
+    }
+    check(stage_ok, "loader host stages device blobs (scheduled device path)");
     const size_t scratch_elems = (size_t) 256 * 128;
     uint16_t* d_inner = nullptr;
     float* d_f32 = nullptr;
@@ -307,14 +314,20 @@ int main(int argc, char** argv) {
             x[(size_t) i] = strata::kernels::f16_from_f32(0.17f * std::sin((float) (i + ch_sel * 37) * 0.23f + 0.4f));
         if (ok) ok = hip_ok(hipMemcpy(d_x, x.data(), x.size() * 2, hipMemcpyHostToDevice), "copy x");
         DenseRunStats st; bool hd = false;
+        const uint8_t *sb_g = nullptr, *sb_u = nullptr, *sb_d = nullptr;
+        uint64_t sbn_g = 0, sbn_u = 0, sbn_d = 0;
+        bool sch_ok = dh.scheduled_dense_blob != nullptr &&
+                      dh.scheduled_dense_blob(dh.ctx, 0, DenseProjectionRole::MlpGate, &sb_g, &sbn_g) &&
+                      dh.scheduled_dense_blob(dh.ctx, 0, DenseProjectionRole::MlpUp, &sb_u, &sbn_u) &&
+                      dh.scheduled_dense_blob(dh.ctx, 0, DenseProjectionRole::MlpDown, &sb_d, &sbn_d);
+        check(sch_ok && sb_g == d_blobs[0] && sb_u == d_blobs[1] && sb_d == d_blobs[2],
+              "loader host scheduled hook returns staged device pointers");
         if (ok) ok = try_dispatch_dense_callsite(&dh, 0, DenseProjectionRole::MlpGate, d_x, d_sg, T, 0, 0, d_wg,
-                                                 (size_t) F * H * 2, stream, dops, &st, &hd, err, d_blobs[0],
-                                                 blobs[0].size());
+                                                 (size_t) F * H * 2, stream, dops, &st, &hd, err, sb_g, sbn_g);
         bool ok_g = ok && hd && st.dequant_calls == 1 && st.gemm_calls == 1;
         check(ok_g, "device gate dispatch dequant-once/GEMM-once [" + err + "]");
         if (ok_g) ok = try_dispatch_dense_callsite(&dh, 0, DenseProjectionRole::MlpUp, d_x, d_su, T, 0, 0, d_wu,
-                                                   (size_t) F * H * 2, stream, dops, &st, &hd, err, d_blobs[1],
-                                                   blobs[1].size());
+                                                   (size_t) F * H * 2, stream, dops, &st, &hd, err, sb_u, sbn_u);
         bool ok_u = ok && hd && st.dequant_calls == 1 && st.gemm_calls == 1;
         check(ok_u, "device up dispatch dequant-once/GEMM-once [" + err + "]");
         if (ok_u) {
@@ -327,8 +340,7 @@ int main(int argc, char** argv) {
         bool ok_d = false;
         if (ok) {
             ok = try_dispatch_dense_callsite(&dh, 0, DenseProjectionRole::MlpDown, d_sh, d_sout, T, 0, 0, d_wd,
-                                             (size_t) H * F * 2, stream, dops, &st, &hd, err, d_blobs[2],
-                                             blobs[2].size());
+                                             (size_t) H * F * 2, stream, dops, &st, &hd, err, sb_d, sbn_d);
             ok_d = ok && hd && st.dequant_calls == 1 && st.gemm_calls == 1;
             check(ok_d, "device down dispatch dequant-once/GEMM-once [" + err + "]");
         }
@@ -346,6 +358,9 @@ int main(int argc, char** argv) {
 
     std::vector<float> dev_out1, dev_out2;
     bool dev1 = false, dev2 = false;
+    int64_t measured_deq = 0, measured_gemm = 0;
+    bool measured_repeat = false;
+    int measured_negctls = 0;
     if (alloc_ok) {
         // run chunks times by resetting counters per chunk; sequences already computed for last chunk x bits
         dctx.dequant_calls = 0; dgctx.calls = 0;
@@ -355,15 +370,16 @@ int main(int argc, char** argv) {
             if (ch == chunks - 1) dev_out1 = tmp;
         }
         const int64_t dq1 = dctx.dequant_calls, gm1 = dgctx.calls;
+        measured_deq = dq1; measured_gemm = gm1;
         dctx.dequant_calls = 0; dgctx.calls = 0;
         dev2 = run_device_sequence(chunks - 1, dev_out2);
         check(dev1 && dev2, "device MLP sequence executes (2 chunks + repeat)");
         check(dq1 == 3 * chunks && gm1 == 3 * chunks,
               "device dequant-once/gemm counts == matrices*chunks (6)");
         check(dctx.dequant_calls == 3 && dgctx.calls == 3, "repeat sequence dequant-once/gemm once per matrix");
-        check(dev_out1.size() == dev_out2.size() &&
-                  std::memcmp(dev_out1.data(), dev_out2.data(), dev_out1.size() * sizeof(float)) == 0,
-              "device repeated sequence bit-identical");
+        measured_repeat = dev_out1.size() == dev_out2.size() &&
+                          std::memcmp(dev_out1.data(), dev_out2.data(), dev_out1.size() * sizeof(float)) == 0;
+        check(measured_repeat, "device repeated sequence bit-identical");
         const double rel = max_rel_vals(dev_out1, host_out);
         device_max_rel = rel;
         check(rel <= 5e-3, "device full MLP output matches host reference max_rel <= 5e-3");
@@ -372,17 +388,18 @@ int main(int argc, char** argv) {
         bad.inner_f16 = d_inner; bad.inner_elems = 16;
         bad.f32_scratch = d_f32; bad.f32_elems = 16;
         const auto& glay = loader.layers[0].layouts[(size_t) DenseProjectionRole::MlpGate];
-        check(!device_dequant_hook(&bad, d_blobs[0], glay, d_inner, stream),
-              "device dequant short scratch refused fail-closed");
+        bool n1 = !device_dequant_hook(&bad, d_blobs[0], glay, d_inner, stream);
+        check(n1, "device dequant short scratch refused fail-closed");
         DeviceDequantCtx good = dctx; good.dequant_calls = 0;
-        check(!device_dequant_hook(&good, nullptr, glay, d_inner, stream),
-              "device dequant null blob refused fail-closed");
-        check(!device_dequant_hook(&good, d_blobs[0], glay, nullptr, stream),
-              "device dequant null output refused fail-closed");
+        bool n2 = !device_dequant_hook(&good, nullptr, glay, d_inner, stream);
+        check(n2, "device dequant null blob refused fail-closed");
+        bool n3 = !device_dequant_hook(&good, d_blobs[0], glay, nullptr, stream);
+        check(n3, "device dequant null output refused fail-closed");
         DenseDequantLayout badlay = glay;
         badlay.matrix.shape.k = 64;
-        check(!device_dequant_hook(&good, d_blobs[0], badlay, d_inner, stream),
-              "device dequant non-128 geometry refused fail-closed");
+        bool n4 = !device_dequant_hook(&good, d_blobs[0], badlay, d_inner, stream);
+        check(n4, "device dequant non-128 geometry refused fail-closed");
+        measured_negctls = (n1 ? 1 : 0) + (n2 ? 1 : 0) + (n3 ? 1 : 0) + (n4 ? 1 : 0);
     }
     const bool ok = g_fails == 0;
     std::printf("exl3_dense_mlp_fullpath_gate: %d checks, %d failed, dequant_calls=%lld gemm_calls=%lld\n",
@@ -394,8 +411,10 @@ int main(int argc, char** argv) {
               << " \"ok\": " << (ok ? "true" : "false") << ",\n \"checks\": " << g_checks
               << ",\n \"failed\": " << g_fails << ",\n \"max_rel\": " << device_max_rel
               << ",\n \"matrices\": 3,\n \"chunks\": " << chunks << ",\n \"dequant_calls\": "
-              << (3 * chunks) << ",\n \"gemm_calls\": " << (3 * chunks)
-              << ",\n \"repeat_bitwise\": true,\n \"device_threshold\": 0.005,\n \"negctls\": 4\n}\n";
+              << measured_deq << ",\n \"gemm_calls\": " << measured_gemm
+              << ",\n \"repeat_bitwise\": " << (measured_repeat ? "true" : "false")
+              << ",\n \"device_threshold\": 0.005,\n \"negctls\": " << measured_negctls
+              << ",\n \"negctls_ok\": " << (measured_negctls == 4 ? "true" : "false") << "\n}\n";
         }
     }
     if (stream) { hipError_t e = hipStreamDestroy(stream); (void) e; }

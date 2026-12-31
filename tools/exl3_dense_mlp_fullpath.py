@@ -211,6 +211,10 @@ def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
             errs.append(f"device max_rel {r!r} > {THRESHOLDS['device_vs_host_max_rel']}")
         if dev.get("repeat_bitwise") is not True:
             errs.append("device repeat_bitwise must be true")
+        if not isinstance(dev.get("negctls"), int) or isinstance(dev.get("negctls"), bool) or dev.get("negctls") < 4:
+            errs.append("device negctls < 4")
+        if dev.get("negctls_ok") is not True:
+            errs.append("device negctls_ok must be true")
         out = _check_counts("device", dev, "dequant_calls", "gemm_calls")
         if isinstance(out, tuple):
             errs.extend(out[0])
@@ -303,7 +307,8 @@ def dry_run_plan() -> dict:
         "frozen_gate_receipt_schema": {
             "host_parity": ["ok", "dequant_max_rel", "gemm_max_rel", "dequant_once", "repeat_bitwise",
                             "matrices", "chunks", "dequant_calls", "gemm_calls"],
-            "device": ["ok", "max_rel", "repeat_bitwise", "matrices", "chunks", "dequant_calls", "gemm_calls"],
+            "device": ["ok", "max_rel", "repeat_bitwise", "matrices", "chunks", "dequant_calls", "gemm_calls",
+                       "negctls", "negctls_ok"],
             "real_lfm3_subset": ["ok", "skipped", "reason?", "max_dequant_rel", "max_gemm_rel",
                                  "repeat_bitwise", "matrices", "chunks", "dequant_calls", "gemm_calls"],
             "fail_closed_negctls": ["ok", "all_rc1", "runtime[{name,ok}]", "planted[{name,rc,ok}]"],
@@ -415,7 +420,7 @@ def phase_prevalidate() -> int:
             "planted": [{"name": n, "rc": 1, "ok": True} for n in PLANTED_NEGCTLS],
         },
         "device": {"ok": True, "max_rel": 0.0, "repeat_bitwise": True, "matrices": 3, "chunks": 1,
-                   "dequant_calls": 3, "gemm_calls": 3},
+                   "dequant_calls": 3, "gemm_calls": 3, "negctls": 4, "negctls_ok": True},
         "real_lfm3_subset": {"ok": True, "skipped": True, "reason": "W1 pack absent; no download"},
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},

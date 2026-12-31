@@ -441,17 +441,26 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < w.size(); ++i) w[i] = strata::kernels::f16_from_f32(0.09f * std::cos((float) i * 1.7f));
         std::vector<float> y_ref((size_t) Tn * Nn), y((size_t) Tn * Nn);
         baseline_proj(x.data(), w.data(), y_ref.data(), Tn, Nn, Kn);
-        // Partial-family: binding only MLP; attention role inactive -> dense_callsite_role_active false -> fallback.
+        // Partial-family: binding only MLP; attention role inactive -> prefill dense_proj gate falls back
+        // bit-identically to baseline with EXL3 hooks untouched (call only when dense_callsite_role_active).
         DenseLayerBinding partial = loader.layers[0];
         partial.present[(size_t) DenseProjectionRole::AttnQ] = false;
         Exl3DensePrefillHost hp = host;
         hp.layers = &partial;
         Exl3EngineOps ops3; CpuGemmCtx g3; ops3.ctx = &g3; ops3.gemm_f16 = &cpu_gemm;
         DenseRunStats st; bool handled = true; std::string e;
-        const bool active = dense_callsite_role_active(&partial, DenseProjectionRole::AttnQ);
-        const bool ok_call = !active &&
-            (handled = false, baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn), true);
-        (void) ok_call; (void) hp; (void) ops3; (void) st; (void) e; (void) active;
+        const bool active_q = dense_callsite_role_active(&partial, DenseProjectionRole::AttnQ);
+        bool call_ok = true;
+        if (!active_q) {
+            handled = false;
+            baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn);
+        } else {
+            call_ok = try_dispatch_dense_callsite(&hp, 0, DenseProjectionRole::AttnQ, x.data(), y.data(), Tn, 0, 0,
+                                                  w16.data(), w16.size() * 2u, nullptr, ops3, &st, &handled, e);
+        }
+        check(call_ok && !active_q && !handled && g3.calls == 0 &&
+                  std::memcmp(y.data(), y_ref.data(), y.size() * sizeof(float)) == 0,
+              "partial-family inactive attention role falls back bit-identical with EXL3 hooks untouched");
         // Default-off/absent-role fallback semantics at callsite level: non-EXL3 layer1 host says false.
         Exl3DenseLoaderHost loader_n = loader;
         Exl3DensePrefillHost hn = make_exl3_dense_loader_host_hooks(&loader_n);
@@ -508,7 +517,7 @@ int main(int argc, char** argv) {
         p = pack;
         strata::exl3load::Exl3DenseDesc mix;
         mix.name = "model.layers.0.mlp.shared_expert.down_proj.weight"; mix.dtype = "F16";
-        mix.rows = 128; mix.cols = 256; mix.shape = {128, 256}; mix.blob_bytes = 64; mix.bytes.resize(64, 0x22);
+        mix.rows = 128; mix.cols = 256; mix.shape = {128, 256}; mix.blob_offset = 0; mix.blob_bytes = 64;
         p.dense.push_back(mix);
         ok = !exl3_dense_fullpath_check_mixed(p, 0, err) && !build_exl3_dense_loader_host(p, {{0, geom}}, h, err);
         record("mixed_layout", ok);
@@ -552,15 +561,13 @@ int main(int argc, char** argv) {
         Exl3DensePrefillHost mh = host; mh.resolve_dense = nullptr;
         ok = !validate_dense_prefill_host(mh, err);
         record("missing_hooks", ok);
-        // non128_or_halfstep (helper detects half-step; also check geometry non-128 via helper)
+        // non128_or_halfstep (helper detects half-step; non-128 geometry axis must also be refused)
         p = pack;
         for (auto& m : p.matrices) if (m.name == kGate) { m.k2 = 3; m.type_id = strata::exl3load::exl3_type_id(2, 3); break; }
-        DenseDequantLayout lay_k;
+        const DenseProjectionGeometry non128_geom{96, 256, 128, 256};
         ok = !exl3_dense_fullpath_check_half_step(p, 0, err) &&
-             !exl3_dense_fullpath_check_geometry(DenseProjectionRole::MlpGate,
-                                                 DenseProjectionGeometry{128, 256, 128, 256},
+             !exl3_dense_fullpath_check_geometry(DenseProjectionRole::MlpGate, non128_geom,
                                                  loader.layers[0].layouts[(size_t) DenseProjectionRole::MlpGate], err);
-        (void) lay_k;
         record("non128_or_halfstep", ok);
         // malformed_host (non-EXL3 layer malformed hooks must fail closed in callsite validation)
         Exl3DensePrefillHost badh = host;
