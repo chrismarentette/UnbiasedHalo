@@ -30,12 +30,12 @@ planted-macro rc1 smoke + node2 compile jobs reported for pack-queue.
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3.py` | `9b88ccb2db885099271e778830f263c7a6352c406a7e434fd52a2ac3f9de5fb7` |
+| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3.py` | `66001c240708f671766cf0d3805ceb0346a2f8d6c1fcd9f7b2de3cefb57ea87c` |
 | `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_probe.cu` | `8263987e53a32de574cf4c32e5dc06c777290ebda58facb90aaf26ba9c69237a` |
 | `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_phase.py` | `1808f8f0d52407598ced1c848e540e8c6d3e6a04fa96403326980a0c48bb0093` |
-| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg.py` | `ae77e3005967891462f602e66053edd8e60eb30919a8962d15847dd037ace133` |
-| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate.py` | `b5e92a713066ecbeb70d819c2bd249684e932013b39d671d88aa388953ac61eb` |
-| `tools/test_exl3_lfm3_graph_replay_cached_decode_perf_r3.py` | `d506366488e4a88bb0bc3b4eb32d3d5e6ca7e328119acc3ac3b7d159098ccbaf` |
+| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg.py` | `4ce0e3d09b2756aff696397195830177c55227f07dbcec42ea4589616e438420` |
+| `tools/exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate.py` | `4dab08fbcc8b5db874c785084739341675a857cb8b2d50312f3ba9db820df54d` |
+| `tools/test_exl3_lfm3_graph_replay_cached_decode_perf_r3.py` | `ac9594b16d394fccfeee73766b4717349053b96b7fb0963126cf719ee2a2e3b8` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |

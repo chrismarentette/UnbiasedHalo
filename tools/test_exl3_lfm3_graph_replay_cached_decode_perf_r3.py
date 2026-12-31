@@ -21,7 +21,7 @@ import exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate as P  # noqa: E4
 import exl3_lfm3_graph_replay_cached_decode_perf_r3_phase as PH  # noqa: E402
 import exl3_lfm3_graph_replay_cached_decode_perf_r3_prereg as DR  # noqa: E402
 
-ASSEMBLER_NEGCTL_CASES = 23
+ASSEMBLER_NEGCTL_CASES = 24
 
 
 def cached_block(M, tokens):
@@ -132,6 +132,7 @@ def good_receipt():
             "finite_exl3": True, "finite_bf16": True, "repeat_bitwise": True,
             "matrices": M, "expected_matrices": M, "dequant_calls": M, "gemm_calls": M,
             "scheduled_rows": 4, "tokens_exl3": [1, 2, 3, 4, 5], "tokens_bf16": [1, 2, 3, 4, 5],
+            "setup_s": 1.0, "threads": 8,
             "probe_negctls": {
                 "ok": True,
                 "runtime": [{"name": n, "ok": True} for n in B.RUNTIME_NEGCTLS],
@@ -158,6 +159,7 @@ def good_receipt():
                              "gpu_active_ratio": 0.9, "flags": []},
         "outer_gpu_gate_receipt": f"{A.EXPECTED_GATE}--driver-all.json",
         "outer_gpu_gate_receipt_role": A.OUTER_ROLE,
+        "driver_self_check": {"ok": True, "errors": []},
     }
 
 
@@ -237,7 +239,6 @@ def _synthetic_inputs():
         "probe_negctls": {
             "ok": True,
             "runtime": [{"name": n, "ok": True} for n in B.RUNTIME_NEGCTLS],
-            "planted": [{"name": n, "rc": 1, "ok": True} for n in B.PLANTED_NEGCTLS],
         },
     }
     par = {
@@ -341,6 +342,16 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
         self.assertIn("host_role", src)
         self.assertIn('"graph_steps": probe_g.get("graph_steps")', src)
         self.assertIn("driver_self_check", src)
+        self.assertIn("V.REQUIRED_RECEIPT_PATHS", src)
+        self.assertIn("V.REQUIRED_PHASE_PATHS", src)
+        self.assertNotIn("ASSEMBLY_REC_GROUPS", src)
+        self.assertNotIn("ASSEMBLY_INPUT_GROUPS", src)
+        vsrc = pathlib.Path(TOOL).read_text()
+        self.assertIn("REQUIRED_RECEIPT_PATHS = {", vsrc)
+        self.assertIn("REQUIRED_PHASE_PATHS = {", vsrc)
+        self.assertIn("missing_required_paths(rec, REQUIRED_RECEIPT_PATHS)", vsrc)
+        self.assertEqual(len(DR.assembly_contract_groups()),
+                         len(A.REQUIRED_RECEIPT_PATHS) + len(A.REQUIRED_PHASE_PATHS))
         self.assertIn("node3_s1_receipt_sha_bound", pathlib.Path(
             os.path.join(ROOT, "tools", "exl3_lfm3_graph_replay_cached_decode_perf_r3_prevalidate.py")).read_text())
         self.assertIn("node2_build_outputs_ok", pathlib.Path(
@@ -454,13 +465,26 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
             self.assertFalse(A.validate_gate_receipt_obj(d)[0], name)
 
     def test_driver_self_check_catches_missing_graph_steps(self):
-        ok = DR.driver_self_check({"graph": {"graph_steps": 4}, "cached": {"graph_steps": 4}}, A)
+        base = {
+            "graph": {"graph_steps": 4}, "cached": {"graph_steps": 4},
+            "numeric_parity": {"probe_negctls": {
+                "runtime": [{"name": n, "ok": True} for n in B.RUNTIME_NEGCTLS],
+                "planted": [{"name": n, "rc": 1, "ok": True} for n in B.PLANTED_NEGCTLS],
+            }},
+        }
+        ok = DR.driver_self_check(base, A)
         self.assertTrue(ok["ok"], ok)
-        missing = DR.driver_self_check({"graph": {}, "cached": {"graph_steps": 4}}, A)
+        missing = copy.deepcopy(base)
+        missing["graph"] = {}
+        missing = DR.driver_self_check(missing, A)
         self.assertFalse(missing["ok"])
         self.assertTrue(any("graph.graph_steps" in e for e in missing["errors"]))
-        bad_cached = DR.driver_self_check({"graph": {"graph_steps": 4}, "cached": {}}, A)
-        self.assertFalse(bad_cached["ok"])
+        bad_cached = copy.deepcopy(base)
+        bad_cached["cached"] = {}
+        bad_planted = copy.deepcopy(base)
+        bad_planted["numeric_parity"]["probe_negctls"]["planted"] = []
+        self.assertFalse(DR.driver_self_check(bad_cached, A)["ok"])
+        self.assertFalse(DR.driver_self_check(bad_planted, A)["ok"])
 
     def test_assembler_contract_fixture_and_negatives(self):
         cases = [
@@ -496,6 +520,8 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
             ("parity_phase", lambda d: d["par"]["prefill"].pop("finite_exl3"),
              "numeric_parity.finite_exl3"),
             ("planted_phase", lambda d: d["pl"].pop("planted"), "planted_phase.planted"),
+            ("planted_phase_parity",
+             lambda d: d["pl"].pop("parity_planted"), "planted_phase.parity_planted"),
             ("parity_probe_negctls",
              lambda d: d["par"]["prefill"]["probe_negctls"].pop("runtime"),
              "parity_phase.prefill.probe_negctls.runtime"),
@@ -520,6 +546,12 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
             self.assertEqual(contract["blocks_validated"], len(DR.assembly_contract_groups()))
             self.assertEqual(contract["missing_paths"], [])
             self.assertEqual(rec["validation_errors"], [])
+            self.assertEqual(
+                [x["name"] for x in rec["numeric_parity"]["probe_negctls"]["planted"]],
+                list(B.PLANTED_NEGCTLS))
+            self.assertEqual(
+                [x["name"] for x in rec["graph"]["probe_negctls"]["planted"]],
+                list(A.PLANTED_NEGCTLS))
             vok, verrs = A.validate_gate_receipt_obj(rec)
             self.assertTrue(vok, verrs)
             for name, mut, expected in cases:
