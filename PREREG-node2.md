@@ -1,8 +1,11 @@
 # FROZEN PREREG-node2 UnbiasedHalo `ea35cb-dense-mlp-fullpath` [Dense-EXL3 MLP full-path integration]
 
 Status: **FROZEN PREREG for implementation card `bc7a5a` (exl3-dense-mlp-fullpath-impl); implementation landed on node3
-(light edits only, NO node3 compile); NOT RUN on node2 (BUILD/GPU/prevalidation later).**  Branch
-`feat/bc7a5a-mlp-fullpath-impl` off main `382e7ef58` (includes spec/PREREG `d5ded95dc`); worktree
+(light edits only, NO node3 compile); NOT RUN on node2 (BUILD/GPU/prevalidation later).**  Current post-P1/P2-fix tree:
+branch `feat/exl3-review-p1-fixes` off main `1e8d80327`, worktree
+`/home/ctmar/work/wt/unbiased-halo/exl3-review-p1-fixes`, scratch
+`/home/ctmar/scratch/unbiased-halo/exl3-review-p1-fixes`; merged checkout default `/home/ctmar/work/UnbiasedHalo`.
+Historical implementation header (superseded): branch `feat/bc7a5a-mlp-fullpath-impl` off main `382e7ef58`; worktree
 `/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl`; scratch
 `/home/ctmar/scratch/unbiased-halo/bc7a5a-mlp-fullpath-impl`.  No `.codegraph/` (targeted `rg`/reads).  This card implements the
 dense-EXL3 MLP full-path integration per `docs/EXL3_DENSE_MLP_FULLPATH_SPEC.md` (loader host + scheduled/device blobs,
@@ -22,8 +25,8 @@ of node2 execution on node3.
 | `tests/prefill/exl3_dense_callsite_test.cpp` | `9677d206e64f6c6f91c9dceb8b30a94a8b9302d829151251f83b291d2c22c219` |
 | `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
 | `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
-| `tools/exl3_dense_mlp_fullpath.py` | `3120c0484cb8a396845bd6156ff6ac15d8c32d16fceb95ba3034deb02c54d5ee` |
-| `tools/test_exl3_dense_mlp_fullpath.py` | `ea2999b0213444f76b0cdba099291d2d20739cd822a16d5c15749608b85bf28d` |
+| `tools/exl3_dense_mlp_fullpath.py` | `433fba9252a280c326563f784c42bb8eca1f218740d674d263deb15532ed6ccb` |
+| `tools/test_exl3_dense_mlp_fullpath.py` | `46af8ea004f04dfca9169662c39328ff7952c00d848f8ab3426bfe625413f74b` |
 | `include/strata/prefill/exl3_dense_loader_host.hpp` | `204b8c01d6907bb6c0bc1cd5adfcf5b5e748f78074a038bbc1811bc90a171ce6` |
 | `src/prefill/exl3_dense_loader_host.cpp` | `aa1ca3550a33390ff51caa42f783c21aa2d1c494053ac51cfd62930d155665e9` |
 | `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `9fcfb27401db1df12dd34a1e3f750fefdfa5276be657b27ac900251ee08f5e38` |
@@ -82,8 +85,11 @@ of node2 execution on node3.
   - `non_exl3_bit_identical:true`; `switches:{pass:true, registered:852, ceiling:852}`;
     `doc_citations:{pass:true}`; `prevalidation:{ok:true, admission_ready:true, compile_mode:"full_compile",
     script_sha256:<64hex == current tools/exl3_dense_mlp_fullpath_prereg.py sha256>,
-    prereg_sha256:<64hex == current PREREG-node2.md sha256>, source_identity:{<all 22 §1 file rows>:<current sha256>},
-    binaries:{...}}` (stale driver/PREREG/source identity rejected fail-closed; validator compares to live tree);
+    driver_sha256:<64hex == script_sha256 == live driver sha>, prereg_sha256:<64hex == current PREREG-node2.md sha256>,
+    source_identity:{<all 22 §1 file rows>:<current sha256>}, binaries:{<exactly the 11 expected compiled binary
+    names: exl3_dense_mlp_fullpath_test, exl3_dense_mlp_fullpath_gate, exl3_dense_lfm3_subset_probe, neg_<8 planted
+    macros> each 64-hex>}}` (stale driver/PREREG/source identity or missing/null/wrong-shape/stale-binary hashes
+    rejected fail-closed; validator compares to live tree and enforces exact binary key set);
     `gpu_gate_receipt:{exit_code:0, samples_n>=1, psi_mem_avg10_max<=5.0, mem_available_min_gib>=2.0}` (embedded inner
     `exl3-dense-mlp-fullpath--gate.json` receipt; outer wrapper receipt name recorded in `outer_gpu_gate_receipt`
     must be exactly `exl3-dense-mlp-fullpath--functional-all.json` or `exl3-dense-mlp-fullpath--driver-all.json`;
@@ -164,9 +170,11 @@ teardown `/tmp/exl3_dense_mlp_fullpath_*` unless `--keep-work`; receipts under `
   scheduled hook returns staged device pointers, no host ptr passed to device hook).
 - Host/device swiglu uses the exact production `swiglu_pair_kernel` expression
   `f16_sat(a / (1 + exp(-a)) * u)` (host CPU reference uses float exp; device uses `__expf`); no arithmetic change
-  in prefill (`swiglu_pair` itself untouched). Host + callsite partial-family tests now use a non-tautological
-  distinct native sentinel callback through the per-role gate (inactive role -> native path only, zero EXL3 hook
-  calls) and additionally assert a direct callsite call on an inactive role fails closed (no silent fallback).
+  in prefill (`swiglu_pair` itself untouched). Host + callsite partial-family tests are no longer self-compares:
+  the test mirrors the per-role gate predicate and branches to a distinct test-side native sentinel output
+  (inactive role -> test-side native branch only, zero EXL3 hook calls) and separately asserts a direct production
+  `try_dispatch_dense_callsite` call on an inactive role fails closed (no silent fallback). Compiled production
+  prefill `dense_proj` callback coverage remains backlog.
 - Device dense dequant API validates layout offsets/blob_bytes vs canonical `[suh|svh|trellis]` bounds before any
   pointer arithmetic and counts `dequant_calls` only on successful launch; loader host hook likewise counts only
   success. Loader host rejects cross-layer matrix blob-span overlap. Device gate exercises 9 negctls including

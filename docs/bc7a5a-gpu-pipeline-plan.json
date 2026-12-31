@@ -1,10 +1,10 @@
 {
   "schema": "gpu_pipeline.plan/v1",
-  "script_root": "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo}",
+  "script_root": "${BC7A5A_ROOT:-/home/ctmar/work/UnbiasedHalo}",
   "execution": {
     "receipts_dirs": [
       "/home/ctmar/scratch/house/prevalidation/bc7a5a",
-      "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo}/deploy/prevalidation/receipts"
+      "${BC7A5A_ROOT:-/home/ctmar/work/UnbiasedHalo}/deploy/prevalidation/receipts"
     ],
     "gate_out": "/home/ctmar/scratch/house/node2-gpu-gates",
     "remote_run_root": "/home/ctmar/scratch/house/gpu-pass-runs"

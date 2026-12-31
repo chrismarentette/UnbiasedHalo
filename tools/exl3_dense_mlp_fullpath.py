@@ -89,6 +89,12 @@ PLANTED_NEGCTLS = [
     "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_SKIP_HOST_VALIDATE",
     "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_ALLOW_HALFSTEP",
 ]
+# Exact compiled-binary set produced by the implementation BUILD/prevalidate driver (3 gates/probe + 8 planted).
+EXPECTED_BINARIES = [
+    "exl3_dense_mlp_fullpath_test",
+    "exl3_dense_mlp_fullpath_gate",
+    "exl3_dense_lfm3_subset_probe",
+] + [f"neg_{m}" for m in PLANTED_NEGCTLS]
 VALIDATOR_VERSION = "exl3-dense-mlp-fullpath-prevalidate-v2"
 
 
@@ -340,6 +346,10 @@ def validate_prevalidation_binding(pv, expected_sha: str | None = None, prereg_s
         errs.append("prevalidation script_sha256 invalid")
     elif not want_driver or pv["script_sha256"] != want_driver:
         errs.append(f"prevalidation script_sha256 stale/mismatch: got {pv.get('script_sha256')} expected {want_driver}")
+    if not _hex64(pv.get("driver_sha256")):
+        errs.append("prevalidation driver_sha256 missing/invalid")
+    elif not want_driver or pv["driver_sha256"] != want_driver or pv["driver_sha256"] != pv.get("script_sha256"):
+        errs.append("prevalidation driver_sha256 stale/mismatch vs live driver/script_sha256")
     want_prereg = prereg_sha if prereg_sha is not None else (sha256_file(PREREG) if PREREG.is_file() else "")
     if pv.get("prereg_sha256") != want_prereg or not _hex64(pv.get("prereg_sha256")):
         errs.append("prevalidation prereg_sha256 stale/mismatch")
@@ -357,6 +367,16 @@ def validate_prevalidation_binding(pv, expected_sha: str | None = None, prereg_s
         extra = sorted(set(src) - set(PREREG_IDENTITY_FILES))
         if extra:
             errs.append(f"prevalidation source_identity has unexpected rows: {extra}")
+    bins = pv.get("binaries")
+    if not isinstance(bins, dict):
+        errs.append("prevalidation binaries missing/not object")
+    else:
+        for name in EXPECTED_BINARIES:
+            if not _hex64(bins.get(name)):
+                errs.append(f"prevalidation binary sha missing/invalid: {name}")
+        extra = sorted(set(bins) - set(EXPECTED_BINARIES))
+        if extra:
+            errs.append(f"prevalidation binaries has unexpected entries: {extra}")
     return (not errs), errs
 
 
@@ -499,8 +519,9 @@ def phase_prevalidate() -> int:
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},
         "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
-                          "script_sha256": expected_driver_sha(),
-                          "prereg_sha256": sha256_file(PREREG), "source_identity": base},
+                          "script_sha256": expected_driver_sha(), "driver_sha256": expected_driver_sha(),
+                          "prereg_sha256": sha256_file(PREREG), "source_identity": base,
+                          "binaries": {n: "9" * 64 for n in EXPECTED_BINARIES}},
         "gpu_gate_receipt": {"exit_code": 0, "samples_n": 2, "psi_mem_avg10_max": 0.1,
                              "mem_available_min_gib": 50.0},
         "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--driver-all.json",
@@ -542,6 +563,30 @@ def phase_prevalidate() -> int:
         bad = json.loads(json.dumps(good))
         bad["prevalidation"].pop("source_identity")
         add("missing_prevalidation_source_identity_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"].pop("binaries")
+        add("missing_prevalidation_binaries_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"] = None
+        add("null_prevalidation_binaries_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"] = {"x": 123}
+        add("wrong_shape_prevalidation_binaries_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"][EXPECTED_BINARIES[0]] = "0" * 63
+        add("stale_binary_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"].pop(EXPECTED_BINARIES[-1])
+        add("missing_expected_binary_key_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"]["extra_binary"] = "d" * 64
+        add("extra_binary_key_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["driver_sha256"] = "a" * 64
+        add("stale_prevalidation_driver_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"].pop("driver_sha256")
+        add("missing_prevalidation_driver_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
         bad = json.loads(json.dumps(good))
         bad["outer_gpu_gate_receipt"] = "arbitrary-wrapper.json"
         add("arbitrary_outer_receipt_refused", validate_gate_receipt_obj(bad)[0] is False)

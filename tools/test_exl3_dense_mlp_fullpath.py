@@ -33,9 +33,10 @@ def good_receipt():
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},
         "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
-                          "script_sha256": F.expected_driver_sha(),
+                          "script_sha256": F.expected_driver_sha(), "driver_sha256": F.expected_driver_sha(),
                           "prereg_sha256": F.sha256_file(F.PREREG),
-                          "source_identity": F.compute_source_identity()},
+                          "source_identity": F.compute_source_identity(),
+                          "binaries": {n: "9" * 64 for n in F.EXPECTED_BINARIES}},
         "gpu_gate_receipt": {"exit_code": 0, "samples_n": 2, "psi_mem_avg10_max": 0.1,
                              "mem_available_min_gib": 50.0},
         "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--driver-all.json",
@@ -53,6 +54,7 @@ class FullpathPlanTests(unittest.TestCase):
         for rel in F.BASELINE_FILES:
             self.assertTrue(plan["baseline_sha256"][rel], rel)
         self.assertIn("device-tiny", " ".join(plan["phases"]))
+        self.assertEqual(len(F.EXPECTED_BINARIES), 11)
 
     def test_validator_roundtrip_falsy_zero_and_negctls(self):
         g = good_receipt()
@@ -113,6 +115,14 @@ class FullpathPlanTests(unittest.TestCase):
                     {F.PREREG_IDENTITY_FILES[-1]: "c" * 64}),
                 lambda d: d["prevalidation"].pop("source_identity"),
                 lambda d: d["prevalidation"].pop("prereg_sha256"),
+                lambda d: d["prevalidation"].pop("binaries"),
+                lambda d: d["prevalidation"].update(binaries=None),
+                lambda d: d["prevalidation"].update(binaries={"x": 123}),
+                lambda d: d["prevalidation"]["binaries"].update({F.EXPECTED_BINARIES[0]: "0" * 63}),
+                lambda d: d["prevalidation"]["binaries"].pop(F.EXPECTED_BINARIES[-1]),
+                lambda d: d["prevalidation"]["binaries"].update({"extra_binary": "d" * 64}),
+                lambda d: d["prevalidation"].update(driver_sha256="a" * 64),
+                lambda d: d["prevalidation"].pop("driver_sha256"),
                 lambda d: d.update(outer_gpu_gate_receipt="arbitrary-wrapper.json"),
                 lambda d: d.pop("outer_gpu_gate_receipt"),
                 lambda d: d["gpu_gate_receipt"].update(psi_mem_avg10_max=6.0),
