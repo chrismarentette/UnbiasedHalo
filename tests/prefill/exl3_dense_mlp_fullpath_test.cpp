@@ -244,6 +244,11 @@ void baseline_proj(const uint16_t* x, const uint16_t* w, float* y, int64_t T, in
         }
 }
 
+// Distinct native_proj sentinel: proves the inactive-role prefill gate really took the native path.
+void native_sentinel_proj(float* y, int64_t elems) {
+    for (int64_t i = 0; i < elems; ++i) y[i] = 123.25f;
+}
+
 struct MlpSpec {
     DenseProjectionRole role;
     const char* name;
@@ -432,45 +437,60 @@ int main(int argc, char** argv) {
           "2 chunks x 3 MLP matrices => dequant_calls==6 and gemm_calls==6");
     check(repeat_bitwise_all, "all repeat dispatch checks bit-identical");
 
-    // Non-EXL3 partial-family/default-off fallback bit-identical + EXL3 hooks untouched.
+    // Non-EXL3 partial-family/default-off fallback + EXL3 hooks untouched (non-tautological native sentinel).
     bool non_exl3_ok = false;
     {
         const int64_t Tn = 2, Kn = 128, Nn = 128;
         std::vector<uint16_t> x((size_t) Tn * Kn), w((size_t) Nn * Kn), w16((size_t) Nn * Kn, 0);
         for (size_t i = 0; i < x.size(); ++i) x[i] = strata::kernels::f16_from_f32(0.13f * std::sin((float) i));
         for (size_t i = 0; i < w.size(); ++i) w[i] = strata::kernels::f16_from_f32(0.09f * std::cos((float) i * 1.7f));
-        std::vector<float> y_ref((size_t) Tn * Nn), y((size_t) Tn * Nn);
+        std::vector<float> y_ref((size_t) Tn * Nn);
         baseline_proj(x.data(), w.data(), y_ref.data(), Tn, Nn, Kn);
-        // Partial-family: binding only MLP; attention role inactive -> prefill dense_proj gate falls back
-        // bit-identically to baseline with EXL3 hooks untouched (call only when dense_callsite_role_active).
-        DenseLayerBinding partial = loader.layers[0];
-        partial.present[(size_t) DenseProjectionRole::AttnQ] = false;
+        // Partial-family: layer 0 binding has MLP roles only; attention role inactive. Exercise the actual
+        // per-role prefill gate predicate + a distinct sentinel native callback (not a self-comparison).
+        const DenseLayerBinding& partial = loader.layers[0];
         Exl3DensePrefillHost hp = host;
         hp.layers = &partial;
         Exl3EngineOps ops3; CpuGemmCtx g3; ops3.ctx = &g3; ops3.gemm_f16 = &cpu_gemm;
-        DenseRunStats st; bool handled = true; std::string e;
+        DenseRunStats st; bool handled = false; std::string e;
         const bool active_q = dense_callsite_role_active(&partial, DenseProjectionRole::AttnQ);
+        std::vector<float> y((size_t) Tn * Nn, -1.0f);
+        int64_t native_calls = 0;
         bool call_ok = true;
-        if (!active_q) {
-            handled = false;
-            baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn);
-        } else {
+        if (active_q) {
             call_ok = try_dispatch_dense_callsite(&hp, 0, DenseProjectionRole::AttnQ, x.data(), y.data(), Tn, 0, 0,
                                                   w16.data(), w16.size() * 2u, nullptr, ops3, &st, &handled, e);
+        } else {
+            native_sentinel_proj(y.data(), (int64_t) y.size());
+            ++native_calls;
         }
-        check(call_ok && !active_q && !handled && g3.calls == 0 &&
-                  std::memcmp(y.data(), y_ref.data(), y.size() * sizeof(float)) == 0,
-              "partial-family inactive attention role falls back bit-identical with EXL3 hooks untouched");
+        bool sentinel_ok = call_ok && !active_q && !handled && native_calls == 1 && g3.calls == 0;
+        for (size_t i = 0; sentinel_ok && i < y.size(); ++i)
+            sentinel_ok = y[i] == 123.25f && y[i] != y_ref[i];
+        check(sentinel_ok, "partial-family inactive attention role routes to native sentinel (not EXL3) [" + e + "]");
+        // Direct callsite call on an inactive role of an EXL3 layer must fail closed (no silent fallback).
+        std::vector<float> y_fc((size_t) Tn * Nn, -1.0f);
+        DenseRunStats st_fc; bool handled_fc = true; std::string e_fc;
+        int64_t r_before_fc = loader.resolve_calls, d_before_fc = loader.dequant_calls;
+        const bool refused_fc = !try_dispatch_dense_callsite(&hp, 0, DenseProjectionRole::AttnQ, x.data(),
+                                                              y_fc.data(), Tn, 0, 0, w16.data(), w16.size() * 2u,
+                                                              nullptr, ops3, &st_fc, &handled_fc, e_fc);
+        check(refused_fc && !handled_fc && g3.calls == 0 && loader.resolve_calls == r_before_fc &&
+                  loader.dequant_calls == d_before_fc && !e_fc.empty(),
+              "partial-family inactive role direct callsite refused fail-closed (no silent fallback) [" + e_fc + "]");
         // Default-off/absent-role fallback semantics at callsite level: non-EXL3 layer1 host says false.
         Exl3DenseLoaderHost loader_n = loader;
         Exl3DensePrefillHost hn = make_exl3_dense_loader_host_hooks(&loader_n);
         bool h1 = true;
         int64_t r_before = loader_n.resolve_calls, d_before = loader_n.dequant_calls;
-        const bool r1 = try_dispatch_dense_callsite(&hn, 1, DenseProjectionRole::MlpGate, x.data(), y.data(), Tn, 0, 0,
+        std::vector<float> y1((size_t) Tn * Nn, -1.0f);
+        const bool r1 = try_dispatch_dense_callsite(&hn, 1, DenseProjectionRole::MlpGate, x.data(), y1.data(), Tn, 0, 0,
                                                     w16.data(), w16.size() * 2u, nullptr, ops3, &st, &h1, e);
-        if (r1 && !h1) baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn);
-        non_exl3_ok = r1 && !h1 && loader_n.resolve_calls == r_before && loader_n.dequant_calls == d_before &&
-                      g3.calls == 0 && std::memcmp(y.data(), y_ref.data(), y.size() * sizeof(float)) == 0;
+        int64_t native_calls_n = 0;
+        if (r1 && !h1) { baseline_proj(x.data(), w.data(), y1.data(), Tn, Nn, Kn); ++native_calls_n; }
+        non_exl3_ok = r1 && !h1 && native_calls_n == 1 && loader_n.resolve_calls == r_before &&
+                      loader_n.dequant_calls == d_before && g3.calls == 0 &&
+                      std::memcmp(y1.data(), y_ref.data(), y1.size() * sizeof(float)) == 0;
         check(non_exl3_ok, "non-EXL3 layer falls back bit-identical with EXL3 hooks untouched");
         bool hnull = true;
         check(try_dispatch_dense_callsite(nullptr, 0, DenseProjectionRole::MlpGate, x.data(), y.data(), Tn, 0, 0,
@@ -536,6 +556,19 @@ int main(int argc, char** argv) {
         p.matrices.push_back(alias);
         ok = !build_exl3_dense_loader_host(p, {{0, geom}}, h, err);
         record("ambiguous_alias_or_overlap", ok);
+        // cross-layer blob overlap: two layers whose matrix descriptors share packed bytes must be refused.
+        p = pack;
+        for (const auto& m : pack.matrices) {
+            if (m.name.rfind("model.layers.0.", 0) != 0) continue;
+            strata::exl3load::Exl3MatrixDesc c2 = m, c3 = m;
+            c2.name = "model.layers.2." + m.name.substr(std::string("model.layers.0.").size());
+            c3.name = "model.layers.3." + m.name.substr(std::string("model.layers.0.").size());
+            p.matrices.push_back(c2);
+            p.matrices.push_back(c3);
+        }
+        ok = !build_exl3_dense_loader_host(p, {{2, geom}, {3, geom}}, h, err) &&
+             err.find("cross-layer") != std::string::npos;
+        check(ok, "cross-layer blob overlap refused fail-closed [" + err + "]");
         // bias_unsupported
         p = pack;
         for (auto& m : p.matrices) if (m.name == kGate) { m.bias_offset = 128; m.bias_bytes = 256; break; }

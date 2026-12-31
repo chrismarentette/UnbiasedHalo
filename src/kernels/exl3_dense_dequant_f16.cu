@@ -84,8 +84,27 @@ bool dequant_dense_f16_device(const uint8_t* blob, const DenseDequantLayout& lay
         return fail("exl3 dense device dequant: unsupported k/n/K/cb");
     }
     if (k64 > 1 << 20 || n64 > 1 << 20) return fail("exl3 dense device dequant: dimension too large");
+    // Blob-layout/bounds validation before any pointer arithmetic (fail-closed for direct API callers).
+    const uint64_t kU = (uint64_t) k64, nU = (uint64_t) n64;
+    const uint64_t suh_bytes = strata::exl3load::exl3_suh_bytes(kU);
+    const uint64_t svh_bytes = strata::exl3load::exl3_svh_bytes(nU);
+    const uint64_t trellis_bytes = strata::exl3load::exl3_trellis_bytes(kU, nU, (uint64_t) K);
+    const uint64_t want = strata::exl3load::exl3_canonical_matrix_bytes(kU, nU, (uint64_t) k2);
+    if (want == 0 || lay.blob_bytes != want || lay.matrix.bytes != want) {
+        return fail("exl3 dense device dequant: layout blob_bytes/matrix.bytes do not match canonical size");
+    }
+    if (lay.matrix.suh_off != 0 || lay.matrix.svh_off != suh_bytes ||
+        lay.matrix.trellis_off != suh_bytes + svh_bytes) {
+        return fail("exl3 dense device dequant: layout offsets do not match canonical [suh|svh|trellis] layout");
+    }
+    if ((lay.matrix.trellis_off % 4u) != 0 || lay.matrix.trellis_off > lay.blob_bytes ||
+        trellis_bytes > lay.blob_bytes - lay.matrix.trellis_off ||
+        svh_bytes > lay.blob_bytes - lay.matrix.svh_off ||
+        suh_bytes > lay.blob_bytes - lay.matrix.suh_off) {
+        return fail("exl3 dense device dequant: layout offsets/sizes exceed blob_bytes");
+    }
     const int k = (int) k64, n = (int) n64;
-    const uint64_t elems = (uint64_t) k * (uint64_t) n;
+    const uint64_t elems = kU * nU;
     if (!inner_f16 || !f32_scratch || inner_elems < elems || f32_elems < elems) {
         return fail("exl3 dense device dequant: scratch too small");
     }
@@ -113,11 +132,12 @@ bool device_dequant_hook(void* raw, const uint8_t* blob, const DenseDequantLayou
                          void* stream) {
     auto* ctx = static_cast<DeviceDequantCtx*>(raw);
     if (!ctx || ctx->fail) return false;
-    ++ctx->dequant_calls;
     void* st = stream != nullptr ? stream : ctx->default_stream;
     std::string err;
-    return dequant_dense_f16_device(blob, lay, w16, ctx->inner_f16, ctx->inner_elems, ctx->f32_scratch,
-                                    ctx->f32_elems, st, &err);
+    const bool ok = dequant_dense_f16_device(blob, lay, w16, ctx->inner_f16, ctx->inner_elems, ctx->f32_scratch,
+                                             ctx->f32_elems, st, &err);
+    if (ok) ++ctx->dequant_calls;   // count only a successful (launched) dequant
+    return ok;
 }
 
 }  // namespace strata::kernels::exl3_dense

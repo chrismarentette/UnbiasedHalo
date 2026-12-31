@@ -29,7 +29,8 @@ HERE = pathlib.Path(os.path.expanduser("~/house/receipts/prevalidation"))
 GATE = "exl3-dense-mlp-fullpath"
 SPEC = ROOT / "docs" / "EXL3_DENSE_MLP_FULLPATH_SPEC.md"
 PREREG = ROOT / "PREREG-node2.md"
-BASELINE_FILES = [
+# Every row of frozen PREREG-node2.md §1 source-identity table (all 22 files, fail-closed).
+PREREG_IDENTITY_FILES = [
     "include/strata/prefill/exl3_dense_wiring.hpp",
     "src/prefill/exl3_dense_wiring.cpp",
     "include/strata/prefill/exl3_dense_callsite.hpp",
@@ -38,15 +39,28 @@ BASELINE_FILES = [
     "tests/prefill/exl3_dense_callsite_test.cpp",
     "tools/exl3_dense_wiring_prereg.py",
     "tools/exl3_dense_wiring_prevalidate.py",
-]
-PLANNED_FILES = [
+    "tools/exl3_dense_mlp_fullpath.py",
+    "tools/test_exl3_dense_mlp_fullpath.py",
     "include/strata/prefill/exl3_dense_loader_host.hpp",
     "src/prefill/exl3_dense_loader_host.cpp",
+    "include/strata/kernels/exl3_dense_dequant_f16.hpp",
     "src/kernels/exl3_dense_dequant_f16.cu",
     "tests/prefill/exl3_dense_mlp_fullpath_test.cpp",
     "tests/hip/exl3_dense_mlp_fullpath_gate.cu",
+    "tools/exl3_dense_mlp_fullpath_phase.py",
     "tools/exl3_dense_mlp_fullpath_prereg.py",
+    "tools/exl3_dense_lfm3_subset.py",
+    "tools/exl3_dense_lfm3_subset_probe.cpp",
+    "tools/test_exl3_dense_lfm3_subset.py",
+    "tools/exl3_dense_lfm3_subset_prevalidate.py",
 ]
+BASELINE_FILES = list(PREREG_IDENTITY_FILES)
+PLANNED_FILES = list(PREREG_IDENTITY_FILES)
+EXPECTED_OUTER_RECEIPTS = (
+    "exl3-dense-mlp-fullpath--driver-all.json",
+    "exl3-dense-mlp-fullpath--functional-all.json",
+)
+DRIVER_SCRIPT = ROOT / "tools" / "exl3_dense_mlp_fullpath_prereg.py"
 THRESHOLDS = {
     "host_dequant_max_rel": 1e-3,
     "host_gemm_max_rel": 2e-2,
@@ -75,6 +89,12 @@ PLANTED_NEGCTLS = [
     "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_SKIP_HOST_VALIDATE",
     "STRATA_NEGCTL_EXL3_DENSE_FULLPATH_ALLOW_HALFSTEP",
 ]
+# Exact compiled-binary set produced by the implementation BUILD/prevalidate driver (3 gates/probe + 8 planted).
+EXPECTED_BINARIES = [
+    "exl3_dense_mlp_fullpath_test",
+    "exl3_dense_mlp_fullpath_gate",
+    "exl3_dense_lfm3_subset_probe",
+] + [f"neg_{m}" for m in PLANTED_NEGCTLS]
 VALIDATOR_VERSION = "exl3-dense-mlp-fullpath-prevalidate-v2"
 
 
@@ -166,7 +186,8 @@ def _check_negctls(neg):
     return errs
 
 
-def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
+def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None, expected_sha: str | None = None,
+                              prereg_sha: str | None = None, source_identity: dict | None = None):
     """Fail-closed validation of the future full-path gate receipt (falsy-zero max_rel=0.0 valid).
 
     Frozen counter schema: for host_parity/device/real_lfm3_subset, `matrices`=M, `chunks`=C>=1,
@@ -248,9 +269,12 @@ def validate_gate_receipt_obj(rec, base_dir: pathlib.Path | None = None):
     if not (isinstance(dc, dict) and dc.get("pass") is True):
         errs.append("doc citations gate failed")
     pv = rec.get("prevalidation")
-    if not (isinstance(pv, dict) and pv.get("ok") is True and pv.get("admission_ready") is True and
-            pv.get("compile_mode") == "full_compile" and _hex64(pv.get("script_sha256"))):
-        errs.append("prevalidation full_compile/admission_ready receipt missing/invalid")
+    pv_ok, pv_errs = validate_prevalidation_binding(pv, expected_sha, prereg_sha, source_identity)
+    if not pv_ok:
+        errs.append("prevalidation full_compile/admission_ready receipt missing/invalid: " + "; ".join(pv_errs))
+    outer = rec.get("outer_gpu_gate_receipt")
+    if outer not in EXPECTED_OUTER_RECEIPTS:
+        errs.append(f"outer_gpu_gate_receipt invalid/unexpected: {outer!r} (expected one of {EXPECTED_OUTER_RECEIPTS})")
     gg = rec.get("gpu_gate_receipt")
     if not (isinstance(gg, dict) and gg.get("exit_code") == 0 and int(gg.get("samples_n") or 0) >= 1 and
             _num(gg.get("psi_mem_avg10_max")) and gg["psi_mem_avg10_max"] <= 5.0 and
@@ -282,11 +306,77 @@ def parse_prereg_frozen_hashes(path: pathlib.Path = PREREG) -> dict:
 
 def validate_baseline_hashes(expected: dict, actual: dict):
     errs = []
-    for rel in BASELINE_FILES:
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return False, ["PREREG/actual hash maps must be dicts"]
+    for rel in PREREG_IDENTITY_FILES:
         if rel not in expected:
             errs.append(f"PREREG missing frozen hash for {rel}")
+        elif rel not in actual or not _hex64(actual.get(rel)):
+            errs.append(f"actual hash missing/invalid for {rel}")
         elif actual.get(rel) != expected[rel]:
             errs.append(f"baseline hash drift for {rel}: actual={actual.get(rel)} expected={expected[rel]}")
+    extra = sorted(set(expected) - set(PREREG_IDENTITY_FILES))
+    if extra:
+        errs.append(f"PREREG has unexpected frozen rows: {extra}")
+    return (not errs), errs
+
+
+def compute_source_identity(root: pathlib.Path = ROOT):
+    return {rel: sha256_file(root / rel) for rel in PREREG_IDENTITY_FILES}
+
+
+def expected_driver_sha() -> str:
+    return sha256_file(DRIVER_SCRIPT) if DRIVER_SCRIPT.is_file() else ""
+
+
+def validate_prevalidation_binding(pv, expected_sha: str | None = None, prereg_sha: str | None = None,
+                                   source_identity: dict | None = None):
+    """Fail-closed prevalidation identity binding: driver script sha, PREREG sha, and all 22 source rows."""
+    errs = []
+    if not isinstance(pv, dict):
+        return False, ["prevalidation missing/not object"]
+    if pv.get("ok") is not True:
+        errs.append("prevalidation ok must be true")
+    if pv.get("admission_ready") is not True:
+        errs.append("prevalidation admission_ready must be true")
+    if pv.get("compile_mode") != "full_compile":
+        errs.append("prevalidation compile_mode must be full_compile")
+    want_driver = expected_sha if expected_sha is not None else expected_driver_sha()
+    if not _hex64(pv.get("script_sha256")):
+        errs.append("prevalidation script_sha256 invalid")
+    elif not want_driver or pv["script_sha256"] != want_driver:
+        errs.append(f"prevalidation script_sha256 stale/mismatch: got {pv.get('script_sha256')} expected {want_driver}")
+    if not _hex64(pv.get("driver_sha256")):
+        errs.append("prevalidation driver_sha256 missing/invalid")
+    elif not want_driver or pv["driver_sha256"] != want_driver or pv["driver_sha256"] != pv.get("script_sha256"):
+        errs.append("prevalidation driver_sha256 stale/mismatch vs live driver/script_sha256")
+    want_prereg = prereg_sha if prereg_sha is not None else (sha256_file(PREREG) if PREREG.is_file() else "")
+    if pv.get("prereg_sha256") != want_prereg or not _hex64(pv.get("prereg_sha256")):
+        errs.append("prevalidation prereg_sha256 stale/mismatch")
+    want_src = source_identity if source_identity is not None else compute_source_identity()
+    src = pv.get("source_identity")
+    if not isinstance(src, dict):
+        errs.append("prevalidation source_identity missing/not object")
+    else:
+        prereg_map = parse_prereg_frozen_hashes()
+        for rel in PREREG_IDENTITY_FILES:
+            if src.get(rel) != want_src.get(rel):
+                errs.append(f"prevalidation source_identity stale/mismatch for {rel}")
+            elif prereg_map.get(rel) != want_src.get(rel):
+                errs.append(f"prevalidation source_identity != frozen PREREG row for {rel}")
+        extra = sorted(set(src) - set(PREREG_IDENTITY_FILES))
+        if extra:
+            errs.append(f"prevalidation source_identity has unexpected rows: {extra}")
+    bins = pv.get("binaries")
+    if not isinstance(bins, dict):
+        errs.append("prevalidation binaries missing/not object")
+    else:
+        for name in EXPECTED_BINARIES:
+            if not _hex64(bins.get(name)):
+                errs.append(f"prevalidation binary sha missing/invalid: {name}")
+        extra = sorted(set(bins) - set(EXPECTED_BINARIES))
+        if extra:
+            errs.append(f"prevalidation binaries has unexpected entries: {extra}")
     return (not errs), errs
 
 
@@ -301,6 +391,8 @@ def dry_run_plan() -> dict:
         "status": "spec_prep_only_implementation_pending",
         "baseline_commit": "5185101ab",
         "spec": str(SPEC), "prereg": str(PREREG),
+        "prereg_sha256": sha256_file(PREREG) if PREREG.is_file() else None,
+        "driver_script_sha256": expected_driver_sha(),
         "baseline_sha256": baseline,
         "planned_files": PLANNED_FILES,
         "thresholds": THRESHOLDS,
@@ -393,20 +485,22 @@ def phase_prevalidate() -> int:
     add("spec_present", SPEC.is_file() and "MLP full-path" in SPEC.read_text())
     add("prereg_draft_present", PREREG.is_file() and "ea35cb-dense-mlp-fullpath" in PREREG.read_text())
 
-    # Baseline frozen source hashes verified against PREREG §1 frozen table (non-tautological).
-    base = {}
-    for rel in BASELINE_FILES:
-        base[rel] = sha256_file(ROOT / rel)
+    # Baseline frozen source hashes verified against every PREREG §1 row (all 22 files, non-tautological).
+    base = compute_source_identity()
     prereg_map = parse_prereg_frozen_hashes(PREREG)
     base_ok, base_errs = validate_baseline_hashes(prereg_map, base)
     rc, out, err = run([sys.executable, str(pathlib.Path(__file__).resolve()), "--phase", "dry-run"], 60)
     try:
         plan = json.loads(out)
-        dry_base_ok = rc == 0 and plan.get("baseline_sha256") == base
+        dry_base_ok = (rc == 0 and plan.get("baseline_sha256") == base and
+                       plan.get("prereg_sha256") == sha256_file(PREREG) and
+                       plan.get("driver_script_sha256") == expected_driver_sha())
     except Exception:
         dry_base_ok = False
-    add("baseline_matches_frozen_prereg", base_ok and dry_base_ok,
-        "; ".join(base_errs) if base_errs else ("dry-run mismatch" if not dry_base_ok else ""))
+    add("baseline_matches_frozen_prereg_all_22", base_ok and dry_base_ok and len(prereg_map) == 22,
+        "; ".join(base_errs) if base_errs else
+        (f"PREREG rows={len(prereg_map)} != 22" if len(prereg_map) != 22 else
+         ("dry-run mismatch" if not dry_base_ok else "")))
 
     # Synthetic gate receipt round-trip + falsy-zero + fail-closed negctls.
     good = {
@@ -425,7 +519,9 @@ def phase_prevalidate() -> int:
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},
         "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
-                          "script_sha256": "0" * 64},
+                          "script_sha256": expected_driver_sha(), "driver_sha256": expected_driver_sha(),
+                          "prereg_sha256": sha256_file(PREREG), "source_identity": base,
+                          "binaries": {n: "9" * 64 for n in EXPECTED_BINARIES}},
         "gpu_gate_receipt": {"exit_code": 0, "samples_n": 2, "psi_mem_avg10_max": 0.1,
                              "mem_available_min_gib": 50.0},
         "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--driver-all.json",
@@ -456,6 +552,51 @@ def phase_prevalidate() -> int:
         bad["prevalidation"]["admission_ready"] = False
         add("admission_refused", validate_gate_receipt_obj(bad)[0] is False)
         bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["script_sha256"] = "a" * 64
+        add("stale_prevalidation_script_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["prereg_sha256"] = "b" * 64
+        add("stale_prevalidation_prereg_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["source_identity"][PREREG_IDENTITY_FILES[-1]] = "c" * 64
+        add("stale_prevalidation_source_identity_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"].pop("source_identity")
+        add("missing_prevalidation_source_identity_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"].pop("binaries")
+        add("missing_prevalidation_binaries_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"] = None
+        add("null_prevalidation_binaries_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"] = {"x": 123}
+        add("wrong_shape_prevalidation_binaries_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"][EXPECTED_BINARIES[0]] = "0" * 63
+        add("stale_binary_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"].pop(EXPECTED_BINARIES[-1])
+        add("missing_expected_binary_key_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["binaries"]["extra_binary"] = "d" * 64
+        add("extra_binary_key_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"]["driver_sha256"] = "a" * 64
+        add("stale_prevalidation_driver_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["prevalidation"].pop("driver_sha256")
+        add("missing_prevalidation_driver_sha_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad["outer_gpu_gate_receipt"] = "arbitrary-wrapper.json"
+        add("arbitrary_outer_receipt_refused", validate_gate_receipt_obj(bad)[0] is False)
+        bad = json.loads(json.dumps(good))
+        bad.pop("outer_gpu_gate_receipt")
+        add("missing_outer_receipt_refused", validate_gate_receipt_obj(bad)[0] is False)
+        ok_outer, errs_outer = validate_gate_receipt_obj(
+            {**good, "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--functional-all.json"})
+        add("functional_all_outer_receipt_accepted", ok_outer, "; ".join(errs_outer))
+        bad = json.loads(json.dumps(good))
         bad["non_exl3_bit_identical"] = False
         add("non_exl3_bit_identical_refused", validate_gate_receipt_obj(bad)[0] is False)
         # multi-matrix real subset (2 matrices x 1 chunk => 2/2 calls) accepted; wrong counts rejected
@@ -481,11 +622,16 @@ def phase_prevalidate() -> int:
         bad["host_parity"]["chunks"] = 2
         bad["host_parity"]["dequant_calls"] = 3
         add("host_chunk_count_unit_refused", validate_gate_receipt_obj(bad)[0] is False)
-        # frozen baseline mismatch helper
+        # frozen baseline mismatch helper (first and last PREREG identity row + missing row)
         bmap = dict(prereg_map)
-        first = BASELINE_FILES[0]
-        bmap[first] = "f" * 64
+        bmap[PREREG_IDENTITY_FILES[0]] = "f" * 64
         add("baseline_hash_mismatch_refused", validate_baseline_hashes(bmap, base)[0] is False)
+        bmap = dict(prereg_map)
+        bmap[PREREG_IDENTITY_FILES[-1]] = "f" * 64
+        add("baseline_last_row_mismatch_refused", validate_baseline_hashes(bmap, base)[0] is False)
+        bmap = dict(prereg_map)
+        bmap.pop(PREREG_IDENTITY_FILES[-1])
+        add("baseline_missing_row_refused", validate_baseline_hashes(bmap, base)[0] is False)
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
@@ -502,6 +648,9 @@ def phase_prevalidate() -> int:
             "prereg": sha256_file(PREREG) if PREREG.is_file() else None,
         },
         "baseline_sha256": base,
+        "source_identity": base,
+        "prereg_sha256": sha256_file(PREREG) if PREREG.is_file() else None,
+        "driver_script_sha256": expected_driver_sha(),
         "baseline_commit": "5185101ab",
         "compile_mode": "lightweight_node3_prep_validation",
         "implementation_status": "spec_only",

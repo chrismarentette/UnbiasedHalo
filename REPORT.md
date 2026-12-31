@@ -81,7 +81,10 @@ Frozen gates unchanged: host dequant<=1e-3, GEMM<=2e-2, device<=5e-3, dequant_ca
 bitwise, non-EXL3 bit-identical, 16 named runtime + 8 planted FULLPATH negctls, switches 852==852, doc citations.
 Node3 lightweight checks: py_compile new tools OK; prep unittest 2/2 OK; switches 852==852 PASS; doc citations PASS;
 driver `--dry-run --stage all` valid; prep prevalidate checks PASS (baseline table re-frozen to implementation files).
-No node3 compile; node2 BUILD slot full_compile prevalidation + device/host gate remain NOT RUN (no GPU/perf claim).
+At bc7a5a landing time no node3 compile was run; node2 BUILD slot full_compile prevalidation + device/host gate were
+NOT RUN by that card (no GPU/perf claim). The merge commit later cited "FUNCTIONAL gate PASS run-27", but no receipt
+for it was located on node3/node1; it is treated as **unverified** until a fresh prevalidation + gate receipt is
+produced from the post-P1/P2-fix tree (see §5).
 
 
 ## 3. Rework after cold review (bc7a5a)
@@ -95,7 +98,9 @@ No node3 compile; node2 BUILD slot full_compile prevalidation + device/host gate
 - Device gate writes measured dequant/gemm/repeat/negctl counters, validates 4 device negctls; loader host gains
   `exl3_dense_loader_stage_device_blob` (device pointer scheduled hook, preferred over host staged copy); device
   gate proves scheduled hook returns staged device pointers through callsite dispatch.
-- Host partial-family fallback test now actually executes inactive-role fallback (bit-identical, zero EXL3 hooks).
+- Host partial-family fallback test (first rework) exercised gate predicate + self-baseline only; superseded in §5
+  by a non-tautological test-side native-sentinel branch + direct production callsite fail-closed assertion
+  (compiled prefill-path coverage remains backlog).
 - PREREG/schema wording fixed (no DRAFT/`>=8` stale text; embedded `gpu_gate_receipt` is inner gate receipt,
   outer wrapper recorded in `outer_gpu_gate_receipt`; template passes `--prevalidation-receipt`); hashes re-frozen.
 - Lightweight checks (no compile): py_compile OK; prep unittest 2/2 OK; subset unittest 6/6 OK; switches 852==852
@@ -105,3 +110,53 @@ No node3 compile; node2 BUILD slot full_compile prevalidation + device/host gate
 ## 4. Rework 3 (build/bc7a5a)
 
 - `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` mixed_layout negctl: `Exl3DenseDesc` has no `bytes` member; use canonical descriptor fields (`blob_offset=0`, `blob_bytes=64`, rows/cols/shape) only. PREREG §1 test-file row and PREREG sha re-frozen; no threshold/PREREG-number change.
+
+
+## 5. Post-merge adversarial-review fixes (branch `feat/exl3-review-p1-fixes` off main `1e8d80327`)
+
+Fixes for remaining P1/P2 findings from `/home/ctmar/scratch/unbiased-halo/74e70f-adversarial-review/REPORT.md`
+(P0 source-identity drift was already fixed on main `1e8d80327`). Thresholds/counters/PREREG-number unchanged.
+
+- **Prevalidation covers all 22 PREREG §1 rows** (`tools/exl3_dense_mlp_fullpath.py`): `PREREG_IDENTITY_FILES`
+  mirrors the frozen §1 table; `validate_baseline_hashes` fails closed on missing/extra/drifted rows; prep
+  `--phase prevalidate` checks all 22 + PREREG row count == 22; dry-run emits all 22 + `prereg_sha256` +
+  `driver_script_sha256`. Validator also requires `driver_sha256 == script_sha256 == live driver sha` and
+  `binaries` to be exactly the 11 expected compiled binary keys each 64-hex (missing/null/wrong-shape/stale/
+  extra-key refused; synthetic negctls added).
+- **Gate validator identity/linkage fail-closed** (`tools/exl3_dense_mlp_fullpath.py`,
+  `tools/exl3_dense_mlp_fullpath_prereg.py`): embedded `prevalidation` must carry `script_sha256` == live driver
+  sha256, `prereg_sha256` == live PREREG sha256, and `source_identity` == live 22-row hashes; full_compile
+  prevalidation receipt now also records all 22 source rows and compiled binary sha256s; `outer_gpu_gate_receipt`
+  must be exactly `exl3-dense-mlp-fullpath--driver-all.json` or `...--functional-all.json` (arbitrary/missing
+  rejected). Synthetic negctls added for stale driver sha / PREREG sha / source identity / arbitrary outer receipt.
+- **BUILD/full-width consistency** (`tools/exl3_dense_mlp_fullpath_prereg.py`, `docs/bc7a5a-gpu-pipeline-plan.json`,
+  `docs/BC7A5A_GATE_PLAN.md`): build phase now runs all 11 compile jobs in a rolling parallel pool honoring
+  `BUILD_JOBS` (plan sets 30; no serial `;` chain); `run_wrapped` passes plan/env settings
+  (`--max-jobs` clamped to node2-run hard cap 12, `--allow-loaded`, `--min-avail-gib 0.5` lowest valid/no high
+  clamp for BUILD; functional phases keep max-jobs 4 / refusal of loaded / 16 GiB floor). Plan default `script_root`
+  no longer points at the external `bc7a5a-mlp-fullpath-impl` worktree or the non-checkout `work/wt/unbiased-halo` container dir; default is the real merged checkout `/home/ctmar/work/UnbiasedHalo` (receipts_dirs default updated too, docs/runbook paths match).
+- **Tests hardened**:
+  - `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` + `tests/prefill/exl3_dense_callsite_test.cpp`: partial-family
+    tests are no longer self-compares — the test mirrors the per-role gate predicate (`dense_callsite_role_active`)
+    and branches to a distinct test-side native sentinel output (zero EXL3 hook calls), and separately asserts a
+    direct production `try_dispatch_dense_callsite` invocation on an inactive role fails closed (no silent
+    fallback). This does not exercise the compiled production prefill `dense_proj` callback (documented backlog).
+  - `tests/hip/exl3_dense_mlp_fullpath_gate.cu`: device negctls expanded 4 -> 9 (short/null scheduled device blob
+    staging refused, short scheduled device blob dispatch refused, layout `blob_bytes` mismatch, layout offset past
+    `blob_bytes`, failed dequant leaves `dequant_calls` untouched).
+  - `tests/prefill/exl3_dense_mlp_fullpath_test.cpp`: cross-layer blob overlap refused fail-closed; loader host
+    (`src/prefill/exl3_dense_loader_host.cpp`) now rejects overlapping matrix blob spans across layers.
+- **Device dequant API blob bounds** (`src/kernels/exl3_dense_dequant_f16.cu`, header): validates `lay.blob_bytes`/
+  `matrix.bytes` against canonical size and `[suh|svh|trellis]` offsets/sizes inside `blob_bytes` before any pointer
+  arithmetic; device hook and loader host hook increment `dequant_calls` only on success.
+- **Docs refreshed**: PREREG §1 rows re-frozen to post-fix tree (PREREG sha
+  `7f67d3b7bec13da35a9f5542f72d2fd2123cd25db3b67ece03d1060a6131add2`); gate plan shas updated; stale worktree
+  default removed. Prior merge-commit run-27 FUNCTIONAL PASS remains **unverified** on node3 (no receipt located);
+  a fresh node2 prevalidation + gate receipt from this tree is required for gate admission.
+- **Light node3 evidence (no compile/GPU)**: `python3 -m unittest tools/test_exl3_dense_mlp_fullpath.py
+  tools/test_exl3_dense_lfm3_subset.py tools/test_exl3_dense_wiring_prereg.py` -> 14 tests OK; prep `--phase
+  prevalidate` -> all checks PASS (40/40 incl. new binary/driver-sha binding negctls, `admission_ready=false`, prep-only); `check_switches.py` 852==852 PASS;
+  `check_doc_citations.py` PASS; driver/prep `--dry-run` OK (parallel build command, 11 compile jobs, `BUILD_JOBS=30`, node2-run `--max-jobs 12`/allow-loaded/min-avail 0.5) and the build/functional plan argvs pass `node2-run.py` `validate_command_jobs` (no `bash -c` shell wrapper); synthetic gate-receipt assembly + validator round-trip PASS with live hashes and outer `--functional-all` allowlist.
+- **Remaining backlog (not fixed here)**: P2-2 per-card PREREG chain retention; P2-4 loader-host hook `layers`
+  pointer lifetime on moved/copied host; P1-4 carry `expert_layouts_present`/`expert_set` through aggregate subset
+  phase; fresh node2 BUILD prevalidation + FUNCTIONAL/MEASURE gate execution.

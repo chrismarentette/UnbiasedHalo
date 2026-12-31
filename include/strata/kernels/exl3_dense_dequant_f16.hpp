@@ -24,13 +24,15 @@ struct DeviceDequantCtx {
 };
 
 /// Direct device dequantization of one dense EXL3 matrix blob into w16[n][k].  Fails closed on null/short scratch,
-/// unsupported geometry/K/cb, Wave32 refusal, launch error.  Caller guarantees blob points to at least the layout's
-/// blob_bytes on device and w16 has n*k uint16 capacity.
+/// unsupported geometry/K/cb, invalid layout offsets/blob_bytes vs canonical [suh|svh|trellis] bounds, Wave32
+/// refusal, launch error.  Caller guarantees blob points to a device buffer of at least lay.blob_bytes bytes and w16
+/// has n*k uint16 capacity; the API validates all layout offsets/sizes against lay.blob_bytes before dereferencing.
 bool dequant_dense_f16_device(const uint8_t* blob, const strata::prefill::exl3::DenseDequantLayout& lay,
                               uint16_t* w16, uint16_t* inner_f16, size_t inner_elems, float* f32_scratch,
                               size_t f32_elems, void* stream, std::string* err = nullptr);
 
 /// Hook matching Exl3DensePrefillHost::dequant_dense_f16 with ctx = DeviceDequantCtx* (device dequant-once).
+/// Counts dequant_calls only when the launch succeeds (fail-closed failures leave the counter untouched).
 bool device_dequant_hook(void* ctx, const uint8_t* blob, const strata::prefill::exl3::DenseDequantLayout& lay,
                          uint16_t* w16, void* stream);
 

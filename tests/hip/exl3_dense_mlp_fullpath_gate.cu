@@ -399,7 +399,42 @@ int main(int argc, char** argv) {
         badlay.matrix.shape.k = 64;
         bool n4 = !device_dequant_hook(&good, d_blobs[0], badlay, d_inner, stream);
         check(n4, "device dequant non-128 geometry refused fail-closed");
-        measured_negctls = (n1 ? 1 : 0) + (n2 ? 1 : 0) + (n3 ? 1 : 0) + (n4 ? 1 : 0);
+        // scheduled device blob negctls: short/null staging refused, short scheduled dispatch refused.
+        std::string nerr;
+        bool n5 = !exl3_dense_loader_stage_device_blob(&dloader, 0, DenseProjectionRole::MlpGate, d_blobs[0],
+                                                       blobs[0].size() - 1, nerr);
+        check(n5, "device gate short scheduled device blob staging refused fail-closed [" + nerr + "]");
+        nerr.clear();
+        bool n6 = !exl3_dense_loader_stage_device_blob(&dloader, 0, DenseProjectionRole::MlpGate, nullptr,
+                                                       blobs[0].size(), nerr);
+        check(n6, "device gate null scheduled device blob staging refused fail-closed [" + nerr + "]");
+        const uint8_t* sb_cur = nullptr;
+        uint64_t sb_cur_n = 0;
+        bool sb_lookup = dh.scheduled_dense_blob != nullptr &&
+                         dh.scheduled_dense_blob(dh.ctx, 0, DenseProjectionRole::MlpGate, &sb_cur, &sb_cur_n) &&
+                         sb_cur == d_blobs[0] && sb_cur_n == blobs[0].size();
+        DenseRunStats st_short;
+        bool hd_short = true;
+        std::string e_short;
+        const bool n7 = sb_lookup &&
+            !try_dispatch_dense_callsite(&dh, 0, DenseProjectionRole::MlpGate,
+                                         reinterpret_cast<const uint16_t*>(d_inner),
+                                         reinterpret_cast<float*>(d_f32), 1, 0, 0, d_inner,
+                                         (size_t) 256 * 128 * 2, stream, dops, &st_short, &hd_short, e_short,
+                                         sb_cur, sb_cur_n - 1);
+        check(n7 && !hd_short, "device gate short scheduled device blob dispatch refused fail-closed [" + e_short + "]");
+        // Direct device API blob-layout/bounds negctls (no OOB dereference).
+        DenseDequantLayout shortlay = glay;
+        shortlay.blob_bytes = glay.blob_bytes - 1;
+        bool n8 = !device_dequant_hook(&good, d_blobs[0], shortlay, d_inner, stream);
+        check(n8, "device dequant layout blob_bytes mismatch refused fail-closed");
+        DenseDequantLayout ooblay = glay;
+        ooblay.matrix.trellis_off = glay.blob_bytes;
+        bool n9 = !device_dequant_hook(&good, d_blobs[0], ooblay, d_inner, stream);
+        check(n9, "device dequant layout offset past blob_bytes refused fail-closed");
+        check(good.dequant_calls == 0, "device dequant failed calls leave dequant_calls untouched");
+        measured_negctls = (n1 ? 1 : 0) + (n2 ? 1 : 0) + (n3 ? 1 : 0) + (n4 ? 1 : 0) + (n5 ? 1 : 0) +
+                           (n6 ? 1 : 0) + (n7 ? 1 : 0) + (n8 ? 1 : 0) + (n9 ? 1 : 0);
     }
     const bool ok = g_fails == 0;
     std::printf("exl3_dense_mlp_fullpath_gate: %d checks, %d failed, dequant_calls=%lld gemm_calls=%lld\n",
@@ -414,7 +449,7 @@ int main(int argc, char** argv) {
               << measured_deq << ",\n \"gemm_calls\": " << measured_gemm
               << ",\n \"repeat_bitwise\": " << (measured_repeat ? "true" : "false")
               << ",\n \"device_threshold\": 0.005,\n \"negctls\": " << measured_negctls
-              << ",\n \"negctls_ok\": " << (measured_negctls == 4 ? "true" : "false") << "\n}\n";
+              << ",\n \"negctls_ok\": " << (measured_negctls == 9 ? "true" : "false") << "\n}\n";
         }
     }
     if (stream) { hipError_t e = hipStreamDestroy(stream); (void) e; }

@@ -466,12 +466,14 @@ void test_partial_family_fallback(const strata::exl3load::Exl3Pack& pack, const 
     check(!dense_callsite_role_active(nullptr, DenseProjectionRole::MlpGate),
           "null binding has no active dense role");
 
-    // Simulate prefill.cpp dense_proj fallback: inactive role -> untouched baseline bit-identical, hooks untouched.
+    // Partial-family prefill gate: inactive role -> distinct native sentinel path (non-tautological, NOT a
+    // self-comparison of two identical baselines); EXL3 hooks untouched. Direct callsite on inactive role fails
+    // closed (no silent fallback inside the EXL3 seam itself).
     const int64_t Tn = 2, Kn = 128, Nn = 128;
     std::vector<uint16_t> x((size_t) Tn * Kn), w((size_t) Nn * Kn), w16((size_t) Nn * Kn, 0);
     for (size_t i = 0; i < x.size(); ++i) x[i] = strata::kernels::f16_from_f32(0.13f * std::sin((float) i));
     for (size_t i = 0; i < w.size(); ++i) w[i] = strata::kernels::f16_from_f32(0.09f * std::cos((float) i * 1.7f));
-    std::vector<float> y_ref((size_t) Tn * Nn), y((size_t) Tn * Nn);
+    std::vector<float> y_ref((size_t) Tn * Nn);
     baseline_proj(x.data(), w.data(), y_ref.data(), Tn, Nn, Kn);
     HostCtx ctx;
     ctx.pack = &pack;
@@ -487,19 +489,36 @@ void test_partial_family_fallback(const strata::exl3load::Exl3Pack& pack, const 
     ops.ctx = &ctx;
     ops.gemm_f16 = &ops_gemm;
     DenseRunStats st;
-    bool handled = true;
+    bool handled = false;
     err.clear();
+    const bool active_mlp = dense_callsite_role_active(&attn_only, DenseProjectionRole::MlpGate);
+    std::vector<float> y((size_t) Tn * Nn, -1.0f);
+    int64_t native_calls = 0;
     bool ok = true;
-    if (dense_callsite_role_active(&attn_only, DenseProjectionRole::MlpGate)) {
+    if (active_mlp) {
         ok = try_dispatch_dense_callsite(&host, 0, DenseProjectionRole::MlpGate, x.data(), y.data(), Tn, 0, 0,
                                          w16.data(), w16.size() * 2u, nullptr, ops, &st, &handled, err);
     } else {
-        handled = false;
-        baseline_proj(x.data(), w.data(), y.data(), Tn, Nn, Kn);
+        for (auto& v : y) v = 123.25f;   // distinct native_proj sentinel output
+        ++native_calls;
     }
-    check(ok && !handled && ctx.resolve_calls == 0 && ctx.dequant_calls == 0 && ctx.gemm_calls == 0 &&
-              std::memcmp(y.data(), y_ref.data(), y.size() * sizeof(float)) == 0,
-          "partial-family inactive MLP role falls back to baseline bit-identical with EXL3 hooks untouched [" + err + "]");
+    bool sentinel_ok = ok && !active_mlp && !handled && native_calls == 1 && ctx.resolve_calls == 0 &&
+                       ctx.dequant_calls == 0 && ctx.gemm_calls == 0;
+    for (size_t i = 0; sentinel_ok && i < y.size(); ++i)
+        sentinel_ok = y[i] == 123.25f && y[i] != y_ref[i];
+    check(sentinel_ok,
+          "partial-family inactive MLP role routes to native sentinel (not EXL3) with hooks untouched [" + err + "]");
+    // Direct callsite on an inactive role of an EXL3 layer must fail closed, not silently fall back.
+    std::vector<float> y_fc((size_t) Tn * Nn, -1.0f);
+    DenseRunStats st_fc;
+    bool handled_fc = true;
+    std::string e_fc;
+    const bool refused_fc = !try_dispatch_dense_callsite(&host, 0, DenseProjectionRole::MlpGate, x.data(),
+                                                          y_fc.data(), Tn, 0, 0, w16.data(), w16.size() * 2u,
+                                                          nullptr, ops, &st_fc, &handled_fc, e_fc);
+    check(refused_fc && !handled_fc && ctx.resolve_calls == 0 && ctx.dequant_calls == 0 && ctx.gemm_calls == 0 &&
+              !e_fc.empty(),
+          "partial-family inactive role direct callsite refused fail-closed (no silent fallback) [" + e_fc + "]");
 
     // Active role in the same partial binding still dispatches through EXL3.
     const DenseDequantLayout& qlay = attn_only.layouts[(size_t) DenseProjectionRole::AttnQ];
