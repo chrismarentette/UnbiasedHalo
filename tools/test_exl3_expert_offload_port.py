@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Unit tests for card 833356 (exl3-expert-offload-port) fixture/selection/validator (no GPU, no downloads)."""
+from __future__ import annotations
+import copy, pathlib, sys, tempfile, unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+import exl3_expert_offload_port as V  # noqa: E402
+
+
+def _sha_live(rel):
+    p = ROOT / rel
+    return V.sha256_file(p) if p.is_file() else None
+
+
+def good_receipt() -> dict:
+    exp_h2d = V.expected_h2d_bytes(V.EXPECTED_BLOBS)
+
+    def arm(name, load_s, phase):
+        cache = {"prefill": {"hits": 508, "misses": 4, "evictions": 0, "lookups": 512},
+                 "decode": {"hits": 4096, "misses": 0, "evictions": 0, "lookups": 4096}}[phase]
+        return {
+            "load_s": load_s,
+            "prefill_s": 0.5, "decode_s": 0.25,
+            "prefill_tok_s": 8192.0, "decode_tok_s": 2048.0,
+            "prefill_tokens": 128, "prefill_chunks": 4, "prefill_chunk_tokens": 32,
+            "prefill_repeats": 32, "prefill_dispatches": 512,
+            "decode_steps": 128, "decode_repeats": 16, "decode_dispatches": 4096,
+            "prefill_dequant_calls": 512, "prefill_gemm_calls": 1024, "prefill_swiglu_calls": 512,
+            "decode_dequant_calls": 4096, "decode_gemm_calls": 8192, "decode_swiglu_calls": 4096,
+            "prefill_resolve_calls": 512 if name == "resident" else 0,
+            "decode_resolve_calls": 4096 if name == "resident" else 0,
+            "prefill_cache_hits": cache["hits"] if name == "cached" else 0,
+            "prefill_cache_misses": cache["misses"] if name == "cached" else 0,
+            "prefill_cache_evictions": cache["evictions"] if name == "cached" else 0,
+            "prefill_cache_lookups": cache["lookups"] if name == "cached" else 0,
+            "decode_cache_hits": cache["hits"] if name == "cached" else 0,
+            "decode_cache_misses": cache["misses"] if name == "cached" else 0,
+            "decode_cache_evictions": cache["evictions"] if name == "cached" else 0,
+            "decode_cache_lookups": cache["lookups"] if name == "cached" else 0,
+            "cache_hits": cache["hits"] if name == "cached" else 0,
+            "cache_misses": cache["misses"] if name == "cached" else 0,
+            "cache_evictions": cache["evictions"] if name == "cached" else 0,
+            "cache_lookups": cache["lookups"] if name == "cached" else 0,
+            "h2d_bytes_load": exp_h2d[name]["load"],
+            "h2d_bytes_prefill": exp_h2d[name]["prefill"],
+            "h2d_bytes_decode": exp_h2d[name]["decode"],
+            "h2d_bytes_total": exp_h2d[name]["total"],
+            "staged": name == "staged", "cached": name == "cached", "ok": True,
+        }
+
+    rows_detail = [
+        {"layer": l, "expert": e, "dequant_rel": 1e-4, "gemm_rel": 1e-3, "cross_arm_rel": 0.0,
+         "cached_rel": 0.0, "repeat_bitwise": True, "cross_arm_bitwise": True, "ok": True}
+        for l in (0, 1) for e in (0, 1)
+    ]
+    parity_block = {
+        "ok": True, "dequant_max_rel": 1e-4, "gemm_max_rel": 1e-3, "cross_arm_max_rel": 0.0,
+        "cached_max_rel": 0.0,
+        "dequant_once": True, "repeat_bitwise": True, "cross_arm_bitwise": True, "finite": True,
+        "cached_ok": True, "cached_repeat_bitwise": True, "cached_cross_arm_bitwise": True,
+        "cache_parity_hits": 4, "cache_parity_misses": 4, "cache_parity_evictions": 0,
+        "cache_parity_h2d_bytes": 148480,
+        "cache_eviction_hits": 2, "cache_eviction_misses": 4, "cache_eviction_evictions": 2,
+        "cache_eviction_h2d_bytes": 148480, "cache_lru_eviction_ok": True,
+        "layers": 2, "experts": 4, "rows": 8,
+        "dequant_calls": 24, "gemm_calls": 48, "swiglu_calls": 24,
+        "expected_dequant_calls": 24, "expected_gemm_calls": 48, "expected_swiglu_calls": 24,
+        "rows_detail": rows_detail,
+    }
+    prereg_sha = V.sha256_file(V.PREREG) if V.PREREG.is_file() else None
+    driver_sha = _sha_live("tools/exl3_expert_offload_port_prereg.py")
+    probe_sha = _sha_live("tools/exl3_expert_offload_port_probe.cu")
+    return {
+        "ok": True, "gate": V.EXPECTED_GATE, "mode": "MEASURE",
+        "pack_sha256": V.EXPECTED_FIXTURE_SHA256,
+        "fixture": {"sha256": V.EXPECTED_FIXTURE_SHA256, "bytes": V.EXPECTED_FIXTURE_BYTES,
+                    "deterministic": True, "family": "qwen4exp", "no_real_weights": True},
+        "model_config": dict(V.EXPECTED_MODEL_CONFIG),
+        "fixed_config": dict(V.FIXED_CONFIG),
+        "expert_blobs": copy.deepcopy(V.EXPECTED_BLOBS),
+        "mixed_family_guards": {
+            "ok": True, "peer_mode_refused": True, "uniform_cache_refused": True,
+            "sized_cache_allowed": True, "engine_staging_refused": True,
+            "v8_peer_refusal_nonempty": True, "v8_uniform_open_refused": True,
+            "v8_sized_open_allowed": True,
+            "mixed_family_layers": 2, "non_uniform_expert_layers": 2,
+            "scheduled_bounds": {"ok": True, "max_matrices": 4, "max_bytes": 16 << 20,
+                                 "staged_matrices": 4, "staged_bytes": 1024},
+        },
+        "parity": {
+            "ok": True, "setup_s": 0.02, "threads": 8,
+            "negctls": {"ok": True, "cases": [{"name": n, "ok": True} for n in V.RUNTIME_NEGCTLS]},
+            "parity_block": parity_block,
+        },
+        "measure": {
+            "ok": True, "setup_s": 0.03, "threads": 8,
+            "load_s": {"resident": 0.10, "staged": 0.11, "cached": 0.12, "pack_guard_s": 0.01},
+            "prefill": {"resident": arm("resident", 0.10, "prefill"),
+                        "staged": arm("staged", 0.11, "prefill"),
+                        "cached": arm("cached", 0.12, "prefill")},
+            "decode": {"resident": arm("resident", 0.10, "decode"),
+                       "staged": arm("staged", 0.11, "decode"),
+                       "cached": arm("cached", 0.12, "decode")},
+            "h2d_bytes": {"resident": copy.deepcopy(exp_h2d["resident"]),
+                          "staged": copy.deepcopy(exp_h2d["staged"]),
+                          "cached": copy.deepcopy(exp_h2d["cached"])},
+            "cache": {
+                "ok": True, "max_slots": 4, "slot_bytes": 47360, "max_cache_bytes": 189440,
+                "policy": "lru_deterministic", "used_bytes_max": 148480,
+                "prefill_hits": 508, "prefill_misses": 4, "prefill_evictions": 0,
+                "decode_hits": 4096, "decode_misses": 0, "decode_evictions": 0,
+            },
+            "comparison": {
+                "cache_prefill_not_slower": True, "cache_decode_not_slower": True,
+                "prefill_cached_vs_staged_ratio": 1.0, "decode_cached_vs_staged_ratio": 1.0,
+                "prefill_cached_vs_resident_ratio": 1.0, "decode_cached_vs_resident_ratio": 1.0,
+                "ok": True,
+            },
+        },
+        "fail_closed_negctls": {
+            "ok": True, "all_rc1": True,
+            "runtime": [{"name": n, "ok": True} for n in V.RUNTIME_NEGCTLS],
+            "planted": [{"name": n, "rc": 1, "ok": True} for n in V.PLANTED_NEGCTLS],
+        },
+        "switches": {"pass": True, "registered": 852, "ceiling": 852},
+        "doc_citations": {"pass": True},
+        "prevalidation": {
+            "ok": True, "admission_ready": True, "compile_mode": "full_compile",
+            "script_sha256": driver_sha, "prereg_sha256": prereg_sha,
+            "source_identity": {rel: _sha_live(rel) for rel in V.BASELINE_FILES},
+            "binaries": {b: "a" * 64 for b in V.EXPECTED_BINARIES},
+            "hipcc_compile_only": {
+                "ok": True, "probe_sha256": probe_sha, "kit": "TheRock-7.14.1",
+                "offload_arch": "gfx1151", "mode": "compile_only_fsyntax_only",
+            },
+            "sdk_fields": {
+                "sdk_root": "/home/ctmar/rocm/install", "hipcc": "/home/ctmar/rocm/install/bin/hipcc",
+                "hipcc_version": "HIP version: 7.14.1", "libhipblas_soname": "libhipblas.so.2",
+                "libhipblas_realpath": "/home/ctmar/rocm/install/lib/libhipblas.so.2",
+                "source_prep_root_consistent": True,
+                "negctl_runtime_resolved_libhipblas": {
+                    "ok": True, "under_sdk_root": True, "not_under_opt_rocm": True,
+                    "soname_matches": True,
+                },
+            },
+        },
+        "isolation_verified": True,
+        "isolation": {
+            "driver_owned": True, "phase_scope": "measure_only",
+            "isolation_verified": True, "cleanup_verified": True,
+            "hud_paused": True, "hud_restored": True,
+            "enter_rc": 0, "status_rc": 0, "targets_clear": True, "hud_stop_rc": 0,
+            "exit_rc": 0, "hud_start_rc": 0,
+            "stopped_services": ["open-webui", "searxng", "embed-nomic", "kokoro-tts",
+                                 "cookiegate.service", "localsearch-3.service", "gvfs-metadata.service"],
+            "psi_max": 0.6, "window_ack": "GO-test", "utc": "2026-12-31T00:00:00Z",
+        },
+        "gpu_gate_receipt": {
+            "exit_code": 0, "samples_n": 12, "psi_mem_avg10_max": 0.6, "mem_available_min_gib": 8.0,
+            "gpu_busy_pct": {"mean": 55.0}, "gpu_active_ratio": 0.8, "flags": [],
+        },
+        "outer_gpu_gate_receipt": f"{V.EXPECTED_GATE}--driver-all.json",
+        "outer_gpu_gate_receipt_role":
+            "non_measured_outer_wrapper_build_plus_measure_not_floor_gated",
+        "utc": "2026-12-31T00:00:00Z",
+    }
+
+
+class TestExpertOffloadBench(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = pathlib.Path(tempfile.mkdtemp(prefix="exl3_offload_ut_"))
+        cls.pack = cls.tmp / "fixture.exl3pack"
+        cls.info = V.make_fixture(cls.pack)
+        cls.sub = V.select_subset(cls.pack)
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_fixture_deterministic_and_frozen(self):
+        p2 = self.tmp / "fixture2.exl3pack"
+        info2 = V.make_fixture(p2)
+        self.assertEqual(self.info["sha256"], V.EXPECTED_FIXTURE_SHA256)
+        self.assertEqual(info2["sha256"], V.EXPECTED_FIXTURE_SHA256)
+        self.assertEqual(self.pack.read_bytes(), p2.read_bytes())
+        self.assertEqual(self.info["bytes"], V.EXPECTED_FIXTURE_BYTES)
+
+    def test_select_mixed_rate_manifest(self):
+        self.assertTrue(self.sub["mixed_rate"])
+        self.assertEqual(self.sub["expert_blobs"], V.EXPECTED_BLOBS)
+        self.assertEqual(len({b["blob_bytes"] for b in self.sub["expert_blobs"]}), 2)
+        self.assertEqual(self.sub["pack_sha256"], V.EXPECTED_FIXTURE_SHA256)
+        self.assertEqual(self.sub["expected_h2d_bytes"]["resident"]["total"], V.TOTAL_BLOB_BYTES)
+        self.assertGreater(self.sub["expected_h2d_bytes"]["staged"]["prefill"], 0)
+        self.assertGreater(self.sub["expected_h2d_bytes"]["staged"]["decode"], 0)
+        self.assertEqual(self.sub["expected_h2d_bytes"]["cached"]["total"], V.TOTAL_BLOB_BYTES)
+        self.assertEqual(self.sub["expected_h2d_bytes"]["cached"]["prefill"], V.TOTAL_BLOB_BYTES)
+        self.assertEqual(self.sub["expected_h2d_bytes"]["cached"]["decode"], 0)
+
+    def test_good_receipt_valid(self):
+        g = good_receipt()
+        ok, errs = V.validate_gate_receipt_obj(g)
+        self.assertTrue(ok, errs)
+
+    def test_threshold_boundary_and_falsy_zero(self):
+        g = good_receipt()
+        g["parity"]["parity_block"]["dequant_max_rel"] = 1e-3
+        g["parity"]["parity_block"]["gemm_max_rel"] = 2e-2
+        g["parity"]["parity_block"]["cross_arm_max_rel"] = 2e-2
+        for r in g["parity"]["parity_block"]["rows_detail"]:
+            r["dequant_rel"] = 1e-3
+            r["gemm_rel"] = 2e-2
+            r["cross_arm_rel"] = 2e-2
+        self.assertTrue(V.validate_gate_receipt_obj(g)[0])
+        z = good_receipt()
+        z["parity"]["parity_block"]["dequant_max_rel"] = 0.0
+        z["parity"]["parity_block"]["gemm_max_rel"] = 0.0
+        z["parity"]["parity_block"]["cross_arm_max_rel"] = 0.0
+        self.assertTrue(V.validate_gate_receipt_obj(z)[0])
+
+    def test_threshold_and_invariant_mutations_refused(self):
+        muts = [
+            lambda d: d["parity"]["parity_block"].update(dequant_max_rel=0.0011),
+            lambda d: d["parity"]["parity_block"].update(gemm_max_rel=0.0201),
+            lambda d: d["parity"]["parity_block"].update(cross_arm_max_rel=0.0201),
+            lambda d: d["parity"]["parity_block"].update(repeat_bitwise=False),
+            lambda d: d["parity"]["parity_block"].update(cross_arm_bitwise=False),
+            lambda d: d["parity"]["parity_block"].update(dequant_once=False),
+            lambda d: d["parity"]["parity_block"].update(dequant_calls=15),
+            lambda d: d["parity"]["parity_block"].update(cached_max_rel=0.0201),
+            lambda d: d["parity"]["parity_block"].update(cached_ok=False),
+            lambda d: d["parity"]["parity_block"].update(cache_parity_hits=3),
+            lambda d: d["parity"]["parity_block"].update(cache_lru_eviction_ok=False),
+            lambda d: d["measure"]["prefill"]["cached"].update(h2d_bytes_prefill=1),
+            lambda d: d["measure"]["decode"]["cached"].update(h2d_bytes_decode=1),
+            lambda d: d["measure"]["prefill"]["cached"].update(cache_hits=507),
+            lambda d: d["measure"]["cache"].update(max_slots=3),
+            lambda d: d["measure"]["cache"].update(used_bytes_max=148481),
+            lambda d: d["measure"]["cache"].update(used_bytes_max=999999),
+            lambda d: d["measure"]["decode"]["cached"].update(decode_tok_s=1.0),
+            lambda d: d["measure"]["comparison"].update(ok=False),
+            lambda d: d["mixed_family_guards"].update(peer_mode_refused=False),
+            lambda d: d["mixed_family_guards"].update(uniform_cache_refused=False),
+            lambda d: d["mixed_family_guards"].update(sized_cache_allowed=False),
+            lambda d: d["mixed_family_guards"].update(engine_staging_refused=False),
+            lambda d: d["mixed_family_guards"].pop("v8_peer_refusal_nonempty"),
+            lambda d: d["mixed_family_guards"].pop("v8_uniform_open_refused"),
+            lambda d: d["mixed_family_guards"].pop("v8_sized_open_allowed"),
+            lambda d: d["mixed_family_guards"]["scheduled_bounds"].update(staged_matrices=99),
+            lambda d: d["measure"]["prefill"]["staged"].update(h2d_bytes_prefill=1),
+            lambda d: d["measure"]["decode"]["staged"].update(h2d_bytes_decode=1),
+            lambda d: d["measure"]["h2d_bytes"]["resident"].update(load=1),
+            lambda d: d["measure"]["prefill"]["resident"].update(prefill_dequant_calls=511),
+            lambda d: d["measure"]["decode"]["staged"].update(decode_resolve_calls=1),
+            lambda d: d["measure"]["decode"]["resident"].update(decode_gemm_calls=1),
+            lambda d: d["measure"].update(setup_s=0.0),
+            lambda d: d["measure"].update(threads=0),
+            lambda d: d["measure"]["load_s"].update(resident=0.0),
+            lambda d: d["fail_closed_negctls"].update(runtime=[]),
+            lambda d: d["fail_closed_negctls"].update(all_rc1=False),
+            lambda d: d["fail_closed_negctls"]["planted"][0].update(rc=0),
+            lambda d: d["switches"].update(registered=853),
+            lambda d: d["doc_citations"].update({"pass": False}),
+            lambda d: d["prevalidation"].update(admission_ready=False),
+            lambda d: d["prevalidation"].update(compile_mode="lightweight_node3_prevalidation"),
+            lambda d: d["prevalidation"]["source_identity"].update({"tools/exl3_expert_offload_port.py": "0" * 64}),
+            lambda d: d["prevalidation"]["binaries"].popitem(),
+            lambda d: d["prevalidation"].pop("hipcc_compile_only"),
+            lambda d: d["prevalidation"]["hipcc_compile_only"].update(probe_sha256="0" * 64),
+            lambda d: d["prevalidation"]["hipcc_compile_only"].update(offload_arch="gfx90a"),
+            lambda d: d["prevalidation"].pop("sdk_fields"),
+            lambda d: d["prevalidation"]["sdk_fields"]["negctl_runtime_resolved_libhipblas"].update(ok=False),
+            lambda d: d["prevalidation"]["sdk_fields"]["negctl_runtime_resolved_libhipblas"].update(
+                not_under_opt_rocm=False),
+            lambda d: d["parity"]["parity_block"].update(dequant_max_rel=float("nan")),
+            lambda d: d["parity"]["parity_block"].update(dequant_max_rel=-0.001),
+            lambda d: d["parity"]["parity_block"].update(gemm_max_rel=float("inf")),
+            lambda d: d["gpu_gate_receipt"].update(psi_mem_avg10_max=6.0),
+            lambda d: d["gpu_gate_receipt"].update(mem_available_min_gib=1.9),
+            lambda d: d["gpu_gate_receipt"].update(gpu_busy_pct={"mean": 19.9}),
+            lambda d: d["gpu_gate_receipt"].update(gpu_active_ratio=0.49),
+            lambda d: d["gpu_gate_receipt"].update(flags=["LOW_GPU_UTIL"]),
+            lambda d: d["gpu_gate_receipt"].update(flags=["NO_GPU_SENSOR"]),
+            lambda d: d["isolation"].update(cleanup_verified=False),
+            lambda d: d["isolation"].update(hud_restored=False),
+            lambda d: d["isolation"].update(exit_rc=1),
+            lambda d: d["isolation"].update(stopped_services="nope"),
+            lambda d: d["isolation"].update(psi_max=6.0),
+            lambda d: d["isolation"].update(window_ack=""),
+            lambda d: d.update(isolation_verified=False),
+            lambda d: d.update(pack_sha256="0" * 64),
+            lambda d: d["fixture"].update(deterministic=False),
+            lambda d: d["model_config"].update(n_embd=512),
+            lambda d: d["expert_blobs"][1].update(blob_bytes=1),
+            lambda d: d.update(outer_gpu_gate_receipt="wrong.json"),
+            lambda d: d["parity"]["negctls"].update(cases=[]),
+            lambda d: d["parity"]["parity_block"]["rows_detail"].pop(),
+        ]
+        for i, mut in enumerate(muts):
+            bad = good_receipt()
+            mut(bad)
+            ok, _ = V.validate_gate_receipt_obj(bad)
+            self.assertFalse(ok, f"mutation {i} was accepted")
+
+    def test_parity_and_measure_receipt_validators(self):
+        g = good_receipt()
+        par_raw = {
+            "ok": True, "mode": "parity", "setup_s": 0.02, "threads": 8,
+            "mixed_family_guards": g["mixed_family_guards"],
+            "parity": g["parity"]["parity_block"],
+            "expert_blobs": V.EXPECTED_BLOBS,
+            "negctls": g["parity"]["negctls"],
+        }
+        self.assertTrue(V.validate_parity_receipt_obj(par_raw)[0])
+        raw = {
+            "ok": True, "mode": "measure", "setup_s": 0.03, "threads": 8,
+            "mixed_family_guards": g["mixed_family_guards"],
+            "load_s": g["measure"]["load_s"], "prefill": g["measure"]["prefill"],
+            "decode": g["measure"]["decode"], "h2d_bytes": g["measure"]["h2d_bytes"],
+            "cache": g["measure"]["cache"], "comparison": g["measure"]["comparison"],
+            "expert_blobs": V.EXPECTED_BLOBS,
+        }
+        self.assertTrue(V.validate_measure_receipt_obj(raw)[0])
+        bad = copy.deepcopy(raw)
+        bad["h2d_bytes"]["staged"]["decode"] = 1
+        self.assertFalse(V.validate_measure_receipt_obj(bad)[0])
+
+    def test_select_rejects_missing_and_truncated(self):
+        with self.assertRaises(Exception):
+            V.select_subset(self.tmp / "missing.exl3pack")
+        trunc = self.tmp / "trunc.exl3pack"
+        trunc.write_bytes(self.pack.read_bytes()[:512])
+        with self.assertRaises(Exception):
+            V.select_subset(trunc)
+
+    def test_guard_merge_measure_missing_v8_and_fail_closed(self):
+        g = good_receipt()
+        par_mg = g["mixed_family_guards"]
+        meas_mg_incomplete = {k: v for k, v in par_mg.items() if not k.startswith("v8_")}
+        merged = V.merge_mixed_family_guards(par_mg, meas_mg_incomplete)
+        self.assertTrue(merged is not None)
+        self.assertTrue(all(merged.get(k) is True for k in
+                            ("v8_peer_refusal_nonempty", "v8_uniform_open_refused", "v8_sized_open_allowed")))
+        gm = good_receipt()
+        gm["mixed_family_guards"] = merged
+        ok, errs = V.validate_gate_receipt_obj(gm)
+        self.assertTrue(ok, errs)
+        # incomplete in BOTH blocks fails closed (raises, never silently drops)
+        with self.assertRaises(ValueError):
+            V.merge_mixed_family_guards(meas_mg_incomplete, meas_mg_incomplete)
+        # missing v8 in the gate receipt itself is refused fail-closed
+        bad = good_receipt()
+        bad["mixed_family_guards"].pop("v8_peer_refusal_nonempty")
+        self.assertFalse(V.validate_gate_receipt_obj(bad)[0])
+        # conflicting overlapping values fail closed
+        conflict = copy.deepcopy(par_mg)
+        conflict["peer_mode_refused"] = False
+        with self.assertRaises(ValueError):
+            V.merge_mixed_family_guards(par_mg, conflict)
+        # measure block missing v8 fields is still valid on its own (measure probe shape) and aggregate merge works
+        raw_meas = {
+            "ok": True, "mode": "measure", "setup_s": 0.03, "threads": 8,
+            "mixed_family_guards": meas_mg_incomplete,
+            "load_s": g["measure"]["load_s"], "prefill": g["measure"]["prefill"],
+            "decode": g["measure"]["decode"], "h2d_bytes": g["measure"]["h2d_bytes"],
+            "cache": g["measure"]["cache"], "comparison": g["measure"]["comparison"],
+            "expert_blobs": V.EXPECTED_BLOBS,
+        }
+        self.assertTrue(V.validate_measure_receipt_obj(raw_meas)[0])
+
+    def test_dry_run_plan(self):
+        plan = V.dry_run_plan(self.pack)
+        self.assertEqual(plan["gate"], V.EXPECTED_GATE)
+        self.assertEqual(plan["thresholds"]["dequant_max_rel"], 1e-3)
+        self.assertEqual(plan["thresholds"]["gemm_max_rel"], 2e-2)
+        self.assertEqual(plan["thresholds"]["cross_arm_max_rel"], 2e-2)
+        self.assertEqual(plan["thresholds"]["gpu_floor_pct"], 20.0)
+        self.assertTrue(plan["selection_probe"]["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
