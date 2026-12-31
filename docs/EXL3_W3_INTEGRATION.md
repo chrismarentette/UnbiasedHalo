@@ -10,7 +10,8 @@ Scope is deliberately a **bounded synthetic/small-tensor integration harness**, 
   `resolve_expert`, FP16 GEMM/swiglu + Wave32 decode) execute end-to-end on a tiny deterministic canonical
   `UHX3PACK` fixture generated in code (128x128 experts, no model/weight download).
 - It does **not** patch `src/prefill/prefill.cpp`'s production per-expert branch or claim full LFM3 architecture
-  support. Unsupported families (`qwen4exp`, unknown), half-step `k2=3/5/7` prompt matrices, non-128 axes,
+  support. Unknown families (the loader's `qwen4exp` hook is implemented since card `5d640a` slice 2, but this W3
+  fixture is LFM3-shaped; real QFN EXL3 layout validation is not claimed here), half-step `k2=3/5/7` prompt matrices, non-128 axes,
   codebook mismatches, corrupt layouts, short blobs, missing hooks, and non-gfx1151 devices all fail closed.
 
 ## 1. Files and call-sites

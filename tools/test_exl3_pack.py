@@ -1098,6 +1098,73 @@ class Lfm3EndToEndTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("family=lfm3", r.stdout)
 
+    def test_qfn_shaped_synthetic_fixture_convert_loader_hook(self):
+        """QFN-shaped config/tokenizer synthetic fixture -> canonical pack -> merged loader qwen4exp hook."""
+        fx = self.tmp / "qfn_ckpt"
+        info = X.make_lfm3_fixture(fx)
+        base = json.loads((fx / "config.json").read_text())
+        qfn_cfg = {
+            "architectures": ["Qwen4ExpForCausalLM"],
+            "model_type": "qwen4exp",
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 128,
+            "rms_norm_eps": 1e-5,
+            "moe_intermediate_size": 768,
+            "num_experts": 8,
+            "layer_types": ["linear_attention", "full_attention"],
+            "tie_word_embeddings": False,
+            "quantization_config": base["quantization_config"],
+        }
+        (fx / "config.json").write_text(json.dumps(qfn_cfg, indent=2, sort_keys=True) + "\n")
+        pack = self.tmp / "qfn.exl3pack"
+        rep = X.convert_checkpoint(fx, pack)
+        self.assertIn("tokenizer.json", rep["aux_files"])
+        pf = X.PackFile(pack)
+        self.assertEqual(pf.model_config.get("model_type"), "qwen4exp")
+        r = self._loader_check(pack)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("schema=canonical", r.stdout)
+        self.assertIn("family=qwen4exp", r.stdout)
+        # nested text_config shape also accepted by the loader hook
+        nested = dict(qfn_cfg)
+        for k in ("hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads",
+                  "head_dim", "vocab_size", "rms_norm_eps", "moe_intermediate_size", "num_experts",
+                  "layer_types", "tie_word_embeddings"):
+            nested.pop(k)
+        nested["text_config"] = {k: qfn_cfg[k] for k in (
+            "hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads",
+            "head_dim", "vocab_size", "rms_norm_eps", "moe_intermediate_size", "num_experts",
+            "layer_types", "tie_word_embeddings")}
+        nested_pack = self.tmp / "qfn_nested.exl3pack"
+        X.convert_checkpoint(fx, nested_pack, config_file=self._write_cfg(nested, "qfn_nested_cfg.json"))
+        r = self._loader_check(nested_pack)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("family=qwen4exp", r.stdout)
+        # fail closed: missing layer_types in the QFN config
+        bad = dict(qfn_cfg)
+        bad.pop("layer_types")
+        bad_pack = self.tmp / "qfn_bad.exl3pack"
+        X.convert_checkpoint(fx, bad_pack, config_file=self._write_cfg(bad, "qfn_bad_cfg.json"))
+        r = self._loader_check(bad_pack)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("missing required key 'layer_types'", r.stderr + r.stdout)
+        # fail closed: qwen4exp checkpoint without tokenizer.json is not written
+        (fx / "tokenizer.json").unlink()
+        notok = self.tmp / "qfn_notok.exl3pack"
+        with self.assertRaises(X.PackError) as cm:
+            X.convert_checkpoint(fx, notok)
+        self.assertIn("tokenizer", str(cm.exception).lower())
+        self.assertFalse(notok.exists())
+
+    def _write_cfg(self, obj, name):
+        p = self.tmp / name
+        p.write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+        return p
+
     def test_lfm3_negctls_bad_sidecars_and_unknown_family(self):
         fx = self.tmp / "lfm3_neg"
         X.make_lfm3_fixture(fx)

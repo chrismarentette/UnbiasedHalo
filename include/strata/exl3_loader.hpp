@@ -213,7 +213,7 @@ struct Exl3Tensor {
 struct Exl3PackManifest {
     std::string format;       ///< "exl3-pack"
     int version = 0;          ///< 1
-    std::string family;       ///< architecture string: "lfm3" first; "qwen4exp" recognised, not implemented yet
+    std::string family;       ///< architecture string: "lfm3" and "qwen4exp" implemented family hooks
     std::string model_name;
     std::string data_file;    ///< default container file for tensors that omit "file"
     std::string config_path;  ///< relative to the pack dir

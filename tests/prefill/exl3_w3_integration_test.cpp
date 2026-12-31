@@ -346,9 +346,9 @@ void test_selection_and_family_refusals() {
           "select_model_source resolves env STRATA_EXL3_PACK [" + err + "]");
     check(esel.format == strata::exl3load::ModelSourceFormat::Exl3Pack && esel.exl3_validated,
           "env selection validates canonical pack");
-    check(!strata::exl3load::exl3_family_refusal("qwen4exp").empty() &&
+    check(strata::exl3load::exl3_family_refusal("qwen4exp").empty() &&
               !strata::exl3load::exl3_family_refusal("not-a-family").empty(),
-          "unsupported families refused explicitly");
+          "qwen4exp simulated family accepted; unknown family refused explicitly");
     check(strata::exl3load::exl3_family_refusal("lfm3").empty(), "lfm3 family is implemented");
 }
 
