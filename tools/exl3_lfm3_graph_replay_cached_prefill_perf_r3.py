@@ -4,21 +4,21 @@ receipt validator (card ed1c8c, exl3-lfm3-graph-replay-cached-prefill-perf-r3).
 
 Quality-neutral MEASURE harness (throughput claims true; exact replay parity; no quality/precision change) for
 the LFM3 dense-EXL3 prefill path on the existing canonical W1 lfm3_q4.exl3pack (read-only, NO downloads):
-  * frozen realprefill prompt family: fixed prompt ids [597,5205,302,3980,355] modulo-cycled to pp_tokens=1024 (long prompt)
+  * frozen multi-prompt family: prompt_count=4 distinct frozen 5-token base ids modulo-cycled to pp_tokens=1024 each
     (sha256 frozen), prefill_repeats=4, replay_repeats=8;
   * capture-safe hooks + scheduled device blobs resolved in the host prepare zone (parallel host read + H2D);
   * eager path vs HIP graph replay outputs BITWISE equal (memcmp), repeat bitwise;
   * cached dense EXL3 prefill arm: each selected matrix materialized ONCE into dense FP16 device weights
     (materialize_dequant_calls == M), per cached forward GEMM-only (per-forward dequant calls == 0), cached
     outputs BITWISE equal to eager outputs + repeat bitwise; cached GEMM-only HIP graph replay (planned_nodes ==
-    M) checked against 4096/8192 node guard, cached->replay + replay repeat BITWISE equal, 0 replay host hooks;
+    M*PROMPT_COUNT) checked against 4096/8192 node guard, cached->replay + replay repeat BITWISE equal, 0 replay host hooks;
   * timed throughput: eager vs graph-replay AND cached vs cached-graph-replay prefill tok/s (tokens =
-    pp_tokens*prefill_repeats), load/setup separated, all finite positive, graph/eager >= 0.95,
+    prompt_count*pp_tokens*prefill_repeats = 16384), load/setup separated, all finite positive, graph/eager >= 0.95,
     cached-graph/cached >= 0.95, cached/eager >= 0.95 (no material regression vs eager/cache);
   * node budget guard: 4096-node safe cap / ROCm 7.14.1 8192-node hang guard;
   * numeric token/logit parity <= 1e-3 enforced by the unchanged 30685a tool in the same pass; the parity
     probe compiled for that phase is the merged 45513a tools/exl3_lfm3_realprefill_perf_parity_probe.cpp;
-  * fail-closed negctls: 23 named runtime cases inside the probe + 11 planted compile macros (each binary rc=1)
+  * fail-closed negctls: 25 named runtime cases inside the probe + 13 planted compile macros (each binary rc=1)
     + the 4 30685a parity planted binaries rc=1;
   * switches 852/docs PASS; clean MEASURE isolation boundary + GPU floor; frozen PREREG + prevalidation;
   * upstream/forged-path refs cited in the PREREG (no source copied/downloaded).

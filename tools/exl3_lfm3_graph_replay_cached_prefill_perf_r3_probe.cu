@@ -6,29 +6,29 @@
 // host-only smoke).
 //
 // Harness (quality-neutral, clean/exclusive MEASURE pass):
-//   * Host prepare zone (outside capture): load canonical pack + frozen selection manifest (1024-token long fixed
-//     prompt family), resolve every selected dense-EXL3 matrix, parallel host blob read (std::thread,
+//   * Host prepare zone (outside capture): load canonical pack + frozen selection manifest (4 distinct frozen
+//     1024-token long prompts), resolve every selected dense-EXL3 matrix, parallel host blob read (std::thread,
 //     hardware_concurrency() capped 32), device allocation + H2D copy of every matrix blob into a scheduled
 //     device blob, stable input/output/scratch buffers (d_x/d_y/d_w16/d_inner/d_f32) and scheduled-blob table
 //     validation (non-null, exact blob bytes).
 //   * Capture-safe hooks: dequant-once Wave32 device hook (device_dequant_hook) + FP16 hipblasGemmEx hook only
 //     enqueue device work on the captured stream over pre-resolved pointers (no host alloc/sync/loader/copy).
 //     Capture-zone rules come from include/strata/prefill/exl3_prompt_graph.hpp (default allowed_inside_capture=0).
-//   * Eager path: fixed-prompt prefill projection sequence runs twice into the eager output buffer (repeat
+//   * Eager path: multi-prompt prefill projection sequence runs twice into the eager output buffer (repeat
 //     bitwise); timed eager prefill runs prefill_repeats full forwards over all selected matrices.
 //   * Cached dense EXL3 prefill path (f2aff8 cheap-first cache): every selected dense matrix is materialized
 //     ONCE into its own dense FP16 device weight buffer (device dequant-once, materialize_dequant_calls == M)
 //     in the host prepare zone; per cached forward runs ONLY hipblasGemmEx over the cached FP16 weights
 //     (per-forward dequant calls == 0). Cached outputs must be BITWISE equal to eager outputs (memcmp, same
 //     FP16 weight bits + same GEMM), repeat bitwise. A second HIP graph captures the cached GEMM-only hook
-//     sequence (1 node per matrix, planned_nodes == M), checked against the 4096/8192 node guard, and its
+//     sequence (1 node per matrix per prompt, planned_nodes == M*P), checked against the 4096/8192 node guard, and its
 //     replays must be BITWISE equal to cached eager + repeat bitwise, launching 0 host hooks.
 //   * Graph path: the identical hook sequence is captured into a hipGraph, actual captured node count queried
 //     via hipGraphGetNodes, checked against the 4096-node safe cap / 8192-node hang guard, instantiated,
 //     pointer stability verified against the captured pointer snapshot, replayed for eager->replay BITWISE
 //     equality (memcmp) + replay repeat bitwise + finite/max_rel<=2e-2, then timed graph replay throughput runs
 //     prefill_repeats hipGraphLaunch replays.  Graph replay launches 0 host hooks.
-//   * Throughput gates (MEASURE): tokens = pp_tokens * prefill_repeats; eager_tok_s, graph_replay_tok_s,
+//   * Throughput gates (MEASURE): tokens = prompt_count * pp_tokens * prefill_repeats; eager_tok_s, graph_replay_tok_s,
 //     cached_tok_s and cached_graph_replay_tok_s finite positive; speedup = graph_replay_tok_s / eager_tok_s >=
 //     0.95, cached_speedup = cached_graph_replay_tok_s / cached_tok_s >= 0.95, and cache_vs_eager =
 //     cached_tok_s / eager_tok_s >= 0.95 (no material regression vs eager/cache; recorded for ROI).  load/setup
