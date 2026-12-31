@@ -45,6 +45,7 @@
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/combine_norm_fuse.hpp"
 #include "strata/prefill/exl3_prefill_wiring.hpp"
+#include "strata/prefill/exl3_dense_callsite.hpp"
 
 #include <cuda_runtime.h>
 
@@ -907,6 +908,7 @@ struct Prefill::Impl {
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
     std::shared_ptr<const exl3::Exl3PrefillHost> exl3_host;   // set_exl3_prefill (default off)
+    std::shared_ptr<const exl3::Exl3DensePrefillHost> exl3_dense_host;   // set_exl3_dense_prefill (default off)
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
@@ -1101,12 +1103,18 @@ void Prefill::set_exl3_prefill(const exl3::Exl3PrefillHost& host) {
     if (impl_) impl_->exl3_host = exl3_host_;
 }
 
+void Prefill::set_exl3_dense_prefill(const exl3::Exl3DensePrefillHost& host) {
+    exl3_dense_host_ = std::make_shared<exl3::Exl3DensePrefillHost>(host);
+    if (impl_) impl_->exl3_dense_host = exl3_dense_host_;
+}
+
 void* Prefill::stream() const { return impl_ ? (void*) impl_->cs : nullptr; }
 
 void Prefill::reset() {
     release();
     impl_.reset(new Impl);
     impl_->exl3_host = exl3_host_;
+    impl_->exl3_dense_host = exl3_dense_host_;
     stats_ = PrefillStats{};
 }
 
@@ -1308,6 +1316,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     Impl& m = *impl_;
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.exl3_host = exl3_host_;
+    m.exl3_dense_host = exl3_dense_host_;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
@@ -3004,6 +3013,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return cudaGetLastError() == cudaSuccess;
         };
         bool exl3_host_validated = false;
+        bool exl3_dense_host_validated = false;
         // Ensure any queued host callbacks finish before layer_ticks destructs, even on early error return.
         struct LayerTickGuard {
             cudaStream_t cs = nullptr;
@@ -3018,6 +3028,56 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (sidx > 0) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", loop_plan[sidx - 1].layer);
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
             const core::LayerView v(*m.wt, l);
+            // EXL3 dense non-expert projection call-site wiring (card exl3-dense-callsite): default-off when no
+            // dense host is attached; non-EXL3 layers keep their existing native/bf16 projections unchanged.
+            const exl3::DenseLayerBinding* exl3_dense_binding = nullptr;
+            bool exl3_dense_layer = false;
+            if (m.exl3_dense_host) {
+                if (!exl3_dense_host_validated) {
+                    std::string derr;
+                    if (!exl3::validate_dense_prefill_host(*m.exl3_dense_host, derr)) {
+                        err = "prefill: " + derr;
+                        return false;
+                    }
+                    exl3_dense_host_validated = true;
+                }
+                std::string derr;
+                if (!exl3::resolve_dense_prefill_layer(*m.exl3_dense_host, l, &exl3_dense_binding, &exl3_dense_layer,
+                                                       derr)) {
+                    err = "prefill: " + derr;
+                    return false;
+                }
+            }
+            auto need_proj = [&](const char* suffix, exl3::DenseProjectionRole role) -> const core::WeightRef* {
+                if (exl3_dense_layer && exl3_dense_binding && exl3_dense_binding->present[(size_t) role]) return nullptr;
+                return need(v, suffix, err);
+            };
+            auto req_proj = [&](const core::WeightRef* w, exl3::DenseProjectionRole role) -> bool {
+                if (exl3_dense_layer && exl3_dense_binding && exl3_dense_binding->present[(size_t) role]) return true;
+                return w != nullptr;
+            };
+            auto dense_proj = [&](exl3::DenseProjectionRole role, const core::WeightRef* w, const uint16_t* X, float* Y,
+                                  int64_t TT, const std::string& nm, std::string& e, int64_t ldy = 0,
+                                  int64_t ldx = 0) -> bool {
+                if (m.exl3_dense_host && exl3_dense_layer &&
+                    exl3::dense_callsite_role_active(exl3_dense_binding, role)) {
+                    exl3::Exl3EngineOps dops;
+                    dops.ctx = &m;
+                    dops.gemm_f16 = [](void* raw, const uint16_t* x, const uint16_t* ww, float* y, int64_t T_,
+                                       int64_t N_, int64_t K_, void*) -> bool {
+                        if (!raw || !x || !ww || !y || T_ <= 0 || N_ <= 0 || K_ <= 0) return false;
+                        static_cast<Impl*>(raw)->gemm.f16(x, ww, y, T_, N_, K_);
+                        return cudaGetLastError() == cudaSuccess;
+                    };
+                    bool handled = false;
+                    if (!exl3::try_dispatch_dense_callsite(m.exl3_dense_host.get(), l, role, X, Y, TT, ldx, ldy,
+                                                           m.gemm.scratch(), (uint64_t) m.gemm.scratch_elems() * 2u,
+                                                           (void*) m.cs, dops, nullptr, &handled, e))
+                        return false;
+                    if (handled) return true;
+                }
+                return native_proj(m.gemm, w, X, Y, TT, nm, e, ldy, ldx);
+            };
             if (pass == 0 && l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
             if (l == 1 && pass == 0 && ple_on && ple_batch) {
@@ -3238,20 +3298,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= QSA =======================
                     const int64_t qi = stp.qsa_slot;
                     const core::QsaState& st = ss.qsa_states[qi];
-                    const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
-                                          *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
+                    const core::WeightRef *wq = need_proj("attn_q.weight", exl3::DenseProjectionRole::AttnQ),
+                                          *wk = need_proj("attn_k.weight", exl3::DenseProjectionRole::AttnK),
+                                          *wv = need_proj("attn_v.weight", exl3::DenseProjectionRole::AttnV),
+                                          *wo = need_proj("attn_output.weight", exl3::DenseProjectionRole::AttnO),
                                           *wik = need(v, "indexer.k_proj.weight", err),
                                           *wiq = need(v, "indexer.q_proj.weight", err),
                                           *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                           *wiqn = need(v, "indexer.q_norm.weight", err),
                                           *wikn = need(v, "indexer.k_norm.weight", err);
-                    if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                    if (!req_proj(wq, exl3::DenseProjectionRole::AttnQ) ||
+                        !req_proj(wk, exl3::DenseProjectionRole::AttnK) ||
+                        !req_proj(wv, exl3::DenseProjectionRole::AttnV) ||
+                        !req_proj(wo, exl3::DenseProjectionRole::AttnO) || !wik || !wiq || !wqn || !wkn || !wiqn ||
+                        !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                    if (!dense_proj(exl3::DenseProjectionRole::AttnK, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, (int) (g.n_head_kv * g.head_dim), pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    if (!dense_proj(exl3::DenseProjectionRole::AttnV, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, (int) (g.n_head_kv * g.head_dim), pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
-                    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    if (!dense_proj(exl3::DenseProjectionRole::AttnQ, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, (int) (g.n_head * 2 * g.head_dim), pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
@@ -3474,7 +3540,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfQsa, cs);
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                    if (!dense_proj(exl3::DenseProjectionRole::AttnO, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : (g.n_head * g.head_dim)), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
@@ -3482,10 +3548,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= MoE =======================
                     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                                           *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
-                                          *wsg = need(v, "ffn_gate_shexp.weight", err),
-                                          *wsu = need(v, "ffn_up_shexp.weight", err),
-                                          *wsd = need(v, "ffn_down_shexp.weight", err);
-                    if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
+                                          *wsg = need_proj("ffn_gate_shexp.weight", exl3::DenseProjectionRole::MlpGate),
+                                          *wsu = need_proj("ffn_up_shexp.weight", exl3::DenseProjectionRole::MlpUp),
+                                          *wsd = need_proj("ffn_down_shexp.weight", exl3::DenseProjectionRole::MlpDown);
+                    if (!wr || !wgi || !req_proj(wsg, exl3::DenseProjectionRole::MlpGate) ||
+                        !req_proj(wsu, exl3::DenseProjectionRole::MlpUp) ||
+                        !req_proj(wsd, exl3::DenseProjectionRole::MlpDown)) return false;
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
@@ -3552,12 +3620,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the shared expert and its scalar gate
                     auto shared_expert = [&]() -> bool {
-                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                        if (!dense_proj(exl3::DenseProjectionRole::MlpGate, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sgate, (int) g.n_ff, pass, l, strata::kernels::LoopTarget::kShGate, (int) T, m.cs);
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                        if (!dense_proj(exl3::DenseProjectionRole::MlpUp, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, (int) g.n_ff, pass, l, strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                        if (!dense_proj(exl3::DenseProjectionRole::MlpDown, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.sh_h, (int) g.n_ff, m.shared, (int) N, pass, l, strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);

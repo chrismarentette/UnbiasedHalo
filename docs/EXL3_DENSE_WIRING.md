@@ -14,7 +14,7 @@ non-EXL3 path:
 
 - **Role binding by exact descriptor name:** `resolve_dense_layer_binding(pack, layer, geometry, out, is_exl3, err)`
   classifies the strict dense projection roles under `model.layers.<L>.` / `layers.<L>.`:
-  `self_attn.{q,k,v,o}_proj`, `feed_forward.w{1,2,3}` or `mlp.{gate,up,down}_proj` (optional `.weight` suffix).
+  `self_attn.{q,k,v,o}_proj`, `feed_forward.w{1,2,3}`, `mlp.{gate,up,down}_proj`, or `mlp.shared_expert.{gate,up,down}_proj` (optional `.weight` suffix).
   `is_exl3=false` with an empty binding for layers without recognised EXL3 dense matrices (default-off; raw
   `kind="dense"`-only layers are untouched).
 - **Fail-closed validation:** canonical single-file pack schema only; missing/duplicate/ambiguous names, raw

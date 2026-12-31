@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Lightweight tests for tools/exl3_dense_mlp_fullpath.py (card ea35cb-dense-mlp-fullpath; no compile/GPU)."""
+import copy
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOL = os.path.join(ROOT, "tools", "exl3_dense_mlp_fullpath.py")
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import exl3_dense_mlp_fullpath as F  # noqa: E402
+
+
+def good_receipt():
+    return {
+        "ok": True, "gate": F.GATE,
+        "host_parity": {"ok": True, "dequant_max_rel": 0.0, "gemm_max_rel": 0.0, "dequant_once": True,
+                        "repeat_bitwise": True, "matrices": 3, "chunks": 2, "dequant_calls": 6,
+                        "gemm_calls": 6},
+        "non_exl3_bit_identical": True,
+        "fail_closed_negctls": {
+            "ok": True, "all_rc1": True,
+            "runtime": [{"name": n, "ok": True} for n in F.RUNTIME_NEGCTLS],
+            "planted": [{"name": n, "rc": 1, "ok": True} for n in F.PLANTED_NEGCTLS],
+        },
+        "device": {"ok": True, "max_rel": 0.0, "repeat_bitwise": True, "matrices": 3, "chunks": 1,
+                   "dequant_calls": 3, "gemm_calls": 3},
+        "real_lfm3_subset": {"ok": True, "skipped": True, "reason": "stage absent; no download"},
+        "switches": {"pass": True, "registered": 852, "ceiling": 852},
+        "doc_citations": {"pass": True},
+        "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
+                          "script_sha256": "0" * 64},
+        "gpu_gate_receipt": {"exit_code": 0, "samples_n": 2, "psi_mem_avg10_max": 0.1,
+                             "mem_available_min_gib": 50.0},
+        "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--driver-all.json",
+    }
+
+class FullpathPlanTests(unittest.TestCase):
+    def test_dry_run_plan_fields(self):
+        out = subprocess.run([sys.executable, TOOL, "--phase", "dry-run"], capture_output=True, text=True, check=True)
+        plan = json.loads(out.stdout)
+        self.assertEqual(plan["gate"], F.GATE)
+        self.assertEqual(plan["status"], "spec_prep_only_implementation_pending")
+        self.assertEqual(plan["thresholds"]["host_dequant_max_rel"], 1e-3)
+        self.assertEqual(plan["thresholds"]["host_gemm_max_rel"], 2e-2)
+        self.assertEqual(plan["thresholds"]["switches_registered"], 852)
+        for rel in F.BASELINE_FILES:
+            self.assertTrue(plan["baseline_sha256"][rel], rel)
+        self.assertIn("device-tiny", " ".join(plan["phases"]))
+
+    def test_validator_roundtrip_falsy_zero_and_negctls(self):
+        g = good_receipt()
+        self.assertTrue(F.validate_gate_receipt_obj(g)[0])
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "r.json"
+            p.write_text(json.dumps(g))
+            self.assertTrue(F.validate_gate_receipt_file(p)[0])
+            p.write_text('{"ok": true, "gate": "exl3-dense-mlp-fullpath", "host_parity": {"dequant_max_rel": 0.0')
+            self.assertFalse(F.validate_gate_receipt_file(p)[0])
+            for mutate in (
+                lambda d: d.update(ok=False),
+                lambda d: d.update(gate="other"),
+                lambda d: d["host_parity"].update(dequant_max_rel=None),
+                lambda d: d["host_parity"].update(dequant_max_rel=0.002),
+                lambda d: d["host_parity"].update(gemm_max_rel=0.03),
+                lambda d: d["host_parity"].update(dequant_once=False),
+                lambda d: d["host_parity"].update(repeat_bitwise=False),
+                lambda d: d["host_parity"].update(gemm_calls=2),
+                lambda d: d["host_parity"].pop("dequant_calls"),
+                lambda d: d["host_parity"].pop("repeat_bitwise"),
+                lambda d: d["host_parity"].update(chunks=2, dequant_calls=3),
+                lambda d: d["host_parity"].update(matrices=2),
+                lambda d: d.update(non_exl3_bit_identical=False),
+                lambda d: d["fail_closed_negctls"].update(all_rc1=False),
+                lambda d: d["fail_closed_negctls"]["runtime"].pop(),
+                lambda d: d["fail_closed_negctls"]["planted"].pop(),
+                lambda d: d["fail_closed_negctls"]["planted"][0].update(rc=0),
+                lambda d: d["fail_closed_negctls"]["runtime"][0].update(ok=False),
+                lambda d: d["device"].update(max_rel=0.006),
+                lambda d: d["device"].update(dequant_calls=6),
+                lambda d: d["device"].update(repeat_bitwise=False),
+                lambda d: d["device"].update(chunks=2),
+                lambda d: d["real_lfm3_subset"].update(ok=False),
+                lambda d: d["real_lfm3_subset"].update(reason=""),
+                lambda d: d.update(real_lfm3_subset={"ok": True, "skipped": False, "max_dequant_rel": 0.0,
+                                                     "max_gemm_rel": 0.0, "repeat_bitwise": True,
+                                                     "matrices": 2, "chunks": 1, "dequant_calls": 1,
+                                                     "gemm_calls": 1}),
+                lambda d: d.update(real_lfm3_subset={"ok": True, "skipped": False, "max_dequant_rel": 0.0,
+                                                     "max_gemm_rel": 0.0, "repeat_bitwise": True,
+                                                     "matrices": 9, "chunks": 1, "dequant_calls": 9,
+                                                     "gemm_calls": 9}),
+                lambda d: d.update(real_lfm3_subset={"ok": True, "skipped": False, "max_dequant_rel": 0.002,
+                                                     "max_gemm_rel": 0.0, "repeat_bitwise": True,
+                                                     "matrices": 1, "chunks": 1, "dequant_calls": 1,
+                                                     "gemm_calls": 1}),
+                lambda d: d["switches"].update(ceiling=853),
+                lambda d: d.update(doc_citations={"pass": False}),
+                lambda d: d["prevalidation"].update(admission_ready=False),
+                lambda d: d["prevalidation"].update(compile_mode="lightweight"),
+                lambda d: d["prevalidation"].update(script_sha256=""),
+                lambda d: d["gpu_gate_receipt"].update(psi_mem_avg10_max=6.0),
+                lambda d: d["gpu_gate_receipt"].update(mem_available_min_gib=1.0),
+                lambda d: d["gpu_gate_receipt"].update(samples_n=0),
+            ):
+                d = copy.deepcopy(g)
+                mutate(d)
+                ok, errs = F.validate_gate_receipt_obj(d)
+                self.assertFalse(ok, (d, errs))
+            # non-skipped multi-matrix real subset zero max_rel valid (falsy zero), M*chunks counts
+            for M, C in ((1, 1), (2, 1), (3, 2), (8, 1)):
+                d = copy.deepcopy(g)
+                d["real_lfm3_subset"] = {"ok": True, "skipped": False, "max_dequant_rel": 0.0,
+                                         "max_gemm_rel": 0.0, "repeat_bitwise": True, "matrices": M,
+                                         "chunks": C, "dequant_calls": M * C, "gemm_calls": M * C}
+                self.assertTrue(F.validate_gate_receipt_obj(d)[0], (M, C))
+            # frozen baseline mismatch helper
+            exp = {rel: "0" * 64 for rel in F.BASELINE_FILES}
+            ok, errs = F.validate_baseline_hashes(exp, {rel: "1" * 64 for rel in F.BASELINE_FILES})
+            self.assertFalse(ok)
+            ok, errs = F.validate_baseline_hashes({F.BASELINE_FILES[0]: "0" * 64},
+                                                  {F.BASELINE_FILES[0]: "0" * 64})
+            self.assertFalse(ok)  # missing PREREG rows for other baseline files
+
+
+if __name__ == "__main__":
+    unittest.main()

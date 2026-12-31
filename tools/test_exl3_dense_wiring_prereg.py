@@ -54,8 +54,9 @@ class PreregTests(unittest.TestCase):
     def test_tiny_phase_receipt_fail_closed_and_falsy_zero(self):
         good = {
             "ok": True,
-            "host_test": {"rc": 0, "ok": True},
-            "negctls": {m: {"rc": 1, "ok": True} for m in R.NEGCTLS},
+            "host_test": {"rc": 0, "ok": True, "summary": "exl3_dense_wiring_test: 103 checks, 0 failed"},
+            "callsite_test": {"rc": 0, "ok": True, "summary": "exl3_dense_callsite_test: 80 checks, 0 failed"},
+            "negctls": {m: {"rc": 1, "ok": True} for m in R.NEGCTLS + R.CALLSITE_NEGCTLS},
             "device_tiny": {"rc": 0, "ok": True, "max_rel": 0.001, "matrices": 3,
                             "dequant_calls": 3, "gemm_calls": 3, "checks": 40, "failed": 0},
         }
@@ -72,6 +73,11 @@ class PreregTests(unittest.TestCase):
             for mutate in (
                 lambda d: d["host_test"].update(rc=1),
                 lambda d: d["negctls"][R.NEGCTLS[0]].update(rc=0),
+                lambda d: d["negctls"][R.CALLSITE_NEGCTLS[0]].update(rc=0),
+                lambda d: d["callsite_test"].update(ok=False),
+                lambda d: d["host_test"].update(summary="0 failed"),
+                lambda d: d["device_tiny"].update(failed=1),
+                lambda d: d["device_tiny"].update(checks=0),
                 lambda d: d["device_tiny"].update(max_rel=0.006),
                 lambda d: d["device_tiny"].update(max_rel=None),
                 lambda d: d["device_tiny"].update(dequant_calls=6),

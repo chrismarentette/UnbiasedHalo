@@ -24,7 +24,7 @@
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
-namespace strata::prefill::exl3 { struct Exl3PrefillHost; }
+namespace strata::prefill::exl3 { struct Exl3PrefillHost; struct Exl3DensePrefillHost; }
 
 namespace strata::prefill {
 
@@ -250,6 +250,10 @@ public:
     /// run_exl3_prompt_expert() at the per-expert compute seam and the F16A small-expert fallback branch; mixed-v8
     /// peer mode / uniform ExpertCache::open is refused fail-closed through peer_refusal_reason().  Set before init.
     void set_exl3_prefill(const exl3::Exl3PrefillHost& host);
+    /// EXL3 dense non-expert projection call-site wiring (card exl3-dense-callsite): attach the named dense
+    /// projection bindings + resolve/dequant hooks.  Default-off: no host -> every existing dense projection path
+    /// is unchanged/bit-identical.  EXL3 dense layers dispatch resolve -> dequant-once -> existing FP16 Gemm::f16.
+    void set_exl3_dense_prefill(const exl3::Exl3DensePrefillHost& host);
     /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
     /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 3072) instead of 1024.
     /// Before any `bytes_needed` (the ring and the small-chunk buffers follow the limit); `init` also sets it.
@@ -262,6 +266,7 @@ private:
                                       bool owned_pages, bool src);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     std::shared_ptr<const exl3::Exl3PrefillHost> exl3_host_;   ///< set_exl3_prefill (default null = off)
+    std::shared_ptr<const exl3::Exl3DensePrefillHost> exl3_dense_host_;   ///< set_exl3_dense_prefill (default null)
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);

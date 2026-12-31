@@ -765,6 +765,16 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(exl3_dense_wiring_test PRIVATE include)
   add_test(NAME exl3_dense_wiring_test COMMAND exl3_dense_wiring_test)
   set_tests_properties(exl3_dense_wiring_test PROPERTIES TIMEOUT 120)
+  # exl3-dense-callsite: prefill.cpp dense-projection call-site adapter (default-off non-EXL3; host tests +
+  # planted negctls + source wiring check)
+  add_executable(exl3_dense_callsite_test
+           tests/prefill/exl3_dense_callsite_test.cpp src/prefill/exl3_dense_callsite.cpp
+           src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_dispatch.cpp
+           src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_dense_callsite_test PRIVATE include)
+  add_test(NAME exl3_dense_callsite_test COMMAND exl3_dense_callsite_test
+           ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+  set_tests_properties(exl3_dense_callsite_test PROPERTIES TIMEOUT 120)
   # e52156: production EXL3 prefill wiring (per-expert + F16A small seams, mixed-v8 peer/cache refusals, negctls)
   add_executable(exl3_prefill_wiring_test
            tests/prefill/exl3_prefill_wiring_test.cpp src/prefill/exl3_prefill_wiring.cpp
@@ -1282,7 +1292,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp
     src/prefill/exl3_prefill_wiring.cpp src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
-    src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_dense_wiring.cpp
+    src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_callsite.cpp
     src/core/exl3_pack.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
