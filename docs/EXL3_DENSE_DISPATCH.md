@@ -17,7 +17,7 @@ Owned files (additive):
 
 | File | Role |
 |---|---|
-| `include/strata/prefill/exl3_dense_dispatch.hpp` | public contract: `DenseDequantLayout`, `DenseDequantPlan`, `Exl3DenseHooks`, `DensePromptRun`, `DensePromptRunStats`, `HostDenseCtx`, `Exl3DenseEngineAdapter` |
+| `include/strata/prefill/exl3_dense_dispatch.hpp` | public contract: `DenseDequantLayout`, `DenseDequantPlan`, `Exl3DenseHooks`, `DensePromptRun`, `DenseRunStats`, `HostDenseCtx`, `Exl3DenseEngineAdapter` |
 | `src/prefill/exl3_dense_dispatch.cpp` | fail-closed resolver/validator, CPU reference dequant, resolve -> dequant-once -> GEMM orchestration, host + engine-ops adapters |
 | `tests/prefill/exl3_dense_dispatch_test.cpp` | host tests (positive matrices vs independent CPU reference + runtime negctls + planted `-DSTRATA_NEGCTL_EXL3_DENSE_*` controls) |
 | `CMakeLists.txt` | registers `exl3_dense_dispatch_test` under `STRATA_BUILD_TESTS` |
