@@ -22,8 +22,8 @@ prevalidation receipt, fail-closed negctls, cold review before node2 MEASURE adm
 | `tools/exl3_lfm3_realprefill_perf_probe.cu` | `ce3b404c1c4b995db97497f1d2ec66656988ca85e6b49d7a82f1828234354577` |
 | `tools/exl3_lfm3_realprefill_perf.py` | `9c10ad1f80615dfe881234936e1301a45126117519b16e3b3b120743b42ec28c` |
 | `tools/exl3_lfm3_realprefill_perf_phase.py` | `382f61d1888de7e6ca0022f40af2fd335739ba0fc4e8200affa7a40b4010159e` |
-| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `e08faff52b0b2a3b529b3a5728bb6cfc59ab48423de43d5192403354fae72bf2` |
-| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `095eeb22350c12e4b877e3e0ec4220a6976a108f47b8de444620d07cf9cf48c9` |
+| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `610dd32766cc8c815c7d59858a89157569b0fd29902d280a989be8c3696112e9` |
+| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `e07e31e5b5d1006fea3645b4cfcebdfd53f80901acbe29d6f428e18637df97e2` |
 | `tools/test_exl3_lfm3_realprefill_perf.py` | `5893b20e270576c4eebf80e97e02cd24294cfa4d91c515b3ef5c715206f1faca` |
 
 Baseline commit `69e8d408e`; unchanged upstream seams consumed (NO product/quant code changes in this card):
@@ -96,6 +96,13 @@ gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/p
   `bad_geometry_dequant`) all refused; 4 planted compile macros
   (`STRATA_NEGCTL_EXL3_LFM3_PERF_{ALLOW_BAD_SELECTION,SKIP_FINITE,SKIP_ARM_PARITY,SKIP_REPEAT_BITWISE}`) each
   binary exits **rc=1**.  Plus the 4 unchanged 30685a planted negctl binaries each exit **rc=1**.
+- **Node3 compile-only hipcc pass (PA directive `jigs/hipcc-prep-check.py`):** before any node2 BUILD slot,
+  `python3 ~/house/jigs/hipcc-prep-check.py --root "$PWD" --probe tools/exl3_lfm3_realprefill_perf_probe.cu --json
+  --out ~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation/hipcc_compile_only_<probe_sha>.json`
+  MUST pass (`ok:true`, `probe_sha256` == frozen probe sha, `kit:"TheRock-7.14.1"`, `offload_arch:"gfx1151"`,
+  `mode:"compile_only_fsyntax_only"`).  The prevalidation receipt records `hipcc_compile_only`
+  `{ok, probe_sha256, kit, offload_arch, mode, cmd, json_path, json_sha256, result}` (both node3 lightweight and
+  node2 full_compile prevalidation receipts); a missing/failed hipcc pass fails prevalidation closed.
 - **Switches:** `python3 tools/check_switches.py .` PASS **852 registered == 852 reads, ceiling 852, zero new env
   switches**.  **Docs:** `python3 tools/check_doc_citations.py "$PWD"` PASS.
 - **Evidence levels:** node3 lightweight prevalidation receipt (`compile_mode="lightweight_node3_prevalidation"`,
@@ -159,10 +166,12 @@ ssh node2 'timeout --kill-after=5 3000 python3 ~/house/jigs/node2-run.py --mode 
   (enter/HUD stop -> measure -> exit/HUD start), + unit tests/lightweight prep validation/switches/docs and
   writes `prevalidation_receipt.json` (`compile_mode="full_compile"`, `ok=true`, `admission_ready=true`, isolation
   verified/cleanup verified, driver sha256).
-- Node3 light evidence (no node2/GPU/weights/hipcc): `python3 -m unittest tools.test_exl3_lfm3_realprefill_perf -v`;
+- Node3 light evidence (no node2/GPU/weights): `python3 -m unittest tools.test_exl3_lfm3_realprefill_perf -v`;
   `python3 tools/exl3_lfm3_realprefill_perf_prevalidate.py` writes the script-sha-keyed lightweight receipt under
   `~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation/<tool_sha>.json` +
-  `~/house/receipts/prevalidation/<tool_sha>.json`; synthetic finite LFM3 fixture (`exl3_lfm3_realprefill.build_fixture_pack`)
+  `~/house/receipts/prevalidation/<tool_sha>.json` and runs the node3 compile-only hipcc pass
+  (`jigs/hipcc-prep-check.py`; JSON under `.../prevalidation/hipcc_compile_only_<probe_sha>.json` + house copy);
+  synthetic finite LFM3 fixture (`exl3_lfm3_realprefill.build_fixture_pack`)
   selection = 13 matrices, frozen prompt sha256 `1fab8eee...`, driver `--dry-run` OK, validator round-trip +
   falsy-zero + mutation negctls PASS.  Real W1 `lfm3_q4.exl3pack` parity + MEASURE perf remain PENDING node2
   BUILD-slot full_compile prevalidation + clean MEASURE gate (pack not present on node3, no download performed).

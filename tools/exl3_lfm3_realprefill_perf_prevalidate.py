@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Script-sha-keyed lightweight node3 prevalidation receipt for card 45513a (exl3-dense-realprefill-perf).
 
-Lightweight mode (no hipcc/g++ compile, no GPU, no real weights/downloads): py_compile, unit tests (zero skips),
+Lightweight mode (no full/GPU compile, no real weights/downloads): py_compile, unit tests (zero skips),
 switches 852 + doc citations gates, frozen PREREG baseline-hash check, synthetic LFM3 fixture selection/dry-run,
 aggregate gate receipt round-trip + falsy-zero/truncated/missing-field/threshold/gpu-floor/negctl/PSI/admission
-structure negctls, and missing/truncated pack fail-closed checks.  Writes `<scratch>/prevalidation/<tool_sha>.json`
-+ copy under `~/house/receipts/prevalidation/<tool_sha>.json`; receipt is parsed back before exit.
+structure negctls, and missing/truncated pack fail-closed checks, PLUS the PA-directed node3 compile-only hipcc
+pass (`~/house/jigs/hipcc-prep-check.py`, TheRock gfx1151 -fsyntax-only) on the .cu probe; its command + JSON
+output path/sha256 + result are recorded in the receipt as `hipcc_compile_only`.  Writes
+`<scratch>/prevalidation/<tool_sha>.json` + copy under `~/house/receipts/prevalidation/<tool_sha>.json`; receipt
+is parsed back before exit.
 
 Honest admission fields: lightweight receipt has compile_mode="lightweight_node3_prevalidation",
 admission_ready=false, requires_probe_compile=true, requires_hipcc_compile=true, requires_node2_measure_window=true;
@@ -18,6 +21,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,6 +37,9 @@ PREREG_DRIVER = ROOT / "tools" / "exl3_lfm3_realprefill_perf_prereg.py"
 PHASE = ROOT / "tools" / "exl3_lfm3_realprefill_perf_phase.py"
 PROBE = ROOT / "tools" / "exl3_lfm3_realprefill_perf_probe.cu"
 PREREG = ROOT / "docs" / "EXL3_LFM3_REALPREFILL_PERF_PREREG.md"
+HIPCC_JIG = pathlib.Path(os.environ.get("HIPCC_PREP_CHECK_JIG") or
+                         os.path.expanduser("~/house/jigs/hipcc-prep-check.py"))
+PROBE_REL = "tools/exl3_lfm3_realprefill_perf_probe.cu"
 VALIDATOR_VERSION = "exl3-lfm3-realprefill-perf-prevalidate-v1"
 
 
@@ -217,15 +224,57 @@ def main() -> int:
         except Exception:
             drv_ok = False
         add("driver_dry_run", drv_ok, f"rc={rc}")
+
+        # PA directive: node3 compile-only hipcc pass on the .cu probe before any node2 BUILD slot
+        probe_sha = sha256_file(PROBE)
+        hipcc_dir = SCRATCH / "prevalidation"
+        hipcc_dir.mkdir(parents=True, exist_ok=True)
+        hipcc_json = hipcc_dir / f"hipcc_compile_only_{probe_sha}.json"
+        hipcc_cmd = [sys.executable, str(HIPCC_JIG), "--root", str(ROOT), "--probe", PROBE_REL,
+                     "--json", "--out", str(hipcc_json)]
+        hrc, hout, herr = run(hipcc_cmd, 300)
+        try:
+            hres = json.loads(hipcc_json.read_text())
+        except Exception:
+            hres = {}
+        hprobes = hres.get("probes") if isinstance(hres.get("probes"), list) else []
+        hprobe0 = hprobes[0] if hprobes and isinstance(hprobes[0], dict) else {}
+        hjson_sha = sha256_file(hipcc_json) if hipcc_json.is_file() else None
+        h_ok = bool(hrc == 0 and hres.get("ok") is True and hres.get("offload_arch") == "gfx1151" and
+                    hres.get("mode") == "compile_only_fsyntax_only" and bool(hres.get("kit")) and
+                    hprobe0.get("ok") is True and hprobe0.get("sha256") == probe_sha)
+        add("hipcc_compile_only", h_ok,
+            f"rc={hrc} ok={hres.get('ok')} kit={hres.get('kit')} arch={hres.get('offload_arch')} "
+            f"mode={hres.get('mode')} probe_sha={hprobe0.get('sha256')}")
+        if hipcc_json.is_file():
+            try:
+                HERE.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(hipcc_json, HERE / hipcc_json.name)
+            except Exception:
+                pass
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
     script_sha = sha256_file(TOOL)
+    hipcc_block = {
+        "ok": bool(h_ok), "probe_sha256": probe_sha,
+        "kit": hres.get("kit"), "offload_arch": hres.get("offload_arch"), "mode": hres.get("mode"),
+        "hipcc_version": hres.get("hipcc_version"), "hipcc": hres.get("hipcc"),
+        "cmd": " ".join(shlex.quote(x) for x in hipcc_cmd),
+        "json_path": str(hipcc_json), "json_sha256": hjson_sha,
+        "house_copy_path": str(HERE / hipcc_json.name),
+        "rc": hrc,
+        "result": {"ok": hres.get("ok"), "failed": hres.get("failed"), "total": hres.get("total"),
+                   "probes": [{"probe": p.get("probe"), "sha256": p.get("sha256"), "ok": p.get("ok"),
+                               "rc": p.get("rc")} for p in hprobes if isinstance(p, dict)]},
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
     rec = {
         "kind": "exl3-lfm3-realprefill-perf-prevalidation",
         "validator_version": VALIDATOR_VERSION,
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": os.uname().nodename, "root": str(ROOT),
+        "hipcc_compile_only": hipcc_block,
         "scripts": {
             "tool": {"path": str(TOOL), "sha256": script_sha},
             "test": {"path": str(TEST), "sha256": sha256_file(TEST)},
@@ -244,6 +293,7 @@ def main() -> int:
         "requires_driver_owned_measure_isolation": True,
         "requires_full_compile_for_admission": True,
         "full_gate_requirements": [
+            "node3 compile-only hipcc pass already recorded (hipcc_compile_only ok=true, probe sha bound, kit/arch/mode)",
             "node2 BUILD slot: hipcc gfx1151 perf probe + 4 perf planted binaries + g++ 30685a parity probe + 4 parity planted binaries compile rc0",
             "real W1 lfm3_q4.exl3pack parity phase executed (unchanged 30685a gate: token_parity OR logits_rel<=1e-3, repeat bitwise; no skip/download)",
             "driver-owned clean/exclusive MEASURE isolation boundary around measure phase only (node2-test-mode.sh enter/exit + HUD pause/restore, isolation_verified/cleanup_verified recorded and enforced fail-closed)",
@@ -262,7 +312,9 @@ def main() -> int:
     parsed = json.loads(pathlib.Path(out_paths[0]).read_text())
     rt_ok = (parsed.get("ok") is True and parsed.get("compile_mode") == "lightweight_node3_prevalidation" and
              parsed.get("admission_ready") is False and
-             parsed.get("scripts", {}).get("tool", {}).get("sha256") == script_sha)
+             parsed.get("scripts", {}).get("tool", {}).get("sha256") == script_sha and
+             (parsed.get("hipcc_compile_only") or {}).get("ok") is True and
+             (parsed.get("hipcc_compile_only") or {}).get("probe_sha256") == probe_sha)
     if not rt_ok:
         ok_all = False
     print(f"PREVALIDATE {'OK' if ok_all else 'FAIL'} checks={len(checks)} failed={sum(1 for c in checks if not c['ok'])} "

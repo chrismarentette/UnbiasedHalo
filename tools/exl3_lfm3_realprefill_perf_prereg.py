@@ -349,12 +349,19 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     pvprep = subprocess.run([sys.executable, str(root / "tools/exl3_lfm3_realprefill_perf_prevalidate.py")],
                             cwd=str(root), capture_output=True, text=True)
     prep_ok = pvprep.returncode == 0
+    pv_tool_sha = sha256_file(root / "tools/exl3_lfm3_realprefill_perf.py")
+    pv_rec = load_json(pathlib.Path(os.path.expanduser(
+        "~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation")) / f"{pv_tool_sha}.json") or {}
+    hipcc_block = pv_rec.get("hipcc_compile_only") if isinstance(pv_rec, dict) else None
+    hipcc_ok = bool(isinstance(hipcc_block, dict) and hipcc_block.get("ok") is True and
+                    hipcc_block.get("offload_arch") == "gfx1151" and
+                    hipcc_block.get("probe_sha256") == sha256_file(root / "tools/exl3_lfm3_realprefill_perf_probe.cu"))
     sw = subprocess.run([sys.executable, str(root / "tools/check_switches.py"), str(root)],
                         cwd=str(root), capture_output=True, text=True)
     dc = subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)],
                         cwd=str(root), capture_output=True, text=True)
     ok = bool(par.get("ok") is True and meas.get("ok") is True and pl.get("ok") is True and ut_ok and prep_ok and
-              sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0 and
+              hipcc_ok and sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0 and
               iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True)
     scripts = {}
     for key, rel in (("driver", "tools/exl3_lfm3_realprefill_perf_prereg.py"),
@@ -369,7 +376,10 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
            "script_sha256": sha256_file(pathlib.Path(__file__)),
            "scripts": scripts,
            "isolation": iso,
-           "checks": ["build outside isolation (parity probe + hipcc perf probe + 4 perf + 4 parity planted)",
+           "hipcc_compile_only": hipcc_block,
+           "hipcc_compile_only_ok": hipcc_ok,
+           "checks": ["hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound)",
+                      "build outside isolation (parity probe + hipcc perf probe + 4 perf + 4 parity planted)",
                       "parity (real W1 pack, unchanged 30685a parity tool; selection frozen)",
                       "planted negctls rc1 (outside isolation)",
                       "measure (driver-owned clean MEASURE isolation: enter/HUD-stop -> measure -> exit/HUD-start)",
