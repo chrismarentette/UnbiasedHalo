@@ -38,7 +38,7 @@ overlapping output rows (no conflation). Node budget guard 4096/8192 on all 4 sh
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_probe.cu` | `1811da6b99c0ade12b21a4504ed7eb3a9a22bcc73f5dd753d051fd818c90e9a6` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_phase.py` | `9690c5249c7bb9353dad83b1bcbba45db56ca4f1c9877ce924ff7d51e4d63929` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prereg.py` | `0ad1d273812ca5efa26e5f467e50e7074b780fc734ed76fad664e4e166ea2024` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prevalidate.py` | `53d42310663420f892aa329884112c195ea8079f77ebfb0ea3b03ba6909e1927` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prevalidate.py` | `22916a05da87baeb422afb62200babf3967ef555a91303a50a9f72e9d0497f0f` |
 | `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` | `c45dcb8907a4140f54aaa5675650d01706176ccd10f9beab6528da851381d947` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |

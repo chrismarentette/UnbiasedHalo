@@ -1126,7 +1126,7 @@ def main(argv=None) -> int:
         "sdk_fields": sdk_fields,
         "parallel_setup": parallel_setup,
         "planted_macro_rc1_smoke": planted_macro_smoke,
-        "compile_jobs": compile_jobs if role == "node3" else (node3_s1_receipt.get("compile_jobs") or []),
+        "compile_jobs": compile_jobs if lightweight_s1 else (node3_s1_receipt.get("compile_jobs") or []),
         "node3_prebuild": node3_prebuild,
         "node3_s1_receipt": node3_s1_receipt,
         "node2_build": node2_build,
@@ -1174,7 +1174,7 @@ def main(argv=None) -> int:
             "s1_receipt_ok": bool(s1_ok),
             "staged_bins": node3_prebuild.get("binaries"),
             "compile_jobs": compile_jobs,
-            "compile_mode_note": "node3 cheap S1 (no heavy prebuild); node2 full_compile BUILD slot remains authoritative",
+            "compile_mode_note": "lightweight S1 (no heavy prebuild); node2 full_compile BUILD slot remains authoritative",
         }),
         "scripts": {
             "tool": {"path": str(TOOL), "sha256": script_sha},
