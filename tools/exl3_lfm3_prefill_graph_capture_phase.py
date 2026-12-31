@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -153,6 +154,9 @@ def build(a):
         jobs = max(1, int(os.environ.get("BUILD_JOBS", "4")))
     except ValueError:
         jobs = 4
+    compile_cmd = "ROCM_PATH=%s BUILD_JOBS=%d %s %s" % (
+        shlex.quote(sdk_root), jobs, shlex.quote(sys.executable),
+        " ".join(shlex.quote(x) for x in sys.argv))
     cmds = compile_cmds(root, bindir, gxx, hipcc, sdk_root)
 
     def run_one(item):
@@ -165,6 +169,7 @@ def build(a):
 
     bins = {}
     ok = True
+    t_compile_start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(cmds))) as ex:
         futs = [ex.submit(run_one, c) for c in cmds]
         for f in concurrent.futures.as_completed(futs):
@@ -174,8 +179,27 @@ def build(a):
             bins[name] = {"rc": rc, "sha256": sha256_file(path) if path.is_file() else None, "command": cmd}
             if rc != 0:
                 ok = False
+    compile_s = time.monotonic() - t_compile_start
+    # SHA256SUMS manifest for node3 prebuild staging / node3-build.sh verify.
+    sums_path = bindir / "SHA256SUMS"
+    sums_lines = []
+    for name in sorted(bins):
+        if bins[name].get("sha256"):
+            sums_lines.append(f"{bins[name]['sha256']}  {name}")
+    sums_path.write_text("\n".join(sums_lines) + ("\n" if sums_lines else ""))
+    prebuild_s = time.monotonic() - t_compile_start
     write_json(gate_out / "build_phase.json", {"ok": ok, "binaries": bins, "gxx": gxx, "hipcc": hipcc,
                                                "sdk_root": sdk_root,
+                                               "jobs": jobs, "compile_s": round(compile_s, 4),
+                                               "prebuild_s": round(prebuild_s, 4),
+                                               "compile_cmd": compile_cmd,
+                                               "objects": [],
+                                               "compile_mode": "direct_to_binary_no_objects",
+                                               "staged_binaries": [
+                                                   {"name": n, "sha256": bins[n].get("sha256")}
+                                                   for n in sorted(bins)],
+                                               "sha256sums_file": str(sums_path),
+                                               "sha256sums_sha256": sha256_file(sums_path),
                                                "rocm_path_env": os.environ.get("ROCM_PATH", ""),
                                                "hipcc_env": os.environ.get("HIPCC", ""),
                                                "parity_probe_source": PARITY_PROBE_SRC,
@@ -188,7 +212,8 @@ def build(a):
                                                "link_flags": [f"-L{sdk_root}/lib", f"-Wl,-rpath,{sdk_root}/lib",
                                                               "-lhipblas"],
                                                "utc": now()})
-    print(json.dumps({"phase": "build", "ok": ok, "binaries": len(bins)}))
+    print(json.dumps({"phase": "build", "ok": ok, "binaries": len(bins), "jobs": jobs,
+                      "compile_s": round(compile_s, 3), "prebuild_s": round(prebuild_s, 3)}))
     return 0 if ok else 1
 
 

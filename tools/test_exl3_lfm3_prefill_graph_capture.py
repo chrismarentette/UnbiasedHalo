@@ -379,6 +379,49 @@ class PrefillGraphCaptureTests(unittest.TestCase):
             mut(d)
             self.assertFalse(A.validate_probe_obj(d)[0], f"probe mutation {i} unexpectedly accepted")
 
+    def test_prevalidate_fresh_gate_out_not_circular(self):
+        """PREREG §6 Step 1: --prevalidate on a FRESH --gate-out must not hit the gate receipt check."""
+        import exl3_lfm3_prefill_graph_capture_prereg as P
+        with tempfile.TemporaryDirectory() as td:
+            fresh = pathlib.Path(td) / "fresh_gate_out"
+            work = pathlib.Path(td) / "work"
+            orig = (P.host_is_node2, P.read_psi, P.read_mem, P.run_prevalidate, sys.argv)
+            called = {}
+
+            def fake_prevalidate(root, workp, gate_out, pack, aborter, window_ack):
+                called["gate_out"] = str(gate_out)
+                called["window_ack"] = window_ack
+                called["work"] = str(workp)
+                p = pathlib.Path(gate_out) / "prevalidation_receipt.json"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps({"ok": True, "compile_mode": "full_compile"}) + "\n")
+                return str(p)
+
+            try:
+                P.host_is_node2 = lambda: True
+                P.read_psi = lambda: 0.0
+                P.read_mem = lambda: 50.0
+                P.run_prevalidate = fake_prevalidate
+                sys.argv = ["prereg.py", "--prevalidate", "--window-ack", "GO-test",
+                            "--gate-out", str(fresh), "--work", str(work)]
+                rc = P.main()
+                self.assertEqual(rc, 0, "fresh-dir --prevalidate must not refuse on missing receipt")
+                self.assertEqual(called.get("gate_out"), str(fresh.resolve()))
+                self.assertEqual(called.get("window_ack"), "GO-test")
+                self.assertTrue((fresh / "prevalidation_receipt.json").is_file())
+
+                # Fail-closed retained for --stage all (non-prevalidate) when receipt is missing.
+                called.clear()
+                fresh2 = pathlib.Path(td) / "fresh_gate_out_2"
+                sys.argv = ["prereg.py", "--stage", "all", "--window-ack", "GO-test",
+                            "--gate-out", str(fresh2), "--work", str(work)]
+                rc2 = P.main()
+                self.assertEqual(rc2, 2)
+                self.assertFalse(called)
+                self.assertFalse((fresh2 / "prevalidation_receipt.json").exists())
+            finally:
+                (P.host_is_node2, P.read_psi, P.read_mem, P.run_prevalidate, sys.argv) = orig
+
 
 if __name__ == "__main__":
     unittest.main()

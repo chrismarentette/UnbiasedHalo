@@ -616,7 +616,7 @@ def main():
     if not a.window_ack or a.window_ack.upper() in ("HOLD", "NONE"):
         print("REFUSE: --window-ack <GO-id> required", file=sys.stderr)
         return 2
-    if "gate" in phases:
+    if (not a.prevalidate) and "gate" in phases:
         if not a.prevalidation_receipt:
             cand = pathlib.Path(gate_out) / "prevalidation_receipt.json"
             if cand.is_file():

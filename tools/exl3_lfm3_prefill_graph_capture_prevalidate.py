@@ -69,6 +69,7 @@ def main() -> int:
     sys.path.insert(0, str(ROOT / "tools"))
     import exl3_lfm3_realprefill as B  # noqa: E402
     import exl3_lfm3_prefill_graph_capture as A  # noqa: E402
+    import exl3_lfm3_prefill_graph_capture_phase as PHASE_MOD  # noqa: E402
     from test_exl3_lfm3_prefill_graph_capture import good_receipt  # noqa: E402
 
     checks = []
@@ -513,6 +514,96 @@ def main() -> int:
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
+    # ---- node3 prebuild staging (PA directive): record compile_cmd/compile_s/-j/staged binaries ----------
+    staging_dir = SCRATCH / "staging"
+    staging_bin = staging_dir / "bin"
+    staging_gate = staging_dir / "gate_out"
+    bp_path = staging_gate / "build_phase.json"
+    expected_bins = (["exl3_lfm3_realprefill_probe"] +
+                     [f"negp_{m}" for m in PHASE_MOD.PARITY_PLANTED] +
+                     ["exl3_lfm3_prefill_graph_capture_probe"] +
+                     [f"neg_{m}" for m in PHASE_MOD.PLANTED])
+    prebuild = {"present": bool(bp_path.is_file()), "staged_dir": str(staging_dir),
+                "build_dir": str(staging_bin), "gate_out": str(staging_gate),
+                "compile_mode": "direct_to_binary_no_objects", "objects": []}
+    if prebuild["present"]:
+        try:
+            bp = json.loads(bp_path.read_text())
+        except Exception:
+            bp = {}
+        bins = bp.get("binaries") if isinstance(bp.get("binaries"), dict) else {}
+        names_ok = set(bins.keys()) == set(expected_bins)
+        bins_rc0 = names_ok and all(isinstance(bins.get(n), dict) and bins[n].get("rc") == 0
+                                    for n in expected_bins)
+        live_sha = {}
+        live_ok = names_ok and bins_rc0
+        for n in expected_bins:
+            p = staging_bin / n
+            s = sha256_file(p) if p.is_file() else None
+            live_sha[n] = s
+            if s is None or bins.get(n, {}).get("sha256") != s:
+                live_ok = False
+        sums_path = staging_bin / "SHA256SUMS"
+        sums = {}
+        if sums_path.is_file():
+            for line in sums_path.read_text().splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    sums[parts[1].strip()] = parts[0].strip()
+        sums_match = bool(sums_path.is_file() and set(sums) == set(expected_bins) and
+                          all(sums.get(n) == live_sha.get(n) for n in expected_bins) and
+                          bp.get("sha256sums_sha256") == sha256_file(sums_path))
+        src_sha_ok = bool(
+            bp.get("parity_probe_sha256") == sha256_file(ROOT / "tools/exl3_lfm3_realprefill_perf_parity_probe.cpp") and
+            bp.get("graph_probe_sha256") == sha256_file(PROBE_CU) and
+            bp.get("parity_tool_sha256") == sha256_file(ROOT / "tools/exl3_lfm3_realprefill.py"))
+        s_sums_rc, s_sums_o, s_sums_e = run(["sha256sum", "-c", "SHA256SUMS"], 60, cwd=staging_bin)
+        verify_script = "/home/ctmar/scratch/house/node3-rocm-devkit/node3-build.sh"
+        verify_cmd = ["bash", verify_script, "verify", str(staging_bin)]
+        if pathlib.Path(verify_script).is_file():
+            vrc, vo, ve = run(verify_cmd, 180)
+            verify_ok = (vrc == 0)
+            verify_tail = ((vo or "") + (ve or "")).strip()[-400:]
+        else:
+            vrc, verify_ok, verify_tail = None, False, "node3-build.sh not found"
+        jobs_v = bp.get("jobs")
+        compile_s_v = bp.get("compile_s")
+        prebuild_s_v = bp.get("prebuild_s")
+        compile_cmd_v = bp.get("compile_cmd")
+        pb_ok = bool(
+            bp.get("ok") is True and names_ok and bins_rc0 and live_ok and sums_match and src_sha_ok and
+            s_sums_rc == 0 and verify_ok and isinstance(jobs_v, int) and not isinstance(jobs_v, bool) and
+            jobs_v == 6 and isinstance(compile_s_v, (int, float)) and compile_s_v > 0 and
+            isinstance(prebuild_s_v, (int, float)) and prebuild_s_v > 0 and
+            isinstance(compile_cmd_v, str) and bool(compile_cmd_v) and
+            bp.get("objects") == [] and bp.get("compile_mode") == "direct_to_binary_no_objects")
+        prebuild.update({
+            "ok": pb_ok, "compile_cmd": compile_cmd_v, "compile_s": compile_s_v,
+            "prebuild_s": prebuild_s_v, "jobs": jobs_v, "jobs_cap": 6,
+            "sdk_root": bp.get("sdk_root"), "hipcc": bp.get("hipcc"),
+            "hipcc_version": bp.get("hipcc_version"), "gxx": bp.get("gxx"),
+            "link_flags": bp.get("link_flags"), "compile_mode": bp.get("compile_mode",
+                                                                       "direct_to_binary_no_objects"),
+            "objects": bp.get("objects", []),
+            "staged_binaries": [{"name": n, "sha256": live_sha.get(n)} for n in expected_bins],
+            "binaries_rc0": bool(bins_rc0), "binaries_live_sha_match": bool(live_ok),
+            "names_ok": bool(names_ok), "sha256sums_file": str(sums_path),
+            "sha256sums_sha256": bp.get("sha256sums_sha256"),
+            "sha256sums_match": bool(sums_match), "sha256sum_check_rc": s_sums_rc,
+            "source_sha_match": bool(src_sha_ok),
+            "verify_cmd": " ".join(shlex.quote(x) for x in verify_cmd),
+            "verify_rc": vrc, "verify_ok": bool(verify_ok), "verify_output_tail": verify_tail,
+            "node3_build_wrapper": verify_script,
+            "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        })
+        add("prebuild_staging", pb_ok,
+            f"jobs={jobs_v} compile_s={compile_s_v} prebuild_s={prebuild_s_v} "
+            f"bins={len(expected_bins)} verify_ok={verify_ok} sdk={bp.get('sdk_root')}")
+    else:
+        prebuild["ok"] = None
+        add("prebuild_staging_absent", True,
+            f"no node3 staging manifest at {bp_path} (optional outside node3 prebuild; node2 authoritative full_compile)")
+
     script_sha = sha256_file(TOOL)
     h_ok_block = {
         "ok": bool(h_ok), "probe_sha256": sha256_file(PROBE_CU),
@@ -541,6 +632,14 @@ def main() -> int:
         "hipcc_compile_only": h_ok_block,
         "sdk_fields": sdk_fields,
         "parallel_setup": parallel_setup,
+        "prebuild": prebuild,
+        "compile_cmd": prebuild.get("compile_cmd"),
+        "compile_s": prebuild.get("compile_s"),
+        "prebuild_s": prebuild.get("prebuild_s"),
+        "compile_jobs": prebuild.get("jobs"),
+        "staged_binaries": prebuild.get("staged_binaries", []),
+        "staged_objects": prebuild.get("objects", []),
+        "staged_dir": prebuild.get("staged_dir"),
         "scripts": {
             "tool": {"path": str(TOOL), "sha256": script_sha},
             "test": {"path": str(TEST), "sha256": sha256_file(TEST)},
@@ -568,6 +667,7 @@ def main() -> int:
             "real W1 lfm3_q4.exl3pack parity phase executed (unchanged 30685a tool + frozen 45513a parallel perf_parity probe: token_parity OR logits_rel<=1e-3, repeat bitwise)",
             "driver-owned clean FUNCTIONAL isolation boundary across the full GPU span parity+planted+graph in one enter/exit (phase_scope=parity_planted_graph)",
             "parallel setup (up to 32 threads): setup_s/threads recorded; scheduled device blobs resolved before capture",
+            "node3 prebuild staging: g++/hipcc at -j6 on node3 ROCm devkit, compile_cmd/compile_s/prebuild_s/jobs/staged binaries+objects recorded; node3-build.sh verify rc0; node2 full_compile authoritative",
             "graph phase: eager->replay bitwise equal, replay repeat bitwise, captured nodes <=4096 cap / 8192 hang guard, 0 host hooks launched on replay",
             "fresh full_compile admission_ready=true prevalidation receipt bound to driver sha256 + frozen PREREG sha256",
             "cold review before node2 FUNCTIONAL admission",
@@ -600,7 +700,15 @@ def main() -> int:
              isinstance((parsed.get("parallel_setup") or {}).get("setup_s"), (int, float)) and
              (parsed.get("parallel_setup") or {}).get("setup_s") > 0 and
              isinstance((parsed.get("parallel_setup") or {}).get("threads"), int) and
-             (parsed.get("parallel_setup") or {}).get("threads") >= 1)
+             (parsed.get("parallel_setup") or {}).get("threads") >= 1 and
+             (not (parsed.get("prebuild") or {}).get("present") or
+              ((parsed.get("prebuild") or {}).get("ok") is True and
+               isinstance(parsed.get("compile_s"), (int, float)) and parsed.get("compile_s") > 0 and
+               isinstance(parsed.get("prebuild_s"), (int, float)) and parsed.get("prebuild_s") > 0 and
+               parsed.get("compile_jobs") == 6 and
+               isinstance(parsed.get("compile_cmd"), str) and bool(parsed.get("compile_cmd")) and
+               bool(parsed.get("staged_binaries")) and
+               isinstance(parsed.get("staged_objects"), list))))
     if not rt_ok:
         ok_all = False
     print(f"PREVALIDATE {'OK' if ok_all else 'FAIL'} checks={len(checks)} "

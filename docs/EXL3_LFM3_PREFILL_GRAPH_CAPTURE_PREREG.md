@@ -1,8 +1,9 @@
 # FROZEN PREREG — UnbiasedHalo `1082f7` [exl3-lfm3-prefill-graph-capture]
 
 Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only python/g++ synthetic-fixture checks +
-node3 compile-only hipcc pass on the `.cu` probe; NO node2/GPU/heavy compile, NO real weights/downloads, NO
-external clone, NO merge/done); node2 BUILD-slot full_compile prevalidation + clean FUNCTIONAL gate NOT RUN.**
+node3 compile-only hipcc pass on the `.cu` probe; node3 CPU prebuild staging of all 12 harness binaries at -j6 on
+the node3 ROCm devkit recorded in the prevalidation receipt; NO node2 GPU/merge/done, NO real weights/downloads,
+NO external clone); node2 BUILD-slot authoritative full_compile prevalidation + clean FUNCTIONAL gate NOT RUN.**
 Branch `feat/1082f7-lfm3-prefill-graph-capture` off UH main `e3c21e495`; worktree
 `/home/ctmar/work/wt/unbiased-halo/1082f7-lfm3-prefill-graph-capture`; scratch
 `/home/ctmar/scratch/unbiased-halo/1082f7-lfm3-prefill-graph-capture`.  No `.codegraph/` in this repo (targeted
@@ -22,10 +23,10 @@ prevalidation receipt.
 |---|---|
 | `tools/exl3_lfm3_prefill_graph_capture.py` | `13412aee94bf8e391fddfe54ed8b37c73c2a7be405c13a62855b9a0d38ac444d` |
 | `tools/exl3_lfm3_prefill_graph_capture_probe.cu` | `2312499adb4de4580a0921701cbfd03e99d742e64a5f0be650f709041b70ec35` |
-| `tools/exl3_lfm3_prefill_graph_capture_phase.py` | `e199fd17b4bcb373d7b775250388258ba34e1364b9b66672563d668b93eecada` |
-| `tools/exl3_lfm3_prefill_graph_capture_prereg.py` | `60e958982e924a1244adc4adca2ec587323831fd879b901a221bddfd97bb06f0` |
-| `tools/exl3_lfm3_prefill_graph_capture_prevalidate.py` | `12a67f4237b7da915dd52e5903eaccbe53dc8fad1a1578e89d14131e91186342` |
-| `tools/test_exl3_lfm3_prefill_graph_capture.py` | `3a4d23f157c9dc3a29eb4d9fc6bc71db6bc3945147cc5c1406e0ef044b03dae0` |
+| `tools/exl3_lfm3_prefill_graph_capture_phase.py` | `7ba12a1342a4142ea138bb7ab1f3c51c6de2cbf1115a9427e36b636ee11e670a` |
+| `tools/exl3_lfm3_prefill_graph_capture_prereg.py` | `f42da99c9c910224bb8c8bf091cb1845d631e94ce0c234220609f684af9c03f6` |
+| `tools/exl3_lfm3_prefill_graph_capture_prevalidate.py` | `a99acccfea497b25a9c42a0e4ec013aa914190bcac704a00294a5acf6c76204f` |
+| `tools/test_exl3_lfm3_prefill_graph_capture.py` | `7145f31b07156a469ce7ab9390979cad09e4aa097519872ef146a688b2db46e3` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |
 | `include/strata/prefill/exl3_dense_dispatch.hpp` | `f7b00168bcdb96eee0e91b7697530b2d8c9760866aad1b6b5ea5e11f2d4da70a` |
@@ -52,6 +53,7 @@ prevalidation receipt.
 | `tools/exl3_lfm3_realprefill_perf_parity_probe.cpp` | `64bff3aec01db40feed333f8c6bd2252b9ed43ff99255208c307d8c8757e6804` |
 | `tools/exl3_lfm3_realprefill_probe.cpp` | `9aa13ec179ef971e349bb829b3af7d52ed54f2f98d6eb2543eccfa327cb744a9` |
 | `docs/EXL3_LFM3_REALPREFILL_PARITY_PREREG.md` | `6d0521ff8e4131b5cda08f12fe3b332b3602a6d7403c92190c395a03d7e821a8` |
+
 
 PREREG sha256 is bound separately in the prevalidation receipts as both top-level `prereg_sha256` and
 `scripts.prereg.sha256` (PREREG does not hash itself); the aggregate gate receipt copies it into
@@ -174,6 +176,16 @@ and the unchanged `30685a` tool / `45513a` perf_parity probe are consumed read-o
   - Parallel setup: probe uses `std::thread` with `hardware_concurrency()` capped at 32 to read all selected
     matrix blobs concurrently; probe JSON + graph/parity receipts + node3 prevalidation record `setup_s > 0` and
     `threads >= 1` (`parallel_setup` block; node3 threadpool blob-read probe + probe source feature checks).
+  - Node3 CPU prebuild staging (PA node3 utilization directive): all 12 harness binaries (parity probe + 4 parity
+    planted + gfx1151 graph probe + 6 graph planted, direct-to-binary, no separate objects) are prebuilt on
+    node3 at full width `-j6` with `nice -n 19` / `MemoryMax=16G` using the node3 ROCm devkit
+    (`~/scratch/house/node3-rocm-devkit/install`) and the `node3-build.sh` environment/verify wrapper; staged
+    under `~/scratch/unbiased-halo/1082f7-lfm3-prefill-graph-capture/staging/{bin,gate_out}` with `SHA256SUMS`.
+    Prevalidation receipt records `prebuild:{present, ok, compile_cmd, compile_s, prebuild_s, jobs=6, jobs_cap:6,
+    staged_binaries:[{name, sha256} x12], staged_objects:[], staged_dir, sdk_root, hipcc, hipcc_version, gxx,
+    link_flags, sha256sums_file/sha256sums_sha256/sha256sums_match, bin verify_cmd/verify_rc/verify_ok}` and
+    top-level `compile_cmd`, `compile_s`, `prebuild_s`, `compile_jobs`, `staged_binaries`, `staged_objects`,
+    `staged_dir`; node2 BUILD-slot full_compile remains authoritative for gate admission.
 
 ## 4. Upstream / forged-path comparison (design source, attribution, license)
 
@@ -262,7 +274,9 @@ ssh node2 'timeout --kill-after=5 2400 python3 ~/house/jigs/node2-run.py --mode 
   852, doc citations, frozen PREREG hashes (32 rows incl. actual 45513a perf_parity probe), fixture determinism
   + selection, aggregate/probe receipt round-trip + falsy-zero + mutations, missing/truncated pack refusal,
   `hipcc_compile_only` auto-local via `hipcc-prep-check.py --machine ""`, pinned `sdk_fields` +
-  runtime-resolved libhipblas negctl, parallel setup `setup_s`/`threads`.  Only the node2 BUILD-slot driver
+  runtime-resolved libhipblas negctl, parallel setup `setup_s`/`threads`, and node3 prebuild staging
+  (`prebuild` block + top-level `compile_cmd`/`compile_s`/`prebuild_s`/`compile_jobs`/`staged_binaries`/
+  `staged_objects`/`staged_dir`; `-j6`; node3-build.sh verify rc0).  Only the node2 BUILD-slot driver
   `--prevalidate` emits `compile_mode:"full_compile"`, `admission_ready:true`.
 - Resource safety: host/Python checks + synthetic fixture only; gfx1151 probe runs in the coordinator's approved
   node2 window (clean/isolation, no downloads/real-weight mutation); abort on PSI memory avg10 >5.0 or
