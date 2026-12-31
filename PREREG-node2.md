@@ -14,7 +14,7 @@ NO live/prod change, NO merge/done.
 |---|---|
 | `include/strata/prefill/exl3_dense_callsite.hpp` | `0e7aea27763c9db845980aeebe71b46183ca2d067b8410af63add0f72721cfea` |
 | `src/prefill/exl3_dense_callsite.cpp` | `23951cf23ce1c59e98ac20e4e543bf81c0061fbaac62a27960433d119051522f` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `4b7064b2e30288bff507bfce19fcb0e9b93b77bc7338ea82f0fc06bf82337053` |
+| `tests/prefill/exl3_dense_callsite_test.cpp` | `629152ea71804eacfd4e41e50ab60545d15f6bba120b3f50aebbc877449c64ad` |
 | `include/strata/prefill/prefill.hpp` | `0aa3b8f4ba8587f91b0af7896243769f027c011563631bf1286254ba8244b9a4` |
 | `src/prefill/prefill.cpp` | `401e137a2c72fccf4d0bb29e625f52e0fdae18fb33dcec7d11238dc07a80769a` |
 | `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
