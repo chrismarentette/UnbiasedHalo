@@ -59,6 +59,11 @@ def load_json(path: pathlib.Path):
         return None
 
 
+def summary_ok(summary: str) -> bool:
+    m = re.search(r"(\d+) checks, 0 failed", summary or "")
+    return bool(m and int(m.group(1)) > 0)
+
+
 def run_capture(cmd, log_path: pathlib.Path, timeout=300):
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -74,14 +79,14 @@ def phase_tiny_parity(a) -> int:
     rec = {"kind": "exl3_dense_wiring_tiny_phase", "ok": False, "phase": "tiny-parity", "utc": now_z()}
     host = build / "exl3_dense_wiring_test"
     rc, out, err = run_capture([str(host)], gate_out / "dense_wiring_host_test.txt")
-    host_ok = rc == 0 and "0 failed" in out
+    host_ok = rc == 0 and summary_ok(out.strip().splitlines()[-1] if out.strip() else "")
     rec["host_test"] = {"rc": rc, "ok": host_ok, "summary": out.strip().splitlines()[-1] if out.strip() else ""}
 
     root = pathlib.Path(a.root).resolve()
     callsite = build / "exl3_dense_callsite_test"
     rc, out, err = run_capture([str(callsite), str(root / "src" / "prefill" / "prefill.cpp")],
                                gate_out / "dense_callsite_host_test.txt")
-    callsite_ok = rc == 0 and "0 failed" in out
+    callsite_ok = rc == 0 and summary_ok(out.strip().splitlines()[-1] if out.strip() else "")
     rec["callsite_test"] = {"rc": rc, "ok": callsite_ok,
                             "summary": out.strip().splitlines()[-1] if out.strip() else ""}
 
@@ -119,7 +124,6 @@ def phase_tiny_parity(a) -> int:
         and matrices >= 1 and dr.get("dequant_calls") == matrices and dr.get("gemm_calls") == matrices
         and int(dr.get("negctls") or 0) >= 4
     )
-    dev_ok = dev_ok
     rec["device_tiny"] = {
         "rc": rc, "ok": dev_ok, "receipt": str(tiny_receipt_path), "max_rel": max_rel,
         "threshold": DEVICE_REL_TOL, "matrices": matrices, "dequant_calls": dr.get("dequant_calls"),
@@ -240,10 +244,31 @@ def phase_subset(a) -> int:
 def phase_gate(a) -> int:
     build = pathlib.Path(a.build_dir)
     gate_out = pathlib.Path(a.gate_out)
+    root = pathlib.Path(a.root).resolve()
     gate_out.mkdir(parents=True, exist_ok=True)
     rc, out, err = run_capture([str(build / "exl3_dense_wiring_test")], gate_out / "dense_gate_host_test.txt")
-    ok = rc == 0 and "0 failed" in out
-    rec = {"kind": "exl3_dense_wiring_gate_phase", "ok": ok, "phase": "gate", "rc": rc, "utc": now_z()}
+    host_ok = rc == 0 and summary_ok(out.strip().splitlines()[-1] if out.strip() else "")
+    rc2, out2, err2 = run_capture([str(build / "exl3_dense_callsite_test"),
+                                   str(root / "src" / "prefill" / "prefill.cpp")],
+                                  gate_out / "dense_gate_callsite_test.txt")
+    callsite_ok = rc2 == 0 and summary_ok(out2.strip().splitlines()[-1] if out2.strip() else "")
+    neg = {}
+    neg_ok = True
+    for macro in NEGCTLS + CALLSITE_NEGCTLS:
+        binp = build / f"neg_{macro}"
+        log = gate_out / f"dense_gate_neg_{macro}.txt"
+        if not binp.is_file():
+            neg[macro] = {"rc": None, "ok": False}
+            neg_ok = False
+            continue
+        rc3, out3, err3 = run_capture([str(binp)], log)
+        okn = rc3 == 1
+        neg[macro] = {"rc": rc3, "ok": okn}
+        neg_ok = neg_ok and okn
+    ok = bool(host_ok and callsite_ok and neg_ok)
+    rec = {"kind": "exl3_dense_wiring_gate_phase", "ok": ok, "phase": "gate", "rc": rc,
+           "host_test": {"rc": rc, "ok": host_ok}, "callsite_test": {"rc": rc2, "ok": callsite_ok},
+           "negctls": neg, "negctls_ok": neg_ok, "utc": now_z()}
     write_json(gate_out / "dense_gate_phase.json", rec)
     print(json.dumps(rec, sort_keys=True))
     return 0 if ok else 1

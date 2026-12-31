@@ -12,15 +12,15 @@ NO live/prod change, NO merge/done.
 
 | File | sha256 |
 |---|---|
-| `include/strata/prefill/exl3_dense_callsite.hpp` | `e9b630d5c1d5b8e1c447abaa71f24b29ea6a7f2b01ce73d7add6c916df4e116b` |
+| `include/strata/prefill/exl3_dense_callsite.hpp` | `7eb1263d49c86ff5c42dec5b9029da7febc138e850352425ceb12abf1478eb4c` |
 | `src/prefill/exl3_dense_callsite.cpp` | `4e7c868b2a9472a05a95ef803f165c251fc5b0525ee39e8d03dbc2cf6c516cb3` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `689becae96d03a8a7055c20dc180013a7c266759425981ab52a7b5eb6b19c7d0` |
+| `tests/prefill/exl3_dense_callsite_test.cpp` | `82d3b28a07fea6c63d4d5ccb1c71ecfebf7c42974160086baf013ba7c72f1b65` |
 | `include/strata/prefill/prefill.hpp` | `0aa3b8f4ba8587f91b0af7896243769f027c011563631bf1286254ba8244b9a4` |
 | `src/prefill/prefill.cpp` | `79cb9467107be2fd77128230b07387995840ff85e325395db212c7f96e57029e` |
-| `tools/exl3_dense_wiring_prereg.py` | `a0645bf0516f6b45e9d27bd4592b3e350323dcbb1e0c39d05c15cc340721b1cf` |
-| `tools/exl3_dense_wiring_phase.py` | `fcfbb5a4d6d72b89243767fb1fb4f25bc44a08859bc7d03adf24fb2838992428` |
-| `tools/exl3_dense_wiring_prevalidate.py` | `b286762519b08c67adfec6b2287bf501a4894ce31624de04bcfb10c49742ad31` |
-| `tools/test_exl3_dense_wiring_prereg.py` | `035b41673cee03782176002f896e4fe6ba0b1470a3d643b6d1f8e6d714104325` |
+| `tools/exl3_dense_wiring_prereg.py` | `7d80a523d1c355b71864a243ff1bcdb3afe074cceefc4290dd528e3c6892cc59` |
+| `tools/exl3_dense_wiring_phase.py` | `890527b8fb0e652a9ce118e1e9ccbaa89bf6d7f9f6c24e9423c38210bb712f77` |
+| `tools/exl3_dense_wiring_prevalidate.py` | `84a8ad27edafc229c1bba989fefc120500e65f0eb86b08e6325a9f610d7cee45` |
+| `tools/test_exl3_dense_wiring_prereg.py` | `8efa4a7058f68a8750bbcf88d113d188b92e04ffd653930c0e43c51369b3d9a8` |
 | `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
 | `src/prefill/exl3_dense_wiring.cpp` | `441c385e2d808fa40c4c6886b1dbd53036cdc445ab7ab736163c9fc55b81a5c2` |
 | `tests/prefill/exl3_dense_wiring_test.cpp` | `48b5e79b5d044200ada6d08cc189dae9bde8662e20f6b0ec9b15ea7937407944` |
@@ -33,9 +33,10 @@ Pre-window sync: copy the committed branch tree to node2 `<NODE2_ROOT>` (e.g.
 `tools/exl3_dense_wiring_prevalidate.py` (parallel ThreadPoolExecutor, `BUILD_JOBS` default 30) now also
 compiles/runs `exl3_dense_callsite_test` (with `src/prefill/prefill.cpp` source-wiring arg) and the 4 callsite
 negctls alongside the 40a95b wiring/dispatch tests, 6 wiring negctls, probe, switches/docs gates, dry-run plans
-and synthetic receipt round-trip/falsy-zero/truncated negctls.  Full compile-mode prevalidation runs in the
-node2 CPU BUILD slot and must pass (`ok=true`, fresh receipt keyed to the runner sha
-`a0645bf0...` under `~/house/receipts/prevalidation/`); `--dry-run` plans are exercised on node3 (no compile).
+and synthetic receipt round-trip/falsy-zero/truncated negctls.  **Admission requires a fresh `full_compile`
+receipt (`compile_mode=full_compile`, `ok=true`, `admission_ready=true`, callsite test + 4 callsite negctls
+compiled/run) from the node2 CPU BUILD slot**; `--from-existing` sets `admission_ready=false` and fails
+(`ok=false`) whenever any compile/run check is deferred.
 
 ## 3. Exact node2 exclusive-window command (GO required; placeholder `<GO-id>`)
 
@@ -74,10 +75,21 @@ Every phase wrapped as `python3 ~/house/jigs/node2-run.py --mode <build|bench|sc
   (payload bytes byte-identical to source) + `oracle-subset` (independent oracle `max_rel<=1e-9`,
   `selected_n>=2`) + bounded host wiring probe (real layer, smallest role `<=24M` elems, rows=2:
   dispatch-vs-direct bitwise scratch, `max_rel<=2e-2`, dequant_calls==1, gemm_calls==1).
-- **gate** (`script`, 300s): aggregate — callsite + wiring host tests rerun exit 0; every phase gpu_gate receipt
-  `exit_code==0`, `samples_n>=1`, `PSI<=5.0`, `MemAvailable_min>=2.0 GiB`; tiny-parity receipt valid; subset
-  receipt valid or explicit skip; runner writes `exl3_dense_wiring--prereg-report.json` and calls
-  `gpu_gate.py --report` for `exl3_dense_wiring--report.md`.
+- **gate** (`script`, 300s): aggregate — `phase_gate` reruns BOTH `exl3_dense_wiring_test` and
+  `exl3_dense_callsite_test` (with `prefill.cpp`) and all 10 planted negctls (expect rc=1), writes
+  `dense_gate_phase.json`; every phase gpu_gate receipt `exit_code==0`, `samples_n>=1`, `PSI<=5.0`,
+  `MemAvailable_min>=2.0 GiB`; tiny-parity receipt valid (nonzero host/callsite check counts, device failed=0,
+  checks>0); subset receipt valid or explicit skip; runner writes `exl3_dense_wiring--prereg-report.json` and
+  calls `gpu_gate.py --report` for `exl3_dense_wiring--report.md`.
+
+Documented scope / fail-closed constraints (cold review d27fd4): prefill.cpp wires QSA attention dense
+projections `attn_k/v/q/output.weight` only (MLP dense roles are validated by the wiring seam but not dispatched
+by this call site yet — follow-up card); nonzero padded strides (`STRATA_PF_PAD=1` + `STRATA_PF_GEMM=1` at
+`T>=64`, `attn_output` `ldx=ZV+ZV_PAD`) are refused fail-closed on EXL3 dense layers; FP16 scratch is
+`m.gemm.scratch()`/`scratch_elems()*2` (64 MiB at GEMM_SCRATCH=32M) with a hard fail-closed error above that
+(no dynamic fallback), and the dequant hook must write in stream order on `m.cs` (shared scratch with
+`Gemm::native`).  Prevalidation admission requires a fresh `admission_ready=true` full_compile receipt; a
+`from_existing` node3 receipt has `admission_ready=false` and `ok=false` if any compile was deferred.
 
 ## 5. Resource safety and teardown
 

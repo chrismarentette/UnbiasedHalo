@@ -55,6 +55,25 @@ K=2 mcg / rectangular) and layer 1 raw `kind="dense"`.
   `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW`,
   `STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE`.
 
+## 2b. Scope and fail-closed constraints (d27fd4 review)
+
+- **Call-site scope:** prefill.cpp wires QSA attention dense projections `attn_k/v/q/output.weight` (roles
+  AttnK/AttnV/AttnQ/AttnO) only.  `resolve_dense_layer_binding` validates complete attention/MLP EXL3 families
+  when present, but MLP dense roles are not dispatched by this call site yet (follow-up card); a layer with
+  EXL3-only MLP weights is not supported by prefill.cpp here.
+- **Padded strides:** nonzero `ldx`/`ldy` are refused fail-closed.  With `STRATA_PF_PAD=1` + `STRATA_PF_GEMM=1` at
+  `T>=64`, `attn_output` passes `ldx=ld_a=ZV+ZV_PAD`; an EXL3 dense layer aborts with the explicit padded-stride
+  error (no native fallback for EXL3 dense weights).  Contiguous-copy handling is a follow-up; these opt-in
+  switches are documented unsupported for EXL3 dense layers.
+- **Scratch / stream:** prefill.cpp uses `m.gemm.scratch()` with capacity `scratch_elems()*2` (64 MiB at
+  `GEMM_SCRATCH=32M` elems).  A matrix whose FP16 image exceeds that fails closed at runtime (no dynamic
+  fallback); the dequant hook must write `w16` in stream order on `m.cs` (`Gemm::native` shares that scratch on
+  the same stream).
+- **Prevalidation admission:** `tools/exl3_dense_wiring_prevalidate.py --from-existing` (node3 compile pause)
+  writes `compile_mode=from_existing_node3_binaries`, `admission_ready=false` and `ok=false` whenever a compile
+  check was deferred; pipeline admission requires a fresh `full_compile` receipt (`ok=true`,
+  `admission_ready=true`) from the node2 BUILD slot.
+
 ## 3. Node2 gate (frozen in root `PREREG-node2.md`; NOT RUN)
 
 `tools/exl3_dense_wiring_prereg.py` `build`/`tiny-parity` now compile and run `exl3_dense_callsite_test` plus

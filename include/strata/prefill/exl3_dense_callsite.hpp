@@ -10,6 +10,18 @@
 //     (`Exl3EngineOps::gemm_f16` = prefill.cpp's Gemm::f16), handled=true;
 //   * EXL3 layer with a missing role/hook/scratch fails closed (never silently falls back to native).
 //
+// Scope / integration constraints (documented per cold review d27fd4):
+//   * prefill.cpp currently wires ONLY the QSA attention dense projections attn_k/v/q/output.weight (roles
+//     AttnK/AttnV/AttnQ/AttnO).  Dense MLP roles resolved by exl3_dense_wiring are NOT dispatched by this
+//     call-site integration yet; wiring MLP (or relaxing complete-family validation) is a follow-up card.
+//   * Padded strides are refused fail-closed: with STRATA_PF_PAD=1 && STRATA_PF_GEMM=1 at T>=64 prefill.cpp passes
+//     ld_a = ZV+ZV_PAD as ldx for attn_output; an EXL3 dense layer aborts with the explicit padded-stride error
+//     (no fallback to native, which is absent for EXL3 dense weights).  Those opt-in switches are unsupported for
+//     EXL3 dense layers until a contiguous-copy path is added.
+//   * prefill.cpp supplies m.gemm.scratch() with capacity m.gemm.scratch_elems()*2 bytes (32M FP16 elems = 64 MiB
+//     at GEMM_SCRATCH); a larger dense matrix fails closed at runtime (no dynamic fallback).  The dequant hook must
+//     write w16 in stream order on m.cs because Gemm::native shares the same scratch buffer on that stream.
+//
 // Planted negative controls (compile the host test with -D... -> binary MUST exit rc=1):
 //   -DSTRATA_NEGCTL_EXL3_DENSE_CALLSITE_FALLBACK_ON_EXL3  (returns handled=false for an EXL3 dense layer)
 //   -DSTRATA_NEGCTL_EXL3_DENSE_CALLSITE_ALLOW_STRIDES    (accepts nonzero ldx/ldy padded strides)

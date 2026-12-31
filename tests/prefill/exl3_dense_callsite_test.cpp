@@ -329,7 +329,8 @@ void test_positive_and_non_exl3(const strata::exl3load::Exl3Pack& pack, const De
     std::string err;
     const int64_t T = 4;
     for (const auto& rs : role_specs()) {
-            std::vector<uint8_t> blob;
+        const DenseDequantLayout& lay = binding.layouts[(size_t) rs.role];
+        std::vector<uint8_t> blob;
         check(read_pack_range(pack.pack_path, lay.blob_offset, lay.blob_bytes, blob, err),
               std::string("read blob for ") + rs.name + " [" + err + "]");
         const std::vector<float> ref_w = ref_decode_weight(blob, rs.k, rs.n, rs.k2, rs.cb);

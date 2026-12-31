@@ -117,10 +117,13 @@ def main() -> int:
             add("callsite_test_run", rc == 0 and "0 failed" in out,
                 out.strip().splitlines()[-1] if out.strip() else err[-200:])
         else:
-            add("callsite_test_compile_deferred_to_node2_build", True,
-                "node3 g++ compile paused by manager; callsite test + 4 negctls compile in node2 build phase")
-        add("probe_compile_deferred_to_node2_build", True,
-            "node3 g++ compile paused by manager; probe.o compiled earlier, full link runs in node2 build phase")
+            add("callsite_test_compile_deferred_to_node2_build", False,
+                "node3 g++ compile paused by manager; callsite test + 4 negctls must compile in node2 BUILD slot")
+        if not (pre_build / "exl3_dense_wiring_probe").is_file():
+            add("probe_compile_deferred_to_node2_build", False,
+                "node3 g++ compile paused by manager; full probe link must run in node2 BUILD slot")
+        else:
+            add("probe_binary_present", True, str(pre_build / "exl3_dense_wiring_probe"))
     else:
         # Full compile validation.  All independent g++ compiles run in parallel so a node2 BUILD-mode slot
         # (32 cores) finishes the 9 compiles in ~30-60s instead of serializing on one core.  BUILD_JOBS defaults 30.
@@ -250,6 +253,8 @@ def main() -> int:
         "checks": checks,
         "ok": ok_all,
         "compile_mode": "from_existing_node3_binaries" if a.from_existing else "full_compile",
+        "admission_ready": bool((not a.from_existing) and ok_all),
+        "requires_full_compile": True,
         "node3_compile_paused_by_manager": bool(a.from_existing),
         "falsy_zero_checked": True,
         "synthetic_roundtrip": True,
@@ -260,7 +265,8 @@ def main() -> int:
     out_path.write_text(text)
     # parse back complete receipt
     back = json.loads(out_path.read_text())
-    if back.get("ok") is not ok_all or back["scripts"]["prereg_runner"]["sha256"] != script_sha:
+    if (back.get("ok") is not ok_all or back.get("admission_ready") is not bool((not a.from_existing) and ok_all)
+            or back["scripts"]["prereg_runner"]["sha256"] != script_sha):
         print("FAIL prevalidation receipt readback", file=sys.stderr)
         return 1
     HERE.mkdir(parents=True, exist_ok=True)

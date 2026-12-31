@@ -206,6 +206,12 @@ def validate_gpu_receipt(gate_out: str, phase: str, psi_abort: float, mem_abort_
     return True, "ok"
 
 
+def _summary_has_checks(summary) -> bool:
+    import re as _re
+    m = _re.search(r"(\d+) checks, 0 failed", summary or "")
+    return bool(m and int(m.group(1)) > 0)
+
+
 def validate_tiny_phase(path: str):
     rec = load_json(path)
     if not isinstance(rec, dict):
@@ -213,10 +219,10 @@ def validate_tiny_phase(path: str):
     if rec.get("ok") is not True:
         return False, f"tiny phase not ok: {rec.get('error') or rec.get('host_test')}"
     h = rec.get("host_test") or {}
-    if h.get("ok") is not True or h.get("rc") != 0:
+    if h.get("ok") is not True or h.get("rc") != 0 or not _summary_has_checks(h.get("summary")):
         return False, f"host wiring test failed: {h}"
     c = rec.get("callsite_test") or {}
-    if c.get("ok") is not True or c.get("rc") != 0:
+    if c.get("ok") is not True or c.get("rc") != 0 or not _summary_has_checks(c.get("summary")):
         return False, f"callsite host test failed: {c}"
     neg = rec.get("negctls") or {}
     for m in NEGCTLS + CALLSITE_NEGCTLS:
@@ -224,7 +230,7 @@ def validate_tiny_phase(path: str):
         if e.get("rc") != 1 or e.get("ok") is not True:
             return False, f"negctl {m} did not exit rc=1: {e}"
     d = rec.get("device_tiny") or {}
-    if d.get("ok") is not True or d.get("rc") != 0:
+    if d.get("ok") is not True or d.get("rc") != 0 or d.get("failed") != 0 or int(d.get("checks") or 0) <= 0:
         return False, f"device tiny gate failed: {d}"
     mx = d.get("max_rel")
     if not isinstance(mx, (int, float)) or mx > 5e-3:
@@ -295,8 +301,8 @@ def build_plan(root: pathlib.Path, work: pathlib.Path, gate_out: str, hipcc: str
                   f"{work}/bin", "--probe", f"{work}/bin/exl3_dense_wiring_probe", "--checkpoint",
                   a.checkpoint, "--pack", a.pack, "--rows", str(a.rows), "--max-elems", str(a.max_elems),
                   "--work", str(work), "--gate-out", gate_out]
-    gate_cmd = [sys.executable, phase_py, "--phase", "gate", "--build-dir", f"{work}/bin",
-                "--gate-out", gate_out]
+    gate_cmd = [sys.executable, phase_py, "--phase", "gate", "--root", str(root), "--build-dir",
+                f"{work}/bin", "--gate-out", gate_out]
     return {
         "prereg": PREREG, "root": str(root), "work": str(work), "gate_out": gate_out, "hipcc": hipcc,
         "gxx": gxx, "checkpoint": a.checkpoint, "pack": a.pack,
