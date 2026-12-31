@@ -748,6 +748,15 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(exl3_w3_integration_test PRIVATE include tests/prefill)
   add_test(NAME exl3_w3_integration_test COMMAND exl3_w3_integration_test)
   set_tests_properties(exl3_w3_integration_test PROPERTIES TIMEOUT 120)
+  # e52156: production EXL3 prefill wiring (per-expert + F16A small seams, mixed-v8 peer/cache refusals, negctls)
+  add_executable(exl3_prefill_wiring_test
+           tests/prefill/exl3_prefill_wiring_test.cpp src/prefill/exl3_prefill_wiring.cpp
+           src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
+           src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_prefill_wiring_test PRIVATE include tests/prefill)
+  add_test(NAME exl3_prefill_wiring_test COMMAND exl3_prefill_wiring_test
+           ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+  set_tests_properties(exl3_prefill_wiring_test PROPERTIES TIMEOUT 120)
 
   # id:ccd4df: BF16 hc_pad guard against STRATA_HIP_PROMPT_F16 (m.f16_io)
   add_executable(hc_pad_policy_test tests/prefill/hc_pad_policy_test.cpp)
@@ -1243,7 +1252,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp
+    src/prefill/exl3_prefill_wiring.cpp src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
+    src/core/exl3_pack.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
