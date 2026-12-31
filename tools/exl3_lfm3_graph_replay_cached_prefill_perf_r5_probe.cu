@@ -441,10 +441,23 @@ bool multi_prompt_parity_ok(const float* a, const float* b, size_t n) {
 #endif
 }
 
+// Incremental per-round predicate: accepts any completed round 1..expected_rounds (bitwise equal).
+bool multi_repeat_round_parity_ok(const float* a, const float* b, size_t n, int64_t rounds,
+                                  int64_t expected_rounds) {
+#ifdef STRATA_NEGCTL_EXL3_LFM3_GRAPH_REPLAY_CACHED_PREFILL_PERF_R5_SKIP_MULTI_REPEAT_PARITY
+    (void) a; (void) b; (void) n; (void) rounds; (void) expected_rounds;
+    return true;   // planted negctl skips multi-repeat incremental round parity
+#else
+    return expected_rounds == kPrefillRepeats && rounds >= 1 && rounds <= expected_rounds && n > 0 &&
+           a != nullptr && b != nullptr && std::memcmp(a, b, n * sizeof(float)) == 0;
+#endif
+}
+
+// Final all-rounds predicate: requires all kPrefillRepeats rounds complete (rounds == expected == 8).
 bool multi_repeat_parity_ok(const float* a, const float* b, size_t n, int64_t rounds, int64_t expected_rounds) {
 #ifdef STRATA_NEGCTL_EXL3_LFM3_GRAPH_REPLAY_CACHED_PREFILL_PERF_R5_SKIP_MULTI_REPEAT_PARITY
     (void) a; (void) b; (void) n; (void) rounds; (void) expected_rounds;
-    return true;   // planted negctl skips multi-repeat round-count + bitwise parity
+    return true;   // planted negctl skips multi-repeat final round-count + bitwise parity
 #else
     return expected_rounds == kPrefillRepeats && rounds == expected_rounds && n > 0 &&
            a != nullptr && b != nullptr && std::memcmp(a, b, n * sizeof(float)) == 0;
@@ -857,6 +870,12 @@ int main(int argc, char** argv) {
             neg("replay_parity_mismatch_refused", equal_same && catches_graph && catches_replay);
             neg("cached_parity_mismatch_refused", cached_equal_same && catches_cached);
             neg("multi_repeat_parity_mismatch_refused",
+                multi_repeat_round_parity_ok(a.data(), b.data(), a.size(), 1, kPrefillRepeats) &&
+                multi_repeat_round_parity_ok(a.data(), b.data(), a.size(), kPrefillRepeats - 1, kPrefillRepeats) &&
+                multi_repeat_round_parity_ok(a.data(), b.data(), a.size(), kPrefillRepeats, kPrefillRepeats) &&
+                !multi_repeat_round_parity_ok(a.data(), c.data(), a.size(), 1, kPrefillRepeats) &&
+                !multi_repeat_round_parity_ok(a.data(), b.data(), a.size(), 0, kPrefillRepeats) &&
+                !multi_repeat_round_parity_ok(a.data(), b.data(), a.size(), 1, kPrefillRepeats - 1) &&
                 multi_repeat_parity_ok(a.data(), b.data(), a.size(), kPrefillRepeats, kPrefillRepeats) &&
                 !multi_repeat_parity_ok(a.data(), c.data(), a.size(), kPrefillRepeats, kPrefillRepeats) &&
                 !multi_repeat_parity_ok(a.data(), b.data(), a.size(), kPrefillRepeats - 1, kPrefillRepeats) &&
@@ -1298,8 +1317,8 @@ int main(int argc, char** argv) {
                           multi_prompt_parity_ok(y_replay.data(), y_eager1.data(), y_total);
         graph_multi_repeat_rounds = 1;
         graph_multi_repeat_ok = first_replay_ok &&
-                                multi_repeat_parity_ok(y_replay.data(), y_eager1.data(), y_total,
-                                                       graph_multi_repeat_rounds, sel.prefill_repeats);
+                                multi_repeat_round_parity_ok(y_replay.data(), y_eager1.data(), y_total,
+                                                             graph_multi_repeat_rounds, sel.prefill_repeats);
         replay_finite = replay_finite && finite_ok(y_replay);
         replay_max_rel = first_replay_ok ? max_rel_vec(y_replay, y_eager1) : replay_max_rel;
         check(graph_parity_ok, "eager->replay outputs bitwise equal");
@@ -1319,8 +1338,8 @@ int main(int argc, char** argv) {
                 !multi_prompt_parity_ok(y_replay_repeat.data(), y_eager1.data(), y_total)) {
                 replay_repeat_ok = false;
             }
-            if (!multi_repeat_parity_ok(y_replay_repeat.data(), y_eager1.data(), y_total,
-                                        graph_multi_repeat_rounds, sel.prefill_repeats)) {
+            if (!multi_repeat_round_parity_ok(y_replay_repeat.data(), y_eager1.data(), y_total,
+                                              graph_multi_repeat_rounds, sel.prefill_repeats)) {
                 graph_multi_repeat_ok = false;
             }
         }
@@ -1449,8 +1468,8 @@ int main(int argc, char** argv) {
                                 multi_prompt_parity_ok(y_cache_replay.data(), y_cache1.data(), y_total);
         cache_multi_repeat_rounds = 1;
         cache_multi_repeat_ok = cache_first_replay_ok &&
-                                multi_repeat_parity_ok(y_cache_replay.data(), y_cache1.data(), y_total,
-                                                       cache_multi_repeat_rounds, sel.prefill_repeats);
+                                multi_repeat_round_parity_ok(y_cache_replay.data(), y_cache1.data(), y_total,
+                                                             cache_multi_repeat_rounds, sel.prefill_repeats);
         cache_replay_finite = cache_first_replay_ok && finite_ok(y_cache_replay);
         if (cache_first_replay_ok) cache_replay_max_rel = max_rel_vec(y_cache_replay, y_cache1);
         check(cache_graph_parity_ok, "cached eager->cached-graph-replay outputs bitwise equal");
@@ -1473,8 +1492,8 @@ int main(int argc, char** argv) {
                 !multi_prompt_parity_ok(y_cache_rep.data(), y_cache1.data(), y_total)) {
                 cache_replay_repeat_ok = false;
             }
-            if (!multi_repeat_parity_ok(y_cache_rep.data(), y_cache1.data(), y_total,
-                                        cache_multi_repeat_rounds, sel.prefill_repeats)) {
+            if (!multi_repeat_round_parity_ok(y_cache_rep.data(), y_cache1.data(), y_total,
+                                              cache_multi_repeat_rounds, sel.prefill_repeats)) {
                 cache_multi_repeat_ok = false;
             }
         }

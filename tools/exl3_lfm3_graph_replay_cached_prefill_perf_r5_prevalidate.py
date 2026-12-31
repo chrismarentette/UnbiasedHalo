@@ -765,7 +765,7 @@ def main(argv=None) -> int:
                        "pointer_stability_ok", "plan_exl3_graph_zone", "validate_exl3_captured_nodes",
                        "speedup_gate_ok", "throughput_positive_ok", "kMinSpeedup", "prefill_repeats",
                        "prompt_count", "kPromptCount", "kPromptLengths", "prompt_lengths", "prompt_table_valid", "multi_prompt_parity_ok",
-                       "multi_repeat_parity_ok", "multi_repeat_rounds",
+                       "multi_repeat_parity_ok", "multi_repeat_round_parity_ok", "multi_repeat_rounds",
                        "negctl-smoke"))
         par_ok = bool(feat_ok and p_threads >= 1 and par_s > 0 and serial_s >= 0 and
                       par_s <= max(serial_s * 2.0, serial_s + 0.1))

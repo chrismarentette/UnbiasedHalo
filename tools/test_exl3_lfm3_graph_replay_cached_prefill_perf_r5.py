@@ -207,8 +207,19 @@ class GraphReplayCachedPrefillR5Tests(unittest.TestCase):
                        "cached_parity_ok", "cache_materialize_counters_ok", "cached_speedup_gate_ok",
                        "cache_pointer_stability_ok", "cache16", "cached_tok_s", "cached_graph_replay_tok_s",
                        "hipStreamBeginCapture", "kPromptCount", "kPromptLengths", "prompt_count", "prompt_table_valid",
-                       "prompt_lengths", "multi_prompt_parity_ok", "multi_repeat_parity_ok"):
+                       "prompt_lengths", "multi_prompt_parity_ok", "multi_repeat_parity_ok",
+                       "multi_repeat_round_parity_ok"):
             self.assertIn(marker, src)
+        # Positive incremental-round coverage: helper must accept rounds 1..kPrefillRepeats, final predicate
+        # only rounds==kPrefillRepeats; both must be exercised by the multi_repeat negctl.
+        self.assertIn(
+            "multi_repeat_round_parity_ok(a.data(), b.data(), a.size(), 1, kPrefillRepeats)", src)
+        self.assertIn(
+            "multi_repeat_round_parity_ok(a.data(), b.data(), a.size(), kPrefillRepeats - 1, kPrefillRepeats)",
+            src)
+        self.assertIn(
+            "!multi_repeat_parity_ok(a.data(), b.data(), a.size(), kPrefillRepeats - 1, kPrefillRepeats)",
+            src)
 
     def test_driver_plan_is_clean_measure(self):
         self.assertIn('GATE = "exl3-lfm3-graph-replay-cached-prefill-perf-r5"', pathlib.Path(DRIVER).read_text())

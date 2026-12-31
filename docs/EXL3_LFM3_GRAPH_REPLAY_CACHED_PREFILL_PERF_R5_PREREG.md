@@ -35,11 +35,11 @@ smoke + node2 compile jobs reported for pack-queue (source head `a29b0229a0`).
 | File | sha256 |
 |---|---|
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r5.py` | `81a1e6a8beeb13662370f43cad127b936c4d6e457fc567311a36e3dbf8f7b073` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r5_probe.cu` | `27a5b7c15e103cfa0f9ccef7c1f29072e3cad7e87ff1ec227ab9577f460165c1` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r5_probe.cu` | `cc39a371ca29e18dae84ae04c4ae9592457c7967f7173cc915aae80bddcdfdf3` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r5_phase.py` | `d45ac75c1a4c56e27a4d6b16b7ec4c09047ca6c680c53026e0b2ab658559f8a8` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r5_prereg.py` | `f1b69c0e6b2f8a7015ed467cd00905d114c4006f18fe5f98d48719bcde7afa3c` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r5_prevalidate.py` | `37a6873b09b75ca4f34744bbd0d53a12a27b08e56d9ef05be9adef965af13c4a` |
-| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r5.py` | `3adfb39a4e92e3a5f19ce18cd6946f9fc19152298367c8f5117bf8a08cd1026f` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r5_prevalidate.py` | `a78fe5d4e6b3e7cef035c9382a2794416459f7e8dc5cab8491dea8ffd3ff1f69` |
+| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r5.py` | `81b15bb553c9b1f2a0847ce0b35457bdc60d794615c042ab047b3a3b3185a0c2` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |
