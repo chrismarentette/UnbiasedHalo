@@ -98,8 +98,8 @@ the cache is device-memory only in this probe (no disk cache, no weights changed
 
   Combined prompts sha256 (`json.dumps(PERF_PROMPTS)`) = `2bdf0e9fd47ec21bb5334ecdeb03b465ceb589309085366da5148feb40fbf277`.
   `PROMPT_COUNT=4`, `PROMPT_LENGTHS=[128,256,512,1024]`, `BATCH_PROMPT_BASE_IDS` = A/B/C/D above,
-  `BATCH_PROMPT_BASE_SHA256S` = the four base shas above, `TOTAL_PROMPT_TOKENS=1920`, `PREFILL_REPEATS=4`,
-  `REPLAY_REPEATS=8`; `PREFILL_REPEATS=8`; `TOTAL_TOKENS = 1920 * 8 = 15360`. Every prompt `i` must equal the frozen base family `i`
+  `BATCH_PROMPT_BASE_SHA256S` = the four base shas above, `TOTAL_PROMPT_TOKENS=1920`, `PREFILL_REPEATS=8`,
+  `REPLAY_REPEATS=8`; `TOTAL_TOKENS = 1920 * 8 = 15360`. Every prompt `i` must equal the frozen base family `i`
   modulo-cycled to length `i` (`prompt_i[j] = base_i[j%5]`), the four base families must be distinct, and NO
   prompt may be a prefix of another (no prefix sharing / no nesting; fail-closed
   `batch_prompt_layout_refused`). Selection manifest `version 1` + `prompt_count 4` +
@@ -363,10 +363,10 @@ weights/downloads on node3; no real-model quality claim beyond embedded unchange
   measure:{cached_s>0, cached_graph_replay_s>0, cached_tok_s>0, cached_graph_replay_tok_s>0,
   cached_speedup==cached_graph/cached, min_speedup:0.95, cached_speedup_ok:true, cache_vs_eager>0,
   cache_not_slower_ok:true, cached_throughput_ok:true, cached_dequant_calls:0,
-  cached_gemm_calls:M*4, cached_graph_replay_dequant_calls:0, cached_graph_replay_gemm_calls:0}}`.
+  cached_gemm_calls:M*8, cached_graph_replay_dequant_calls:0, cached_graph_replay_gemm_calls:0}}`.
 - `measure`: `{prompt_lengths:[128,256,512,1024], total_prompt_tokens:1920, prompt_count:4, prefill_repeats:8, tokens:15360, eager_s>0,
   graph_replay_s>0, eager_tok_s>0, graph_replay_tok_s>0, speedup>0, min_speedup:0.95, speedup_ok:true,
-  throughput_ok:true, eager_dequant_calls==eager_gemm_calls==M*4,
+  throughput_ok:true, eager_dequant_calls==eager_gemm_calls==M*8,
   graph_replay_dequant_calls==graph_replay_gemm_calls==0}`.
 - `numeric_parity`: the 30685a `prefill` section (unchanged acceptance `token_parity` OR `logits_rel <= 1e-3`,
   repeat bitwise, finite, dequant-once counters, scheduled_rows>=1, 13 runtime + 4 planted rc=1 negctls) plus
