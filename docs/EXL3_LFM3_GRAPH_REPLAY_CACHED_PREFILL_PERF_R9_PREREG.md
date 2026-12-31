@@ -37,12 +37,12 @@ pack-queue (source head `02305d583`).
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9.py` | `466f1eb0d2837cb518d07b1953eabd1dab755a82d181a43990a66e92b43b9ddf` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9_probe.cu` | `db9925a905b7e13351858c1e6e7e571d764aa2c0a262493fe32d7ac4a2c7225f` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9.py` | `2594b362f805c87b22193ca42ee1cbc20112d4c6f19c095da7c3d134bd4d7fec` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9_probe.cu` | `e0fcd92cd2c01b863b842e34e5fa37cf54f878c09cb3dcbc35f106745572f3b1` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9_phase.py` | `d1520994d38786f1e2809d5673c0556f0f6dadb8f844b402ff42aca29b6d1289` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9_prereg.py` | `ef93081375cbae395375e16e219ae42294038533b8c68c9d258a9606bb13c240` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9_prevalidate.py` | `07108c07952a751b91da62ed2e4a44a03df2051c1dc32c2e1d663cfbe6c5aa2e` |
-| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r9.py` | `c83eda125148c75e299521db737531aa412b75799d38530c530f4d32c46540a0` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9_prevalidate.py` | `14e9f6e32a1b0601e8b036f12856fff3b9c3ac58f6a03036c296c918e94c00df` |
+| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r9.py` | `15f99836aebf13d7c1c22072ea1ec976bed01ad38b3ea3e57eb08ad5f8006be5` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |

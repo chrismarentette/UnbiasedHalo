@@ -175,7 +175,7 @@ std::string arg_value(int argc, char** argv, const std::string& flag) {
 }
 
 // ---- frozen selection manifest -------------------------------------------------------------------------------
-// Written by tools/exl3_lfm3_prefill_graph_replay.py; fixed prompt + replay counts + ordered matrix names.
+// Written by tools/exl3_lfm3_graph_replay_cached_prefill_perf_r9.py; frozen interleaved-prefix prompts + replay counts + ordered matrix names.
 struct Selection {
     int64_t prefill_repeats = 0, replay_repeats = 0, prompt_count = 0;
     int64_t prefix_block_len = 0;

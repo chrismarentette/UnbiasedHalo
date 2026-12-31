@@ -4,8 +4,9 @@ receipt validator (card f8bade, exl3-lfm3-graph-replay-cached-prefill-perf-r9).
 
 Quality-neutral MEASURE harness (throughput claims true; exact replay parity; no quality/precision change) for
 the LFM3 dense-EXL3 prefill path on the existing canonical W1 lfm3_q4.exl3pack (read-only, NO downloads):
-  * frozen mixed-length prompt family: prompt_count=4 distinct frozen 5-token base ids modulo-cycled to
-    per-prompt lengths [128,256,512,1024] (sha256 frozen), prefill_repeats=4, replay_repeats=8;
+  * frozen interleaved-prefix nested prompt family: two frozen 5-token base streams token-wise interleaved
+    (A even, B odd) into one frozen 128-token prefix block repeated 1/2/4/8 to lengths [128,256,512,1024]
+    (sha256 frozen), prefill_repeats=4, replay_repeats=8;
   * capture-safe hooks + scheduled device blobs resolved in the host prepare zone (parallel host read + H2D);
   * eager path vs HIP graph replay outputs BITWISE equal (memcmp), repeat bitwise;
   * cached dense EXL3 prefill arm: each selected matrix materialized ONCE into dense FP16 device weights
@@ -18,7 +19,7 @@ the LFM3 dense-EXL3 prefill path on the existing canonical W1 lfm3_q4.exl3pack (
   * node budget guard: 4096-node safe cap / ROCm 7.14.1 8192-node hang guard;
   * numeric token/logit parity <= 1e-3 enforced by the unchanged 30685a tool in the same pass; the parity
     probe compiled for that phase is the merged 45513a tools/exl3_lfm3_realprefill_perf_parity_probe.cpp;
-  * fail-closed negctls: 25 named runtime cases inside the probe + 13 planted compile macros (each binary rc=1)
+  * fail-closed negctls: 27 named runtime cases inside the probe + 15 planted compile macros (each binary rc=1)
     + the 4 30685a parity planted binaries rc=1;
   * switches 852/docs PASS; clean MEASURE isolation boundary + GPU floor; frozen PREREG + prevalidation;
   * upstream/forged-path refs cited in the PREREG (no source copied/downloaded).
@@ -292,8 +293,10 @@ def select_pack(pack: pathlib.Path) -> dict:
             "prefix_block_len": PREFIX_BLOCK_LEN,
             "prefix_repeat_factors": list(PREFIX_REPEAT_FACTORS),
             "prefix_block_sha256": PREFIX_BLOCK_SHA256,
-    "interleave_base_a_sha256": PREFIX_INTERLEAVE_BASE_A_SHA256,
-    "interleave_base_b_sha256": PREFIX_INTERLEAVE_BASE_B_SHA256,
+            "interleave_base_a_ids": PREFIX_BLOCK_BASE_IDS,
+            "interleave_base_b_ids": PREFIX_INTERLEAVE_BASE_B_IDS,
+            "interleave_base_a_sha256": PREFIX_INTERLEAVE_BASE_A_SHA256,
+            "interleave_base_b_sha256": PREFIX_INTERLEAVE_BASE_B_SHA256,
             "interleaved_prefix_ok": True,
             "total_prompt_tokens": TOTAL_PROMPT_TOKENS,
             "base_ids": PROMPT_BASE_IDS,
@@ -308,8 +311,10 @@ def select_pack(pack: pathlib.Path) -> dict:
         "prefix_block_len": PREFIX_BLOCK_LEN,
         "prefix_repeat_factors": list(PREFIX_REPEAT_FACTORS),
         "prefix_block_sha256": PREFIX_BLOCK_SHA256,
-    "interleave_base_a_sha256": PREFIX_INTERLEAVE_BASE_A_SHA256,
-    "interleave_base_b_sha256": PREFIX_INTERLEAVE_BASE_B_SHA256,
+        "interleave_base_a_ids": PREFIX_BLOCK_BASE_IDS,
+        "interleave_base_b_ids": PREFIX_INTERLEAVE_BASE_B_IDS,
+        "interleave_base_a_sha256": PREFIX_INTERLEAVE_BASE_A_SHA256,
+        "interleave_base_b_sha256": PREFIX_INTERLEAVE_BASE_B_SHA256,
         "total_prompt_tokens": TOTAL_PROMPT_TOKENS,
         "prompt_count": PROMPT_COUNT,
         "prefill_repeats": PREFILL_REPEATS,

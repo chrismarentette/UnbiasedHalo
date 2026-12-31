@@ -211,6 +211,29 @@ class GraphReplayCachedPrefillR9Tests(unittest.TestCase):
         for rel in A.BASELINE_FILES:
             self.assertEqual(len(plan["baseline_sha256"][rel] or ""), 64, rel)
 
+    def test_select_pack_perf_prompt_bridges_validator(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            B.build_fixture_pack(tdp / "f", seed=1234)
+            pack = tdp / "f" / "lfm3_realprefill_fixture.exl3pack"
+            sel = A.select_pack(pack)
+            pp = sel["perf_prompt"]
+            self.assertEqual(pp.get("interleave_base_a_ids"), A.PREFIX_BLOCK_BASE_IDS)
+            self.assertEqual(pp.get("interleave_base_b_ids"), A.PREFIX_INTERLEAVE_BASE_B_IDS)
+            self.assertEqual(pp.get("interleave_base_a_sha256"), A.PREFIX_INTERLEAVE_BASE_A_SHA256)
+            self.assertEqual(pp.get("interleave_base_b_sha256"), A.PREFIX_INTERLEAVE_BASE_B_SHA256)
+            g = good_receipt()
+            g["perf_prompt"] = pp
+            ok, errs = A.validate_gate_receipt_obj(g)
+            self.assertTrue(ok, errs)
+            d = copy.deepcopy(g)
+            d["perf_prompt"].pop("interleave_base_a_ids")
+            self.assertFalse(A.validate_gate_receipt_obj(d)[0])
+            d2 = copy.deepcopy(g)
+            d2["perf_prompt"].pop("interleave_base_b_ids")
+            self.assertFalse(A.validate_gate_receipt_obj(d2)[0])
+
     def test_probe_contains_named_negctls_and_design_markers(self):
         src = pathlib.Path(PROBE).read_text()
         for macro in A.PLANTED_NEGCTLS:

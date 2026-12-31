@@ -368,6 +368,15 @@ def main(argv=None) -> int:
             add("tool_dry_run_fixture", False, (o + e)[-160:])
 
         g = good_receipt()
+        bridge_g = copy.deepcopy(g)
+        bridge_g["perf_prompt"] = sel["perf_prompt"]
+        bridge_ok, bridge_err = A.validate_gate_receipt_obj(bridge_g)
+        add("select_pack_validator_bridge", bridge_ok and
+            sel["perf_prompt"].get("interleave_base_a_ids") == A.PREFIX_BLOCK_BASE_IDS and
+            sel["perf_prompt"].get("interleave_base_b_ids") == A.PREFIX_INTERLEAVE_BASE_B_IDS and
+            sel["perf_prompt"].get("interleave_base_a_sha256") == A.PREFIX_INTERLEAVE_BASE_A_SHA256 and
+            sel["perf_prompt"].get("interleave_base_b_sha256") == A.PREFIX_INTERLEAVE_BASE_B_SHA256,
+            "; ".join(bridge_err)[:200])
         gok, gerr = A.validate_gate_receipt_obj(g)
         add("receipt_roundtrip_valid", gok, "; ".join(gerr)[:200])
         lr = copy.deepcopy(g)
