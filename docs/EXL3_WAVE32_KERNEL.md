@@ -300,7 +300,14 @@ Findings:
   fatbin `spill_bound=[]`, `near_cliff=[]`.
 - Host parity full + negctls (`python3 tools/exl3_wave32_parity.py`): rc=0, `HOST PARITY OK` (all rows incl. T4==T1
   bitwise, hooks, golden, negctls). ASAN/UBSAN parity build rc=0, run rc=0, `HOST PARITY OK`.
-- `check_switches.py .`: 852==852 PASS; `check_doc_citations.py`: PASS; prereg unit tests 15 OK; `--dry-run` rc=0.
+- Bench JSON writer rework: node2 window returned NO VERDICT (`missing_or_invalid_bench_json`) because the 7-rep
+  v2 case JSON exceeded the old fixed `char buf[512]` in `tests/hip/exl3_wave32_bench.cu` and truncated mid-string
+  (bench stdout had printed v2 ratio 0.8844, spreads .015/.007, T4 3.245; kernel-build rc0, parity rc0 G1–G4 PASS).
+  Fixed with dynamic `std::string` formatting in `tests/hip/exl3_wave32_bench_json.hpp` (serialization only; no
+  kernel/measurement change). Host regression test `tests/kernels/exl3_wave32_bench_json_test.cpp` compiles the
+  exact writer, asserts `json.loads` on 7-rep output (>512 B, 7 samples) and `evaluate_bench` PASS.
+- `check_switches.py .`: 852==852 PASS; `check_doc_citations.py`: PASS; prereg unit tests 16 OK (incl. bench-JSON
+  regression); `--dry-run` rc=0.
 - Prebuilt node3 artifacts are hash-frozen in root `PREREG-node2.md` §2 and embedded in
   `tools/exl3_wave32_node2_prereg.py::PREBUILT_EXPECTED`; node2 verifies exact bytes (no node2 compile).
 

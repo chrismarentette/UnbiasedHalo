@@ -8,8 +8,11 @@ to prove the shared fatbin_triage parser itself on its host tests.
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -267,6 +270,34 @@ class BenchProtocolTests(unittest.TestCase):
         bj = good_bench_json()
         del bj["gate_median_ratio"]
         self.assertFalse(P.evaluate_bench(bj)["ok"])
+
+
+class BenchJsonWriterTests(unittest.TestCase):
+    def test_v2_7rep_writer_emits_parseable_json(self):
+        """Regression: the bench's fixed char[512] case buffer truncated the 7-rep v2 JSON mid-string."""
+        src = ROOT / "tests/kernels/exl3_wave32_bench_json_test.cpp"
+        with tempfile.TemporaryDirectory() as td:
+            exe = pathlib.Path(td) / "bench_json_test"
+            cc = subprocess.run(["g++", "-O1", "-std=c++17", "-I", str(ROOT / "tests/hip"),
+                                 str(src), "-o", str(exe)],
+                                capture_output=True, text=True, timeout=60)
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        raw = run.stdout
+        self.assertGreater(len(raw), 512, "7-rep v2 report must exceed the old fixed 512-byte case buffer")
+        bj = json.loads(raw)
+        self.assertEqual(bj["bench_protocol"], "v2-paired-median")
+        self.assertEqual(bj["reps"], 7)
+        self.assertEqual(len(bj["cases"]), 1)
+        case = bj["cases"][0]
+        self.assertEqual(len(case["samples"]), 7)
+        self.assertEqual(case["name"], "large_16384x8192_K4_T1")
+        for s in case["samples"]:
+            for f in ("rep", "gemv_first", "ms", "gbs", "stream_ms", "stream_gbs", "ratio"):
+                self.assertIn(f, s)
+        ev = P.evaluate_bench(bj)
+        self.assertTrue(ev["ok"], ev)
 
 
 class PrebuiltManifestTests(unittest.TestCase):

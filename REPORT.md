@@ -1,10 +1,21 @@
-# REPORT — UnbiasedHalo `726569` [w2c-g5-margin-r3] (node3 prep only)
+# REPORT — UnbiasedHalo `726569` [w2c-g5-margin-r3] (node3 prep + bench-JSON rework)
 
 Branch: `feat/726569-w2c-g5-margin-r3` off main `1921b6ade`
 Worktree: `/home/ctmar/work/wt/unbiased-halo/726569-w2c-g5-margin-r3`
 Scratch: `/home/ctmar/scratch/unbiased-halo/726569-w2c-g5-margin-r3`
 Scope: **node3 only** — NO node2 GPU/commands, NO weights, NO live/prod change, NO merge/done, no sudo, no agy,
 no background waits. Repo has **no `.codegraph/`** → targeted `rg`/reads + node3 devkit compile-only.
+
+**Rework (post node2 NO VERDICT):** node2 window verified the prebuilt, passed kernel-build rc0 and parity rc0
+(G1–G4 PASS), and bench stdout printed protocol-v2 PASS ratio 0.8844 (203.3 vs 229.9 GB/s, spreads .015/.007,
+T4 3.245), **but the runner returned rc1 `missing_or_invalid_bench_json`**: the 7-rep v2 case object is > the old
+fixed `char buf[512]` in `tests/hip/exl3_wave32_bench.cu`, so it truncated mid-string and the JSON was unparseable.
+Fix (serialization only; no kernel/measurement behavior change): JSON now built with dynamically sized
+`std::string` via `tests/hip/exl3_wave32_bench_json.hpp`; added host regression test
+`tests/kernels/exl3_wave32_bench_json_test.cpp` compiled/run by `tools/test_exl3_wave32_node2_prereg.py`, which
+asserts `json.loads` on the exact 7-rep writer output (>512 B, 7 samples) and `evaluate_bench` PASS. Node3 devkit
+rebuild: parity/device.s/fatbin hashes unchanged (kernel untouched), bench hash now `9393fbed…`; new commit keeps
+old commit ancestry. No node2 GPU/perf claim here.
 
 ## 1. Context and RO/asm gap analysis (aabe48 `8efbcc090` vs main)
 
@@ -55,7 +66,7 @@ MemoryMax=16G nice -n 19):
   K4CB2 TX1 **41 VGPR**, K4CB2 TX0 44 VGPR, **0 VGPR/SGPR spills**, **ScratchSize 0**, no dynamic stack,
   **LDS 12288 B**; `fatbin_triage` `spill_bound=[]`, `near_cliff=[]`.
 - Frozen prebuilt digests in `PREREG-node2.md` §2 and embedded in `tools/exl3_wave32_node2_prereg.py::PREBUILT_EXPECTED`:
-  parity `d557e041…`, bench `3f72df3c…`, device.s `3b178997…`, fatbin `908f7246…`.
+  parity `d557e041…`, bench `9393fbed…`, device.s `3b178997…`, fatbin `908f7246…` (rework: only bench changed).
 
 ## 3. Verification evidence (node3, raw outputs)
 
@@ -65,7 +76,7 @@ MemoryMax=16G nice -n 19):
 | ASAN/UBSAN parity build + run | `g++ -O1 -g -std=c++17 -ffp-contract=off -fsanitize=address,undefined -fno-omit-frame-pointer -I include -I tests/kernels tests/kernels/exl3_wave32_parity.cpp` | build rc=0, run rc=0, `HOST PARITY OK`, no sanitizer report |
 | Switch ceiling | `python3 tools/check_switches.py .` | rc=0, `PASS: 852 registered switches == 852 literal env reads, ceiling 852` |
 | Doc citations | `python3 tools/check_doc_citations.py "$PWD"` | rc=0, `PASS: 42 symbol anchors resolve, from 90 citations in 11 files` |
-| Prereg unit tests | `python3 -m unittest tools/test_exl3_wave32_node2_prereg.py` | rc=0, 15 tests OK |
+| Prereg unit tests incl. 7-rep bench-JSON writer `json.loads`+`evaluate_bench` selftest | `python3 -m unittest tools/test_exl3_wave32_node2_prereg.py` | rc=0, 16 tests OK |
 | Prereg dry-run (prebuilt plan) | `python3 tools/exl3_wave32_node2_prereg.py --dry-run --stage all --prebuilt-dir /tmp/exl3_w32_prebuilt --work /tmp/exl3_w32_node2` | rc=0, 3 wrapped phases |
 | Node3 devkit compile-only + fatbin | `node3-build.sh exl3-kernel "$PWD" <scratch>/prebuilt 4` | rc=0, 53/53, max VGPR 53, 0 spills, wave32, ScratchSize 0 |
 

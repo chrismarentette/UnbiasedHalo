@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "strata/kernels/exl3_wave32.hpp"
+#include "exl3_wave32_bench_json.hpp"
 
 using namespace strata::kernels::exl3_w32;
 
@@ -289,29 +290,39 @@ int main(int argc, char** argv) {
                     stable ? "" : " UNSTABLE");
         if (!json_cases.empty()) json_cases += ",\n";
         {
-            std::string reps_json;
+            exl3_w32_bench_json::CaseReport cr;
+            cr.name = c.name;
+            cr.k = c.k;
+            cr.n = c.n;
+            cr.K = c.K;
+            cr.T = c.T;
+            cr.gate = c.gate;
+            cr.ok = case_ok;
+            cr.stable = stable;
+            cr.reps_ok = reps_ok;
+            cr.reps = reps;
+            cr.ms = median_of(v_ms);
+            cr.gbs = med_gbs;
+            cr.stream_ms = median_of(v_stream_ms);
+            cr.stream_gbs = med_stream;
+            cr.ratio = ratio_of_med;
+            cr.median_rep_ratio = med_ratio;
+            cr.gbs_spread = gbs_spread;
+            cr.stream_spread = stream_spread;
+            cr.tr_align_ok = static_cast<unsigned long long>(tr_align_ok);
+            cr.samples.reserve(v_gbs.size());
             for (size_t i = 0; i < v_gbs.size(); ++i) {
-                char buf[256];
-                std::snprintf(buf, sizeof(buf),
-                              "%s{\"rep\": %zu, \"gemv_first\": %s, \"ms\": %.4f, \"gbs\": %.3f, "
-                              "\"stream_ms\": %.4f, \"stream_gbs\": %.3f, \"ratio\": %.4f}",
-                              i ? ", " : "", i, (i % 2 == 0) ? "true" : "false", v_ms[i], v_gbs[i],
-                              v_stream_ms[i], v_stream_gbs[i], v_ratio[i]);
-                reps_json += buf;
+                exl3_w32_bench_json::RepSample rs;
+                rs.rep = i;
+                rs.gemv_first = (i % 2 == 0);
+                rs.ms = v_ms[i];
+                rs.gbs = v_gbs[i];
+                rs.stream_ms = v_stream_ms[i];
+                rs.stream_gbs = v_stream_gbs[i];
+                rs.ratio = v_ratio[i];
+                cr.samples.push_back(rs);
             }
-            char buf[512];
-            std::snprintf(buf, sizeof(buf),
-                          "  {\"name\": \"%s\", \"k\": %d, \"n\": %d, \"K\": %d, \"T\": %d, \"gate\": %s, "
-                          "\"ok\": %s, \"stable\": %s, \"reps_ok\": %s, \"reps\": %d, "
-                          "\"ms\": %.4f, \"gbs\": %.3f, \"stream_ms\": %.4f, \"stream_gbs\": %.3f, "
-                          "\"ratio\": %.4f, \"median_rep_ratio\": %.4f, \"gbs_spread\": %.4f, "
-                          "\"stream_spread\": %.4f, \"tr_align_ok\": %llu, \"samples\": [%s]}",
-                          c.name.c_str(), c.k, c.n, c.K, c.T, c.gate ? "true" : "false",
-                          case_ok ? "true" : "false", stable ? "true" : "false", reps_ok ? "true" : "false",
-                          reps, median_of(v_ms), med_gbs, median_of(v_stream_ms), med_stream,
-                          ratio_of_med, med_ratio, gbs_spread, stream_spread,
-                          static_cast<unsigned long long>(tr_align_ok), reps_json.c_str());
-            json_cases += buf;
+            json_cases += exl3_w32_bench_json::format_case_json(cr);
         }
         dev_free(d_tr);
         dev_free(d_sink);
@@ -326,18 +337,22 @@ int main(int argc, char** argv) {
     if (json_path != nullptr) {
         FILE* f = std::fopen(json_path, "w");
         if (f != nullptr) {
-            std::fprintf(f,
-                         "{\"ok\": %s, \"bench_protocol\": \"v2-paired-median\", "
-                         "\"gate\": \"T1_large_median_gbs>=0.85*median_stream_gbs AND median_rep_ratio>=0.85\", "
-                         "\"threshold\": 0.85, \"max_spread\": 0.05, \"reps\": %d, \"iters\": %d, "
-                         "\"stream_iters\": %d, \"warmup_iters\": %d, \"alignment_bytes\": %zu, "
-                         "\"seed\": \"0x9e3779b97f4a7c15 ^ words\", "
-                         "\"gate_ratio\": %.4f, \"gate_median_ratio\": %.4f, \"gate_gbs\": %.3f, "
-                         "\"gate_stream_gbs\": %.3f, \"gate_gbs_spread\": %.4f, \"gate_stream_spread\": %.4f, "
-                         "\"cases\": [\n%s\n]}\n",
-                         ok ? "true" : "false", reps, iters, stream_iters, kWarmupIters, kAlignBytes,
-                         gate_ratio, gate_median_ratio, gate_gbs, gate_stream_gbs,
-                         gate_gbs_spread, gate_stream_spread, json_cases.c_str());
+            exl3_w32_bench_json::Report r;
+            r.ok = ok;
+            r.reps = reps;
+            r.iters = iters;
+            r.stream_iters = stream_iters;
+            r.warmup_iters = kWarmupIters;
+            r.alignment_bytes = kAlignBytes;
+            r.gate_ratio = gate_ratio;
+            r.gate_median_ratio = gate_median_ratio;
+            r.gate_gbs = gate_gbs;
+            r.gate_stream_gbs = gate_stream_gbs;
+            r.gate_gbs_spread = gate_gbs_spread;
+            r.gate_stream_spread = gate_stream_spread;
+            r.cases_json = json_cases;
+            const std::string out = exl3_w32_bench_json::format_report_json(r);
+            std::fwrite(out.data(), 1, out.size(), f);
             std::fclose(f);
         }
     }

@@ -67,7 +67,7 @@ PREREG = {
 # before any phase; any mismatch fails closed (no node2 compile).
 PREBUILT_EXPECTED = {
     "exl3_wave32_parity": "d557e0418e646fe8e2579a8573e6f8713c9522ec2869ce3b970367d011d7d4b0",
-    "exl3_wave32_bench": "3f72df3ca41edd101d645ce37316994b969dabc4b2e870aa7c08edbb7fd38ee0",
+    "exl3_wave32_bench": "9393fbedee9e44177d0088a3604b9b7d584fb337a2201d5793e0e0fa7db396dc",
     "exl3_wave32_device.s": "3b178997c27d0c05f953555150700e81d500dd487e0de3ac644d54da49bcfe35",
     "fatbin_wave32.json": "908f7246cd2aae7549317892842735589f36a41efae26edeb416579ae6492e18",
 }

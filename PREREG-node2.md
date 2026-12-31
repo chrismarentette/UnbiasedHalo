@@ -16,10 +16,11 @@ missed at 0.653; aabe48 `8efbcc090` missed at **T1 large 188.5 vs stream 228.4 G
 |---|---|
 | `src/kernels/exl3_wave32.cu` | `2e97f7491f522c6c9f140297ce9772d38df2d7c28acd792cbfd1d09418ac4511` |
 | `include/strata/kernels/exl3_wave32.hpp` | `eed73e805f195d18d23b214ec63785aa8269af114ab9f67a9d639a4b66c40cb8` |
-| `tests/hip/exl3_wave32_bench.cu` | `439f963b766d0ee5ca40f23c9eb5d80772cc07806f64a33b249ea605fd3f9c42` |
+| `tests/hip/exl3_wave32_bench.cu` | `4b6e16ad16b60227b65cbdad19d66227e27949d139535c9e808f634d2b02133f` |
+| `tests/hip/exl3_wave32_bench_json.hpp` | `51fab1e685280d89591b481e572ea3a754ab700308dc56cf2f6dfc4e8b8a21c5` |
 | `tests/hip/exl3_wave32_parity.cu` | `9d9db1c7f6618e5f543d717a55312aa79426aba3908b548d391419c871f0c858` |
-| `tools/exl3_wave32_node2_prereg.py` | `a501388ef0a90983d28c83ae0885bbb6e3e28f9180be9f708bfc600026d738a6` |
-| `tools/test_exl3_wave32_node2_prereg.py` | `a95bb0c5d855f12b7abaa21613ef9a637b30a43543ea94c09f8d98fffa799c5d` |
+| `tools/exl3_wave32_node2_prereg.py` | `8a777eb48a9ad74b80cbf3fc8827c203e6703c158df562976df802369472b9bc` |
+| `tools/test_exl3_wave32_node2_prereg.py` | `057b9cde99bf45b8321cac9b1b88581d46462d3fb4b0f16a333857c37a3bf775` |
 
 Candidate vs main `1921b6ade` (W2c v2) and vs aabe48 `8efbcc090`: bit-preserving only —
 1. **CB=2 packed-index decode**: each byte sum is in `[0,1020]` (`<0x400`), so
@@ -38,6 +39,15 @@ Candidate vs main `1921b6ade` (W2c v2) and vs aabe48 `8efbcc090`: bit-preserving
 
 Decode values, lane states, FP16x2 `__hfma2` accumulation order, chunk widening, xor reductions, `choose_splits`,
 deterministic split-order reduction and the T=4==T=1 bitwise contract are unchanged; no API/threshold/gate change.
+**Bench JSON writer rework (post node2 NO VERDICT):** the node2 runner returned rc1
+`missing_or_invalid_bench_json` because the v2 7-rep case object exceeded the old fixed `char buf[512]` in
+`tests/hip/exl3_wave32_bench.cu` and truncated mid-string (kernel-build/parity passed and bench stdout printed v2
+PASS ratio 0.8844, but no gate verdict could be recorded). The bench now formats all JSON via the dynamic
+`std::string` writer in `tests/hip/exl3_wave32_bench_json.hpp`; **no kernel or measurement behavior changed**
+(and parity/device.s/fatbin prebuilt hashes are unchanged; only the bench binary hash changed). A host-only
+regression test (`tests/kernels/exl3_wave32_bench_json_test.cpp`, run by
+`tools/test_exl3_wave32_node2_prereg.py`) compiles the exact header writer, asserts `json.loads` on the 7-rep
+output (`>512` bytes, 7 samples) and asserts `evaluate_bench` PASS.
 
 ## 2. Frozen node3-compiled artifacts (prebuilt; node2 verifies hashes, no node2 compile)
 
@@ -48,7 +58,7 @@ no GPU) into `/home/ctmar/scratch/unbiased-halo/726569-w2c-g5-margin-r3/prebuilt
 | Artifact | sha256 | Notes |
 |---|---|---|
 | `exl3_wave32_parity` | `d557e0418e646fe8e2579a8573e6f8713c9522ec2869ce3b970367d011d7d4b0` | 53/53 wave32 kernels: max VGPR 53, 0 VGPR/SGPR spills, ScratchSize 0, wave32=true, no dynamic stack; K4CB2 TX1 41 VGPR; LDS 12288 B |
-| `exl3_wave32_bench` | `3f72df3ca41edd101d645ce37316994b969dabc4b2e870aa7c08edbb7fd38ee0` | protocol v2 `v2-paired-median` (7 reps, 30/30 iters, 4096 B aligned, fixed seed) |
+| `exl3_wave32_bench` | `9393fbedee9e44177d0088a3604b9b7d584fb337a2201d5793e0e0fa7db396dc` | protocol v2 `v2-paired-median` (7 reps, 30/30 iters, 4096 B aligned, fixed seed); dynamic JSON writer (7-rep output parseable) |
 | `exl3_wave32_device.s` | `3b178997c27d0c05f953555150700e81d500dd487e0de3ac644d54da49bcfe35` | assembly resource receipt (ScratchSize 0, VGPR<=53, K4CB2 TX1 1006 static instr) |
 | `fatbin_wave32.json` | `908f7246cd2aae7549317892842735589f36a41efae26edeb416579ae6492e18` | `fatbin_triage.py` receipt over real `.hip_fatbin` (`spill_bound=[]`, `near_cliff=[]`) |
 | `BUILD_RECEIPT` | metadata only (not hash-frozen) | must contain `kit=TheRock-7.14.1` + `source_rev=`; source bound by §1 file sha256 |
