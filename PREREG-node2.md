@@ -33,7 +33,7 @@ of node2 execution on node3.
 | `tools/exl3_dense_mlp_fullpath_phase.py` | `406c81f9e5530dc27b7a6cc177211e5a6f17a1f42d5aade4768fa30755c73fc0` |
 | `tools/exl3_dense_mlp_fullpath_prereg.py` | `6de5f3ea3372987e91725ef576ef27b8f7ed6db2b3b6c3edf111b95747d3928b` |
 | `tools/exl3_dense_lfm3_subset.py` | `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97` |
-| `tools/exl3_dense_lfm3_subset_probe.cpp` | `87fd915b01f9b2281934e4036535e114f6a47f8975a45a7a9d6ed4834e2d5b77` |
+| `tools/exl3_dense_lfm3_subset_probe.cpp` | `fa6b5a89108f176051def281a4466126a4dd7352dbb47757adcdd2e01b2284c7` |
 | `tools/test_exl3_dense_lfm3_subset.py` | `70bd7a95a145add88b2096377904ceb3545a36e2458409f5837a2223bab9d159` |
 | `tools/exl3_dense_lfm3_subset_prevalidate.py` | `6c322551abfc1ca10180f2b2ee9377cebb0176f239ef5e081f01e7ea26ce01a9` |
 
