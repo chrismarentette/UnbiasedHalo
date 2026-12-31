@@ -292,8 +292,7 @@ int main(int argc, char** argv) {
         err.clear();
         check(dispatch_dense_projection(run, host, ops, &st, err),
               "dispatch dense projection " + mr.name + " [" + err + "]");
-        // The probe host's layer predicate must only accept the selected layer; above returns true for all, so
-        // enforce the binding identity check in dispatch via host.layers: layer mismatch fails closed.
+        // The probe host's layer predicate accepts only the selected layer; binding identity is enforced by dispatch.
         check(st.dequant_calls == 1 && st.gemm_calls == 1 && st.rows == rows &&
                   ctx.resolve_calls == 1 && ctx.dequant_calls == 1 && ctx.gemm_calls == 1 &&
                   ctx.last_T == rows && ctx.last_N == mr.n && ctx.last_K == mr.k,
@@ -304,6 +303,7 @@ int main(int argc, char** argv) {
         std::vector<float> yb((size_t) rows * (size_t) mr.n, 0.0f);
         HostCtx ctx2;
         ctx2.pack = &pack;
+        ctx2.layer = mr.layer;
         Exl3DensePrefillHost host2 = host;
         host2.ctx = &ctx2;
         Exl3EngineOps ops2 = ops;
