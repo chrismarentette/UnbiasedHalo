@@ -152,7 +152,7 @@ def good_receipt():
     }
 
 
-class GraphReplayPerfR1Tests(unittest.TestCase):
+class GraphReplayCachedPrefillR2Tests(unittest.TestCase):
     def test_frozen_constants_and_prereg(self):
         self.assertEqual(A.FIXED_PROMPT_IDS, [597, 5205, 302, 3980, 355])
         self.assertEqual(A.PP_TOKENS, 1024)
@@ -180,6 +180,8 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
             self.assertIn(macro, src)
         for name in A.RUNTIME_NEGCTLS:
             self.assertIn(f'"{name}"', src)
+        self.assertIn(r'\"cached_finite\": " << (cached_finite ? "true" : "false")', src)
+        self.assertNotIn(r'\"cached_finite\": " << (cache_replay_finite', src)
         for marker in ("hipStreamBeginCapture", "hipStreamEndCapture", "hipGraphGetNodes",
                        "hipGraphInstantiateWithFlags", "hipGraphLaunch", "scheduled_blob_valid",
                        "pointer_stability_ok", "plan_exl3_graph_zone", "validate_exl3_captured_nodes",
@@ -303,6 +305,7 @@ class GraphReplayPerfR1Tests(unittest.TestCase):
             ("perf_prompt_sha", lambda d: d["perf_prompt"].update(prompt_sha256="0" * 64)),
             ("cached_eager_cached_false", lambda d: d["cached"].update(eager_vs_cached_bitwise=False)),
             ("cached_ok_false", lambda d: d["cached"].update(ok=False)),
+            ("cached_finite_false", lambda d: d["cached"].update(cached_finite=False)),
             ("cached_materialize_counter", lambda d: d["cached"]["hooks"].update(materialize_dequant_calls=1)),
             ("cached_speedup_gate_false", lambda d: d["cached"]["measure"].update(cached_speedup_ok=False)),
             ("cached_planned_nodes", lambda d: d["cached"].update(planned_nodes=4 * 13)),

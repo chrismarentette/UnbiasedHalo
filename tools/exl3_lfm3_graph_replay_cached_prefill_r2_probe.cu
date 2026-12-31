@@ -1041,7 +1041,8 @@ int main(int argc, char** argv) {
     dctx.dequant_calls = 0;
     gr.calls = 0;
     bool cache1_ok = cache_materialize_ok && run_cached_pass(y_cache1);
-    check(cache1_ok && finite_ok(y_cache1), "cached prefill pass 1 finite");
+    const bool cached_finite = cache1_ok && finite_ok(y_cache1);
+    check(cached_finite, "cached prefill pass 1 finite");
     bool cache2_ok = cache_materialize_ok && run_cached_pass(y_cache2);
     check(cache2_ok && finite_ok(y_cache2), "cached prefill pass 2 finite");
     const int64_t cached_eager_dequant_calls = dctx.dequant_calls;
@@ -1055,6 +1056,7 @@ int main(int argc, char** argv) {
         cache1_ok && cache2_ok && y_cache1.size() == y_cache2.size() && y_cache1.size() == y_total &&
         std::memcmp(y_cache1.data(), y_cache2.data(), y_total * sizeof(float)) == 0;
     check(cache_repeat_bitwise, "cached repeat bitwise identical");
+    const bool cached_eager_repeat_bitwise = cache_repeat_bitwise;
     const bool eager_vs_cached_bitwise =
         cache1_ok && y_cache1.size() == y_eager1.size() &&
         cached_parity_ok(y_cache1.data(), y_eager1.data(), y_total);
@@ -1551,9 +1553,9 @@ int main(int argc, char** argv) {
               << ", \"cache_bytes_total\": " << cached_bytes_total
               << ", \"eager_vs_cached_bitwise\": " << (eager_vs_cached_bitwise ? "true" : "false")
               << ", \"cache_repeat_bitwise\": " << (cache_repeat_bitwise ? "true" : "false")
-              << ", \"cached_eager_repeat_bitwise\": " << (cache_repeat_bitwise ? "true" : "false")
+              << ", \"cached_eager_repeat_bitwise\": " << (cached_eager_repeat_bitwise ? "true" : "false")
               << ", \"cached_max_rel\": " << cached_max_rel
-              << ", \"cached_finite\": " << (cache_replay_finite ? "true" : "false")
+              << ", \"cached_finite\": " << (cached_finite ? "true" : "false")
               << ", \"node_cap\": " << kSafeNodeCap
               << ", \"hang_guard_nodes\": " << kHangGuardNodes
               << ", \"chunk_target\": " << cache_zone_plan.chunk_target

@@ -10,11 +10,11 @@ fail-closed checks, driver dry-run, PLUS:
     TheRock-7.14.1 gfx1151 -fsyntax-only), recorded as hipcc_compile_only;
   * pinned single-kit SDK fields + runtime-resolved libhipblas negctl;
   * parallel setup probe (thread pool reading fixture matrix blobs, hw capped 32) + probe source features;
-  * node3 full-width (-j6) prebuild staging manifest (14 binaries + SHA256SUMS; compile_cmd/compile_s/
-    prebuild_s/jobs/staged bins);
-  * THREE-STAGE S1 planted-macro rc1 smoke: staged planted binaries (literal -D<macro>) run host-only
-    `--negctl-smoke` and MUST exit rc=1; normal staged probe MUST exit rc=0; plus s1_receipt + s2_build_data
-    (n_tu/est_wall_s/build_cmd/s1_receipt).
+  * cheap host-only S1 planted-macro rc1 smoke (NO heavy node3 prebuild, no node3 binaries compiled):
+    tiny `g++ -O0` macro-smoke binaries compiled with each literal `-D<macro>` whose `#if defined(...)` guard
+    chain is source-checked against the probe's `--negctl-smoke` block MUST exit rc=1; normal smoke MUST exit
+    rc=0; plus s1_receipt + s2_build_data (n_tu/est_wall_s/build_cmd/s1_receipt) reporting the node2 full_compile
+    compile job for the pack-queue.
 
 Writes `<scratch>/prevalidation/<tool_sha>.json` + copy under `~/house/receipts/prevalidation/<tool_sha>.json`;
 receipt is parsed back before exit.  Honest admission fields: compile_mode="lightweight_node3_prevalidation",
@@ -468,6 +468,11 @@ def main(argv=None) -> int:
              lambda d: d["gpu_gate_receipt"].update(flags=["NO_GPU_SENSOR"])),
             ("switches_refused", lambda d: d["switches"].update(registered=853)),
             ("doc_citations_refused", lambda d: d["doc_citations"].update({"pass": False})),
+            ("cached_finite_false_refused", lambda d: d["cached"].update(cached_finite=False)),
+            ("cached_eager_repeat_false_refused",
+             lambda d: d["cached"].update(cached_eager_repeat_bitwise=False)),
+            ("cached_replay_finite_false_refused",
+             lambda d: d["cached"].update(cached_replay_finite=False)),
             ("prevalidation_admission_refused",
              lambda d: d["prevalidation"].update(admission_ready=False)),
             ("prevalidation_compile_mode_refused",
@@ -558,6 +563,12 @@ def main(argv=None) -> int:
              lambda d: d["measure"].update(speedup_ok=False)),
             ("probe_measure_eager_hooks_refused",
              lambda d: d["measure"].update(eager_gemm_calls=1)),
+            ("probe_cached_finite_false_refused",
+             lambda d: d["cached"].update(cached_finite=False)),
+            ("probe_cached_eager_repeat_false_refused",
+             lambda d: d["cached"].update(cached_eager_repeat_bitwise=False)),
+            ("probe_cached_replay_finite_false_refused",
+             lambda d: d["cached"].update(cached_replay_finite=False)),
             ("probe_negctl_missing_refused", lambda d: d["negctls"].update(cases=[])),
         ]
         for name, mut in pmut:

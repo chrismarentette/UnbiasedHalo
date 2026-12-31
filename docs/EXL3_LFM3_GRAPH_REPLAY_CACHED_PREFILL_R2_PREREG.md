@@ -28,12 +28,12 @@ prevalidation receipt `ok=true` with planted-macro rc1 smoke + node2 compile job
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_prefill_r2.py` | `be1580cade166904f25cfaf33fed3a05a9e4b78e2ee036536449e8d90b4d7dc4` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_r2_probe.cu` | `39d0c71f8636930987f37e63486b55ad599e8e7d94c4c7d0ebb99503f4d5cfa4` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_r2.py` | `d54f047d0d1bc881e085d1ab1fc922f9482c70fa0f5d4b296d394189ed25e0e5` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_r2_probe.cu` | `e07b6408ec36f3487a8b07e0e61ebd3b333684845a8d9b4108d269719664f77e` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_r2_phase.py` | `798cf2abfba3c7dc52c74bf13abec3ddfbc6892de41c9b131e7f3d899e62347c` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_r2_prereg.py` | `5fbba47b5daa327a18d3618d1af3931027386c5a7f3e6c0817f31e3e3803c821` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_r2_prevalidate.py` | `69fd58172da45313ee93c750b44046cc25575ffcfd8031d88cebac292356db72` |
-| `tools/test_exl3_lfm3_graph_replay_cached_prefill_r2.py` | `fb1929bdda0c09520e4c1a3a875866e600f5a0e072692bcc61d4a69178b7d3e7` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_r2_prevalidate.py` | `1b04479002937ed4a9261e077584b90bc976651a22260a6ac05dadb75b8e5d57` |
+| `tools/test_exl3_lfm3_graph_replay_cached_prefill_r2.py` | `b7fdb54fad9c7cc7a6c25f664d347ce42d90ef7279f7a9ad35e129f69b2f395a` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |
@@ -70,8 +70,11 @@ the cache is device-memory only in this probe (no disk cache, no weights changed
   `7e0951f683c19a0c7c48ad17b6263833b2081a4be1e61e53086ccbb1878ab3e5`.  **Prefill prompt (frozen):** the same 5
   ids modulo-cycled to long-prompt `pp_tokens=1024` (`PERF_PROMPT_IDS = [FIXED_PROMPT_IDS[i % 5] for i in range(1024)]`, sha256 of `json.dumps(ids)` =
   `e98f01cb3b5915772228e9bd0e08db93952f7cf056ae066dec92253693f857b2`), `prefill_repeats=4`,
-  `replay_repeats=8`.  Selection manifest `version 1` + `pp_tokens 1024` + `prefill_repeats 4` +
-  `replay_repeats 8` + ordered `prompt <1024 ids>` + ordered `matrix <name>` rows.
+  `replay_repeats=8`.  In receipt `perf_prompt.ids` records the 5-token base prompt family ids
+  `[597,5205,302,3980,355]`; the full 1024-token modulo-cycled prompt is bound by `prompt_len=1024`,
+  `prompt_sha256=e98f01cb...`, and the probe receipt's full `prompt.ids` array.  Selection manifest
+  `version 1` + `pp_tokens 1024` + `prefill_repeats 4` + `replay_repeats 8` + ordered `prompt <1024 ids>`
+  + ordered `matrix <name>` rows.
 - **Canonical pack (NO downloads, read-only):** on node2 the existing W1
   `/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack` (143 expected LFM3 dense
   EXL3 matrices); on node3 prevalidation the deterministic synthetic LFM3 fixture from
@@ -182,7 +185,8 @@ the cache is device-memory only in this probe (no disk cache, no weights changed
     `half_step_refused`, `non_finite_output_rejected`, `short_scheduled_blob`, `missing_scheduled_blob`,
     `capture_zone_host_op_refused`, `pointer_invalidation_refused`, `node_budget_exceeded_refused`,
     `replay_parity_mismatch_refused`, `bad_geometry_dequant`, `bad_prefill_repeats_refused`,
-    `nonpositive_throughput_refused`, `speedup_regression_refused`, `cached_parity_mismatch_refused`,
+    `bad_pp_tokens_refused`, `nonpositive_throughput_refused`, `speedup_regression_refused`,
+    `cached_parity_mismatch_refused`,
     `cache_materialize_counter_refused`, `cached_speedup_regression_refused`.
   - 11 graph-probe planted compile macros (each binary MUST exit **rc=1**):
     `STRATA_NEGCTL_EXL3_LFM3_GRAPH_REPLAY_CACHED_PREFILL_R2_ALLOW_CAPTURE_ZONE_HOST_OP`,
@@ -263,7 +267,7 @@ real-model quality claim beyond embedded unchanged 30685a numeric parity.
   parity:{matrices:M, tokens:1024, 0<=max_rel<=2e-2, tolerance:2e-2, finite:true, repeat_bitwise:true,
   eager_vs_replay_bitwise:true, replay_repeat_bitwise:true, eager_repeat_bitwise:true, dequant_once:true,
   dequant_calls_per_matrix_per_pass:1, gemm_calls_per_matrix_per_pass:1},
-  probe:{ok:true, rc:0, checks>=1, failed:0}, probe_negctls:{ok:true, runtime:[22 named ok:true],
+  probe:{ok:true, rc:0, checks>=1, failed:0}, probe_negctls:{ok:true, runtime:[23 named ok:true],
   planted:[11 named rc:1 ok:true]}}`.
 - `cached`: `{ok:true, materialize_dequant_calls:M, cache_materialize_ok:true, cache_bytes_total>0,
   eager_vs_cached_bitwise:true, cache_repeat_bitwise:true, cached_eager_repeat_bitwise:true,
