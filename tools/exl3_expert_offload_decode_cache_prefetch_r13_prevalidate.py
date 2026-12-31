@@ -361,6 +361,14 @@ def main() -> int:
              lambda d: d["parity"]["parity_block"].update(prefetch_eviction_boundary_ok=False)),
             ("prefetch_ex_boundary_false_refused",
              lambda d: d["parity"]["parity_block"].update(prefetch_exact_boundary_ok=False)),
+            ("prefetch_phase_boundary_false_refused",
+             lambda d: d["parity"]["parity_block"].update(prefetch_phase_boundary_ok=False)),
+            ("prefetch_phase_boundary_issues_refused",
+             lambda d: d["parity"]["parity_block"].update(prefetch_phase_boundary_issues=0)),
+            ("prefetch_phase_boundary_hits_refused",
+             lambda d: d["parity"]["parity_block"].update(prefetch_phase_boundary_hits=31)),
+            ("prefetch_phase_boundary_missing_refused",
+             lambda d: d["parity"]["parity_block"].pop("prefetch_phase_boundary_ok")),
             ("prefetch_decode_h2d_refused",
              lambda d: d["measure"]["decode"]["prefetch"].update(h2d_bytes_decode=1)),
             ("prefetch_hit_counter_refused",
@@ -674,9 +682,20 @@ def main() -> int:
         # macro-guard executables (g++ -O0) source-checked against the probe --negctl-smoke guard chain.
         n3_prebuild = {"present": False, "ok": True, "required_on_node3": False,
                        "mode": "node3_cheap_s1_no_heavy_prebuild"}
-        smoke_src_ok = ('mode == "negctl-smoke"' in PROBE_CU.read_text() and
-                        "negctl-smoke ok=" in PROBE_CU.read_text() and
-                        all(m in PROBE_CU.read_text() for m in PLANTED_MACROS))
+        probe_src_txt = PROBE_CU.read_text()
+        # R13 planting tooth check: parity mode must exercise the 32-dispatch block-8 phase-boundary sequence,
+        # assert phase_boundary_issues == 2, compile the phase block out under SKIP_PHASE_AWARENESS and force
+        # pf_pb_boundary_ok=false so the planted binary exits rc=1 in --mode parity.
+        phase_tooth_ok = (
+            "prefetch scheduler block-8 phase-boundary exercise (32-dispatch 2-phase sequence)" in probe_src_txt and
+            "pf_pb_boundary_issues == 2" in probe_src_txt and
+            "pf_pb_boundary_ok &&" in probe_src_txt and
+            '#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R13_SKIP_PHASE_AWARENESS)' in probe_src_txt and
+            '#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R13_SKIP_PHASE_AWARENESS)\n            pf_pb_boundary_ok = false;' in probe_src_txt)
+        add("probe_parity_phase_awareness_planted_tooth", phase_tooth_ok)
+        smoke_src_ok = ('mode == "negctl-smoke"' in probe_src_txt and
+                        "negctl-smoke ok=" in probe_src_txt and
+                        all(m in probe_src_txt for m in PLANTED_MACROS))
         smoke_dir = tmpdir / "planted_macro_smoke"
         smoke_dir.mkdir(parents=True, exist_ok=True)
         guard_lines = " || \\\n    ".join(f"defined({m})" for m in PLANTED_MACROS)

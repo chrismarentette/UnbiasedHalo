@@ -40,12 +40,12 @@ node2 pack-queue; cold review before node2 BUILD/MEASURE.
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_expert_offload_decode_cache_prefetch_r13.py` | `7c0f438c99f636a127b9a71c024d9b82236724c4b4d8bde9ae733d547a5cd698` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r13_probe.cu` | `b633c03988d6ef9aca68a1bee7e676d891647d9a0018b318bce23aaae9ebbb2d` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r13.py` | `e43e82239c9deef3e43fe1149a0ae4687d35c3f6961356c473c20e79b552c3c4` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r13_probe.cu` | `8d2a25c013ba3b3f980b81e417a12f1bf61622b4fa522291753d4446f9ff5847` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r13_phase.py` | `984838e8c0b34b6b8861bbb1294e8ae2d66f0a6ed2625726709d326d982bcff2` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r13_prereg.py` | `8008d085131995eda090b1c1d0b152cf30a56986a289e37897ce11f6e019d225` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r13_prevalidate.py` | `37996352c89f3e5f34d53cf41ba46ca633f8fb70399358c0fbe49abbe0210711` |
-| `tools/test_exl3_expert_offload_decode_cache_prefetch_r13.py` | `56b202cf867c5256ac02506ce8afcc202496dd6b1704147c4247fbea5fe03d33` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r13_prevalidate.py` | `f3821b480334d573cb40811c6f625670510c7ccaf9628271259ac70563f00bf3` |
+| `tools/test_exl3_expert_offload_decode_cache_prefetch_r13.py` | `dcabf4a5e3b24efaf18e3e3eba89c67c01cd417e1ec570ad03e2e5ec3301bd14` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r8.py` | `a10bd2dc8ace2e099058fc4a22a18151d63d5dc9c6467febdfec26d830248546` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r8_probe.cu` | `becb6c88ab3588fbb1e3d298bafa7732fc4ece10ab8cda07b07ba467ecb4453b` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r8_phase.py` | `c01fe8b917a761b4afb4fcde60c4ad34c836c99bf84f349d51eb506957454a6c` |
@@ -199,6 +199,13 @@ R12's 96 blobs); the cached arm's H2D remains `64*6316032 = 404226048` bytes.  H
   Exact-capacity boundary cap 4 over `{0,1,2,3,0,1,2,3}`: `hits=8, misses=0, evictions=0, prefetches=4,
   prefetch_hits=4, switches=1, epoch_switches=1, final_epoch_dispatches=16, final_lookahead=3,
   issues d1=0/d2=2/d3=0, prime=2, h2d=25264128`.
+  Parity phase-boundary exercise (32-dispatch two-phase block-8 routing sequence over 16-dispatch phases,
+  cap 4, dedicated `PrefetchCache`): `hits=32, misses=0, evictions=0, prefetches=4, prefetch_hits=4,
+  phase_boundary_issues=2, stream_prime_issues=2, switches=1, epoch_switches=1, final_epoch_dispatches=16,
+  final_lookahead=3, issues d1=0/d2=0/d3=0, h2d=25264128`; parity `prefetch_phase_boundary_ok=true`
+  asserted and validator-enforced.  The `SKIP_PHASE_AWARENESS` planted macro compiles the parity
+  phase-boundary block out, so `phase_boundary_issues==0` and the parity check forces `pf_pb_boundary_ok=false`
+  -> probe exits **rc=1** in `--mode parity` (node2 planted phase tooth; normal exits rc=0).
 
 ## 4. Frozen numeric / MEASURE gates (NEVER relaxed; fix lands in code)
 
@@ -267,7 +274,8 @@ R12's 96 blobs); the cached arm's H2D remains `64*6316032 = 404226048` bytes.  H
   double-build deterministic), model_config/fixed_config, frozen expert blob manifest, parity thresholds/
   repeat/cross-arm/cached/prefetch/cache parity+LRU+phase-aware adaptive-prefetch counters/4 rows, 15 runtime negctls,
   DECODE-ONLY measure fixed decode config/counters/H2D exact/cache cap-3 config & frozen counters/prefetch
-  cache cap-3 phase-aware adaptive-epoch config & frozen counters/comparison, planted rc=1 list, switches 852,
+  cache cap-3 phase-aware adaptive-epoch config & frozen counters/comparison, parity phase-boundary exercise
+  (32-dispatch 2-phase, cap 4) & planted rc=1 list, switches 852,
   doc citations, prevalidation block (full_compile, admission_ready, source_identity live-hash match, binaries,
   hipcc_compile_only, sdk_fields, scripts, isolation/gpu_gate), and PREREG §1 live hashes (non-tautological);
   falsy-zero safe; refuses any prefill perf block.

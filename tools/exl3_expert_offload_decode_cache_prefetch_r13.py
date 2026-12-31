@@ -1042,6 +1042,25 @@ def validate_parity_receipt_obj(rec: dict) -> tuple[bool, str]:
             p.get("prefetch_exact_epoch_switches") == 1 and
             p.get("prefetch_exact_final_epoch_dispatches") == 16,
             "parity prefetch window exact boundary (cap 4) mismatch")
+        req(p.get("prefetch_phase_boundary_ok") is True,
+            "parity prefetch phase-boundary exercise must be ok")
+        req(p.get("prefetch_phase_boundary_capacity") == 4 and
+            p.get("prefetch_phase_boundary_hits") == 32 and
+            p.get("prefetch_phase_boundary_misses") == 0 and
+            p.get("prefetch_phase_boundary_evictions") == 0 and
+            p.get("prefetch_phase_boundary_prefetches") == 4 and
+            p.get("prefetch_phase_boundary_prefetch_hits") == 4 and
+            p.get("prefetch_phase_boundary_h2d_bytes") == TOTAL_BLOB_BYTES and
+            p.get("prefetch_phase_boundary_issues") == 2 and
+            p.get("prefetch_phase_boundary_switches") == 1 and
+            p.get("prefetch_phase_boundary_epoch_switches") == 1 and
+            p.get("prefetch_phase_boundary_final_epoch_dispatches") == 16 and
+            p.get("prefetch_phase_boundary_final_lookahead") == 3 and
+            p.get("prefetch_phase_boundary_prime_issues") == 2 and
+            p.get("prefetch_phase_boundary_issue_d1") == 0 and
+            p.get("prefetch_phase_boundary_issue_d2") == 0 and
+            p.get("prefetch_phase_boundary_issue_d3") == 0,
+            "parity prefetch phase-boundary exercise (32-dispatch 2-phase, cap 4) mismatch")
         req(p.get("cache_parity_hits") == 4 and p.get("cache_parity_misses") == 4 and
             p.get("cache_parity_evictions") == 0 and
             p.get("cache_parity_h2d_bytes") == TOTAL_BLOB_BYTES,

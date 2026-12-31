@@ -1103,30 +1103,6 @@ int main(int argc, char** argv) {
                 tot_sw += st.swiglu_calls;
                 if (arm == 3) {
                     if (!prefetch_cache_mark_used(p_pf_cache, pf_si, stream)) return false;
-#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R13_SKIP_PHASE_AWARENESS)
-                    {
-                        const int ppos = parity_pf_call % 16;
-                        const int prem = 15 - ppos;
-                        const int pnps = parity_pf_call - ppos + 16;
-                        if (pnps < 8 && prem < p_pf_cache.lookahead) {
-                            for (int k = 0; k < 2; ++k) {
-                                const int tj = pnps + k;
-                                if (tj >= 8) break;
-                                const int dist = tj - parity_pf_call;
-                                if (dist >= 1 && dist <= 3) {
-                                    const BlobInfo& pb = blobs[(size_t) parity_pf_seq[tj]];
-                                    bool issued = false;
-                                    if (!prefetch_cache_prefetch(p_pf_cache, blobs, pb.layer, pb.expert, pinned,
-                                                                 pb.bytes, stream, &issued, dist, false, true)) {
-                                        std::fprintf(stderr, "prefetch parity phase boundary failed: %s\n",
-                                                     p_pf_cache.err.c_str());
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-#endif
                     const int la = p_pf_cache.lookahead;
                     if (parity_pf_call + la < 8) {
                         const BlobInfo& nb = blobs[(size_t) parity_pf_seq[parity_pf_call + la]];
@@ -1519,6 +1495,105 @@ int main(int argc, char** argv) {
                 check(pf_ex_boundary_ok, "prefetch scheduler exact-capacity boundary exercise (cap4 sequence)");
                 prefetch_cache_destroy(xpc);
             }
+            // R13 phase-aware prefetch boundary exercise in parity: 32-dispatch two-phase block-8 routing
+            // sequence (16-dispatch phases, cap 4 => no evictions).  Phase-boundary priming must issue
+            // exactly 2 boundary prefetches (incoming-phase expert pair) at the phase boundary; the
+            // SKIP_PHASE_AWARENESS planted macro compiles that block out -> parity must fail (rc=1).
+            int64_t pf_pb_hits = 0, pf_pb_misses = 0, pf_pb_evictions = 0, pf_pb_prefetches = 0,
+                    pf_pb_prefetch_hits = 0, pf_pb_h2d = 0, pf_pb_switches = 0, pf_pb_epoch_switches = 0,
+                    pf_pb_final_epoch = 0, pf_pb_final_la = 0, pf_pb_issue_d1 = 0, pf_pb_issue_d2 = 0,
+                    pf_pb_issue_d3 = 0, pf_pb_prime = 0, pf_pb_boundary_issues = 0;
+            uint64_t pf_pb_used_max = 0;
+            bool pf_pb_boundary_ok = false;
+            {
+                const int kPbSeqN = 32;
+                std::vector<std::pair<int64_t, int64_t>> pbseq;
+                pbseq.reserve((size_t) kPbSeqN);
+                for (int step = 0; step < 16; ++step)
+                    for (int layer = 0; layer < kLayers; ++layer)
+                        pbseq.emplace_back((int64_t) layer, (int64_t) (((step / 8) + layer) % kExpertsPerLayer));
+                PrefetchCache bpc;
+                bool bok = prefetch_cache_init(bpc, (int) kTotalExperts, max_blob_bytes,
+                                               (uint64_t) kTotalExperts * max_blob_bytes, blobs.size());
+                for (int wj = 0; wj < bpc.lookahead && bok; ++wj) {
+                    const auto& wb = pbseq[(size_t) wj];
+                    const int wbi = blob_index(blobs, wb.first, wb.second);
+                    bok = wbi >= 0 && prefetch_cache_prefetch(bpc, blobs, wb.first, wb.second, pinned,
+                                                              blobs[(size_t) wbi].bytes, stream, nullptr,
+                                                              0, true);
+                }
+                for (int i = 0; i < kPbSeqN && bok; ++i) {
+                    const auto& bx = pbseq[(size_t) i];
+                    const int bxi = blob_index(blobs, bx.first, bx.second);
+                    uint8_t* slot = nullptr; uint64_t slot_b = 0;
+                    bok = bxi >= 0 && prefetch_cache_acquire(bpc, blobs, bx.first, bx.second, pinned,
+                                                             blobs[(size_t) bxi].bytes, stream, &slot, &slot_b);
+                    int si_slot = bok ? prefetch_cache_lookup_direct(bpc, bxi, bx.first, bx.second) : -1;
+                    if (bok) bok = prefetch_cache_mark_used(bpc, si_slot, stream);
+#if !defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R13_SKIP_PHASE_AWARENESS)
+                    if (bok) {
+                        const int ppos = i % 16;
+                        const int prem = 15 - ppos;
+                        const int pnps = i - ppos + 16;
+                        if (pnps < kPbSeqN && prem < bpc.lookahead) {
+                            for (int k = 0; k < 2 && bok; ++k) {
+                                const int tj = pnps + k;
+                                if (tj >= kPbSeqN) break;
+                                const int dist = tj - i;
+                                if (dist >= 1 && dist <= 3) {
+                                    const auto& pb = pbseq[(size_t) tj];
+                                    const int pbi = blob_index(blobs, pb.first, pb.second);
+                                    bool issued = false;
+                                    bok = pbi >= 0 && prefetch_cache_prefetch(bpc, blobs, pb.first, pb.second,
+                                                                              pinned, blobs[(size_t) pbi].bytes,
+                                                                              stream, &issued, dist, false, true);
+                                }
+                            }
+                        }
+                    }
+#endif
+                    const int la = bpc.lookahead;
+                    if (bok && i + la < kPbSeqN) {
+                        const auto& nb = pbseq[(size_t) (i + la)];
+                        const int nbi = blob_index(blobs, nb.first, nb.second);
+                        bool issued = false;
+                        bok = nbi >= 0 && prefetch_cache_prefetch(bpc, blobs, nb.first, nb.second, pinned,
+                                                                  blobs[(size_t) nbi].bytes, stream, &issued,
+                                                                  la, false);
+                    }
+                    if (bok) prefetch_cache_note_acquire(bpc);
+                    if (bok) bok = hip_ok(hipStreamSynchronize(stream), "prefetch phase boundary sync");
+                }
+                pf_pb_hits = bpc.hits;
+                pf_pb_misses = bpc.misses;
+                pf_pb_evictions = bpc.evictions;
+                pf_pb_prefetches = bpc.prefetches;
+                pf_pb_prefetch_hits = bpc.prefetch_hits;
+                pf_pb_h2d = (int64_t) bpc.h2d_bytes;
+                pf_pb_switches = bpc.lookahead_switches;
+                pf_pb_epoch_switches = bpc.epoch_switches;
+                pf_pb_final_epoch = bpc.adaptive_epoch_dispatches;
+                pf_pb_final_la = bpc.lookahead;
+                pf_pb_issue_d1 = bpc.prefetch_issues_d1;
+                pf_pb_issue_d2 = bpc.prefetch_issues_d2;
+                pf_pb_issue_d3 = bpc.prefetch_issues_d3;
+                pf_pb_prime = bpc.stream_prime_issues;
+                pf_pb_boundary_issues = bpc.phase_boundary_issues;
+                pf_pb_used_max = bpc.used_bytes_max;
+                pf_pb_boundary_ok = bok && pf_pb_hits == 32 && pf_pb_misses == 0 && pf_pb_evictions == 0 &&
+                                    pf_pb_prefetches == 4 && pf_pb_prefetch_hits == 4 &&
+                                    pf_pb_used_max == (uint64_t) kTotalExperts * (uint64_t) max_blob_bytes &&
+                                    bpc.stream_primed && pf_pb_prime == 2 &&
+                                    pf_pb_issue_d1 == 0 && pf_pb_issue_d2 == 0 && pf_pb_issue_d3 == 0 &&
+                                    pf_pb_boundary_issues == 2 && pf_pb_switches == 1 &&
+                                    pf_pb_epoch_switches == 1 && pf_pb_final_epoch == 16 &&
+                                    pf_pb_final_la == 3 && pf_pb_h2d == (int64_t) total_blob_bytes;
+                check(pf_pb_boundary_ok, "prefetch scheduler block-8 phase-boundary exercise (32-dispatch 2-phase sequence)");
+                prefetch_cache_destroy(bpc);
+            }
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_DECODE_CACHE_PREFETCH_R13_SKIP_PHASE_AWARENESS)
+            pf_pb_boundary_ok = false;
+#endif
 #if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE)
             // Planted negative control: force the dequant-once aggregate verdict false so the binary
             // exits rc=1 even when the live seam counters are correct.
@@ -1532,7 +1607,7 @@ int main(int argc, char** argv) {
                                    prefetch_repeat && prefetch_cross && prefetch_ok &&
                                    cached_ok && cache_hits_ok && cache_used_ok && cache_lru_eviction_ok &&
                                    cache_exact_boundary_ok && pf_parity_ok && pf_ev_boundary_ok &&
-                                   pf_ex_boundary_ok &&
+                                   pf_ex_boundary_ok && pf_pb_boundary_ok &&
                                    finite_all && dequant_once && counters_ok &&
                                    tot_dq == expected_parity_dq &&
                                    tot_gm == 2 * expected_parity_dq && tot_sw == expected_parity_dq;
@@ -1758,6 +1833,23 @@ int main(int argc, char** argv) {
                       << ", \"prefetch_exact_epoch_switches\": " << pf_ex_epoch_switches
                       << ", \"prefetch_exact_final_epoch_dispatches\": " << pf_ex_final_epoch
                       << ", \"prefetch_exact_boundary_ok\": " << (pf_ex_boundary_ok ? "true" : "false")
+                      << ", \"prefetch_phase_boundary_ok\": " << (pf_pb_boundary_ok ? "true" : "false")
+                      << ", \"prefetch_phase_boundary_capacity\": " << kTotalExperts
+                      << ", \"prefetch_phase_boundary_hits\": " << pf_pb_hits
+                      << ", \"prefetch_phase_boundary_misses\": " << pf_pb_misses
+                      << ", \"prefetch_phase_boundary_evictions\": " << pf_pb_evictions
+                      << ", \"prefetch_phase_boundary_prefetches\": " << pf_pb_prefetches
+                      << ", \"prefetch_phase_boundary_prefetch_hits\": " << pf_pb_prefetch_hits
+                      << ", \"prefetch_phase_boundary_h2d_bytes\": " << pf_pb_h2d
+                      << ", \"prefetch_phase_boundary_issues\": " << pf_pb_boundary_issues
+                      << ", \"prefetch_phase_boundary_switches\": " << pf_pb_switches
+                      << ", \"prefetch_phase_boundary_epoch_switches\": " << pf_pb_epoch_switches
+                      << ", \"prefetch_phase_boundary_final_epoch_dispatches\": " << pf_pb_final_epoch
+                      << ", \"prefetch_phase_boundary_final_lookahead\": " << pf_pb_final_la
+                      << ", \"prefetch_phase_boundary_prime_issues\": " << pf_pb_prime
+                      << ", \"prefetch_phase_boundary_issue_d1\": " << pf_pb_issue_d1
+                      << ", \"prefetch_phase_boundary_issue_d2\": " << pf_pb_issue_d2
+                      << ", \"prefetch_phase_boundary_issue_d3\": " << pf_pb_issue_d3
                       << ", \"cache_parity_hits\": " << cache_parity_hits
                       << ", \"cache_parity_misses\": " << cache_parity_misses
                       << ", \"cache_parity_evictions\": " << cache_parity_evictions
