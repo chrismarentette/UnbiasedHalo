@@ -1544,11 +1544,11 @@ int main(int argc, char** argv) {
         snap.y = d_y;
         check(pointer_stability_ok(snap, snap.blobs, d_x, d_w16, d_y, nullptr),
               "shape graph captured pointer snapshot self-consistent");
-        check(hip_ok(hipMemsetAsync(d_y, 0, y_total * 4u, stream), "shape pre-capture memset"),
-              "shape pre-capture memset");
+        // Preserve outputs already written by earlier shape graphs in the current cycle: sync only, no memset.
         check(hip_ok(hipStreamSynchronize(stream), "shape pre-capture sync"), "shape pre-capture sync");
-        dctx.dequant_calls = 0;
-        gr.calls = 0;
+        // Do NOT reset shared hook counters here: capture records its own local base/delta so the per-cycle
+        // replay-hook delta (dctx/gr totals - accumulated capture deltas) stays zero across multi-shape capture.
+        const int64_t deq0 = dctx.dequant_calls, gemm0 = gr.calls;
         const double t0 = now_s();
         hipGraph_t graph = nullptr;
         hipError_t ce = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
@@ -1579,8 +1579,8 @@ int main(int argc, char** argv) {
             check(ce == hipSuccess, "shape hipStreamEndCapture");
         }
         e.graph = graph;
-        e.cap_deq = dctx.dequant_calls;
-        e.cap_gemm = gr.calls;
+        e.cap_deq = dctx.dequant_calls - deq0;
+        e.cap_gemm = gr.calls - gemm0;
         capture_total_s += now_s() - t0;
         check(body && graph != nullptr, "shape graph capture body ok");
         check(e.cap_deq == (int64_t) M && e.cap_gemm == (int64_t) M,
@@ -1638,8 +1638,7 @@ int main(int argc, char** argv) {
         snap.y = d_y;
         check(cache_pointer_stability_ok(snap, snap.cache16, d_x, d_y, nullptr),
               "cached shape captured pointer snapshot self-consistent");
-        check(hip_ok(hipMemsetAsync(d_y, 0, y_total * 4u, stream), "cached shape pre-capture memset"),
-              "cached shape pre-capture memset");
+        // Preserve outputs already written by earlier shape graphs in the current cycle: sync only, no memset.
         check(hip_ok(hipStreamSynchronize(stream), "cached shape pre-capture sync"), "cached shape pre-capture sync");
         const int64_t deq0 = dctx.dequant_calls, gemm0 = gr.calls;
         const double t0 = now_s();

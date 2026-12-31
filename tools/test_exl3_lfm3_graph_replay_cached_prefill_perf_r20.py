@@ -350,6 +350,11 @@ class GraphReplayCachedPrefillR20Tests(unittest.TestCase):
             self.assertIn(f'"{name}"', src)
         self.assertIn(r'\"cached_finite\": " << (cached_finite ? "true" : "false")', src)
         self.assertNotIn(r'\"cached_finite\": " << (cache_replay_finite', src)
+        # rework regression: per-shape capture must not wipe prior shape outputs or reset shared hook counters
+        self.assertNotIn("shape pre-capture memset", src)
+        self.assertNotIn("cached shape pre-capture memset", src)
+        self.assertIn("dctx.dequant_calls - deq0", src)
+        self.assertIn("gr.calls - gemm0", src)
         for marker in ("hipStreamBeginCapture", "hipStreamEndCapture", "hipGraphGetNodes",
                        "hipGraphInstantiateWithFlags", "hipGraphLaunch", "scheduled_blob_valid",
                        "pointer_stability_ok", "plan_exl3_graph_zone", "validate_exl3_captured_nodes",
