@@ -147,6 +147,7 @@ class SubsetTests(unittest.TestCase):
                 lambda d: d["bf16_dense_probe"].update(bit_identical_reread=False),
                 lambda d: d["bf16_dense_probe"].update(sha256=""),
                 lambda d: d.update(expert_set=[{"sha256": "0" * 64}]),  # non-empty with layouts 0
+                lambda d: d.pop("expert_layouts_present"),  # missing field refused
             ):
                 self.assertNotEqual(run_mutated(mutate), 0, mutate)
             # tampered pack sha with --pack mismatch
@@ -224,6 +225,8 @@ pathlib.Path(a.receipt).write_text(json.dumps({"ok": True, "checks": len(rows)*5
                 rec = json.load(f)
             self.assertTrue(rec["ok"])
             self.assertEqual(rec["selected_n"], len(rec["rows"]))
+            self.assertEqual(rec["expert_layouts_present"], 0)
+            self.assertEqual(rec["expert_set"], [])
             self.assertLessEqual(rec["max_dequant_rel"], 1e-3)
             self.assertLessEqual(rec["max_gemm_rel"], 2e-2)
             for row in rec["rows"]:

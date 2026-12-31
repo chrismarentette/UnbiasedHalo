@@ -18,8 +18,8 @@ gate reads the existing node2 W1 stage pack (NO downloads): primary
 | File | sha256 |
 |---|---|
 | `tools/exl3_dense_lfm3_subset_probe.cpp` | `fa6b5a89108f176051def281a4466126a4dd7352dbb47757adcdd2e01b2284c7` |
-| `tools/exl3_dense_lfm3_subset.py` | `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97` |
-| `tools/test_exl3_dense_lfm3_subset.py` | `70bd7a95a145add88b2096377904ceb3545a36e2458409f5837a2223bab9d159` |
+| `tools/exl3_dense_lfm3_subset.py` | `df4408aba910643d771cdc584348d2e70c9cb05ca6f9a9cf75e727a5c54d8721` |
+| `tools/test_exl3_dense_lfm3_subset.py` | `febf39403babf172407f1cc00e1a72a776a34877d035e2223bd66fa55854c26b` |
 | `tools/exl3_dense_lfm3_subset_prevalidate.py` | `6c322551abfc1ca10180f2b2ee9377cebb0176f239ef5e081f01e7ea26ce01a9` |
 | `include/strata/prefill/exl3_dense_wiring.hpp` | `c8f49fcd09b39747856fe0535a2b081f2c21c3824bf48250975d151174029826` |
 | `src/prefill/exl3_dense_wiring.cpp` | `441c385e2d808fa40c4c6886b1dbd53036cdc445ab7ab736163c9fc55b81a5c2` |

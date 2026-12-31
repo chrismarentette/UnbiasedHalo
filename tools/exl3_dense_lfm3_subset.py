@@ -315,7 +315,9 @@ def phase_parity(a) -> int:
         rec.update({"ok": True, "rows": rows_out, "selected_n": len(rows_out),
                     "max_dequant_rel": worst_deq, "max_gemm_rel": worst_gemm,
                     "bf16_dense_probe": subset.get("bf16_dense_probe"),
-                    "expert_set": subset.get("expert_set"), "pack_sha256": subset["pack_sha256"]})
+                    "expert_layouts_present": subset.get("expert_layouts_present", 0),
+                    "expert_set": subset.get("expert_set", []),
+                    "pack_sha256": subset["pack_sha256"]})
         rc = 0
     except Exception as e:
         rec["error"] = str(e)
