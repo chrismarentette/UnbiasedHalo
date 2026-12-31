@@ -9,9 +9,12 @@ the existing canonical W1 lfm3_q4.exl3pack (read-only, NO downloads, NO quant/qu
   * node budget guard: 4096-node safe cap / ROCm 7.14.1 8192-node hang guard (include/strata/core/hip_graph_guard.hpp
     + include/strata/prefill/exl3_prompt_graph.hpp);
   * fixed prompt (unchanged 30685a prompt: "The capital of France is", ids [597,5205,302,3980,355]); numeric
-    token/logit parity <= 1e-3 enforced by the unchanged 30685a tool in the same pass;
+    token/logit parity <= 1e-3 enforced by the unchanged 30685a tool (`tools/exl3_lfm3_realprefill.py`) in the
+    same pass, using the merged 45513a parallel perf_parity probe
+    (`tools/exl3_lfm3_realprefill_perf_parity_probe.cpp`, which replays a precomputed CPU w16 cache in its
+    parity dequant hook) as the probe binary;
   * fail-closed negctls: 16 named runtime cases inside the probe + 6 planted compile macros (each binary rc=1)
-    + the 4 unchanged 30685a parity planted binaries rc=1;
+    + the 4 30685a parity planted macros compiled into the 45513a perf_parity probe (each rc=1);
   * switches 852/docs PASS; frozen PREREG + node3 prevalidation + full_compile admission receipt;
   * upstream/forged-path refs cited in the PREREG (no source copied/downloaded).
 
@@ -76,21 +79,33 @@ BASELINE_FILES = [
     "tools/exl3_lfm3_prefill_graph_capture_prereg.py",
     "tools/exl3_lfm3_prefill_graph_capture_prevalidate.py",
     "tools/test_exl3_lfm3_prefill_graph_capture.py",
-    # consumed merged guards/seams (read-only provenance)
+    # consumed merged guards/seams (read-only provenance; both compiled sources and headers)
     "include/strata/core/hip_graph_guard.hpp",
     "include/strata/prefill/exl3_prompt_graph.hpp",
     "include/strata/prefill/exl3_dense_dispatch.hpp",
     "include/strata/prefill/exl3_integration.hpp",
+    "include/strata/prefill/exl3_lfm3_model_attach.hpp",
+    "include/strata/prefill/exl3_dense_loader_host.hpp",
+    "include/strata/prefill/exl3_dense_wiring.hpp",
+    "include/strata/prefill/exl3_prefill_wiring.hpp",
+    "include/strata/prefill/exl3_prompt.hpp",
     "include/strata/kernels/exl3_dense_dequant_f16.hpp",
+    "src/prefill/exl3_lfm3_model_attach.cpp",
+    "src/prefill/exl3_dense_loader_host.cpp",
+    "src/prefill/exl3_dense_wiring.cpp",
     "src/prefill/exl3_dense_dispatch.cpp",
+    "src/prefill/exl3_dense_callsite.cpp",
+    "src/prefill/exl3_prefill_wiring.cpp",
     "src/prefill/exl3_integration.cpp",
     "src/prefill/exl3_prompt.cpp",
     "src/core/exl3_loader.cpp",
     "src/core/exl3_pack.cpp",
     "src/kernels/exl3_dense_dequant_f16.cu",
     "src/kernels/exl3_wave32.cu",
-    # unchanged 30685a numeric parity harness (read-only provenance)
+    # 30685a numeric parity tool (unchanged) + 45513a parallel perf_parity probe (ACTUAL compiled probe:
+    # parity_dequant_hook memcpys a precomputed CPU w16 cache); original 30685a probe is reference provenance.
     "tools/exl3_lfm3_realprefill.py",
+    "tools/exl3_lfm3_realprefill_perf_parity_probe.cpp",
     "tools/exl3_lfm3_realprefill_probe.cpp",
     "docs/EXL3_LFM3_REALPREFILL_PARITY_PREREG.md",
 ]
@@ -576,6 +591,9 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
     if (not isinstance(pv, dict) or pv.get("ok") is not True or pv.get("admission_ready") is not True or
             pv.get("compile_mode") != "full_compile" or not _hex64(pv.get("script_sha256"))):
         errs.append("prevalidation must be ok admission_ready full_compile with script_sha256")
+    elif not _hex64(pv.get("prereg_sha256")) or (PREREG.is_file() and
+                                                 pv.get("prereg_sha256") != sha256_file(PREREG)):
+        errs.append("prevalidation prereg_sha256 missing or does not match frozen PREREG")
     gg = rec.get("gpu_gate_receipt")
     if (not isinstance(gg, dict) or gg.get("exit_code") != 0 or not _int_pos(gg.get("samples_n"))):
         errs.append("gpu_gate_receipt invalid")
@@ -591,7 +609,7 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
     if not isinstance(iso, dict):
         errs.append("isolation block missing")
     else:
-        if iso.get("driver_owned") is not True or iso.get("phase_scope") != "graph_only":
+        if iso.get("driver_owned") is not True or iso.get("phase_scope") != "parity_planted_graph":
             errs.append("isolation driver_owned/phase_scope invalid")
         for k in ("isolation_verified", "cleanup_verified", "hud_paused", "hud_restored", "targets_clear"):
             if iso.get(k) is not True:

@@ -98,6 +98,10 @@ def main() -> int:
     actual = {rel: (sha256_file(ROOT / rel) if (ROOT / rel).is_file() else None) for rel in A.BASELINE_FILES}
     base_ok, base_errs = A.validate_baseline_hashes(pm, actual) if pm else (False, ["PREREG missing/unparsed"])
     add("prereg_baseline_matches", base_ok, "; ".join(base_errs))
+    perf_probe_rel = "tools/exl3_lfm3_realprefill_perf_parity_probe.cpp"
+    add("perf_parity_probe_frozen",
+        perf_probe_rel in A.BASELINE_FILES and pm.get(perf_probe_rel) == sha256_file(ROOT / perf_probe_rel),
+        f"sha={pm.get(perf_probe_rel, '')[:16]}")
     plan = A.dry_run_plan()
     add("dry_run_plan", plan["gate"] == A.EXPECTED_GATE and
         plan["thresholds"]["logits_rel"] == 1e-3 and
@@ -114,9 +118,14 @@ def main() -> int:
                   drv_plan.get("stages") == ["build", "parity", "planted", "graph", "gate"] and
                   drv_plan.get("pass_class") == "FUNCTIONAL" and
                   drv_plan.get("throughput_claims") is False and
-                  (drv_plan.get("isolation_boundary") or {}).get("scope") == "graph_only" and
+                  drv_plan.get("gpu_phases") == ["parity", "planted", "graph"] and
+                  (drv_plan.get("isolation_boundary") or {}).get("scope") == "parity_planted_graph" and
+                  (drv_plan.get("isolation_boundary") or {}).get("phases") == ["parity", "planted", "graph"] and
                   (drv_plan.get("isolation_boundary") or {}).get("env_marker") ==
                   "EXL3_PREFILL_GRAPH_ISOLATED=1" and
+                  (drv_plan.get("isolation_boundary") or {}).get("owner") == "driver" and
+                  (drv_plan.get("prevalidation_receipt_flow") or {}).get("step1", "").startswith("--prevalidate") and
+                  (drv_plan.get("prevalidation_receipt_flow") or {}).get("step2", "").startswith("--stage all") and
                   drv_plan.get("outer_gpu_gate_receipt_role") == A.OUTER_ROLE)
     except Exception:
         drv_ok = False
@@ -248,7 +257,7 @@ def main() -> int:
              lambda d: d["numeric_parity"]["probe_negctls"].update(planted=[])),
             ("isolation_verified_false_refused", lambda d: d.update(isolation_verified=False)),
             ("isolation_block_missing_refused", lambda d: d.pop("isolation")),
-            ("isolation_scope_refused", lambda d: d["isolation"].update(phase_scope="graph_and_measure")),
+            ("isolation_scope_refused", lambda d: d["isolation"].update(phase_scope="graph_only")),
             ("isolation_cleanup_false_refused",
              lambda d: d["isolation"].update(cleanup_verified=False)),
             ("isolation_psi_refused", lambda d: d["isolation"].update(psi_max=6.0)),
@@ -267,6 +276,10 @@ def main() -> int:
              lambda d: d["prevalidation"].update(admission_ready=False)),
             ("prevalidation_compile_mode_refused",
              lambda d: d["prevalidation"].update(compile_mode="lightweight_node3_prevalidation")),
+            ("prevalidation_prereg_sha_missing_refused",
+             lambda d: d["prevalidation"].pop("prereg_sha256")),
+            ("prevalidation_prereg_sha_wrong_refused",
+             lambda d: d["prevalidation"].update(prereg_sha256="0" * 64)),
             ("nan_metric_refused", lambda d: d["graph"]["parity"].update(max_rel=float("nan"))),
             ("missing_field_refused", lambda d: d["graph"]["hooks"].update(eager_gemm_calls=None)),
         ]
@@ -534,8 +547,12 @@ def main() -> int:
             "driver": {"path": str(PREREG_DRIVER), "sha256": sha256_file(PREREG_DRIVER)},
             "phase": {"path": str(PHASE), "sha256": sha256_file(PHASE)},
             "probe_cu": {"path": str(PROBE_CU), "sha256": sha256_file(PROBE_CU)},
+            "parity_probe_cpp": {"path": str(ROOT / perf_probe_rel), "sha256": sha256_file(ROOT / perf_probe_rel)},
+            "parity_tool": {"path": str(ROOT / "tools/exl3_lfm3_realprefill.py"),
+                            "sha256": sha256_file(ROOT / "tools/exl3_lfm3_realprefill.py")},
             "prereg": {"path": str(PREREG), "sha256": sha256_file(PREREG) if PREREG.is_file() else None},
         },
+        "prereg_sha256": sha256_file(PREREG) if PREREG.is_file() else None,
         "checks": checks,
         "ok": ok_all,
         "compile_mode": "lightweight_node3_prevalidation",
@@ -543,16 +560,16 @@ def main() -> int:
         "requires_probe_compile": True,
         "requires_hipcc_compile": True,
         "requires_node2_functional_window": True,
-        "requires_driver_owned_graph_isolation": True,
+        "requires_driver_owned_gpu_isolation": True,
         "requires_full_compile_for_admission": True,
         "full_gate_requirements": [
             "node3 compile-only hipcc pass recorded (hipcc_compile_only ok=true, probe sha bound, kit/arch/mode)",
-            "node2 BUILD slot: hipcc gfx1151 graph probe + 6 planted binaries + g++ 30685a parity probe + 4 planted binaries compile rc0",
-            "real W1 lfm3_q4.exl3pack parity phase executed (unchanged 30685a gate: token_parity OR logits_rel<=1e-3, repeat bitwise)",
-            "driver-owned clean FUNCTIONAL isolation boundary around graph phase only",
+            "node2 BUILD slot: hipcc gfx1151 graph probe + 6 planted binaries + g++ frozen 45513a perf_parity probe + 4 planted binaries compile rc0",
+            "real W1 lfm3_q4.exl3pack parity phase executed (unchanged 30685a tool + frozen 45513a parallel perf_parity probe: token_parity OR logits_rel<=1e-3, repeat bitwise)",
+            "driver-owned clean FUNCTIONAL isolation boundary across the full GPU span parity+planted+graph in one enter/exit (phase_scope=parity_planted_graph)",
             "parallel setup (up to 32 threads): setup_s/threads recorded; scheduled device blobs resolved before capture",
             "graph phase: eager->replay bitwise equal, replay repeat bitwise, captured nodes <=4096 cap / 8192 hang guard, 0 host hooks launched on replay",
-            "fresh full_compile admission_ready=true prevalidation receipt bound to driver sha256",
+            "fresh full_compile admission_ready=true prevalidation receipt bound to driver sha256 + frozen PREREG sha256",
             "cold review before node2 FUNCTIONAL admission",
         ],
         "note": "lightweight receipt parsed back below; admission_ready=false until node2 BUILD-slot full_compile receipt",
@@ -570,6 +587,11 @@ def main() -> int:
              parsed.get("admission_ready") is False and
              parsed.get("pass_class") == "FUNCTIONAL" and
              parsed.get("scripts", {}).get("tool", {}).get("sha256") == script_sha and
+             parsed.get("prereg_sha256") == (sha256_file(PREREG) if PREREG.is_file() else None) and
+             (parsed.get("scripts", {}).get("prereg", {}) or {}).get("sha256") ==
+             (sha256_file(PREREG) if PREREG.is_file() else None) and
+             (parsed.get("scripts", {}).get("parity_probe_cpp", {}) or {}).get("sha256") ==
+             sha256_file(ROOT / perf_probe_rel) and
              (parsed.get("hipcc_compile_only") or {}).get("ok") is True and
              (parsed.get("hipcc_compile_only") or {}).get("probe_sha256") == sha256_file(PROBE_CU) and
              (parsed.get("sdk_fields") or {}).get("negctl_runtime_resolved_libhipblas", {}).get("ok") is True and

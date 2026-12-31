@@ -2,12 +2,14 @@
 """Inner phase script for tools/exl3_lfm3_prefill_graph_capture_prereg.py (card 1082f7).
 
 Phases:
-  build  : parallel compile of the unchanged 30685a parity probe + 4 parity planted binaries (g++) and the new
-           gfx1151 graph capture/replay probe + 6 planted binaries (hipcc, links hipBLAS from the pinned single
-           SDK root).
+  build  : parallel compile of the PREREG-frozen merged 45513a parallel perf_parity probe
+           (tools/exl3_lfm3_realprefill_perf_parity_probe.cpp; precomputed CPU w16 cache hook) + 4 parity
+           planted binaries (g++) and the new gfx1151 graph capture/replay probe + 6 planted binaries (hipcc,
+           links hipBLAS from the pinned single SDK root).
   parity : run the unchanged 30685a fixed-prompt real LFM3 prefill parity tool (numeric token/logit parity
-           token_parity OR logits_rel<=1e-3, repeat bitwise) on the real W1 pack; freezes selection.
-  graph  : run the new graph capture/replay probe under the driver-owned clean FUNCTIONAL isolation window;
+           token_parity OR logits_rel<=1e-3, repeat bitwise) on the real W1 pack using that frozen perf_parity
+           probe; freezes selection.  (parity/planted/graph are the GPU span isolated together by the driver.)
+  graph  : run the new graph capture/replay probe inside the driver-owned clean FUNCTIONAL isolation window;
            writes exl3_lfm3_prefill_graph_capture_graph.json (capture-safe hooks/scheduled blobs, eager->replay
            bitwise, node budget guard 4096/8192, fixed prompt, negctls).
   planted: run each planted negative-control binary (6 graph + 4 parity); each MUST exit rc=1 fail-closed.
@@ -62,6 +64,8 @@ GRAPH_CORE_SRCS = [
     "src/kernels/exl3_dense_dequant_f16.cu",
     "src/kernels/exl3_wave32.cu",
 ]
+PARITY_PROBE_SRC = "tools/exl3_lfm3_realprefill_perf_parity_probe.cpp"
+PARITY_TOOL_SRC = "tools/exl3_lfm3_realprefill.py"
 PINNED_SDK_ROOT = "/home/ctmar/rocm/install"
 
 
@@ -110,7 +114,7 @@ def compile_cmds(root: pathlib.Path, bindir: pathlib.Path, gxx: str, hipcc: str,
     parity_srcs = [str(root / s) for s in PARITY_CORE_SRCS]
     parity_base = [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas",
                    f"-I{root / 'include'}",
-                   str(root / "tools" / "exl3_lfm3_realprefill_perf_parity_probe.cpp")]
+                   str(root / PARITY_PROBE_SRC)]
     cmds.append(("exl3_lfm3_realprefill_probe",
                  parity_base + parity_srcs + ["-o", str(bindir / "exl3_lfm3_realprefill_probe")]))
     for m in PARITY_PLANTED:
@@ -174,6 +178,13 @@ def build(a):
                                                "sdk_root": sdk_root,
                                                "rocm_path_env": os.environ.get("ROCM_PATH", ""),
                                                "hipcc_env": os.environ.get("HIPCC", ""),
+                                               "parity_probe_source": PARITY_PROBE_SRC,
+                                               "parity_probe_sha256": sha256_file(root / PARITY_PROBE_SRC),
+                                               "parity_tool_source": PARITY_TOOL_SRC,
+                                               "parity_tool_sha256": sha256_file(root / PARITY_TOOL_SRC),
+                                               "graph_probe_source": "tools/exl3_lfm3_prefill_graph_capture_probe.cu",
+                                               "graph_probe_sha256": sha256_file(
+                                                   root / "tools/exl3_lfm3_prefill_graph_capture_probe.cu"),
                                                "link_flags": [f"-L{sdk_root}/lib", f"-Wl,-rpath,{sdk_root}/lib",
                                                               "-lhipblas"],
                                                "utc": now()})
@@ -188,7 +199,7 @@ def parity(a):
     probe = bindir / "exl3_lfm3_realprefill_probe"
     work = gate_out / "parity_work"
     work.mkdir(parents=True, exist_ok=True)
-    tool = root / "tools" / "exl3_lfm3_realprefill.py"
+    tool = root / PARITY_TOOL_SRC
     graph_tool = root / "tools" / "exl3_lfm3_prefill_graph_capture.py"
     gwork = gate_out / "graph_work"
     gwork.mkdir(parents=True, exist_ok=True)
@@ -233,6 +244,10 @@ def parity(a):
         "pack_sha256": raw.get("pack_sha256"), "prefill": raw.get("prefill"),
         "graph_sha256": raw.get("graph_sha256"), "model_config": raw.get("model_config"),
         "fixed_prompt": raw.get("fixed_prompt"), "receipt": str(receipt),
+        "parity_probe_source": PARITY_PROBE_SRC,
+        "parity_probe_sha256": sha256_file(root / PARITY_PROBE_SRC),
+        "parity_tool_source": PARITY_TOOL_SRC,
+        "parity_tool_sha256": sha256_file(root / PARITY_TOOL_SRC),
         "setup_s": psetup, "threads": pthreads,
         "parallel_setup": {"setup_s": psetup, "threads": pthreads, "ok": psetup_ok,
                            "probe": "exl3_lfm3_realprefill_perf_parity_probe.cpp"},

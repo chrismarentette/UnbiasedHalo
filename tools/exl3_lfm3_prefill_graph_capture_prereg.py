@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Node2 one-command scripted PREREG driver for card 1082f7 (exl3-lfm3-prefill-graph-capture).
 
-Frozen one-command FUNCTIONAL pass on the existing W1 lfm3_q4.exl3pack ONLY (NO downloads, NO quant/quality
-change):
-  build (node2 BUILD slot, outside isolation) -> parity (unchanged 30685a token/logit parity <=1e-3, repeat
-  bitwise; freezes selection) -> planted (6 graph + 4 parity planted negctls each rc=1, outside isolation) ->
-  graph (driver-owned clean isolation boundary around the GPU graph capture/replay parity phase ONLY: node2
-  test-mode enter + node1 house-dashboard stop BEFORE, cleanup exit + dashboard start in finally/EXIT trap AFTER;
-  records isolation_verified/hud_paused/stopped_services/cleanup_verified) -> gate (aggregate receipt validated
+Frozen scripted two-step FUNCTIONAL pass on the existing W1 lfm3_q4.exl3pack ONLY (NO downloads, NO
+quant/quality change):
+  build (node2 BUILD slot, OUTSIDE isolation) -> GPU span [parity (unchanged 30685a token/logit parity <=1e-3
+  using the PREREG-frozen 45513a parallel perf_parity probe; freezes selection) -> planted (6 graph + 4 parity
+  planted negctls each rc=1) -> graph (graph capture/replay bitwise parity probe)] inside ONE driver-owned clean
+  isolation boundary (node2 test-mode enter + node1 house-dashboard stop BEFORE parity, cleanup exit + dashboard
+  start in finally/EXIT trap AFTER graph; phase_scope="parity_planted_graph"; records
+  isolation_verified/hud_paused/stopped_services/cleanup_verified) -> gate (aggregate receipt validated
   fail-closed).
+
+Two-step receipt flow (frozen): (1) run `--prevalidate --window-ack <GO-id> --gate-out <DIR>` ON node2; it runs
+build + isolated parity/planted/graph + writes <DIR>/prevalidation_receipt.json (compile_mode=full_compile,
+admission_ready=true).  (2) run `--stage all --window-ack <GO-id> --gate-out <DIR>`; the gate stage resolves
+<DIR>/prevalidation_receipt.json automatically (or use --prevalidation-receipt <path>) and refuses fail-closed if
+missing.  Assemble requires that full_compile admission receipt.
 
 Pass class is FUNCTIONAL (deterministic graph capture/replay correctness; NO throughput claim, GPU util floor
 NOT enforced; isolation/PSI/MemAvail/elapsed recorded).  Every phase is wrapped by node2-run.py + gpu_gate.py
@@ -41,6 +48,8 @@ HUD_SERVICE = "house-dashboard.service"
 NODE1_HOST = os.environ.get("NODE1_HOST", "node1")
 ISOLATION_ENV = "EXL3_PREFILL_GRAPH_ISOLATED"
 SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/1082f7-lfm3-prefill-graph-capture"))
+ISOLATION_SCOPE = "parity_planted_graph"
+GPU_PHASES = ("parity", "planted", "graph")
 
 
 def now_z():
@@ -134,7 +143,7 @@ def run_wrapped(phase, mode, timeout, inner, gate_out, aborter, max_jobs=4, extr
     return rc
 
 
-# ---------------------------------------------------------------- driver-owned isolation boundary (graph only)
+# ---------------------------------------------------------------- driver-owned isolation boundary (full GPU span)
 def _run_capture(cmd, timeout=90):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -195,7 +204,7 @@ def isolation_enter(gate_out, window_ack):
     hud_paused = hud_stop.get("rc") == 0
     verified = bool(enter.get("rc") == 0 and status.get("rc") == 0 and targets_clear and hud_paused)
     rec = {
-        "driver_owned": True, "phase_scope": "graph_only", "window_ack": window_ack,
+        "driver_owned": True, "phase_scope": ISOLATION_SCOPE, "window_ack": window_ack,
         "test_mode_script": script, "enter": enter, "status": status, "stopped_services": stopped,
         "targets_clear": targets_clear, "hud_stop": hud_stop, "hud_paused": hud_paused,
         "isolation_verified": verified, "utc": now_z(),
@@ -230,7 +239,7 @@ def isolation_exit(gate_out, enter_rec):
     cleanup_verified = bool(exit_r.get("rc") == 0 and status.get("rc") == 0 and not restore_errors and
                             hud_restored)
     rec = {
-        "driver_owned": True, "phase_scope": "graph_only",
+        "driver_owned": True, "phase_scope": ISOLATION_SCOPE,
         "isolation_verified": bool(enter_rec.get("isolation_verified") is True),
         "cleanup_verified": cleanup_verified,
         "hud_paused": bool(enter_rec.get("hud_paused") is True),
@@ -254,18 +263,26 @@ def isolation_exit(gate_out, enter_rec):
     return rec
 
 
-def run_graph_isolated(gate_out, window_ack, inner, timeout, aborter):
+def run_gpu_span_isolated(gate_out, window_ack, phases, commands, timeouts, aborter):
+    """One driver-owned isolation window (enter -> all GPU phases -> exit in finally).
+
+    Covers the full GPU span parity+planted+graph with a single node2-test-mode enter/exit + HUD pause/restore.
+    """
     enter_rec = isolation_enter(gate_out, window_ack)
-    rc = 97
+    results = {}
     try:
         if enter_rec.get("isolation_verified") is True:
-            rc = run_wrapped("graph", "bench", timeout, inner, gate_out, aborter,
-                             extra_env={ISOLATION_ENV: "1"})
+            for ph in phases:
+                mode = "bench" if ph == "graph" else "script"
+                results[ph] = run_wrapped(ph, mode, timeouts[ph], commands[ph], gate_out, aborter,
+                                          extra_env={ISOLATION_ENV: "1"})
         else:
-            print(f"[{GATE}] isolation enter FAILED -> graph phase refused fail-closed", flush=True)
+            print(f"[{GATE}] isolation enter FAILED -> GPU phases refused fail-closed", flush=True)
+            for ph in phases:
+                results[ph] = 97
     finally:
         iso = isolation_exit(gate_out, enter_rec)
-    return rc, iso
+    return results, iso
 
 
 def validate_gpu_receipt(gate_out, phase, psi=5.0, mem=2.0):
@@ -299,30 +316,43 @@ def build_plan(root, work, gate_out, pack):
             "stages": ["build", "parity", "planted", "graph", "gate"],
             "stage_choices": ["all", "build", "parity", "planted", "graph", "gate"],
             "pass_class": "FUNCTIONAL", "throughput_claims": False, "gpu_floor_enforced": False,
+            "gpu_phases": list(GPU_PHASES),
             "isolation_boundary": {
-                "owner": "driver", "scope": "graph_only", "trap": "finally",
+                "owner": "driver", "scope": ISOLATION_SCOPE, "phases": list(GPU_PHASES), "trap": "finally",
                 "enter": "bash ~/scripts/node2-test-mode.sh enter + ssh node1 systemctl --user stop house-dashboard.service",
                 "exit": "bash ~/scripts/node2-test-mode.sh exit + ssh node1 systemctl --user start house-dashboard.service",
                 "env_marker": f"{ISOLATION_ENV}=1", "record": "isolation.json + gate receipt isolation_verified",
+            },
+            "prevalidation_receipt_flow": {
+                "step1": "--prevalidate --window-ack <GO-id> --gate-out <DIR> (writes <DIR>/prevalidation_receipt.json full_compile admission)",
+                "step2": "--stage all --window-ack <GO-id> --gate-out <DIR> [--prevalidation-receipt <path>] (auto-resolves <DIR>/prevalidation_receipt.json; refuses if missing)",
             },
             "outer_gpu_gate_receipt_role": OUTER_ROLE}
 
 
 def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     plan = build_plan(root, work, gate_out, pack)
-    for ph, mode, to in (("build", "build", 1800), ("parity", "script", 2400), ("planted", "script", 900)):
-        rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter)
+    # build OUTSIDE isolation (node2 BUILD slot)
+    rc = run_wrapped("build", "build", 1800, plan["commands"]["build"], gate_out, aborter)
+    gok, gmsg = validate_gpu_receipt(gate_out, "build")
+    if rc != 0 or not gok or aborter.aborted:
+        print(f"prevalidate: phase build failed rc={rc} {gmsg} {aborter.aborted}")
+        return None
+    # full GPU span parity+planted+graph inside ONE driver-owned isolation window
+    timeouts = {"parity": 2400, "planted": 900, "graph": 1200}
+    results, iso = run_gpu_span_isolated(gate_out, window_ack, list(GPU_PHASES), plan["commands"],
+                                         timeouts, aborter)
+    for ph in GPU_PHASES:
+        rc = results.get(ph, 97)
         gok, gmsg = validate_gpu_receipt(gate_out, ph)
         if rc != 0 or not gok or aborter.aborted:
             print(f"prevalidate: phase {ph} failed rc={rc} {gmsg} {aborter.aborted}")
             return None
-    rc, iso = run_graph_isolated(gate_out, window_ack, plan["commands"]["graph"], 1200, aborter)
-    gok, gmsg = validate_gpu_receipt(gate_out, "graph")
-    if rc != 0 or not gok or aborter.aborted:
-        print(f"prevalidate: phase graph failed rc={rc} {gmsg} {aborter.aborted}")
-        return None
     if not (iso.get("isolation_verified") is True and iso.get("cleanup_verified") is True):
         print(f"prevalidate: isolation invalid {iso}")
+        return None
+    if iso.get("phase_scope") != ISOLATION_SCOPE:
+        print(f"prevalidate: isolation phase_scope invalid {iso.get('phase_scope')!r}")
         return None
     par = load_json(pathlib.Path(gate_out) / "parity_phase.json") or {}
     meas = load_json(pathlib.Path(gate_out) / "exl3_lfm3_prefill_graph_capture_graph.json") or {}
@@ -348,6 +378,11 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     prep_ok = pvprep.returncode == 0
     pv_tool_sha = sha256_file(root / "tools/exl3_lfm3_prefill_graph_capture.py")
     pv_rec = load_json(SCRATCH / "prevalidation" / f"{pv_tool_sha}.json") or {}
+    prereg_path = root / "docs" / "EXL3_LFM3_PREFILL_GRAPH_CAPTURE_PREREG.md"
+    prereg_ok = bool(isinstance(pv_rec, dict) and prereg_path.is_file() and
+                     pv_rec.get("prereg_sha256") == sha256_file(prereg_path) and
+                     (((pv_rec.get("scripts") or {}).get("prereg") or {}).get("sha256")) ==
+                     sha256_file(prereg_path))
     hipcc_block = pv_rec.get("hipcc_compile_only") if isinstance(pv_rec, dict) else None
     sdk_block = pv_rec.get("sdk_fields") if isinstance(pv_rec, dict) else None
     hipcc_ok = bool(isinstance(hipcc_block, dict) and hipcc_block.get("ok") is True and
@@ -363,38 +398,46 @@ def run_prevalidate(root, work, gate_out, pack, aborter, window_ack):
     dc = subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)],
                         cwd=str(root), capture_output=True, text=True)
     ok = bool(par.get("ok") is True and meas.get("ok") is True and pl.get("ok") is True and ut_ok and prep_ok and
-              hipcc_ok and sdk_ok and par_setup_ok and sw.returncode == 0 and "852" in sw.stdout and
-              dc.returncode == 0 and iso.get("isolation_verified") is True and
-              iso.get("cleanup_verified") is True)
+              hipcc_ok and sdk_ok and par_setup_ok and prereg_ok and sw.returncode == 0 and
+              "852" in sw.stdout and dc.returncode == 0 and iso.get("isolation_verified") is True and
+              iso.get("cleanup_verified") is True and iso.get("phase_scope") == ISOLATION_SCOPE)
     scripts = {}
     for key, rel in (("driver", "tools/exl3_lfm3_prefill_graph_capture_prereg.py"),
                      ("phase", "tools/exl3_lfm3_prefill_graph_capture_phase.py"),
                      ("tool", "tools/exl3_lfm3_prefill_graph_capture.py"),
                      ("prevalidate", "tools/exl3_lfm3_prefill_graph_capture_prevalidate.py"),
                      ("probe_cu", "tools/exl3_lfm3_prefill_graph_capture_probe.cu"),
-                     ("test", "tools/test_exl3_lfm3_prefill_graph_capture.py")):
+                     ("test", "tools/test_exl3_lfm3_prefill_graph_capture.py"),
+                     ("parity_probe_cpp", "tools/exl3_lfm3_realprefill_perf_parity_probe.cpp"),
+                     ("parity_tool", "tools/exl3_lfm3_realprefill.py")):
         scripts[key] = {"path": str(root / rel), "sha256": sha256_file(root / rel)}
+    prereg_path = root / "docs" / "EXL3_LFM3_PREFILL_GRAPH_CAPTURE_PREREG.md"
     rec = {"kind": "exl3-lfm3-prefill-graph-capture-prevalidation", "ok": ok,
            "compile_mode": "full_compile", "admission_ready": ok,
            "pass_class": "FUNCTIONAL", "throughput_claims": False,
            "script_sha256": sha256_file(pathlib.Path(__file__)),
+           "prereg_sha256": sha256_file(prereg_path) if prereg_path.is_file() else None,
            "scripts": scripts, "isolation": iso,
+           "requires_driver_owned_gpu_isolation": True,
            "hipcc_compile_only": hipcc_block, "hipcc_compile_only_ok": hipcc_ok,
            "sdk_fields": sdk_block, "sdk_fields_ok": sdk_ok,
            "parallel_setup": {"parity": par_setup, "graph": meas_setup, "ok": par_setup_ok},
            "parallel_setup_ok": par_setup_ok,
            "checks": ["parallel_setup ok (parity + graph setup_s>0, threads>=1)",
                       "hipcc compile-only node3 pass (probe sha bound; SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
-                      "build outside isolation (parity probe + gfx1151 graph probe + 6 graph + 4 parity planted)",
-                      "parity (real W1 pack, unchanged 30685a parity tool; selection frozen)",
-                      "planted negctls rc1 (outside isolation)",
-                      "graph (driver-owned clean FUNCTIONAL isolation: enter/HUD-stop -> graph capture/replay probe -> exit/HUD-start)",
+                      "build outside isolation (30685a parity tool + frozen 45513a perf_parity probe + gfx1151 graph probe + 6 graph + 4 parity planted)",
+                      "isolated GPU span parity+planted+graph in ONE driver-owned enter/exit (phase_scope=parity_planted_graph)",
+                      "parity (real W1 pack, unchanged 30685a tool + frozen 45513a parallel perf_parity probe; selection frozen)",
+                      "planted negctls rc1 (inside GPU isolation span)",
+                      "graph (graph capture/replay probe inside same GPU isolation span)",
                       "unittest", "prep-validator", "switches 852", "doc citations"],
            "unit_tests_ok": ut_ok, "prep_validator_ok": prep_ok,
            "switches_ok": bool(sw.returncode == 0 and "852" in sw.stdout),
            "doc_citations_ok": dc.returncode == 0,
            "isolation_verified": bool(iso.get("isolation_verified") is True),
            "cleanup_verified": bool(iso.get("cleanup_verified") is True),
+           "isolation_phase_scope": iso.get("phase_scope"),
+           "prereg_ok": prereg_ok,
            "utc": now_z()}
     p = pathlib.Path(gate_out) / "prevalidation_receipt.json"
     p.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
@@ -507,7 +550,7 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "numeric_parity": numeric,
         "isolation_verified": bool(iso.get("isolation_verified") is True),
         "isolation": {
-            "driver_owned": True, "phase_scope": "graph_only",
+            "driver_owned": True, "phase_scope": ISOLATION_SCOPE,
             "isolation_verified": bool(iso.get("isolation_verified") is True),
             "cleanup_verified": bool(iso.get("cleanup_verified") is True),
             "hud_paused": bool(iso.get("hud_paused") is True),
@@ -523,8 +566,11 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "switches": {"pass": bool(ps.returncode == 0 and reg == 852 and ceil == 852), "registered": reg,
                      "ceiling": ceil},
         "doc_citations": {"pass": pd.returncode == 0},
-        "prevalidation": {k: (pv or {}).get(k) for k in
-                          ("ok", "admission_ready", "compile_mode", "script_sha256")},
+        "prevalidation": {
+            **{k: (pv or {}).get(k) for k in ("ok", "admission_ready", "compile_mode", "script_sha256")},
+            "prereg_sha256": ((pv or {}).get("prereg_sha256") or
+                              (((pv or {}).get("scripts") or {}).get("prereg") or {}).get("sha256")),
+        },
         "gpu_gate_receipt": gg,
         "outer_gpu_gate_receipt": f"{GATE}--driver-all.json",
         "outer_gpu_gate_receipt_role": OUTER_ROLE,
@@ -570,6 +616,20 @@ def main():
     if not a.window_ack or a.window_ack.upper() in ("HOLD", "NONE"):
         print("REFUSE: --window-ack <GO-id> required", file=sys.stderr)
         return 2
+    if "gate" in phases:
+        if not a.prevalidation_receipt:
+            cand = pathlib.Path(gate_out) / "prevalidation_receipt.json"
+            if cand.is_file():
+                a.prevalidation_receipt = str(cand)
+            else:
+                print("REFUSE: gate/all requires a full_compile prevalidation receipt: run "
+                      "--prevalidate --window-ack <GO-id> --gate-out <DIR> first (writes "
+                      "<DIR>/prevalidation_receipt.json) or pass --prevalidation-receipt <path>",
+                      file=sys.stderr)
+                return 2
+        elif not os.path.isfile(a.prevalidation_receipt):
+            print(f"REFUSE: --prevalidation-receipt not found: {a.prevalidation_receipt}", file=sys.stderr)
+            return 2
     psi0, mem0 = read_psi(), read_mem()
     if (psi0 is not None and psi0 > a.psi_abort) or (mem0 is not None and mem0 < a.mem_abort_gib):
         print("ABORT preflight PSI/mem", file=sys.stderr)
@@ -582,23 +642,38 @@ def main():
         if a.prevalidate:
             p = run_prevalidate(root, pathlib.Path(work), gate_out, a.pack, aborter, a.window_ack)
             return 0 if p else 1
-        for ph in phases:
-            if ph == "graph":
-                rc, iso = run_graph_isolated(gate_out, a.window_ack, plan["commands"]["graph"], 1200, aborter)
-                gok, gmsg = validate_gpu_receipt(gate_out, ph)
-                if iso.get("isolation_verified") is not True or iso.get("cleanup_verified") is not True:
-                    print(f"[{GATE}] isolation FAILED verified={iso.get('isolation_verified')} "
-                          f"cleanup={iso.get('cleanup_verified')}", flush=True)
-                    return 1
-            else:
-                mode, to = {"build": ("build", 1800), "parity": ("script", 2400),
-                            "planted": ("script", 900), "gate": ("script", 300)}[ph]
-                rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter)
-                gok, gmsg = validate_gpu_receipt(gate_out, ph)
+        # build OUTSIDE isolation (node2 BUILD slot)
+        if "build" in phases:
+            rc = run_wrapped("build", "build", 1800, plan["commands"]["build"], gate_out, aborter)
+            gok, gmsg = validate_gpu_receipt(gate_out, "build")
             if rc != 0 or not gok or aborter.aborted:
-                print(f"[{GATE}] phase={ph} FAILED rc={rc} {gmsg} {aborter.aborted}", flush=True)
+                print(f"[{GATE}] phase=build FAILED rc={rc} {gmsg} {aborter.aborted}", flush=True)
                 return 1
+        # full GPU span parity+planted+graph in ONE driver-owned isolation window
+        gpu_phases = [ph for ph in phases if ph in GPU_PHASES]
+        if gpu_phases:
+            timeouts = {"parity": 2400, "planted": 900, "graph": 1200}
+            results, iso = run_gpu_span_isolated(gate_out, a.window_ack, gpu_phases, plan["commands"],
+                                                 timeouts, aborter)
+            if iso.get("isolation_verified") is not True or iso.get("cleanup_verified") is not True:
+                print(f"[{GATE}] isolation FAILED verified={iso.get('isolation_verified')} "
+                      f"cleanup={iso.get('cleanup_verified')}", flush=True)
+                return 1
+            if iso.get("phase_scope") != ISOLATION_SCOPE:
+                print(f"[{GATE}] isolation phase_scope invalid {iso.get('phase_scope')!r}", flush=True)
+                return 1
+            for ph in gpu_phases:
+                rc = results.get(ph, 97)
+                gok, gmsg = validate_gpu_receipt(gate_out, ph)
+                if rc != 0 or not gok or aborter.aborted:
+                    print(f"[{GATE}] phase={ph} FAILED rc={rc} {gmsg} {aborter.aborted}", flush=True)
+                    return 1
         if "gate" in phases:
+            rc = run_wrapped("gate", "script", 300, plan["commands"]["gate"], gate_out, aborter)
+            gok, gmsg = validate_gpu_receipt(gate_out, "gate")
+            if rc != 0 or not gok or aborter.aborted:
+                print(f"[{GATE}] phase=gate FAILED rc={rc} {gmsg} {aborter.aborted}", flush=True)
+                return 1
             out, ok = assemble_gate_receipt(gate_out, root, a.prevalidation_receipt)
             return 0 if ok else 1
         return 0

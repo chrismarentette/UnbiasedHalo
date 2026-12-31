@@ -75,7 +75,7 @@ def good_receipt():
         },
         "isolation_verified": True,
         "isolation": {
-            "driver_owned": True, "phase_scope": "graph_only", "isolation_verified": True,
+            "driver_owned": True, "phase_scope": "parity_planted_graph", "isolation_verified": True,
             "cleanup_verified": True, "hud_paused": True, "hud_restored": True,
             "enter_rc": 0, "status_rc": 0, "targets_clear": True, "hud_stop_rc": 0,
             "exit_rc": 0, "hud_start_rc": 0,
@@ -85,7 +85,8 @@ def good_receipt():
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},
         "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
-                          "script_sha256": "0" * 64},
+                          "script_sha256": "0" * 64,
+                          "prereg_sha256": (A.sha256_file(A.PREREG) if A.PREREG.is_file() else "0" * 64)},
         "gpu_gate_receipt": {"exit_code": 0, "samples_n": 20, "psi_mem_avg10_max": 0.1,
                              "mem_available_min_gib": 50.0, "gpu_busy_pct": {"mean": 55.0},
                              "gpu_active_ratio": 0.9, "flags": []},
@@ -109,6 +110,9 @@ class PrefillGraphCaptureTests(unittest.TestCase):
         self.assertEqual(A.GEMM_REL_TOL, 2e-2)
         self.assertEqual(len(A.RUNTIME_NEGCTLS), 16)
         self.assertEqual(len(A.PLANTED_NEGCTLS), 6)
+        self.assertIn("tools/exl3_lfm3_realprefill_perf_parity_probe.cpp", A.BASELINE_FILES)
+        self.assertIn("exl3_lfm3_realprefill_perf_parity_probe.cpp",
+                      pathlib.Path(PHASE).read_text())
         plan = A.dry_run_plan()
         self.assertEqual(plan["gate"], A.EXPECTED_GATE)
         self.assertTrue(plan["prereg"]["frozen_hashes_ok"], plan["prereg"]["errors"])
@@ -153,8 +157,12 @@ class PrefillGraphCaptureTests(unittest.TestCase):
         self.assertEqual(plan["stages"], ["build", "parity", "planted", "graph", "gate"])
         self.assertEqual(plan["pass_class"], "FUNCTIONAL")
         self.assertFalse(plan["throughput_claims"])
-        self.assertEqual(plan["isolation_boundary"]["scope"], "graph_only")
+        self.assertEqual(plan["gpu_phases"], ["parity", "planted", "graph"])
+        self.assertEqual(plan["isolation_boundary"]["scope"], "parity_planted_graph")
+        self.assertEqual(plan["isolation_boundary"]["phases"], ["parity", "planted", "graph"])
         self.assertEqual(plan["isolation_boundary"]["env_marker"], "EXL3_PREFILL_GRAPH_ISOLATED=1")
+        self.assertTrue(plan["prevalidation_receipt_flow"]["step1"].startswith("--prevalidate"))
+        self.assertTrue(plan["prevalidation_receipt_flow"]["step2"].startswith("--stage all"))
         self.assertEqual(plan["outer_gpu_gate_receipt_role"], A.OUTER_ROLE)
 
     def test_validator_roundtrip_and_negctls(self):
@@ -249,7 +257,7 @@ class PrefillGraphCaptureTests(unittest.TestCase):
             lambda d: d["numeric_parity"]["probe_negctls"]["planted"][0].update(rc=0),
             lambda d: d.update(isolation_verified=False),
             lambda d: d.pop("isolation"),
-            lambda d: d["isolation"].update(phase_scope="graph_and_measure"),
+            lambda d: d["isolation"].update(phase_scope="graph_only"),
             lambda d: d["isolation"].update(cleanup_verified=False),
             lambda d: d["isolation"].update(psi_max=6.0),
             lambda d: d["isolation"].update(window_ack=""),
@@ -266,6 +274,8 @@ class PrefillGraphCaptureTests(unittest.TestCase):
             lambda d: d["doc_citations"].update({"pass": False}),
             lambda d: d["prevalidation"].update(admission_ready=False),
             lambda d: d["prevalidation"].update(compile_mode="lightweight_node3_prevalidation"),
+            lambda d: d["prevalidation"].pop("prereg_sha256"),
+            lambda d: d["prevalidation"].update(prereg_sha256="0" * 64),
             lambda d: d["graph"]["parity"].update(max_rel=float("nan")),
             lambda d: d["graph"]["parity"].update(max_rel=None),
         ]

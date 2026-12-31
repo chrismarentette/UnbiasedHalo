@@ -20,18 +20,28 @@ prevalidation receipt.
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_prefill_graph_capture.py` | `36e12022cfa3da9735b6dd79a457da89c07c2f446e21cdc3771967739aebf44d` |
+| `tools/exl3_lfm3_prefill_graph_capture.py` | `13412aee94bf8e391fddfe54ed8b37c73c2a7be405c13a62855b9a0d38ac444d` |
 | `tools/exl3_lfm3_prefill_graph_capture_probe.cu` | `2312499adb4de4580a0921701cbfd03e99d742e64a5f0be650f709041b70ec35` |
-| `tools/exl3_lfm3_prefill_graph_capture_phase.py` | `874e44b65ff2140ed96d575f11a57add3194c4de9643f86e39c02b75520afca8` |
-| `tools/exl3_lfm3_prefill_graph_capture_prereg.py` | `d03bab013a82d884f31f44e0b951e5e810d59d2859ad86e59ceda2a0b9601b44` |
-| `tools/exl3_lfm3_prefill_graph_capture_prevalidate.py` | `927a4dd0b1352e403e2b3c2f9f8cd8622d2901ab297fc9c2fac1a5dd534f1525` |
-| `tools/test_exl3_lfm3_prefill_graph_capture.py` | `fcab5f0b6b502c2b7d2cbc6c5d877816c33879080347aa586e84272609369430` |
+| `tools/exl3_lfm3_prefill_graph_capture_phase.py` | `e199fd17b4bcb373d7b775250388258ba34e1364b9b66672563d668b93eecada` |
+| `tools/exl3_lfm3_prefill_graph_capture_prereg.py` | `60e958982e924a1244adc4adca2ec587323831fd879b901a221bddfd97bb06f0` |
+| `tools/exl3_lfm3_prefill_graph_capture_prevalidate.py` | `12a67f4237b7da915dd52e5903eaccbe53dc8fad1a1578e89d14131e91186342` |
+| `tools/test_exl3_lfm3_prefill_graph_capture.py` | `3a4d23f157c9dc3a29eb4d9fc6bc71db6bc3945147cc5c1406e0ef044b03dae0` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |
 | `include/strata/prefill/exl3_dense_dispatch.hpp` | `f7b00168bcdb96eee0e91b7697530b2d8c9760866aad1b6b5ea5e11f2d4da70a` |
 | `include/strata/prefill/exl3_integration.hpp` | `46d1365c5ca6af470e49074a9da6bc95fe683dcc478f4da203f7c67b91fdba53` |
+| `include/strata/prefill/exl3_lfm3_model_attach.hpp` | `356f7d68f18ee15b29fc2ef436d116119f50bcafeb6cfd5047addaa059e4f06a` |
+| `include/strata/prefill/exl3_dense_loader_host.hpp` | `204b8c01d6907bb6c0bc1cd5adfcf5b5e748f78074a038bbc1811bc90a171ce6` |
+| `include/strata/prefill/exl3_dense_wiring.hpp` | `0d9181678619bf4fdc986643c61038f2cf4ff0f1c4db20312eebcd9c4f203316` |
+| `include/strata/prefill/exl3_prefill_wiring.hpp` | `ea999eaae80d68dfacbf9a32202a8452de83fbcedb37c0dd081ce399497c79ff` |
+| `include/strata/prefill/exl3_prompt.hpp` | `2dd478b4baa10324e6650ca81de39a707625e22f19c939c5b09902f56628d3a3` |
 | `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `9fcfb27401db1df12dd34a1e3f750fefdfa5276be657b27ac900251ee08f5e38` |
+| `src/prefill/exl3_lfm3_model_attach.cpp` | `4383cdc2316c79b241a98c7c7a3603565fa71733aeecd30f7db534b815526d76` |
+| `src/prefill/exl3_dense_loader_host.cpp` | `aa1ca3550a33390ff51caa42f783c21aa2d1c494053ac51cfd62930d155665e9` |
+| `src/prefill/exl3_dense_wiring.cpp` | `65038984677271f5e3a7bd97568d396f279fc3f2234e2c4fd36ceeedfc1ecebd` |
 | `src/prefill/exl3_dense_dispatch.cpp` | `1be563e5d11e746e15f347d63ea236910431ef1d58fde4164ca0215e699d867b` |
+| `src/prefill/exl3_dense_callsite.cpp` | `d1b03cd99cdad18be61dda5478d60bbdf9a60683eff950253fd4f4f4a6701e1a` |
+| `src/prefill/exl3_prefill_wiring.cpp` | `2545424300dba402eee2a7c1ea936e2a22ad6e6660d7c157fa3bdb6393982bde` |
 | `src/prefill/exl3_integration.cpp` | `137d4c684c3ad55b1b452db627856937ab20d9c67223606e60a23549be2cb2c7` |
 | `src/prefill/exl3_prompt.cpp` | `3964b11540780b72dd5b1b36733ba20346e993a295c8acf3623ae9ecba0fbf77` |
 | `src/core/exl3_loader.cpp` | `7bd7e04dd8d9c3f7ea60278bbe8d44ff036bb64551a862349114855f09e94acd` |
@@ -39,13 +49,25 @@ prevalidation receipt.
 | `src/kernels/exl3_dense_dequant_f16.cu` | `99ef3b05625bd924abc9fa77ef87888816853931de2254de64438a850e55464f` |
 | `src/kernels/exl3_wave32.cu` | `2e97f7491f522c6c9f140297ce9772d38df2d7c28acd792cbfd1d09418ac4511` |
 | `tools/exl3_lfm3_realprefill.py` | `c2f0b75a943d97643cf8ec951ed97191b31871d8435ac21ae1d3cf7ac0756078` |
+| `tools/exl3_lfm3_realprefill_perf_parity_probe.cpp` | `64bff3aec01db40feed333f8c6bd2252b9ed43ff99255208c307d8c8757e6804` |
 | `tools/exl3_lfm3_realprefill_probe.cpp` | `9aa13ec179ef971e349bb829b3af7d52ed54f2f98d6eb2543eccfa327cb744a9` |
 | `docs/EXL3_LFM3_REALPREFILL_PARITY_PREREG.md` | `6d0521ff8e4131b5cda08f12fe3b332b3602a6d7403c92190c395a03d7e821a8` |
 
-PREREG sha256 is bound separately (`prevalidation.prereg_sha256` / live PREREG hash; PREREG does not hash
-itself).  No product/quant/precision code or switch changes: only new harness tools/probe + this doc; the merged
-graphs guards (`hip_graph_guard.hpp`, `exl3_prompt_graph.hpp`), dense dispatch/integration seam, Wave32 dequant
-and the unchanged `30685a` realprefill parity harness are consumed read-only.
+PREREG sha256 is bound separately in the prevalidation receipts as both top-level `prereg_sha256` and
+`scripts.prereg.sha256` (PREREG does not hash itself); the aggregate gate receipt copies it into
+`prevalidation.prereg_sha256` and the validator requires it to equal the live frozen PREREG sha256.
+
+**Actual compiled parity probe provenance (frozen, read-only):** the `parity` phase compiles and runs the
+merged `45513a` parallel perf_parity probe `tools/exl3_lfm3_realprefill_perf_parity_probe.cpp`
+(sha `64bff3aec01db40feed333f8c6bd2252b9ed43ff99255208c307d8c8757e6804`) together with the unchanged `30685a`
+parity tool `tools/exl3_lfm3_realprefill.py`.  That probe is a parallelized variant of the `30685a` probe:
+its `parity_dequant_hook` memcpys a precomputed CPU `w16` cache materialized once in parallel setup (not a
+per-forward device dequant), while emitting the same logits/negctl schema consumed by the `30685a` validator.
+The original `tools/exl3_lfm3_realprefill_probe.cpp` row is kept as reference provenance only (NOT compiled by
+this harness).  The graph probe `tools/exl3_lfm3_prefill_graph_capture_probe.cu` is the new capture/replay
+probe.  No product/quant/precision code or switch changes: only new harness tools/probe + this doc; the merged
+graph guards (`hip_graph_guard.hpp`, `exl3_prompt_graph.hpp`), dense dispatch/integration seam, Wave32 dequant
+and the unchanged `30685a` tool / `45513a` perf_parity probe are consumed read-only.
 
 ## 2. Frozen fixed prompt / selection / harness design
 
@@ -55,7 +77,8 @@ and the unchanged `30685a` realprefill parity harness are consumed read-only.
   `parity_tokens=5`, `replay_repeats=8` (frozen; selection manifest `version 1` + `prompt 597 5205 302 3980 355`
   + ordered `matrix <name>` rows).  Numeric token/logit parity is owned unchanged by the `30685a` tool
   (`token_parity` OR `logits_rel <= 1e-3`, both arms finite, repeat bitwise, dequant-once counters,
-  `scheduled_rows >= 1`).
+  `scheduled_rows >= 1`), driven by the frozen `45513a` parallel perf_parity probe (precomputed CPU w16 cache
+  hook; read-only provenance above).
 - **Canonical pack (NO downloads, read-only):** on node2 the existing W1
   `/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack` (143 expected LFM3 dense
   EXL3 matrices); on node3 prevalidation the deterministic synthetic LFM3 fixture from
@@ -92,6 +115,11 @@ and the unchanged `30685a` realprefill parity harness are consumed read-only.
   every planned chunk <= 4096 and the actual captured node count <= 4096 fail-closed.
 - **Pass class:** **FUNCTIONAL** (deterministic graph capture/replay correctness; `throughput_claims: false`;
   NO GPU utilization floor enforced, no tok/s claim; isolation/PSI/MemAvail/elapsed recorded).
+- **Isolation scope:** ONE driver-owned node2 test-mode enter + node1 HUD stop wraps the FULL GPU span
+  `parity` + `planted` + `graph` (parity GPU forward and planted binaries execute GPU work, including
+  `bad_geometry_dequant` allocations/dequant); `phase_scope="parity_planted_graph"`, enter before parity and
+  cleanup exit/HUD restore in `finally` after graph.  `build` (node2 BUILD slot) and `gate` assembly run
+  outside isolation.
 
 ## 3. Frozen numeric / invariant gates (NEVER relaxed; fix lands in code)
 
@@ -108,10 +136,10 @@ and the unchanged `30685a` realprefill parity harness are consumed read-only.
   `scheduled_blobs_ok == true`, `setup.prepare_zone_ok == true`, `setup.scheduled_blobs_resolved == M`,
   `pointer_stability_verified == true`, hook counters `eager 2*M/2*M`, `capture M/M`, `replay 0/0`,
   `parity.dequant_once == true`, per-matrix-per-pass dequant/gemm == 1.
-- **Numeric token/logit parity (unchanged 30685a gate embedded as `numeric_parity`):** `executed == true`;
-  both arms finite; `repeat_bitwise == true`; accept = `token_parity == true` OR `logits_rel <= 1e-3`
-  (falsy-zero safe); `dequant_calls == gemm_calls == expected_matrices`; `scheduled_rows >= 1`;
-  30685a runtime (13) + planted (4 rc=1) negctls all pass; pack sha matches.
+- **Numeric token/logit parity (unchanged 30685a tool; frozen 45513a parallel perf_parity probe):**
+  `executed == true`; both arms finite; `repeat_bitwise == true`; accept = `token_parity == true` OR
+  `logits_rel <= 1e-3` (falsy-zero safe); `dequant_calls == gemm_calls == expected_matrices`;
+  `scheduled_rows >= 1`; 30685a runtime (13) + planted (4 rc=1) negctls all pass; pack sha matches.
 - **Fail-closed negctls (named):**
   - 16 graph-probe runtime cases, each refused inside the probe: `missing_pack`, `truncated_pack`,
     `missing_selection`, `empty_selection`, `duplicate_selection`, `bad_prompt_token`, `missing_matrix`,
@@ -125,7 +153,8 @@ and the unchanged `30685a` realprefill parity harness are consumed read-only.
     `STRATA_NEGCTL_EXL3_LFM3_PREFILL_GRAPH_SKIP_NODE_GUARD`,
     `STRATA_NEGCTL_EXL3_LFM3_PREFILL_GRAPH_SKIP_REPLAY_BITWISE`,
     `STRATA_NEGCTL_EXL3_LFM3_PREFILL_GRAPH_SKIP_GRAPH_PARITY`.
-  - plus the 4 unchanged `30685a` parity planted binaries, each **rc=1**.
+  - plus the 4 parity planted macro binaries (30685a macro set compiled into the frozen 45513a perf_parity
+    probe), each **rc=1**.
 - **Switches / docs:** `python3 tools/check_switches.py .` PASS **852 registered == 852 literal reads, ceiling
   852, zero new env switches** (probe/benchmark CLI/env-free tooling outside include/src/frontend); doc citations
   PASS.
@@ -187,40 +216,54 @@ weights/downloads on node3; no real-model quality/perf claim.
 - `numeric_parity`: the 30685a `prefill` section (unchanged acceptance `token_parity` OR `logits_rel <= 1e-3`,
   repeat bitwise, finite, dequant-once counters, scheduled_rows>=1, 13 runtime + 4 planted rc=1 negctls) plus
   `pack_sha256 == rec.pack_sha256`.
-- `isolation_verified:true` + `isolation:{driver_owned:true, phase_scope:"graph_only", isolation_verified,
-  cleanup_verified, hud_paused, hud_restored, targets_clear all true, enter_rc/status_rc/hud_stop_rc/exit_rc/
-  hud_start_rc ==0, stopped_services:[...], psi_max<=5.0, window_ack, utc}`;
+- `isolation_verified:true` + `isolation:{driver_owned:true, phase_scope:"parity_planted_graph" (full GPU span
+  parity+planted+graph in one enter/exit), isolation_verified, cleanup_verified, hud_paused, hud_restored,
+  targets_clear all true, enter_rc/status_rc/hud_stop_rc/exit_rc/hud_start_rc ==0, stopped_services:[...],
+  psi_max<=5.0, window_ack, utc}`;
   `gpu_gate_receipt:{exit_code:0, samples_n>=1, psi_mem_avg10_max<=5.0, mem_available_min_gib>=2.0}` (NO GPU
   floor requirement for FUNCTIONAL); `switches:{pass:true, registered:852, ceiling:852}`;
   `doc_citations:{pass:true}`; `prevalidation:{ok:true, admission_ready:true, compile_mode:"full_compile",
-  script_sha256:<64hex>}`; `outer_gpu_gate_receipt:"exl3-lfm3-prefill-graph-capture--driver-all.json"` +
+  script_sha256:<64hex>, prereg_sha256:<64hex == live frozen PREREG sha256>}`;
+  `outer_gpu_gate_receipt:"exl3-lfm3-prefill-graph-capture--driver-all.json"` +
   `outer_gpu_gate_receipt_role:"non_measured_outer_wrapper_build_plus_functional_not_floor_gated"`.
 - Validator is falsy-zero safe (`max_rel == 0.0`, `logits_rel == 0.0` accepted) and refuses NaN/Inf/negative/
   threshold exceedance, wrong node caps/counters/hooks, non-bit-identical flags, missing/extra named negctls,
-  stale/mismatched shas, non-full_compile admission, PSI/mem failures, missing/present isolation fields, and bad
-  outer receipt name/role.
+  stale/mismatched shas (including PREREG sha), non-full_compile admission, PSI/mem failures, missing/present
+  isolation fields (scope must be `parity_planted_graph`), and bad outer receipt name/role.
 
-## 6. One-command scripted pass + prevalidation plan
+## 6. Frozen scripted two-step pass + prevalidation plan
+
+Two-step receipt flow (frozen; enforced fail-closed by the driver):
+
+1. **Step 1 — full_compile prevalidation** (node2 BUILD/GPU slot, same `--gate-out`):
+   `python3 <NODE2_ROOT>/tools/exl3_lfm3_prefill_graph_capture_prereg.py --window-ack <GO-id> --prevalidate --gate-out ~/scratch/house/node2-gpu-gates`
+   runs `build` outside isolation, then `parity`+`planted`+`graph` inside ONE driver-owned isolation window,
+   and writes `~/scratch/house/node2-gpu-gates/prevalidation_receipt.json`
+   (`compile_mode:"full_compile"`, `ok:true`, `admission_ready:true`, `script_sha256`,
+   `prereg_sha256` = frozen PREREG sha).
+2. **Step 2 — gate pass** (node2, same `--gate-out`; auto-resolves `<gate-out>/prevalidation_receipt.json`, or
+   pass `--prevalidation-receipt <path>` explicitly; refuses fail-closed if missing):
 
 ```bash
-ssh node2 'timeout --kill-after=5 2400 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 2100 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-lfm3-prefill-graph-capture --phase driver-all --out ~/scratch/house/node2-gpu-gates -- python3 <NODE2_ROOT>/tools/exl3_lfm3_prefill_graph_capture_prereg.py --window-ack <GO-id> --stage all --work /tmp/exl3_lfm3_prefill_graph_capture_node2 --gate-out ~/scratch/house/node2-gpu-gates'
+ssh node2 'timeout --kill-after=5 2400 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 2100 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-lfm3-prefill-graph-capture --phase driver-all --out ~/scratch/house/node2-gpu-gates -- python3 <NODE2_ROOT>/tools/exl3_lfm3_prefill_graph_capture_prereg.py --window-ack <GO-id> --stage all --work /tmp/exl3_lfm3_prefill_graph_capture_node2 --gate-out ~/scratch/house/node2-gpu-gates --prevalidation-receipt ~/scratch/house/node2-gpu-gates/prevalidation_receipt.json'
 ```
 
-- Driver phases: `build` (parallel pinned-SDK hipcc gfx1151 graph probe + 6 planted binaries + g++ 30685a
-  parity probe + 4 parity planted binaries, outside isolation) -> `parity` (unchanged 30685a real-pack parity
-  tool; freezes selection) -> `planted` (6 graph + 4 parity planted binaries each rc=1; outside isolation) ->
-  `graph` (driver-owned clean FUNCTIONAL isolation boundary: enter/HUD-stop -> graph capture/replay probe ->
-  exit/HUD-start; eager->replay bitwise, replay repeat bitwise, node guard, negctls) -> `gate` (aggregate
-  receipt validated fail-closed).
+- Driver phases: `build` (parallel pinned-SDK hipcc gfx1151 graph probe + 6 planted binaries + g++ frozen
+  45513a parallel perf_parity probe + 4 parity planted binaries, outside isolation) -> GPU isolation span ENTER
+  -> `parity` (unchanged 30685a tool + frozen 45513a perf_parity probe; freezes selection) -> `planted`
+  (6 graph + 4 parity planted binaries each rc=1) -> `graph` (graph capture/replay probe) -> GPU isolation span
+  EXIT/HUD restore -> `gate` (aggregate receipt validated fail-closed).  `phase_scope="parity_planted_graph"`
+  covers the whole GPU span in one enter/exit.
 - Node3 light prevalidation (NO GPU/real weights/heavy compile):
   `python3 tools/exl3_lfm3_prefill_graph_capture_prevalidate.py` writes script-sha-keyed receipt under
   `~/scratch/unbiased-halo/1082f7-lfm3-prefill-graph-capture/prevalidation/` + `~/house/receipts/prevalidation/`
-  (`compile_mode:"lightweight_node3_prevalidation"`, `admission_ready:false`, `pass_class:"FUNCTIONAL"`).
-  Evidence: py_compile, unittest zero skips, switches 852, doc citations, frozen PREREG hashes (21 rows),
-  fixture determinism + selection, aggregate/probe receipt round-trip + falsy-zero + mutations, missing/
-  truncated pack refusal, `hipcc_compile_only` auto-local via `hipcc-prep-check.py --machine ""`, pinned
-  `sdk_fields` + runtime-resolved libhipblas negctl, parallel setup `setup_s`/`threads`.  Only the node2
-  BUILD-slot driver `--prevalidate` emits `compile_mode:"full_compile"`, `admission_ready:true`.
+  (`compile_mode:"lightweight_node3_prevalidation"`, `admission_ready:false`, `pass_class:"FUNCTIONAL"`,
+  top-level `prereg_sha256` + `scripts.prereg.sha256`).  Evidence: py_compile, unittest zero skips, switches
+  852, doc citations, frozen PREREG hashes (32 rows incl. actual 45513a perf_parity probe), fixture determinism
+  + selection, aggregate/probe receipt round-trip + falsy-zero + mutations, missing/truncated pack refusal,
+  `hipcc_compile_only` auto-local via `hipcc-prep-check.py --machine ""`, pinned `sdk_fields` +
+  runtime-resolved libhipblas negctl, parallel setup `setup_s`/`threads`.  Only the node2 BUILD-slot driver
+  `--prevalidate` emits `compile_mode:"full_compile"`, `admission_ready:true`.
 - Resource safety: host/Python checks + synthetic fixture only; gfx1151 probe runs in the coordinator's approved
   node2 window (clean/isolation, no downloads/real-weight mutation); abort on PSI memory avg10 >5.0 or
   MemAvailable <2.0 GiB (SIGTERM then SIGKILL process group); teardown `/tmp/exl3_lfm3_prefill_graph_capture_*`
