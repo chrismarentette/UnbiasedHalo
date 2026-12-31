@@ -223,7 +223,8 @@ def schema_missing_fields(required_fields, block, where: str) -> list[str]:
     """Fail-closed required-field check driven by the single schema source above."""
     if not isinstance(block, dict):
         return [f"{where} missing/not an object"]
-    return [f"{where} missing required field {k}" for k in required_fields if k not in block]
+    return [f"{where} missing required field {k}"
+            for k in required_fields if k not in block or block.get(k) is None]
 
 
 def schema_block_missing_fields(block, required_fields, nested_required, where: str) -> list[str]:

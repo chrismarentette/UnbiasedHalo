@@ -57,7 +57,7 @@ overlapping output rows (no conflation). Node budget guard 4096/8192 on all 4 sh
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` | `5798d4e6690efb61fdf6093b60c2191bced1e709c0154fc36d6df530e85d55b9` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20.py` | `97c17d89206ff31061895e136a12eefed919313f587a415503d4009e1a251ecd` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_probe.cu` | `a43e73c5188eaabf1a54021880b04f3f0e612082a649182212ba5c3f1b704505` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_phase.py` | `9690c5249c7bb9353dad83b1bcbba45db56ca4f1c9877ce924ff7d51e4d63929` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r20_prereg.py` | `6befdba453084f06b839751d4114d1cf3f654dab8f5568dcec7e4812b48c9a57` |
