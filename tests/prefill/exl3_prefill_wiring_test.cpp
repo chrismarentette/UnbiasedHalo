@@ -295,8 +295,11 @@ void test_seams_dispatch_hooks() {
                   err.find("scheduled device blob") != std::string::npos,
               "thin scheduled device blob fails closed [" + err + "]");
         // Seam argument guard: unsupported seam enum value fails closed (single production seam).
+        SeamBuffers b_seam;
+        init_seam_buffers(b_seam, 3, N, F);
+        Exl3SeamRun r_seam = make_run(mixed, 1, 3, b_seam, N, F);
         err.clear();
-        check(!dispatch_exl3_prefill_seam(static_cast<Exl3PrefillSeam>(99), host, ops, run, nullptr, err) &&
+        check(!dispatch_exl3_prefill_seam(static_cast<Exl3PrefillSeam>(99), host, ops, r_seam, nullptr, err) &&
                   err.find("unsupported EXL3 prefill seam") != std::string::npos,
               "unsupported EXL3 seam fails closed [" + err + "]");
     }
