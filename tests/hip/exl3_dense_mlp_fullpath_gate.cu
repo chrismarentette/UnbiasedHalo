@@ -413,7 +413,8 @@ int main(int argc, char** argv) {
               << ",\n \"matrices\": 3,\n \"chunks\": " << chunks << ",\n \"dequant_calls\": "
               << measured_deq << ",\n \"gemm_calls\": " << measured_gemm
               << ",\n \"repeat_bitwise\": " << (measured_repeat ? "true" : "false")
-              << ",\n \"device_threshold\": 0.005,\n \"negctls\": " << measured_negctls << "\n}\n";
+              << ",\n \"device_threshold\": 0.005,\n \"negctls\": " << measured_negctls
+              << ",\n \"negctls_ok\": " << (measured_negctls == 4 ? "true" : "false") << "\n}\n";
         }
     }
     if (stream) { hipError_t e = hipStreamDestroy(stream); (void) e; }

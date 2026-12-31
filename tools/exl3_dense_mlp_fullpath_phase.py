@@ -70,10 +70,14 @@ def device_tiny(a):
     try: raw = json.loads(rawp.read_text())
     except Exception: raw = {}
     ok = (rc == 0 and raw.get("ok") is True and raw.get("failed") == 0 and int(raw.get("checks", 0)) > 0)
+    neg_ct = raw.get("negctls", 0)
+    neg_ok = raw.get("negctls_ok") is True and isinstance(neg_ct, int) and neg_ct >= 4
+    ok = ok and neg_ok
     rec = {"ok": bool(ok), "rc": rc, "raw": raw, "device": {
         "ok": bool(ok), "max_rel": raw.get("max_rel"), "repeat_bitwise": raw.get("repeat_bitwise"),
         "matrices": raw.get("matrices"), "chunks": raw.get("chunks"),
-        "dequant_calls": raw.get("dequant_calls"), "gemm_calls": raw.get("gemm_calls")}, "utc": now()}
+        "dequant_calls": raw.get("dequant_calls"), "gemm_calls": raw.get("gemm_calls"),
+        "negctls": neg_ct, "negctls_ok": neg_ok}, "utc": now()}
     write_json(out / "device_phase.json", rec)
     print(json.dumps({"phase": "device-tiny", "ok": ok, "rc": rc}))
     return 0 if ok else 1

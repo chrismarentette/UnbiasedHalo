@@ -4,12 +4,13 @@ Status: **FROZEN PREREG for implementation card `bc7a5a` (exl3-dense-mlp-fullpat
 (light edits only, NO node3 compile); NOT RUN on node2 (BUILD/GPU/prevalidation later).**  Branch
 `feat/bc7a5a-mlp-fullpath-impl` off main `382e7ef58` (includes spec/PREREG `d5ded95dc`); worktree
 `/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl`; scratch
-`/home/ctmar/scratch/unbiased-halo/bc7a5a-mlp-fullpath-impl`.  No `.codegraph/` (targeted `rg`/reads).  This card
-delivers spec (`docs/EXL3_DENSE_MLP_FULLPATH_SPEC.md`), this PREREG draft, and prep driver/prevalidation
-(`tools/exl3_dense_mlp_fullpath.py`, `tools/test_exl3_dense_mlp_fullpath.py`); all code/test/device/real-pack gates
-below are **frozen criteria for the follow-up implementation card**, not claims of this prep card.
+`/home/ctmar/scratch/unbiased-halo/bc7a5a-mlp-fullpath-impl`.  No `.codegraph/` (targeted `rg`/reads).  This card implements the
+dense-EXL3 MLP full-path integration per `docs/EXL3_DENSE_MLP_FULLPATH_SPEC.md` (loader host + scheduled/device blobs,
+device dequant-once hook, prefill scheduled-blob wiring, host/device tests, named/planted negctls, frozen gate
+driver); all code/test/device/real-pack gates below are frozen criteria for node2 BUILD/GPU admission, not claims
+of node2 execution on node3.
 
-## 1. Frozen baseline source identity (5185101ab)
+## 1. Frozen implementation source identity (bc7a5a @554831a25->clean rework table, one row per file)
 
 | File | sha256 |
 |---|---|
@@ -21,46 +22,20 @@ below are **frozen criteria for the follow-up implementation card**, not claims 
 | `tests/prefill/exl3_dense_callsite_test.cpp` | `4b7064b2e30288bff507bfce19fcb0e9b93b77bc7338ea82f0fc06bf82337053` |
 | `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
 | `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
-| `tools/exl3_dense_mlp_fullpath.py` | `84064a037718464f4f39c47d0222762d3d6f2844e47b83ce6d8de185ba28c99b` |
-| `tools/test_exl3_dense_mlp_fullpath.py` | `7f3eba73901f81730d39495416d68259def87e9f4394713e622e56bfcbc7e81f` |
-| `include/strata/prefill/exl3_dense_loader_host.hpp` | `1724de26f1847691f5e428e81167dba17bfa805ab208b8e2c3053e236d4e5f97` |
-| `src/prefill/exl3_dense_loader_host.cpp` | `de87a994797c0474ad4a06fca7212e495a281bbe99f2118c8b2640680acd7c5a` |
-| `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `62126f8f47129206518dbd4e810cdd383f51ea2046277d18c19e9cbcaf93dac7` |
-| `src/kernels/exl3_dense_dequant_f16.cu` | `49021390bc565bfe0b961f6c297f00ef61a8a9f222c8a1337751063730be3878` |
-| `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `328fb2c03ea18fd38211c2a0ec6b054c6df15f84814d9b769130f3ccbcb7dbea` |
-| `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `ba08337b24c7cc5525ad256f98ff63f85df69e116016efed8bb677956fa51c93` |
-| `tools/exl3_dense_mlp_fullpath_phase.py` | `55d20d99dd4cad2e697623f11149089037824121a00aaf983f98c75da7a21986` |
-| `tools/exl3_dense_mlp_fullpath_prereg.py` | `99f7e4c83b0bd2d83ded01ec2a56778961bf25b8b7a6ad76373e1f5cd7649ccc` |
-| `include/strata/prefill/exl3_dense_wiring.hpp` | `0d9181678619bf4fdc986643c61038f2cf4ff0f1c4db20312eebcd9c4f203316` |
-| `src/prefill/exl3_dense_wiring.cpp` | `65038984677271f5e3a7bd97568d396f279fc3f2234e2c4fd36ceeedfc1ecebd` |
-| `include/strata/prefill/exl3_dense_callsite.hpp` | `0909a1914c4371a9eadd815042e1559960229ba7f04969d7782d53bd673355a5` |
-| `src/prefill/exl3_dense_callsite.cpp` | `1bccc91056014a251c2886e41463a683dc1e111a7262ac25642998a74bcb7b4b` |
-| `src/prefill/prefill.cpp` | `bcad00fe516993987f6481ae78a4a98aeb58e31a2a75696149e4c11c7dc9214d` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `4b7064b2e30288bff507bfce19fcb0e9b93b77bc7338ea82f0fc06bf82337053` |
-| `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
-| `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
-| `tools/exl3_dense_mlp_fullpath.py` | `84064a037718464f4f39c47d0222762d3d6f2844e47b83ce6d8de185ba28c99b` |
-| `tools/test_exl3_dense_mlp_fullpath.py` | `7f3eba73901f81730d39495416d68259def87e9f4394713e622e56bfcbc7e81f` |
+| `tools/exl3_dense_mlp_fullpath.py` | `9b507d212b2e4113f44773cda93d48e1d395bf0b31d3258c51731e2f655fae26` |
+| `tools/test_exl3_dense_mlp_fullpath.py` | `b56fea3101dbb67aaf0bcada678fa7a494011a7059877a240e6b712a5b72f041` |
 | `include/strata/prefill/exl3_dense_loader_host.hpp` | `204b8c01d6907bb6c0bc1cd5adfcf5b5e748f78074a038bbc1811bc90a171ce6` |
 | `src/prefill/exl3_dense_loader_host.cpp` | `3f3e24327f4d31181bf26752fe7cbe845499624486a5d7af0d3b05ee5005f61c` |
 | `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `62126f8f47129206518dbd4e810cdd383f51ea2046277d18c19e9cbcaf93dac7` |
 | `src/kernels/exl3_dense_dequant_f16.cu` | `49021390bc565bfe0b961f6c297f00ef61a8a9f222c8a1337751063730be3878` |
 | `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `a80144f60c108ab2ae6892eed2ac8454becd995372b53f77b4cc129eb0c5da4c` |
-| `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `81cb768adea5d4b49d35a6848764e81dec2f14e4aee811e00e3d13331e4de628` |
-| `tools/exl3_dense_mlp_fullpath_phase.py` | `fdc4e7ff83edd07805d85bb9a7fac5a5a40badfb629b4b52577f8327814533e9` |
+| `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `d514ee40edfb20e6fb60fdb57b39d4f1c2cabc03126d0e0d237eb130b04b7edf` |
+| `tools/exl3_dense_mlp_fullpath_phase.py` | `406c81f9e5530dc27b7a6cc177211e5a6f17a1f42d5aade4768fa30755c73fc0` |
 | `tools/exl3_dense_mlp_fullpath_prereg.py` | `6de5f3ea3372987e91725ef576ef27b8f7ed6db2b3b6c3edf111b95747d3928b` |
 | `tools/exl3_dense_lfm3_subset.py` | `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97` |
 | `tools/exl3_dense_lfm3_subset_probe.cpp` | `87fd915b01f9b2281934e4036535e114f6a47f8975a45a7a9d6ed4834e2d5b77` |
 | `tools/test_exl3_dense_lfm3_subset.py` | `70bd7a95a145add88b2096377904ceb3545a36e2458409f5837a2223bab9d159` |
 | `tools/exl3_dense_lfm3_subset_prevalidate.py` | `6c322551abfc1ca10180f2b2ee9377cebb0176f239ef5e081f01e7ea26ce01a9` |
-
-Implementation files delivered (see table above): `include/strata/prefill/exl3_dense_loader_host.hpp`,
-`src/prefill/exl3_dense_loader_host.cpp`, `include/strata/kernels/exl3_dense_dequant_f16.hpp`,
-`src/kernels/exl3_dense_dequant_f16.cu`, `tests/prefill/exl3_dense_mlp_fullpath_test.cpp`,
-`tests/hip/exl3_dense_mlp_fullpath_gate.cu`, `tools/exl3_dense_mlp_fullpath_phase.py`,
-`tools/exl3_dense_mlp_fullpath_prereg.py`; `src/prefill/prefill.cpp` passes loader-host `scheduled_dense_blob` into
-`try_dispatch_dense_callsite`; `src/prefill/exl3_dense_callsite.cpp` accepts FULLPATH planted macro aliases; device
-hook `src/kernels/exl3_dense_dequant_f16.cu` implements Wave32 + Hadamard finish into FP16 engine row layout.
 
 ## 2. Frozen thresholds / invariants (NEVER relaxed; fix lands in code)
 
@@ -125,15 +100,15 @@ hook `src/kernels/exl3_dense_dequant_f16.cu` implements Wave32 + Hadamard finish
 
 ## 3. Prevalidation plan (implementation admission requires full_compile)
 
-- Prep (this card, lightweight node3): `python3 tools/exl3_dense_mlp_fullpath.py --phase dry-run` (frozen plan +
-  baseline sha256s) and `--phase prevalidate` (py_compile + `tools/test_exl3_dense_mlp_fullpath.py` zero skips +
-  switches 852==852 + doc citations + spec/PREREG present + **baseline file sha256 equality against this
-  PREREG §1 frozen table (non-tautological; drift refused)** + synthetic gate receipt round-trip + falsy-zero
-  `max_rel=0.0` + multi-matrix subset acceptance + truncated/missing-field/threshold/named-negctl/PSI/admission/
-  non-EXL3-bit-identical/counter-unit/baseline-mismatch negctls;
-  writes script-sha-keyed **prep** receipt under `<scratch>/prevalidation/` and `~/house/receipts/prevalidation/`
-  with `compile_mode=lightweight_node3_prep_validation`, `implementation_status=spec_only`,
-  `admission_ready=false`).
+- Prep validator (from prep card): `--phase dry-run` prints plan/baseline sha256s; `--phase prevalidate` runs
+  py_compile + prep unit tests + switches 852 + doc citations + non-tautological PREREG §1 hash equality +
+  synthetic gate receipt round-trip/falsy-zero/multi-matrix/named-negctl/device-negctl negctls (writes a
+  `spec_only`/non-admission prep receipt keyed to its own sha).
+- Implementation prevalidation (node2 CPU BUILD slot): `tools/exl3_dense_mlp_fullpath_prereg.py --prevalidate`
+  runs build (host fullpath test + 8 planted negctls + subset probe + hipcc gfx1151 device gate), host-parity,
+  device-tiny, driver+subset unit tests, prep synthetic checks, switches/docs and writes `prevalidation_receipt.json`
+  (`compile_mode=full_compile`, `ok=true`, `admission_ready=true`, driver `script_sha256`); `--stage all` loads
+  `--prevalidation-receipt` or `<gate-out>/prevalidation_receipt.json` and fails closed if missing/invalid.
 - Implementation card (node2 CPU BUILD slot, parallel `BUILD_JOBS=30`): compile host full-path test + planted
   negctls + loader host/probe + device tiny gate; run unit tests/switches/docs/dry-run/synthetic round-trip; write
   fresh **`compile_mode=full_compile`, `ok=true`, `admission_ready=true`** script-sha-keyed receipt AND include it in
@@ -144,8 +119,8 @@ hook `src/kernels/exl3_dense_dequant_f16.cu` implements Wave32 + Hadamard finish
   outer `exl3-dense-mlp-fullpath--driver-all.json` receipt as `gpu_gate_receipt` (no filename collision with inner
   `--phase gate`).  Prep driver
   `--phase gate --receipt <json>` validates the aggregate receipt fail-closed (host/device/real-subset thresholds,
-  dequant-once, non-EXL3 bit-identical, fail-closed negctls, switches 852, doc citations, prevalidation
-  full_compile/admission_ready, gpu_gate exit/samples/PSI/mem).
+  dequant-once, repeat bitwise, device negctls>=4/negctls_ok, non-EXL3 bit-identical, named fail-closed negctls,
+  switches 852, doc citations, prevalidation full_compile/admission_ready, gpu_gate exit/samples/PSI/mem).
 
 ## 4. One-command scripted pass template (implementation card; GO + window required)
 
@@ -164,8 +139,7 @@ Host/CPU parity + tiny synthetic device gate only; no weights/model downloads, n
 outside approved window procedure.  Preflight/monitor abort if PSI memory avg10 >5.0 or MemAvailable <2.0 GiB
 (SIGTERM then SIGKILL phase process group).  FUTURE node2 phases follow goal-loop BUILD vs MEASURE separation
 (build/prebuild outside measurement or declared BUILD; measured parity clean/exclusive; one arm/window where device);
-teardown `/tmp/exl3_dense_mlp_fullpath_*` unless `--keep-work`; receipts under `--gate-out`.  No node2 GPU/perf claim is
-made by this prep card.
+teardown `/tmp/exl3_dense_mlp_fullpath_*` unless `--keep-work`; receipts under `--gate-out`.  No node2 GPU/perf claim is made by this card.
 
 
 ## 6. bc7a5a rework notes (cold review fixes)
