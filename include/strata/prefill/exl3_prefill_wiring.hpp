@@ -8,8 +8,9 @@
 //   * Exl3PrefillHost: attached to Prefill with set_exl3_prefill(); default-off.  Supplies the layer eligibility
 //     predicate plus the loader resolve_expert and kernel dequant_expert_f16 hooks.
 //   * Exl3EngineOps: the engine's existing FP16 GEMM / swiglu_interleaved callbacks, wrapped for the prompt hooks.
-//   * dispatch_exl3_prefill_seam(): called from prefill.cpp at the per-expert compute seam and the F16A
-//     small-expert fallback branch; validates the v8 record/layout/geometry and calls run_exl3_prompt_expert().
+//   * dispatch_exl3_prefill_seam(): called from prefill.cpp at the per-expert compute seam; validates the v8
+//     record/layout/geometry/scheduled blob and calls run_exl3_prompt_expert().  (The F16A small-expert branch
+//     is not wired: EXL3 layers force the fused/F16A path off; a future hybrid must add that seam explicitly.)
 //   * validate_exl3_prefill_host(): refuses mixed-v8 peer mode / uniform cache open through the merged
 //     peer_refusal_reason() / v8_uniform_cache_open_verdict() policy and fails closed on missing/thin hooks.
 //
@@ -19,7 +20,6 @@
 //   -DSTRATA_NEGCTL_EXL3_PREFILL_ALLOW_MIXED_PEER     (allows peer mode on non-uniform v8)
 //   -DSTRATA_NEGCTL_EXL3_PREFILL_ALLOW_UNIFORM_CACHE  (allows uniform ExpertCache::open on mixed v8)
 //   -DSTRATA_NEGCTL_EXL3_PREFILL_SKIP_HOOK_CHECK      (accepts missing layer/resolve/dequant hooks)
-//   -DSTRATA_NEGCTL_EXL3_PREFILL_SKIP_F16A_SEAM       (leaves the F16A small-expert branch unwired/no-op)
 #pragma once
 
 #include <cstddef>
@@ -81,10 +81,12 @@ struct Exl3EngineOps {
                                void* stream) = nullptr;
 };
 
-/// The two prefill.cpp call sites wired through this seam.
+/// The prefill.cpp call site wired through this seam.  Only the per-expert FP16 compute seam is production-reachable:
+/// EXL3 layers force the fused/F16A path off in prefill.cpp, so the F16A small-expert fallback branch (which lives
+/// inside the fused block) is intentionally NOT claimed as an EXL3 dispatch seam here; a future EXL3 F16A hybrid
+/// must add and test that seam explicitly.
 enum class Exl3PrefillSeam {
     PerExpertCompute = 0,   ///< per-expert FP16 compute seam (non-MMQ branch in prefill.cpp)
-    F16ASmallExpert = 1,    ///< F16A small-expert fallback branch (baseline Gemm::f16 rerun)
 };
 
 /// One seam invocation's buffers (all row-contiguous engine buffers, matching PromptRun).
@@ -129,9 +131,8 @@ bool validate_exl3_prefill_scheduling(const Exl3PrefillLayerBinding& binding, bo
                                       uint64_t engine_layer_blob_bytes, bool uniform_cache_open, std::string& err);
 
 /// Dispatches one expert through the merged run_exl3_prompt_expert() contract at the named seam.  Validates the
-/// authoritative per-expert v8 record/layout (memoized once per immutable binding), geometry, scheduled-blob size,
-/// seam-row bounds and scratch fit before calling hooks.  F16ASmallExpert requires 33..63 routed rows (the prefill
-/// F16A hybrid's window); PerExpertCompute accepts any non-negative routed count (zero does no work).
+/// authoritative per-expert v8 record/layout (memoized once per immutable binding), geometry, scheduled-blob size
+/// and scratch fit before calling hooks.  PerExpertCompute accepts any non-negative routed count (zero does no work).
 bool dispatch_exl3_prefill_seam(Exl3PrefillSeam seam, const Exl3PrefillHost& host, const Exl3EngineOps& ops,
                                 const Exl3SeamRun& run, PromptRunStats* stats, std::string& err);
 

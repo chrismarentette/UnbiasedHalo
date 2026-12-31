@@ -9,7 +9,6 @@
 //   -DSTRATA_NEGCTL_EXL3_PREFILL_ALLOW_MIXED_PEER     (peer mode allowed on mixed v8)
 //   -DSTRATA_NEGCTL_EXL3_PREFILL_ALLOW_UNIFORM_CACHE  (uniform cache open allowed on mixed v8)
 //   -DSTRATA_NEGCTL_EXL3_PREFILL_SKIP_HOOK_CHECK      (missing hooks accepted)
-//   -DSTRATA_NEGCTL_EXL3_PREFILL_SKIP_F16A_SEAM       (F16A small-expert seam left unwired/no-op)
 #include "strata/exl3_loader.hpp"
 #include "strata/prefill/exl3_integration.hpp"
 #include "strata/prefill/exl3_prefill_wiring.hpp"
@@ -259,55 +258,8 @@ void test_seams_dispatch_hooks() {
         check(nonzero, "per-expert seam wrote FP32 down_acc output for expert " + std::to_string(e));
     }
 
-    // F16A small-expert fallback seam (33..63 rows): same hook contract, same output bits as per-expert seam.
+    // Scheduled device blob is honored explicitly (bridge resolver not called) and must cover the v8 record.
     {
-        cpu_ctx.resolve_calls = cpu_ctx.dequant_calls = cpu_ctx.gemm_calls = cpu_ctx.swiglu_calls = 0;
-        t.resolve_calls = 0;
-        t.resolved_experts.clear();
-        SeamBuffers b_f16, b_ref;
-        init_seam_buffers(b_f16, 40, N, F);
-        init_seam_buffers(b_ref, 40, N, F);
-        Exl3SeamRun r_f16 = make_run(mixed, 1, 40, b_f16, N, F);
-        PromptRunStats st_f16;
-        err.clear();
-        check(dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, ops, r_f16, &st_f16, err),
-              "F16A small seam dispatches expert 1 [" + err + "]");
-        check(t.resolve_calls == 1 && t.last_expert == 1 && st_f16.dequant_calls == 1 && st_f16.gemm_calls == 2 &&
-                  st_f16.swiglu_calls == 1 && st_f16.routed_rows == 40 && cpu_ctx.dequant_calls == 1 &&
-                  cpu_ctx.gemm_calls == 2 && cpu_ctx.swiglu_calls == 1,
-              "F16A small seam hook counts + authoritative expert blob");
-        cpu_ctx.dequant_calls = cpu_ctx.gemm_calls = cpu_ctx.swiglu_calls = 0;
-        Exl3SeamRun r_ref = make_run(mixed, 1, 40, b_ref, N, F);
-        PromptRunStats st_ref;
-        check(dispatch_exl3_prefill_seam(Exl3PrefillSeam::PerExpertCompute, host, ops, r_ref, &st_ref, err),
-              "per-expert seam reference run for F16A compare [" + err + "]");
-        check(b_f16.down_acc.size() == b_ref.down_acc.size() &&
-                  std::memcmp(b_f16.down_acc.data(), b_ref.down_acc.data(), b_f16.down_acc.size() * sizeof(float)) == 0,
-              "F16A small seam output is bitwise identical to per-expert seam");
-
-        // F16A seam matches the prefill branch's 33..63 small-expert window (32 and 64 refused fail-closed).
-        SeamBuffers b_bad;
-        init_seam_buffers(b_bad, 64, N, F);
-        Exl3SeamRun r_bad = make_run(mixed, 1, 64, b_bad, N, F);
-        err.clear();
-        check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, ops, r_bad, nullptr, err) &&
-                  err.find("33..63") != std::string::npos,
-              "F16A small seam rejects 64 routed rows fail-closed [" + err + "]");
-        SeamBuffers b_low;
-        init_seam_buffers(b_low, 32, N, F);
-        Exl3SeamRun r_low = make_run(mixed, 1, 32, b_low, N, F);
-        err.clear();
-        check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, ops, r_low, nullptr, err) &&
-                  err.find("33..63") != std::string::npos,
-              "F16A small seam rejects 32 routed rows fail-closed [" + err + "]");
-        SeamBuffers b_zero;
-        init_seam_buffers(b_zero, 1, N, F);
-        Exl3SeamRun r_zero = make_run(mixed, 1, 0, b_zero, N, F);
-        err.clear();
-        check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, ops, r_zero, nullptr, err),
-              "F16A small seam rejects zero routed rows fail-closed");
-
-        // Scheduled device blob is honored explicitly (bridge resolver not called) and must cover the v8 record.
         cpu_ctx.resolve_calls = cpu_ctx.dequant_calls = cpu_ctx.gemm_calls = cpu_ctx.swiglu_calls = 0;
         t.resolve_calls = 0;
         t.fail_resolve = true;
@@ -342,6 +294,11 @@ void test_seams_dispatch_hooks() {
         check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::PerExpertCompute, host, ops, r_thin_sched, nullptr, err) &&
                   err.find("scheduled device blob") != std::string::npos,
               "thin scheduled device blob fails closed [" + err + "]");
+        // Seam argument guard: unsupported seam enum value fails closed (single production seam).
+        err.clear();
+        check(!dispatch_exl3_prefill_seam(static_cast<Exl3PrefillSeam>(99), host, ops, run, nullptr, err) &&
+                  err.find("unsupported EXL3 prefill seam") != std::string::npos,
+              "unsupported EXL3 seam fails closed [" + err + "]");
     }
 }
 
@@ -468,7 +425,7 @@ void test_guards_and_fail_closed() {
     Exl3EngineOps no_sw = ops;
     no_sw.swiglu_interleaved = nullptr;
     err.clear();
-    check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, no_sw, run, nullptr, err),
+    check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::PerExpertCompute, host, no_sw, run, nullptr, err),
           "dispatch missing engine swiglu hook fails closed");
 
     // Thin host / missing binding / not-EXL3 layer fail closed.
@@ -569,8 +526,9 @@ void test_prefill_source_wiring(const char* prefill_path) {
     const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     check(src.find("Exl3PrefillSeam::PerExpertCompute") != std::string::npos,
           "prefill.cpp per-expert compute seam calls dispatch with PerExpertCompute");
-    check(src.find("Exl3PrefillSeam::F16ASmallExpert") != std::string::npos,
-          "prefill.cpp F16A small-expert branch calls dispatch with F16ASmallExpert");
+    check(src.find("F16ASmallExpert") == std::string::npos &&
+              src.find("dispatch_exl3_prefill_seam(exl3::Exl3PrefillSeam::F16A") == std::string::npos,
+          "prefill.cpp does not claim an unreachable F16A EXL3 seam");
     check(src.find("validate_exl3_prefill_host") != std::string::npos &&
               src.find("resolve_exl3_prefill_layer") != std::string::npos,
           "prefill.cpp validates host + resolves EXL3 layers");

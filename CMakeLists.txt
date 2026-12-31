@@ -757,6 +757,17 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME exl3_prefill_wiring_test COMMAND exl3_prefill_wiring_test
            ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
   set_tests_properties(exl3_prefill_wiring_test PROPERTIES TIMEOUT 120)
+  # e52156: bounded staged-pack probe (registered so the probe compiles in the host test build; the repo
+  # half-step synthetic pack must be refused fail-closed, exercised via WILL_FAIL).
+  add_executable(exl3_prefill_pack_probe
+           tools/exl3_prefill_pack_probe.cpp src/prefill/exl3_prefill_wiring.cpp
+           src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
+           src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_prefill_pack_probe PRIVATE include)
+  add_test(NAME exl3_prefill_pack_probe_halfstep_refusal COMMAND exl3_prefill_pack_probe
+           --pack ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/exl3/synthetic.exl3pack
+           --receipt ${CMAKE_CURRENT_BINARY_DIR}/exl3_prefill_pack_probe_refusal.json)
+  set_tests_properties(exl3_prefill_pack_probe_halfstep_refusal PROPERTIES WILL_FAIL TRUE TIMEOUT 60)
 
   # id:ccd4df: BF16 hc_pad guard against STRATA_HIP_PROMPT_F16 (m.f16_io)
   add_executable(hc_pad_policy_test tests/prefill/hc_pad_policy_test.cpp)

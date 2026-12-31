@@ -42,6 +42,19 @@ bool valid_binding_uncached(const Exl3PrefillLayerBinding& b, std::string& err) 
               (serr.empty() ? std::string() : (": " + serr));
         return false;
     }
+    // Never trust a caller-supplied summary: it must match the recomputed v8 table summary exactly (a forged
+    // uniform summary on a mixed table would otherwise defeat the peer/uniform-cache refusal verdicts).
+    const V8LayerSummary& stored = b.v8_summary;
+    if (stored.uniform_types != s.uniform_types || stored.uniform_blob_bytes != s.uniform_blob_bytes ||
+        stored.contiguous != s.contiguous || stored.uniform_stride != s.uniform_stride ||
+        stored.has_variable_rate != s.has_variable_rate || stored.base_offset != s.base_offset ||
+        stored.blob_bytes_per_expert != s.blob_bytes_per_expert || stored.stride_bytes != s.stride_bytes ||
+        stored.min_blob_bytes != s.min_blob_bytes || stored.max_blob_bytes != s.max_blob_bytes ||
+        stored.total_bytes != s.total_bytes || stored.span_bytes != s.span_bytes) {
+        err = "exl3 prefill: layer " + std::to_string(b.layer) +
+              " stored v8 summary does not match the recomputed v8 table summary";
+        return false;
+    }
     if (b.v8_table.layer != b.layer || (size_t) b.v8_table.n_expert != b.v8_table.experts.size() ||
         b.experts.size() != b.v8_table.experts.size()) {
         err = "exl3 prefill: layer " + std::to_string(b.layer) + " v8 table/binding size mismatch";
@@ -267,7 +280,15 @@ bool validate_exl3_prefill_host(const Exl3PrefillHost& host, bool peer_mode, boo
                 return false;
             }
         }
-        summaries.push_back(host.layers[i].v8_summary);
+        // Recompute the policy verdict input from the v8 table itself; never trust a caller-supplied summary.
+        std::string serr;
+        const V8LayerSummary s = summarize_v8_layer(host.layers[i].v8_table, &serr);
+        if (!s.valid) {
+            err = "exl3 prefill: layer " + std::to_string(host.layers[i].layer) +
+                  " invalid v8 table on host validation" + (serr.empty() ? std::string() : (": " + serr));
+            return false;
+        }
+        summaries.push_back(s);
     }
     if (peer_mode) {
         const std::string refusal = peer_refusal_reason(summaries);
@@ -312,22 +333,28 @@ bool validate_exl3_prefill_scheduling(const Exl3PrefillLayerBinding& binding,
                                       bool engine_staging_or_cache_active, uint64_t engine_layer_blob_bytes,
                                       bool uniform_cache_open, std::string& err) {
     if (!valid_binding_cached(binding, err)) return false;
-    if (uniform_cache_open && !binding.v8_summary.uniform_stride) {
+    std::string serr;
+    const V8LayerSummary s = summarize_v8_layer(binding.v8_table, &serr);
+    if (!s.valid) {
+        err = "exl3 prefill: invalid v8 table on scheduling check" + (serr.empty() ? std::string() : (": " + serr));
+        return false;
+    }
+    if (uniform_cache_open && !s.uniform_stride) {
         err = "v8 uniform cache open refused: EXL3 layer " + std::to_string(binding.layer) +
               " is non-uniform (per-expert strides/types); use per-expert sized slots";
         return false;
     }
     if (engine_staging_or_cache_active) {
-        if (!binding.v8_summary.uniform_stride) {
+        if (!s.uniform_stride) {
             err = "exl3 prefill: mixed/non-uniform v8 layer " + std::to_string(binding.layer) +
                   " cannot use the engine's uniform staging/cache (per-expert offsets/blob_bytes are authoritative; "
                   "per-expert slot staging is not wired) - fail-closed";
             return false;
         }
-        if (engine_layer_blob_bytes != binding.v8_summary.blob_bytes_per_expert) {
+        if (engine_layer_blob_bytes != s.blob_bytes_per_expert) {
             err = "exl3 prefill: uniform v8 layer " + std::to_string(binding.layer) + " engine staged blob bytes " +
                   std::to_string(engine_layer_blob_bytes) + " != v8 record blob bytes " +
-                  std::to_string(binding.v8_summary.blob_bytes_per_expert) + " - refuse mis-schedule";
+                  std::to_string(s.blob_bytes_per_expert) + " - refuse mis-schedule";
             return false;
         }
     }
@@ -341,9 +368,6 @@ bool dispatch_exl3_prefill_seam(Exl3PrefillSeam seam, const Exl3PrefillHost& hos
         err = why;
         return false;
     };
-#if defined(STRATA_NEGCTL_EXL3_PREFILL_SKIP_F16A_SEAM)
-    if (seam == Exl3PrefillSeam::F16ASmallExpert) return true;
-#endif
     if (!host_hooks_present(host)) return fail("exl3 prefill: missing layer/resolve/dequant hook");
     if (!ops.gemm_f16 || !ops.swiglu_interleaved) return fail("exl3 prefill: missing engine gemm/swiglu hook");
 #if defined(STRATA_NEGCTL_EXL3_PREFILL_SKIP_HOOK_CHECK)
@@ -365,11 +389,8 @@ bool dispatch_exl3_prefill_seam(Exl3PrefillSeam seam, const Exl3PrefillHost& hos
                     std::to_string(run.n_ff) + ") does not match binding (" + std::to_string(b.n_embd) + "x" +
                     std::to_string(b.n_ff) + ")");
     }
-    if (seam == Exl3PrefillSeam::F16ASmallExpert) {
-        if (run.routed_rows < 33 || run.routed_rows > 63) {
-            return fail("exl3 prefill: F16A small-expert seam requires 33..63 routed rows (got " +
-                        std::to_string(run.routed_rows) + ")");
-        }
+    if (seam != Exl3PrefillSeam::PerExpertCompute) {
+        return fail("exl3 prefill: unsupported EXL3 prefill seam");
     }
     if (run.scheduled_blob != nullptr && run.scheduled_blob_bytes < lay.blob_bytes) {
         return fail("exl3 prefill: scheduled device blob (" + std::to_string(run.scheduled_blob_bytes) +

@@ -3871,50 +3871,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const int32_t* const tok = f16_tok_map + st;
                                     const int32_t* const dstrow = f16_dest_map + st;
                                     gather_rows16(m.mixed_h, tok, m.Xs + o0 * N, ne, N, m.cs);
-                                    if (exl3_layer) {
-                                        // EXL3 layer (card e52156): same hook contract on the F16A small-expert
-                                        // fallback branch (baseline Gemm::f16 rerun of 33..63-row experts).
-                                        exl3::Exl3SeamRun er;
-                                        er.layer = l;
-                                        er.binding = exl3_binding;
-                                        er.expert = e;
-                                        er.n_embd = N;
-                                        er.n_ff = F;
-                                        er.routed_rows = ne;
-                                        er.x = m.Xs + o0 * N;
-                                        er.gu16 = m.dq_gu[0];
-                                        er.down16 = m.dq_d[0];
-                                        er.gu_acc = f16_gu_tmp;
-                                        er.h16 = f16_hh_tmp;
-                                        er.down_acc = f16_dm_tmp;
-                                        er.gu_capacity_bytes = (uint64_t) GU * (uint64_t) N * 2u;
-                                        er.down_capacity_bytes = (uint64_t) N * (uint64_t) F * 2u;
-                                        er.stream = m.cs;
-                                        er.scheduled_blob = blob;
-                                        er.scheduled_blob_bytes =
-                                            (e >= 0 && (size_t) e < exl3_binding->experts.size())
-                                                ? exl3_binding->experts[(size_t) e].blob_bytes : 0;
-                                        std::string eerr;
-                                        if (!exl3::dispatch_exl3_prefill_seam(exl3::Exl3PrefillSeam::F16ASmallExpert,
-                                                                               *m.exl3_host, exl3_ops, er, nullptr, eerr)) {
-                                            err = "prefill: " + eerr;
-                                            return false;
-                                        }
+                                    if (lay.native) {
+                                        strata::kernels::iq_dequant_gu_f16(f.gu_type, blob, blob + f.up_off, f.n_ff, f.n_embd,
+                                                                           m.dq_gu[0], m.cs,
+                                                                           f.tail_off ? (const float*) (blob + f.tail_off) : nullptr);
+                                        strata::kernels::iq_dequant_f16(f.d_type, blob + f.down_off, f.n_embd * f.n_ff,
+                                                                        m.dq_d[0], m.cs,
+                                                                        f.tail_off ? (const float*) (blob + f.tail_off) + 2 : nullptr);
                                     } else {
-                                        if (lay.native) {
-                                            strata::kernels::iq_dequant_gu_f16(f.gu_type, blob, blob + f.up_off, f.n_ff, f.n_embd,
-                                                                               m.dq_gu[0], m.cs,
-                                                                               f.tail_off ? (const float*) (blob + f.tail_off) : nullptr);
-                                            strata::kernels::iq_dequant_f16(f.d_type, blob + f.down_off, f.n_embd * f.n_ff,
-                                                                            m.dq_d[0], m.cs,
-                                                                            f.tail_off ? (const float*) (blob + f.tail_off) + 2 : nullptr);
-                                        } else {
-                                            blob_dequant_f16(blob, m.dq_gu[0], m.dq_d[0], m.cs);
-                                        }
-                                        m.gemm.f16(m.Xs + o0 * N, m.dq_gu[0], f16_gu_tmp, ne, GU, N);
-                                        swiglu_interleaved(f16_gu_tmp, f16_hh_tmp, ne, m.cs);
-                                        m.gemm.f16(f16_hh_tmp, m.dq_d[0], f16_dm_tmp, ne, N, F);
+                                        blob_dequant_f16(blob, m.dq_gu[0], m.dq_d[0], m.cs);
                                     }
+                                    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[0], f16_gu_tmp, ne, GU, N);
+                                    swiglu_interleaved(f16_gu_tmp, f16_hh_tmp, ne, m.cs);
+                                    m.gemm.f16(f16_hh_tmp, m.dq_d[0], f16_dm_tmp, ne, N, F);
                                     scatter_rows16(f16_hh_tmp, dstrow, m.Hh, ne, F, m.cs);
                                     scatter_rows_f32(f16_dm_tmp, dstrow, m.Dm, ne, N, m.cs);
                                     if (!said_f16a_small) {

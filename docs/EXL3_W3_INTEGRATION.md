@@ -12,10 +12,12 @@ Scope is deliberately a **bounded synthetic/small-tensor integration harness**, 
 - This W3 card itself does **not** patch `src/prefill/prefill.cpp` and does not claim full LFM3 architecture
   support. Follow-up card `e52156` (`feat/e52156-w3-prefill-wiring`) adds the production prefill dispatch seam
   (`include/strata/prefill/exl3_prefill_wiring.hpp`, `src/prefill/exl3_prefill_wiring.cpp`) at the per-expert
-  compute and F16A small-expert branches (default-off; non-EXL3 paths unchanged; mixed-v8 peer/uniform-cache
-  refused fail-closed; active uniform engine staging/cache refused for mixed v8). Unsupported families
-  (`qwen4exp`, unknown), half-step `k2=3/5/7` prompt matrices, non-128 axes, codebook mismatches, corrupt layouts,
-  short blobs, missing hooks, and non-gfx1151 devices all fail closed.
+  compute seam (default-off; non-EXL3 paths unchanged; mixed-v8 peer/uniform-cache refused fail-closed; active
+  uniform engine staging/cache refused for mixed v8). The F16A small-expert branch is **not** claimed as wired:
+  EXL3 layers force the fused/F16A path off, so that branch is unreachable for EXL3 until a future EXL3 F16A
+  hybrid adds it explicitly. Unsupported families (`qwen4exp`, unknown), half-step `k2=3/5/7` prompt matrices,
+  non-128 axes, codebook mismatches, corrupt layouts, short blobs, missing hooks, and non-gfx1151 devices all fail
+  closed.
 
 ## 1. Files and call-sites
 
@@ -46,12 +48,12 @@ Scope is deliberately a **bounded synthetic/small-tensor integration harness**, 
 - Resolver hook in the device gate is a pure host lookup over pre-staged device blob pointers (host prepare zone);
   it is not called inside the captured graph. The graph capture contains only kernel launches + caller buffers.
 - Production engine wiring landed in follow-up card `e52156` (`exl3_prefill_wiring.*` + `src/prefill/prefill.cpp`):
-  EXL3 layers dispatch through `run_exl3_prompt_expert` at the per-expert compute seam and the F16A small-expert
-  branch (`F16ASmallExpert` is wired/tested; EXL3 layers currently force the fused/F16A path off, so that branch is
-  not reached until an EXL3 F16A hybrid is enabled), prefer the engine's explicitly scheduled device blob when
-  present, and refuse mixed-v8 with active uniform engine staging/cache fail-closed. Attaching a canonical EXL3
-  model loader/cache to supply `Exl3PrefillHost` for a real LFM3/GPTQ-style model run remains a separate engine
-  integration step; mixed v8 layers keep peer mode refused and use per-expert offsets/sized slots.
+  EXL3 layers dispatch through `run_exl3_prompt_expert` at the per-expert compute seam, prefer the engine's
+  explicitly scheduled device blob when present, and refuse mixed-v8 with active uniform engine staging/cache
+  fail-closed. The F16A small-expert branch inside the fused block remains non-EXL3 only (EXL3 forces fused off);
+  it is not claimed as an EXL3 seam. Attaching a canonical EXL3 model loader/cache to supply `Exl3PrefillHost`
+  for a real LFM3/GPTQ-style model run remains a separate engine integration step; mixed v8 layers keep peer mode
+  refused and use per-expert offsets/sized slots.
 
 ## 2. PREREG (frozen before any node2 data; node2 NOT RUN)
 
@@ -105,5 +107,6 @@ ssh node2 'timeout --kill-after=5 1800 python3 /home/ctmar/work/wt/unbiased-halo
 
 Orchestrator admits a node2 window (after W2/W1b) and runs the `--stage tiny` phase first; if green, run
 `--stage subset` and `--stage gate`; attach `exl3_w3--prereg-report.json` + `gpu_gate` report to card `6f3272`.
-Only after the synthetic integration gate passes should engine prefill wiring (per-expert branch + F16A small
-branch) be dispatched as a separate card with the same hook contract and mixed-v8 peer/cache refusals.
+Only after the synthetic integration gate passes should engine prefill wiring be dispatched as a separate card
+with the same hook contract and mixed-v8 peer/cache refusals. Card `e52156` wires the per-expert compute seam;
+the F16A small-expert branch remains a future explicit seam because EXL3 layers force the fused/F16A path off.
