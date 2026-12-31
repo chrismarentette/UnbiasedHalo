@@ -30,6 +30,12 @@ NEGCTLS = [
     "STRATA_NEGCTL_EXL3_DENSE_WIRING_SKIP_BIAS",
     "STRATA_NEGCTL_EXL3_DENSE_WIRING_DEQUANT_PER_ROW",
 ]
+CALLSITE_NEGCTLS = [
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_FALLBACK_ON_EXL3",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_ALLOW_STRIDES",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE",
+]
 DEVICE_REL_TOL = 5e-3
 HOST_REL_TOL = 2e-2
 EMBED_REL_TOL = 1e-3
@@ -71,9 +77,17 @@ def phase_tiny_parity(a) -> int:
     host_ok = rc == 0 and "0 failed" in out
     rec["host_test"] = {"rc": rc, "ok": host_ok, "summary": out.strip().splitlines()[-1] if out.strip() else ""}
 
+    root = pathlib.Path(a.root).resolve()
+    callsite = build / "exl3_dense_callsite_test"
+    rc, out, err = run_capture([str(callsite), str(root / "src" / "prefill" / "prefill.cpp")],
+                               gate_out / "dense_callsite_host_test.txt")
+    callsite_ok = rc == 0 and "0 failed" in out
+    rec["callsite_test"] = {"rc": rc, "ok": callsite_ok,
+                            "summary": out.strip().splitlines()[-1] if out.strip() else ""}
+
     neg = {}
     neg_ok = True
-    for macro in NEGCTLS:
+    for macro in NEGCTLS + CALLSITE_NEGCTLS:
         binp = build / f"neg_{macro}"
         log = gate_out / f"dense_neg_{macro}.txt"
         if not binp.is_file():
@@ -105,12 +119,13 @@ def phase_tiny_parity(a) -> int:
         and matrices >= 1 and dr.get("dequant_calls") == matrices and dr.get("gemm_calls") == matrices
         and int(dr.get("negctls") or 0) >= 4
     )
+    dev_ok = dev_ok
     rec["device_tiny"] = {
         "rc": rc, "ok": dev_ok, "receipt": str(tiny_receipt_path), "max_rel": max_rel,
         "threshold": DEVICE_REL_TOL, "matrices": matrices, "dequant_calls": dr.get("dequant_calls"),
         "gemm_calls": dr.get("gemm_calls"), "checks": dr.get("checks"), "failed": dr.get("failed"),
     }
-    rec["ok"] = bool(host_ok and neg_ok and dev_ok)
+    rec["ok"] = bool(host_ok and callsite_ok and neg_ok and dev_ok)
     write_json(gate_out / "dense_tiny_phase.json", rec)
     print(json.dumps(rec, sort_keys=True))
     return 0 if rec["ok"] else 1

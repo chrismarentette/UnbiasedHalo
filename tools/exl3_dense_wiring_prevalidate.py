@@ -26,7 +26,7 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/40a95b-exl3-dense-wiring"))
+SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/exl3-dense-callsite"))
 HERE = pathlib.Path(os.path.expanduser("~/house/receipts/prevalidation"))
 RUNNER = ROOT / "tools" / "exl3_dense_wiring_prereg.py"
 PHASE = ROOT / "tools" / "exl3_dense_wiring_phase.py"
@@ -37,6 +37,12 @@ NEGCTLS = [
     "STRATA_NEGCTL_EXL3_DENSE_WIRING_SKIP_HOST_HOOKS",
     "STRATA_NEGCTL_EXL3_DENSE_WIRING_SKIP_BIAS",
     "STRATA_NEGCTL_EXL3_DENSE_WIRING_DEQUANT_PER_ROW",
+]
+CALLSITE_NEGCTLS = [
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_FALLBACK_ON_EXL3",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_ALLOW_STRIDES",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE",
 ]
 VALIDATOR_VERSION = "exl3-dense-wiring-prevalidate-v1"
 
@@ -105,6 +111,14 @@ def main() -> int:
             if binp.is_file():
                 rc, out, err = run([str(binp)], 180)
                 add(f"negctl_{m}", rc == 1, f"rc={rc}")
+        cs_bin = pre_build / "exl3_dense_callsite_test"
+        if cs_bin.is_file():
+            rc, out, err = run([str(cs_bin), str(ROOT / "src/prefill/prefill.cpp")], 180)
+            add("callsite_test_run", rc == 0 and "0 failed" in out,
+                out.strip().splitlines()[-1] if out.strip() else err[-200:])
+        else:
+            add("callsite_test_compile_deferred_to_node2_build", True,
+                "node3 g++ compile paused by manager; callsite test + 4 negctls compile in node2 build phase")
         add("probe_compile_deferred_to_node2_build", True,
             "node3 g++ compile paused by manager; probe.o compiled earlier, full link runs in node2 build phase")
     else:
@@ -118,9 +132,16 @@ def main() -> int:
                  str(ROOT / "src/prefill/exl3_dense_wiring.cpp"),
                  str(ROOT / "src/prefill/exl3_dense_dispatch.cpp"),
                  str(ROOT / "src/core/exl3_loader.cpp"), str(ROOT / "src/core/exl3_pack.cpp")]
+        cs_srcs = [str(ROOT / "tests/prefill/exl3_dense_callsite_test.cpp"),
+                   str(ROOT / "src/prefill/exl3_dense_callsite.cpp"),
+                   str(ROOT / "src/prefill/exl3_dense_wiring.cpp"),
+                   str(ROOT / "src/prefill/exl3_dense_dispatch.cpp"),
+                   str(ROOT / "src/core/exl3_loader.cpp"), str(ROOT / "src/core/exl3_pack.cpp")]
         compile_jobs = [
             ("host_test_compile", [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", inc] + srcs +
              ["-o", str(build / "exl3_dense_wiring_test")]),
+            ("callsite_test_compile", [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", inc] + cs_srcs +
+             ["-o", str(build / "exl3_dense_callsite_test")]),
             ("dispatch_test_compile", [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", inc] + dsrcs +
              ["-o", str(build / "exl3_dense_dispatch_test")]),
             ("probe_compile", [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", inc] + psrcs +
@@ -130,6 +151,10 @@ def main() -> int:
             compile_jobs.append((f"negctl_compile_{m}",
                                  [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-D" + m, inc] +
                                  srcs + ["-o", str(build / f"neg_{m}")]))
+        for m in CALLSITE_NEGCTLS:
+            compile_jobs.append((f"negctl_compile_{m}",
+                                 [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-D" + m, inc] +
+                                 cs_srcs + ["-o", str(build / f"neg_{m}")]))
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(compile_jobs))) as ex:
             futs = [(name, ex.submit(run, cmd, 240)) for name, cmd in compile_jobs]
             results = []
@@ -143,11 +168,15 @@ def main() -> int:
             rc, out, err = run([str(build / "exl3_dense_wiring_test")], 180)
             add("host_test_run", rc == 0 and "0 failed" in out,
                 out.strip().splitlines()[-1] if out.strip() else err[-200:])
+        if compiled.get("callsite_test_compile"):
+            rc, out, err = run([str(build / "exl3_dense_callsite_test"), str(ROOT / "src/prefill/prefill.cpp")], 180)
+            add("callsite_test_run", rc == 0 and "0 failed" in out,
+                out.strip().splitlines()[-1] if out.strip() else err[-200:])
         if compiled.get("dispatch_test_compile"):
             rc, out, err = run([str(build / "exl3_dense_dispatch_test")], 180)
             add("dispatch_test_run", rc == 0 and "0 failed" in out,
                 out.strip().splitlines()[-1] if out.strip() else err[-200:])
-        for m in NEGCTLS:
+        for m in NEGCTLS + CALLSITE_NEGCTLS:
             if not compiled.get(f"negctl_compile_{m}"):
                 continue
             rc, out, err = run([str(build / f"neg_{m}")], 180)
@@ -181,7 +210,8 @@ def main() -> int:
     good_tiny = {
         "ok": True, "phase": "tiny-parity",
         "host_test": {"rc": 0, "ok": True},
-        "negctls": {m: {"rc": 1, "ok": True} for m in NEGCTLS},
+        "callsite_test": {"rc": 0, "ok": True},
+        "negctls": {m: {"rc": 1, "ok": True} for m in NEGCTLS + CALLSITE_NEGCTLS},
         "device_tiny": {"rc": 0, "ok": True, "max_rel": 0.0, "matrices": 3, "dequant_calls": 3,
                         "gemm_calls": 3, "checks": 40, "failed": 0},
     }

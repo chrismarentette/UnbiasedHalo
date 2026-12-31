@@ -33,6 +33,12 @@ NEGCTLS = [
     "STRATA_NEGCTL_EXL3_DENSE_WIRING_SKIP_BIAS",
     "STRATA_NEGCTL_EXL3_DENSE_WIRING_DEQUANT_PER_ROW",
 ]
+CALLSITE_NEGCTLS = [
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_FALLBACK_ON_EXL3",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_ALLOW_STRIDES",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_DEQUANT_PER_ROW",
+    "STRATA_NEGCTL_EXL3_DENSE_CALLSITE_SKIP_HOST_VALIDATE",
+]
 DEFAULT_CHECKPOINT = "/home/ctmar/scratch/unbiased-halo/270c54-exl3-quant/exl3_4.0bpw"
 DEFAULT_PACK = "/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack"
 
@@ -50,9 +56,11 @@ PREREG = {
     "abort": "phase monitor aborts if PSI memory avg10 > 5.0 or MemAvailable < 2.0 GiB; preflight aborts on same",
     "teardown": "/tmp work dir removed at exit unless --keep-work; receipts remain under --gate-out",
     "gates": {
-        "build": "host wiring test + 6 planted negctl binaries + probe + gfx1151 device tiny gate compile clean",
-        "tiny-parity": "host wiring test 0 failed (dequant parity <=1e-3, GEMM parity <=2e-2); all 6 planted "
-                       "negctls exit rc=1 fail-closed; device tiny gate receipt ok=true failed=0 checks>0, "
+        "build": "host wiring test + callsite test + 10 planted negctl binaries + probe + gfx1151 device tiny gate "
+                 "compile clean",
+        "tiny-parity": "host wiring test + callsite test 0 failed (dequant parity <=1e-3, GEMM parity <=2e-2, "
+                       "non-EXL3 bit-identical); all 10 planted negctls exit rc=1 fail-closed; device tiny gate "
+                       "receipt ok=true failed=0 checks>0, "
                        "device-vs-host max_rel<=5e-3, dequant_calls==matrices (once per matrix) and "
                        "gemm_calls==matrices, device negctls>=4",
         "subset": "conditional: if W1 exl3_4.0bpw checkpoint and converted pack are absent, explicit skip receipt "
@@ -207,8 +215,11 @@ def validate_tiny_phase(path: str):
     h = rec.get("host_test") or {}
     if h.get("ok") is not True or h.get("rc") != 0:
         return False, f"host wiring test failed: {h}"
+    c = rec.get("callsite_test") or {}
+    if c.get("ok") is not True or c.get("rc") != 0:
+        return False, f"callsite host test failed: {c}"
     neg = rec.get("negctls") or {}
-    for m in NEGCTLS:
+    for m in NEGCTLS + CALLSITE_NEGCTLS:
         e = neg.get(m) or {}
         if e.get("rc") != 1 or e.get("ok") is not True:
             return False, f"negctl {m} did not exit rc=1: {e}"
@@ -251,6 +262,10 @@ def build_plan(root: pathlib.Path, work: pathlib.Path, gate_out: str, hipcc: str
     host_srcs = (f"{root}/tests/prefill/exl3_dense_wiring_test.cpp {root}/src/prefill/exl3_dense_wiring.cpp "
                  f"{root}/src/prefill/exl3_dense_dispatch.cpp {root}/src/core/exl3_loader.cpp "
                  f"{root}/src/core/exl3_pack.cpp")
+    callsite_srcs = (f"{root}/tests/prefill/exl3_dense_callsite_test.cpp "
+                     f"{root}/src/prefill/exl3_dense_callsite.cpp {root}/src/prefill/exl3_dense_wiring.cpp "
+                     f"{root}/src/prefill/exl3_dense_dispatch.cpp {root}/src/core/exl3_loader.cpp "
+                     f"{root}/src/core/exl3_pack.cpp")
     probe_srcs = (f"{root}/tools/exl3_dense_wiring_probe.cpp {root}/src/prefill/exl3_dense_wiring.cpp "
                   f"{root}/src/prefill/exl3_dense_dispatch.cpp {root}/src/core/exl3_loader.cpp "
                   f"{root}/src/core/exl3_pack.cpp")
@@ -261,17 +276,21 @@ def build_plan(root: pathlib.Path, work: pathlib.Path, gate_out: str, hipcc: str
     hipcc = hipcc or "hipcc"
     host_cmd = (f"{gxx} -std=c++20 -O2 -Wall -Wextra -Werror -I{root}/include {host_srcs} "
                 f"-o {work}/bin/exl3_dense_wiring_test")
+    callsite_cmd = (f"{gxx} -std=c++20 -O2 -Wall -Wextra -Werror -I{root}/include {callsite_srcs} "
+                    f"-o {work}/bin/exl3_dense_callsite_test")
     neg_cmds = [f"{gxx} -std=c++20 -O2 -Wall -Wextra -Werror -D{m} -I{root}/include {host_srcs} "
                 f"-o {work}/bin/neg_{m}" for m in NEGCTLS]
+    neg_cmds += [f"{gxx} -std=c++20 -O2 -Wall -Wextra -Werror -D{m} -I{root}/include {callsite_srcs} "
+                 f"-o {work}/bin/neg_{m}" for m in CALLSITE_NEGCTLS]
     probe_cmd = (f"{gxx} -std=c++20 -O2 -Wall -Wextra -Werror -I{root}/include {probe_srcs} "
                  f"-o {work}/bin/exl3_dense_wiring_probe")
     dev_cmd = (f"{hipcc} --offload-arch=gfx1151 -O3 -std=c++20 -ffp-contract=off -Wno-unknown-pragmas "
                f"{inc} {dev_srcs} -o {work}/bin/exl3_dense_tiny_gate")
     build_cmd = ["bash", "-c", f"set -euo pipefail; mkdir -p {work}/bin; " +
-                 "; ".join([host_cmd, probe_cmd, dev_cmd] + neg_cmds)]
+                 "; ".join([host_cmd, callsite_cmd, probe_cmd, dev_cmd] + neg_cmds)]
     phase_py = str(root / "tools" / "exl3_dense_wiring_phase.py")
-    tiny_cmd = [sys.executable, phase_py, "--phase", "tiny-parity", "--build-dir", f"{work}/bin",
-                "--work", str(work), "--gate-out", gate_out]
+    tiny_cmd = [sys.executable, phase_py, "--phase", "tiny-parity", "--root", str(root), "--build-dir",
+                f"{work}/bin", "--work", str(work), "--gate-out", gate_out]
     subset_cmd = [sys.executable, phase_py, "--phase", "subset", "--root", str(root), "--build-dir",
                   f"{work}/bin", "--probe", f"{work}/bin/exl3_dense_wiring_probe", "--checkpoint",
                   a.checkpoint, "--pack", a.pack, "--rows", str(a.rows), "--max-elems", str(a.max_elems),

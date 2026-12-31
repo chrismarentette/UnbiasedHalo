@@ -1,73 +1,51 @@
-# REPORT — UnbiasedHalo `40a95b` [exl3-dense-prefill-wiring] (node3 prep)
+# REPORT — UnbiasedHalo `exl3-dense-callsite` [Dense EXL3 wiring call-path integration]
 
-Branch: `feat/40a95b-exl3-dense-wiring` off main `960b6e030`
-Worktree: `/home/ctmar/work/wt/unbiased-halo/40a95b-exl3-dense-wiring`
-Scratch: `/home/ctmar/scratch/unbiased-halo/40a95b-exl3-dense-wiring`
-Scope: **node3 prep only** — NO node2 GPU/commands, NO downloads/weights, NO live/prod change, NO merge/done,
-no sudo, no agy, no background waits.  No `.codegraph/` in this repo → targeted `rg`/reads flagged.
-Node3 g++ compiles were paused by manager during prevalidation (single-core crawl incident); further full
-compile validation runs in the node2 CPU BUILD slot (`BUILD_JOBS=30`, parallel ThreadPoolExecutor).  No node2
-GPU/performance claim is made here.
+Branch: `feat/exl3-dense-callsite` off `29ad7b3b0` (40a95b)
+Worktree: `/home/ctmar/work/wt/unbiased-halo/exl3-dense-callsite`
+Scratch: `/home/ctmar/scratch/unbiased-halo/exl3-dense-callsite`
+Scope: **node3 prep, light edits only** — NO heavy compile/g++ on node3 (manager single-core crawl pause), NO
+node2 GPU/commands, NO downloads/weights, NO live/prod change, NO merge/done, no sudo, no agy, no background
+waits.  No `.codegraph/` in this repo → targeted `rg`/reads flagged.  No node2 GPU/perf claim.
 
-## 1. Delivered (bounded production wiring seam + tests + frozen PREREG)
+## 1. Delivered
 
 | File | Role |
 |---|---|
-| `include/strata/prefill/exl3_dense_wiring.hpp` | production dense non-expert EXL3 projection seam: role geometry, layer/role binding, `Exl3DensePrefillHost`, `dispatch_dense_projection` |
-| `src/prefill/exl3_dense_wiring.cpp` | strict role/name resolver (LFM3 `feed_forward.w{1,2,3}` / `mlp.{gate,up,down}_proj`, attention q/k/v/o; optional `.weight`), fail-closed mixed/partial/ambiguous/bias/geometry/legacy refusals, resolve -> dequant-once -> existing FP16 GEMM (`Exl3EngineOps::gemm_f16` / `Gemm::f16` contract), scheduled-blob path, default-off non-EXL3 |
-| `tests/prefill/exl3_dense_wiring_test.cpp` | host tests (103 checks) + 6 planted negctls + independent reference dequant/GEMM parity + raw-dense bit-identical check |
-| `tools/exl3_dense_wiring_probe.cpp` | bounded real-pack host probe (loads canonical pack, resolves one layer, dispatches smallest dense EXL3 role, compares bitwise to direct CPU dequant+GEMM) |
-| `tools/exl3_dense_wiring_prereg.py` | one-command node2 PREREG phaserunner (`build`/`tiny-parity`/conditional `subset`/`gate`) wrapping `node2-run.py` + `gpu_gate.py`, PSI/mem abort monitor, receipt validation, teardown, report |
-| `tools/exl3_dense_wiring_phase.py` | inner phase script: host test + 6 negctls (rc=1) + tiny synthetic device gate; conditional W1 real-LFM3 subset (convert/oracle + probe, explicit skip when stage absent, NO download); gate rerun |
-| `tools/exl3_dense_wiring_prevalidate.py` | node3 prevalidation receipt generator; **parallel compiles** via `ThreadPoolExecutor(max_workers=int(os.environ.get("BUILD_JOBS","30")))` (edited per manager: 9 g++ compiles parallel on node2 BUILD slot, ~30-60s), plus host/dispatch tests, 6 negctls, py_compile/unittest, switches/docs gates, dry-run plans, synthetic receipt round-trip/falsy-zero/truncated negctls; `--from-existing` reuses existing node3 binaries when compile is paused |
-| `tools/test_exl3_dense_wiring_prereg.py` | 6 host unit tests for dry-run/refusal/receipt validation including falsy-zero and subset-skip |
-| `docs/EXL3_DENSE_WIRING.md` | contract/evidence record |
-| `PREREG-node2.md` | frozen node2 PREREG (frozen file sha256s, phases/gates, exact one-command pass, PSI/mem safety, teardown, conditional W1 subset no-download) |
-| `CMakeLists.txt` | registers `exl3_dense_wiring_test`; adds dispatch+wiring host sources to `strata_prefill` |
+| `include/strata/prefill/exl3_dense_callsite.hpp` | call-site adapter contract `try_dispatch_dense_callsite` (default-off non-EXL3; EXL3 dense role -> validate/resolve -> refuse padded strides -> dequant-once -> existing FP16 GEMM; fail-closed) |
+| `src/prefill/exl3_dense_callsite.cpp` | adapter implementation + 4 planted negctls (`FALLBACK_ON_EXL3`, `ALLOW_STRIDES`, `DEQUANT_PER_ROW`, `SKIP_HOST_VALIDATE`) |
+| `tests/prefill/exl3_dense_callsite_test.cpp` | host tests: positive q/k/v/o parity vs independent reference (dequant ≤1e-3 / GEMM ≤2e-2), dequant-once/hook counts, non-EXL3 fallback bit-identical + EXL3 hooks untouched, default-off null host, fail-closed strides/missing role/hooks/binding/scratch/null buffers, zero rows, raw-dense bytes unchanged, prefill.cpp source-wiring check |
+| `include/strata/prefill/prefill.hpp` + `src/prefill/prefill.cpp` | `Prefill::set_exl3_dense_prefill` + default-off `exl3_dense_host_` preserved across reset/init; per-layer dense host validation/resolution; `dense_proj` wrapper; QSA attention `attn_k/attn_v/attn_q/attn_output.weight` routed through `try_dispatch_dense_callsite` (roles AttnK/AttnV/AttnQ/AttnO) with untouched `native_proj(m.gemm, w, X, Y, TT, nm, e, ldy, ldx)` fallback when `handled=false`; `need_proj`/`req_proj` avoid requiring native WeightRefs on EXL3 dense roles |
+| `CMakeLists.txt` | registers `exl3_dense_callsite_test` (runs source check against `prefill.cpp`); adds `exl3_dense_callsite.cpp` to `strata_prefill` |
+| `docs/EXL3_DENSE_CALLSITE.md` | contract + tests + gate record |
+| `PREREG-node2.md` | updated frozen PREREG: callsite test + 4 negctls added to build/tiny-parity; frozen sha256s; one-command runner unchanged (NOT RUN) |
+| `tools/exl3_dense_wiring_prereg.py` / `_phase.py` / `_prevalidate.py` / `tests/test_exl3_dense_wiring_prereg.py` | build compiles callsite test + 4 callsite negctls in parallel (`BUILD_JOBS=30`); tiny-parity runs callsite test + all 10 negctls (rc=1) + tiny device gate; prevalidate compiles/runs callsite test/negctls (full mode) and unit tests updated |
 
-`src/prefill/prefill.cpp` is deliberately untouched (existing non-EXL3 paths bit-identical by construction);
-the wiring seam provides the engine call-site contract (`dispatch_dense_projection` + `make_exl3_dense_engine_hooks`
-compatible FP16 GEMM callback).  No new environment switch (`check_switches.py` PASS 852==852).
+## 2. Evidence on node3 (lightweight only; no new build)
 
-## 2. Host evidence on node3 (before manager compile pause)
+- No g++/cc1plus/probe compile was run on node3 after manager pause.  `python3 -m py_compile` on runner/phase/
+  prevalidate + `python3 -m unittest tools/test_exl3_dense_wiring_prereg.py` -> **6 tests OK**.
+- `tools/check_switches.py .` -> PASS **852 == 852**, ceiling 852 (no new env switch).
+- `tools/check_doc_citations.py "$PWD"` -> PASS.
+- Runner `--dry-run --stage tiny|all` emit valid JSON plans (callsite test + 10 negctls in build/tiny-parity;
+  conditional W1 subset skip path no-download).
+- Prevalidation receipt (script-sha-keyed to runner `a0645bf0...`, mode `from_existing_node3_binaries`,
+  callsite compile explicitly deferred to node2 BUILD slot):
+  `~/scratch/unbiased-halo/exl3-dense-callsite/prevalidation/a0645bf0516f6b45e9d27bd4592b3e350323dcbb1e0c39d05c15cc340721b1cf.json`
+  (also copied to `~/house/receipts/prevalidation/`), `ok=true`, includes rerun of existing 40a95b wiring test
+  (103/0), dispatch test (141/0), 6 wiring negctls rc=1, py_compile/unittest, switches/docs, dry-run, synthetic
+  receipt round-trip/falsy-zero/truncated/missing-field negctls.
+- Authored but **not compiled on node3** (queued for node2 BUILD slot): `exl3_dense_callsite_test` + 4 callsite
+  negctl binaries + `prefill.cpp` compile integration.  Full prevalidation
+  (`BUILD_JOBS=30 python3 tools/exl3_dense_wiring_prevalidate.py`) + frozen PREREG gate must run on node2.
 
-- `exl3_dense_wiring_test` (g++ `-std=c++20 -O2 -Wall -Wextra -Werror`): **103 checks, 0 failed**.
-  Positive layer-0 roles (q 128x256 K4 mul1, k 128x128 K3 3inst, v 128x128 K4 mul1, o 256x128 K2 mcg,
-  gate/up 128x256 K4/K8, down 256x128 K1):
-  dequant `max_rel` **3.45e-4 .. 3.76e-4** (gate ≤1e-3; expected ≤1e-3), GEMM `max_rel`
-  **1.46e-4 .. 2.50e-4** (gate ≤2e-2; expected ≤1e-3); `dequant_calls==1`, `gemm_calls==1`, hook counts 1/1/1
-  per role; repeat dispatch bitwise equal; zero rows does no work; scheduled-blob path bypasses host resolve and
-  refuses a one-byte-short scheduled blob; raw-dense layer-1 default-off and raw dense bytes bit-identical;
-  mixed/partial/alias/overlap/bias/duplicate/legacy/geometry/half-step/missing-hook refusals fail closed.
-- Existing `exl3_dense_dispatch_test`: **141 checks, 0 failed** (unchanged).
-- Planted negctls (each compiled separately, all **rc=1**):
-  `ALLOW_BAD_GEOM` 2 fails, `ALLOW_MIXED` 3, `ALLOW_AMBIGUOUS` 2, `SKIP_HOST_HOOKS` 2, `SKIP_BIAS` 1,
-  `DEQUANT_PER_ROW` 15.
-- `tools/check_switches.py .` PASS (852 registered == 852 literal reads, ceiling 852);
-  `tools/check_doc_citations.py "$PWD"` PASS (42 anchors / 90 citations).
-- `python3 -m unittest tools/test_exl3_dense_wiring_prereg.py`: 6 tests PASS.
-- Runner `--dry-run --stage tiny|all`: plans emit valid JSON with expected phases/wrappers; conditional subset
-  phase emits explicit skip receipt when W1 stage absent (`skipped=true`, reason names both paths, NO download).
-- `tools/exl3_dense_wiring_probe.cpp` compiled to object cleanly before the pause (`probe.o`); full link runs in
-  node2 `build` phase.
-- Prevalidation receipt (script-sha-keyed; mode `from_existing_node3_binaries`, compile paused by manager):
-  `~/scratch/unbiased-halo/40a95b-exl3-dense-wiring/prevalidation/9bfbf81159152e3267a8d29a6159c4a44e86ad02cd190f529832f2af971b5619.json`
-  (copied to `~/house/receipts/prevalidation/9bfbf811...json`), `ok=true`, includes rerun of existing binaries
-  (host/dispatch/negctls), py_compile/unittest, switches/docs, dry-run, synthetic receipt round-trip and
-  falsy-zero (`max_rel=0.0`) checks.
+## 3. Deferred / next
 
-## 3. Deferred to node2 BUILD/window (NOT RUN on node3)
-
-1. Full compile-mode prevalidation on node2 CPU BUILD slot:
-   `BUILD_JOBS=30 python3 tools/exl3_dense_wiring_prevalidate.py` (parallel compiles; fresh receipt).
-2. Frozen node2 GPU gate via `PREREG-node2.md` §3 one-command script: build, tiny synthetic dense parity
-   (device ≤5e-3, dequant-once, negctls rc1), conditional W1 `exl3_4.0bpw` subset parity (only if locally
-   present, no downloads), aggregate gate + gpu_gate report.
-3. Attach the seam to the production engine loader/call site in a follow-up card if full `prefill.cpp` dense
-   projection integration is scheduled (bounded seam + tests delivered here; full engine loader/hook is large).
+1. Node2 CPU BUILD slot: full compile-mode prevalidation (parallel) + compile/run `exl3_dense_callsite_test` and
+   4 negctls; verify `prefill.cpp` compiles in the node2 BUILD-mode toolchain (no node3 compile).
+2. Frozen `PREREG-node2.md` §3 one-command gate (build / tiny-parity with callsite test+negctls+device tiny /
+   conditional W1 subset / gate).  NOT RUN; no GPU/perf claim.
+3. If any callsite compile warning/error appears on node2, fix minimally and re-run prevalidation before gate.
 
 ## 4. Handoff
 
-Commit on `feat/40a95b-exl3-dense-wiring`; no merge/done.  Task note/state set to `review`; manager + orchestrator
-notified OOB.  Reap: scratch/build evidence retained under card scratch; no worker panes/worktrees removed by this
-card (manager reaps on close).
+Commit on `feat/exl3-dense-callsite`; no merge/done.  Task reply/ledger note + OOB manager/orchestrator to follow.
