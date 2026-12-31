@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Script-sha-keyed lightweight node3 prevalidation receipt for card 45513a (exl3-dense-realprefill-perf).
+
+Lightweight mode (no hipcc/g++ compile, no GPU, no real weights/downloads): py_compile, unit tests (zero skips),
+switches 852 + doc citations gates, frozen PREREG baseline-hash check, synthetic LFM3 fixture selection/dry-run,
+aggregate gate receipt round-trip + falsy-zero/truncated/missing-field/threshold/gpu-floor/negctl/PSI/admission
+structure negctls, and missing/truncated pack fail-closed checks.  Writes `<scratch>/prevalidation/<tool_sha>.json`
++ copy under `~/house/receipts/prevalidation/<tool_sha>.json`; receipt is parsed back before exit.
+
+Honest admission fields: lightweight receipt has compile_mode="lightweight_node3_prevalidation",
+admission_ready=false, requires_probe_compile=true, requires_hipcc_compile=true, requires_node2_measure_window=true;
+a fresh node2 BUILD-slot full_compile prevalidation + cold review is required before any node2 MEASURE admission.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/45513a-dense-realprefill-perf"))
+HERE = pathlib.Path(os.path.expanduser("~/house/receipts/prevalidation"))
+TOOL = ROOT / "tools" / "exl3_lfm3_realprefill_perf.py"
+TEST = ROOT / "tools" / "test_exl3_lfm3_realprefill_perf.py"
+PREREG_DRIVER = ROOT / "tools" / "exl3_lfm3_realprefill_perf_prereg.py"
+PHASE = ROOT / "tools" / "exl3_lfm3_realprefill_perf_phase.py"
+PROBE = ROOT / "tools" / "exl3_lfm3_realprefill_perf_probe.cu"
+PREREG = ROOT / "docs" / "EXL3_LFM3_REALPREFILL_PERF_PREREG.md"
+VALIDATOR_VERSION = "exl3-lfm3-realprefill-perf-prevalidate-v1"
+
+
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(cmd, timeout):
+    p = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout or "", p.stderr or ""
+
+
+def main() -> int:
+    sys.path.insert(0, str(ROOT / "tools"))
+    import exl3_lfm3_realprefill as B
+    import exl3_lfm3_realprefill_perf as A
+    from test_exl3_lfm3_realprefill_perf import good_receipt
+
+    checks = []
+    ok_all = True
+
+    def add(name, ok, detail=""):
+        nonlocal ok_all
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            ok_all = False
+
+    tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="exl3_lfm3_perf_pv_"))
+    try:
+        for rel in ("tools/exl3_lfm3_realprefill_perf.py", "tools/exl3_lfm3_realprefill_perf_phase.py",
+                    "tools/exl3_lfm3_realprefill_perf_prereg.py",
+                    "tools/exl3_lfm3_realprefill_perf_prevalidate.py",
+                    "tools/test_exl3_lfm3_realprefill_perf.py"):
+            rc, o, e = run([sys.executable, "-m", "py_compile", str(ROOT / rel)], 60)
+            add(f"py_compile_{pathlib.Path(rel).name}", rc == 0, (e or o)[-160:])
+
+        rc, o, e = run([sys.executable, "-m", "unittest", str(TEST), "-v"], 300)
+        add("unittest_pass_no_skips", rc == 0 and "skipped" not in (o + e).lower(), (o + e)[-200:])
+
+        rc, o, e = run([sys.executable, str(ROOT / "tools/check_switches.py"), str(ROOT)], 120)
+        add("switches_852", rc == 0 and "852 registered switches == 852" in o and "ceiling 852" in o, o.strip()[-160:])
+        rc, o, e = run([sys.executable, str(ROOT / "tools/check_doc_citations.py"), str(ROOT)], 120)
+        add("doc_citations", rc == 0, o.strip()[-160:])
+
+        # frozen PREREG baseline hashes
+        plan = A.dry_run_plan()
+        add("prereg_frozen_hashes", plan["prereg"]["frozen_hashes_ok"], "; ".join(plan["prereg"]["errors"]))
+
+        # synthetic fixture selection + dry-run
+        pack = B.build_fixture_pack(tmpdir, seed=1234)
+        sel = A.select_pack(pack)
+        add("fixture_selection_13_matrices", sel["matrix_count"] == 13 and sel["pack_sha256"] == A.sha256_file(pack))
+        add("perf_prompt_sha_frozen", sel["perf_prompt"]["prompt_sha256"] == A.PERF_PROMPT_SHA256
+            and sel["perf_prompt"]["pp_tokens"] == 250 and sel["perf_prompt"]["prefill_repeats"] == 16
+            and sel["perf_prompt"]["decode_steps"] == 128 and sel["perf_prompt"]["parity_tokens"] == 8)
+        man = tmpdir / "selection.txt"
+        man.write_text(sel["selection_manifest"])
+        lines = man.read_text().splitlines()
+        add("selection_manifest_format",
+            lines[0] == "# exl3_lfm3_realprefill_perf_selection v1" and
+            f"version 1" in lines and
+            sum(1 for l in lines if l.startswith("matrix ")) == 13)
+        rc, o, e = run([sys.executable, str(TOOL), "--phase", "dry-run", "--pack", str(pack)], 120)
+        try:
+            dr = json.loads(o)
+            add("tool_dry_run_fixture", rc == 0 and dr["selection_probe"]["ok"] and
+                dr["selection_probe"]["matrix_count"] == 13)
+        except Exception:
+            add("tool_dry_run_fixture", False, (o + e)[-160:])
+
+        # aggregate receipt round-trip + negctls
+        g = good_receipt()
+        add("receipt_roundtrip_valid", A.validate_gate_receipt_obj(g)[0])
+        lr = copy.deepcopy(g)
+        lr["numeric_parity"].update(token_parity=False, accept_mode="logits_rel", logits_rel=1e-3)
+        add("receipt_logits_rel_boundary_valid", A.validate_gate_receipt_obj(lr)[0])
+        lr0 = copy.deepcopy(g)
+        lr0["numeric_parity"].update(token_parity=False, accept_mode="logits_rel", logits_rel=0.0)
+        add("receipt_falsy_zero_valid", A.validate_gate_receipt_obj(lr0)[0])
+        mutations = [
+            ("threshold_refused", lambda d: d["numeric_parity"].update(token_parity=False, accept_mode="logits_rel", logits_rel=0.002)),
+            ("arm_parity_refused", lambda d: d["perf"]["arm_parity"].update(max_rel=0.03)),
+            ("repeat_false_refused", lambda d: d["numeric_parity"].update(repeat_bitwise=False)),
+            ("arm_repeat_false_refused", lambda d: d["perf"]["arm_parity"].update(repeat_bitwise=False)),
+            ("mode_functional_refused", lambda d: d["perf"].update(mode="FUNCTIONAL")),
+            ("load_zero_refused", lambda d: d["perf"]["load"].update(exl3_s=0.0)),
+            ("prefill_zero_tok_s_refused", lambda d: d["perf"]["prefill"].update(exl3_tok_s=0.0)),
+            ("decode_zero_tok_s_refused", lambda d: d["perf"]["decode"].update(dense_bf16_tok_s=0.0)),
+            ("dequant_counters_refused", lambda d: d["perf"]["prefill"].update(dequant_calls=1)),
+            ("decode_counters_refused", lambda d: d["perf"]["decode"].update(gemm_calls_exl3=1)),
+            ("probe_rc_refused", lambda d: d["perf"]["probe"].update(rc=1)),
+            ("perf_runtime_negctl_missing_refused", lambda d: d["perf"]["probe_negctls"].update(runtime=[])),
+            ("perf_planted_rc0_refused", lambda d: d["perf"]["probe_negctls"]["planted"][0].update(rc=0)),
+            ("perf_planted_missing_refused", lambda d: d["perf"]["probe_negctls"].update(planted=[])),
+            ("numeric_runtime_negctl_missing_refused", lambda d: d["numeric_parity"]["probe_negctls"].update(runtime=[])),
+            ("numeric_planted_missing_refused", lambda d: d["numeric_parity"]["probe_negctls"].update(planted=[])),
+            ("numeric_pack_sha_refused", lambda d: d["numeric_parity"].update(pack_sha256="1" * 64)),
+            ("numeric_dequant_refused", lambda d: d["numeric_parity"].update(dequant_calls=2)),
+            ("nan_metric_refused", lambda d: d["perf"]["prefill"].update(exl3_tok_s=float("nan"))),
+            ("inf_metric_refused", lambda d: d["perf"]["arm_parity"].update(max_rel=float("inf"))),
+            ("negative_metric_refused", lambda d: d["perf"]["load"].update(dense_bf16_s=-1.0)),
+            ("perf_prompt_refused", lambda d: d["perf_prompt"].update(pp_tokens=100)),
+            ("gpu_floor_mean_refused", lambda d: d["gpu_gate_receipt"].update(gpu_busy_pct={"mean": 10.0})),
+            ("gpu_active_ratio_refused", lambda d: d["gpu_gate_receipt"].update(gpu_active_ratio=0.1)),
+            ("gpu_flag_refused", lambda d: d["gpu_gate_receipt"].update(flags=["LOW_GPU_UTIL"])),
+            ("psi_refused", lambda d: d["gpu_gate_receipt"].update(psi_mem_avg10_max=6.0)),
+            ("mem_refused", lambda d: d["gpu_gate_receipt"].update(mem_available_min_gib=1.0)),
+            ("switches_refused", lambda d: d["switches"].update(registered=853)),
+            ("doc_citations_refused", lambda d: d["doc_citations"].update({"pass": False})),
+            ("prevalidation_admission_refused", lambda d: d["prevalidation"].update(admission_ready=False)),
+            ("prevalidation_compile_mode_refused", lambda d: d["prevalidation"].update(compile_mode="lightweight_node3_prevalidation")),
+            ("outer_missing_refused", lambda d: d.pop("outer_gpu_gate_receipt")),
+            ("outer_wrong_refused", lambda d: d.update(outer_gpu_gate_receipt="wrong.json")),
+            ("fixed_prompt_refused", lambda d: d["fixed_prompt"].update(ids=[1, 2, 3])),
+            ("pack_sha_refused", lambda d: d.update(pack_sha256="xyz")),
+            ("missing_field_refused", lambda d: d["perf"]["decode"].update(exl3_s=None)),
+        ]
+        for name, mut in mutations:
+            rp = tmpdir / f"rec_{name}.json"
+            d = copy.deepcopy(g)
+            mut(d)
+            rp.write_text(json.dumps(d, allow_nan=True))
+            rc, _o, _e = run([sys.executable, str(TOOL), "--phase", "gate", "--receipt", str(rp)], 60)
+            add(f"receipt_{name}", rc != 0)
+        rp = tmpdir / "rec_truncated.json"
+        rp.write_text('{"ok": true, "perf": [')
+        rc, _o, _e = run([sys.executable, str(TOOL), "--phase", "gate", "--receipt", str(rp)], 60)
+        add("receipt_truncated_refused", rc != 0)
+        rp = tmpdir / "rec_good.json"
+        rp.write_text(json.dumps(g))
+        rc, o, e = run([sys.executable, str(TOOL), "--phase", "gate", "--receipt", str(rp)], 60)
+        add("gate_phase_valid_rc0", rc == 0, o.strip()[-160:])
+        rc, o, e = run([sys.executable, str(TOOL), "--phase", "gate", "--receipt", str(rp),
+                        "--pack", str(pack)], 60)
+        add("gate_pack_sha_crosscheck_refused", rc != 0)
+
+        # missing/truncated pack fail-closed
+        rc, o, e = run([sys.executable, str(TOOL), "--phase", "select", "--pack",
+                        str(tmpdir / "missing.exl3pack")], 60)
+        add("missing_pack_refused", rc != 0 and "not found" in (o + e))
+        trunc = tmpdir / "trunc.exl3pack"
+        trunc.write_bytes(pack.read_bytes()[:512])
+        rc, o, e = run([sys.executable, str(TOOL), "--phase", "select", "--pack", str(trunc)], 60)
+        add("truncated_pack_refused", rc != 0)
+
+        # driver dry-run
+        rc, o, e = run([sys.executable, str(PREREG_DRIVER), "--dry-run", "--pack", str(pack)], 60)
+        try:
+            dp = json.loads(o)
+            drv_ok = (rc == 0 and dp.get("gate") == A.EXPECTED_GATE and
+                      dp.get("stages") == ["build", "parity", "measure", "planted", "gate"] and
+                      dp.get("gpu_floor_pct") == 20.0 and len(dp.get("commands", {})) == 5)
+        except Exception:
+            drv_ok = False
+        add("driver_dry_run", drv_ok, f"rc={rc}")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    script_sha = sha256_file(TOOL)
+    rec = {
+        "kind": "exl3-lfm3-realprefill-perf-prevalidation",
+        "validator_version": VALIDATOR_VERSION,
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "host": os.uname().nodename, "root": str(ROOT),
+        "scripts": {
+            "tool": {"path": str(TOOL), "sha256": script_sha},
+            "test": {"path": str(TEST), "sha256": sha256_file(TEST)},
+            "driver": {"path": str(PREREG_DRIVER), "sha256": sha256_file(PREREG_DRIVER)},
+            "phase": {"path": str(PHASE), "sha256": sha256_file(PHASE)},
+            "probe_cu": {"path": str(PROBE), "sha256": sha256_file(PROBE)},
+            "prereg": {"path": str(PREREG), "sha256": sha256_file(PREREG) if PREREG.is_file() else None},
+        },
+        "checks": checks,
+        "ok": ok_all,
+        "compile_mode": "lightweight_node3_prevalidation",
+        "admission_ready": False,
+        "requires_probe_compile": True,
+        "requires_hipcc_compile": True,
+        "requires_node2_measure_window": True,
+        "requires_full_compile_for_admission": True,
+        "full_gate_requirements": [
+            "node2 BUILD slot: hipcc gfx1151 perf probe + 4 perf planted binaries + g++ 30685a parity probe + 4 parity planted binaries compile rc0",
+            "real W1 lfm3_q4.exl3pack parity phase executed (unchanged 30685a gate: token_parity OR logits_rel<=1e-3, repeat bitwise; no skip/download)",
+            "clean/exclusive MEASURE phase: gpu_gate gpu_busy mean >=20% and active_ratio>=0.5, load_s/prefill_tok_s/decode_tok_s reported separately per arm",
+            "8 planted negctls rc=1; fresh full_compile admission_ready=true prevalidation receipt bound to driver sha256",
+            "cold review before node2 MEASURE admission",
+        ],
+        "note": "lightweight receipt parsed back below; admission_ready=false until node2 BUILD-slot full_compile receipt",
+    }
+    out_paths = []
+    for d in (SCRATCH / "prevalidation", HERE):
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{script_sha}.json"
+        p.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+        out_paths.append(p)
+    parsed = json.loads(pathlib.Path(out_paths[0]).read_text())
+    rt_ok = (parsed.get("ok") is True and parsed.get("compile_mode") == "lightweight_node3_prevalidation" and
+             parsed.get("admission_ready") is False and
+             parsed.get("scripts", {}).get("tool", {}).get("sha256") == script_sha)
+    if not rt_ok:
+        ok_all = False
+    print(f"PREVALIDATE {'OK' if ok_all else 'FAIL'} checks={len(checks)} failed={sum(1 for c in checks if not c['ok'])} "
+          f"receipt={out_paths[0]} rt_ok={rt_ok}")
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,157 @@
+# FROZEN PREREG — UnbiasedHalo `45513a` [exl3-dense-realprefill-perf]
+
+Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only g++/python synthetic-fixture smoke; NO
+node2/GPU/hipcc heavy compile; NO real weights downloaded); node2 BUILD-slot full_compile prevalidation + clean
+MEASURE gate NOT RUN.**  Branch `feat/45513a-dense-realprefill-perf` off `main 69e8d408e`.  Worktree
+`/home/ctmar/work/wt/unbiased-halo/45513a-dense-realprefill-perf`; scratch
+`/home/ctmar/scratch/unbiased-halo/45513a-dense-realprefill-perf`.  No `.codegraph/` in this repo (targeted
+`rg`/reads only).
+
+Card: clean **MEASURE** perf comparison of the dense-EXL3 projection path vs the dense/BF16 reference on the
+existing W1 `lfm3_q4.exl3pack` (expected node2 path
+`/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack`; **NO downloads, NO quant/quality
+change, read-only pack access**): same fixed prompt family as card `30685a`, numeric parity unchanged
+(`token_parity` OR `logits_rel <= 1e-3`, repeat bitwise, finite), clean/exclusive MEASURE with sustained >=20% GPU
+floor, `load_s` / `prefill_tok_s` / `decode_tok_s` reported separately per arm, frozen one-command scripted PREREG +
+prevalidation receipt, fail-closed negctls, cold review before node2 MEASURE admission.
+
+## 1. Frozen source identity (one row per file; checked non-tautologically by tool/tests)
+
+| File | sha256 |
+|---|---|
+| `tools/exl3_lfm3_realprefill_perf_probe.cu` | `dbadb4b7c4be83d56ec05f3d341b0bd58c63ed8ad10826f1f3484315b7144101` |
+| `tools/exl3_lfm3_realprefill_perf.py` | `36f7294ddceb52db1263f71e4f078439768eb3d7ecb0b16f19a92d146d0a1c24` |
+| `tools/exl3_lfm3_realprefill_perf_phase.py` | `025ff005178050b2cf2ead9085fe87561a9c1d7b3c6ce60f2a72a8f8dbaa1e13` |
+| `tools/exl3_lfm3_realprefill_perf_prereg.py` | `ae295aed959332a00b46f46b425018968b19b53fd19b32bedece2f325af47bcc` |
+| `tools/exl3_lfm3_realprefill_perf_prevalidate.py` | `c7dc0972aecf7b7e4a50979bd12c65f245a4c3ad1f8d42dd8e79c1fa85a65b84` |
+| `tools/test_exl3_lfm3_realprefill_perf.py` | `080140859c03645aa89e21c9f530bfb1b110b7be1711502af2770e59595f02e6` |
+
+Baseline commit `69e8d408e`; unchanged upstream seams consumed (NO product/quant code changes in this card):
+`tools/exl3_lfm3_realprefill.py` + `tools/exl3_lfm3_realprefill_probe.cpp` (unchanged card-30685a numeric parity
+gate), `tools/exl3_pack.py`, `include/strata/exl3_loader.hpp`, `include/strata/prefill/exl3_dense_dispatch.hpp`,
+`src/prefill/exl3_dense_dispatch.cpp`, `src/prefill/exl3_integration.cpp`, `src/kernels/exl3_dense_dequant_f16.cu`,
+`src/kernels/exl3_wave32.cu`.
+
+## 2. Frozen prompt / selection / arms (NEVER relaxed; fix lands in code)
+
+- **Numeric parity prompt (unchanged, card 30685a):** text `"The capital of France is"`, token ids
+  `[597, 5205, 302, 3980, 355]`, sha256 of `json.dumps(ids)` =
+  `7e0951f683c19a0c7c48ad17b6263833b2081a4be1e61e53086ccbb1878ab3e5`.  Enforced by the unchanged 30685a parity
+  tool (`tools/exl3_lfm3_realprefill.py --phase parity`) running in the same node2 pass (no skip, no download).
+- **Perf prompt family (same family, frozen):** prefill prompt = the frozen 5 ids cycled to `pp_tokens = 250`
+  (`PERF_PROMPT_IDS = FIXED_PROMPT_IDS * 50`, sha256 of `json.dumps(ids)` =
+  `1fab8eee38d520bb98d9b4c282c2f077afdc5710edb318f67192105efdfb649e`); `prefill_repeats = 16`; decode `T = 1`,
+  `decode_steps = 128`; arm parity `parity_tokens = 8`.  Deterministic activation values are fixed in the probe
+  (`0.17*sin(0.001*i + 0.4)`, FP16 image for arm A, BF16 image for arm B).
+- **Frozen matrix selection:** all `expected_matrices` of the pack's embedded LFM3 config in canonical order
+  (143 matrices on the real W1 pack, 13 on the synthetic fixture; no half-step matrices; read-only).  Selection
+  manifest is frozen text (`selection.txt`, sha256 in receipt).
+- **Arm A — dense-EXL3 path (under test):** every selected EXL3 matrix blob stays resident on the gfx1151 device;
+  per matrix per forward, the merged device dequant-once hook (`device_dequant_hook` /
+  `dequant_dense_f16_device`, Wave32 reconstruct + Hadamard finish, EXL3 -> FP16 `w16[n][k]`) runs ONCE, then
+  `hipblasGemmEx` FP16 x FP16 -> FP32 accumulation (`HIP_R_16F`, compute `HIPBLAS_COMPUTE_32F`) produces
+  `Y[T,N] = X[T,K] . W[N,K]^T`.
+- **Arm B — dense/BF16 reference:** the same EXL3 blobs are materialized ONCE at load into dense BF16 weight
+  tensors on device (device dequant-once + `f16->bf16` round-to-nearest-even kernel); per forward only
+  `hipblasGemmEx` BF16 x BF16 -> FP32 accumulation (`HIP_R_16BF`, compute `HIPBLAS_COMPUTE_32F`) runs (NO dequant).
+- **Arithmetic / quant invariance:** the pack is opened read-only and never modified; no quantization change,
+  no weight change, no arithmetic fusion; both arms are FP16/BF16 tensor-core GEMMs over the same dequantized
+  weights.  Numeric token/logit parity is owned unchanged by the 30685a gate embedded in the same pass.
+
+## 3. Frozen numeric / MEASURE gates (NEVER relaxed; fix lands in code)
+
+- **Numeric parity (unchanged, 30685a gate embedded as `numeric_parity`):** `executed == true`; both arms finite;
+  `repeat_bitwise == true`; accept = `token_parity == true` OR `logits_rel <= 1e-3` (falsy-zero safe);
+  `dequant_calls == gemm_calls == expected_matrices`; `scheduled_rows >= 1`; 30685a runtime (13) and planted (4
+  rc=1) negctls all pass; the 30685a parity receipt's acceptance/threshold fields are re-validated fail-closed
+  by `tools/exl3_lfm3_realprefill_perf.py` against the real pack.
+- **Arm parity (perf probe, all selected matrices at `parity_tokens=8`):** `max_rel <= 2e-2`, all outputs finite,
+  repeat arm A and arm B outputs **bitwise identical** (`memcmp`); dequant-once counters: arm A dequant calls ==
+  gemm calls == `matrices * repeats/steps`, arm B gemm calls == `matrices * repeats/steps`.
+- **MEASURE clean/exclusive sustained >=20% GPU floor:** the `measure` phase runs in the node2 coordinator's
+  test-mode isolation window (`node2-test-mode.sh enter` active, `house-dashboard.service` paused, no co-running
+  build/other inference; annotated in the `--window-ack <GO-id>` and the phase `gpu_gate` receipt), one arm at a
+  time per phase with load separated; the `measure` gpu_gate receipt MUST show `exit_code == 0`, `samples_n >= 1`,
+  `psi_mem_avg10_max <= 5.0`, `mem_available_min_gib >= 2.0`, `gpu_busy_pct.mean >= 20.0`,
+  `gpu_active_ratio >= 0.5` (with `--min-gpu-pct 20.0`), and no `LOW_GPU_UTIL` / `NO_GPU_SENSOR` /
+  `LOW_GPU_ACTIVE_RATIO` flags.
+- **Reported separately per arm:** `load.exl3_s` (pack load + selection resolve + EXL3 blob device load +
+  scratch/handle init), `load.dense_bf16_s` (additional dense BF16 device materialization from the same pack),
+  `prefill.exl3_tok_s` / `prefill.dense_bf16_tok_s` (`pp_tokens * prefill_repeats / prefill_s`),
+  `decode.exl3_tok_s` / `decode.dense_bf16_tok_s` (`decode_steps / decode_s`), all finite positive (load
+  dense_bf16_s non-negative).  No quality claim is made; the card is a clean perf measurement only.
+- **Fail-closed negctls (perf probe):** 12 named runtime cases (`missing_pack`, `truncated_pack`,
+  `missing_selection`, `empty_selection`, `duplicate_selection`, `bad_count_selection`, `missing_matrix`,
+  `half_step_refused`, `non_finite_output_rejected`, `short_blob_dequant`, `short_scratch_dequant`,
+  `bad_geometry_dequant`) all refused; 4 planted compile macros
+  (`STRATA_NEGCTL_EXL3_LFM3_PERF_{ALLOW_BAD_SELECTION,SKIP_FINITE,SKIP_ARM_PARITY,SKIP_REPEAT_BITWISE}`) each
+  binary exits **rc=1**.  Plus the 4 unchanged 30685a planted negctl binaries each exit **rc=1**.
+- **Switches:** `python3 tools/check_switches.py .` PASS **852 registered == 852 reads, ceiling 852, zero new env
+  switches**.  **Docs:** `python3 tools/check_doc_citations.py "$PWD"` PASS.
+- **Evidence levels:** node3 lightweight prevalidation receipt (`compile_mode="lightweight_node3_prevalidation"`,
+  `admission_ready=false`, `requires_hipcc_compile=true`, `requires_node2_measure_window=true`) records
+  py_compile/unit tests/switches/docs/PREREG baseline hashes/fixture selection/driver dry-run/validator round-trip
+  + falsy-zero/mutation negctls/missing+truncated pack refusals.  Gate admission requires a fresh
+  **`compile_mode="full_compile"`, `ok=true`, `admission_ready=true`** receipt from the node2 BUILD/MEASURE slot
+  plus cold review before any node2 MEASURE admission.
+
+## 4. Frozen gate receipt schema (validator `tools/exl3_lfm3_realprefill_perf.py`)
+
+- `ok:true`, `gate:"exl3-lfm3-realprefill-perf"`; `model_config` LFM3 positive ints; `fixed_prompt` exact
+  (text/ids/length); `perf_prompt:{ids, ids_sha256, pp_tokens:250, prefill_repeats:16, decode_steps:128,
+  parity_tokens:8, prompt_sha256:"1fab8eee...", prompt_len:250}`; `pack_sha256`, `selection_sha256` 64-hex.
+- `perf:{ok:true, mode:"MEASURE", matrices:M>=1,
+  load:{exl3_s>0 finite, dense_bf16_s>=0 finite, exl3_blob_bytes int>=1, dense_bf16_bytes int>=1},
+  prefill:{exl3_s>0, dense_bf16_s>0, exl3_tok_s>0, dense_bf16_tok_s>0, tokens==250*16, repeats==16,
+  dequant_calls==gemm_calls_exl3==gemm_calls_dense_bf16==M*16},
+  decode:{exl3_s>0, dense_bf16_s>0, exl3_tok_s>0, dense_bf16_tok_s>0, steps==128,
+  dequant_calls==gemm_calls_exl3==gemm_calls_dense_bf16==M*128},
+  arm_parity:{matrices==M, tokens==8, 0<=max_rel<=2e-2, tolerance==2e-2, finite:true, repeat_bitwise:true,
+  dequant_once:true, dequant_calls_per_forward==M, gemm_calls_per_forward==M},
+  probe:{ok:true, rc:0, checks>=1, failed:0}, probe_negctls:{ok:true, runtime:[12 exact names ok:true],
+  planted:[4 exact names rc:1 ok:true]}}`.
+- `numeric_parity`: the 30685a `prefill` section (unchanged acceptance `token_parity` OR `logits_rel <= 1e-3`,
+  repeat bitwise, finite, dequant-once counters, scheduled_rows>=1, 13 runtime + 4 planted rc=1 negctls) plus
+  `pack_sha256 == rec.pack_sha256`.
+- `switches:{pass:true, registered:852, ceiling:852}`; `doc_citations:{pass:true}`;
+  `prevalidation:{ok:true, admission_ready:true, compile_mode:"full_compile", script_sha256:<64hex>}`;
+  `gpu_gate_receipt` (the `measure` phase receipt) with exit_code 0, samples_n>=1, psi<=5.0, mem>=2.0 GiB,
+  gpu_busy_pct.mean>=20.0, gpu_active_ratio>=0.5, no low-util flags;
+  `outer_gpu_gate_receipt:"exl3-lfm3-realprefill-perf--driver-all.json"`.
+- Validator is **falsy-zero safe** (`logits_rel == 0.0`, `max_rel == 0.0` accepted) and refuses truncated JSON,
+  missing/None/NaN/Inf/negative metrics, threshold exceedance, non-bool status fields, wrong counters, missing/extra
+  named negctls, non-full_compile admission, wrong/missing outer receipt, PSI/mem failures and GPU-floor misses.
+
+## 5. One-command scripted pass + prevalidation plan
+
+- Inner phases: `tools/exl3_lfm3_realprefill_perf_phase.py --phase build|parity|measure|planted|gate`; perf tool
+  `tools/exl3_lfm3_realprefill_perf.py --phase select|measure|gate|dry-run`; probes
+  `tools/exl3_lfm3_realprefill_perf_probe.cu` (hipcc gfx1151) and the unchanged
+  `tools/exl3_lfm3_realprefill_probe.cpp` (g++ numeric parity).
+- Build phase (node2 BUILD slot): parallel g++ compile of the 30685a parity probe + 4 parity planted binaries and
+  hipcc gfx1151 compile of the perf probe + 4 perf planted binaries (links `-lhipblas`).
+- One-command driver (node2 only, inside the coordinator's clean isolation window; outer wrapper receipt
+  `exl3-lfm3-realprefill-perf--driver-all.json`):
+
+```bash
+ssh node2 'timeout --kill-after=5 3000 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 2700 -- python3 ~/house/jigs/gpu_gate.py --gate exl3-lfm3-realprefill-perf --phase driver-all --out ~/scratch/house/node2-gpu-gates -- python3 <NODE2_ROOT>/tools/exl3_lfm3_realprefill_perf_prereg.py --window-ack <GO-id> --stage all --work /tmp/exl3_lfm3_realprefill_perf_node2 --gate-out ~/scratch/house/node2-gpu-gates --pack /home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack'
+```
+
+- Driver phases: `build` -> `parity` (unchanged 30685a real-pack parity tool; receipt re-validated by the perf gate validator) ->
+  `measure` (clean MEASURE gfx1151 perf probe, >=20% GPU floor on the measure gpu_gate receipt) -> `planted`
+  (4 perf + 4 parity planted binaries each rc=1) -> `gate` (aggregate receipt assembled, numeric_parity attached,
+  validated fail-closed by `validate_gate_receipt_obj`).
+- `--prevalidate` runs build/parity/measure/planted + unit tests/lightweight prep validation/switches/docs and
+  writes `prevalidation_receipt.json` (`compile_mode="full_compile"`, `ok=true`, `admission_ready=true`, driver
+  sha256).
+- Node3 light evidence (no node2/GPU/weights/hipcc): `python3 -m unittest tools.test_exl3_lfm3_realprefill_perf -v`;
+  `python3 tools/exl3_lfm3_realprefill_perf_prevalidate.py` writes the script-sha-keyed lightweight receipt under
+  `~/scratch/unbiased-halo/45513a-dense-realprefill-perf/prevalidation/<tool_sha>.json` +
+  `~/house/receipts/prevalidation/<tool_sha>.json`; synthetic finite LFM3 fixture (`exl3_lfm3_realprefill.build_fixture_pack`)
+  selection = 13 matrices, frozen prompt sha256 `1fab8eee...`, driver `--dry-run` OK, validator round-trip +
+  falsy-zero + mutation negctls PASS.  Real W1 `lfm3_q4.exl3pack` parity + MEASURE perf remain PENDING node2
+  BUILD-slot full_compile prevalidation + clean MEASURE gate (pack not present on node3, no download performed).
+- Resource safety: host-only prevalidation; no weights/model downloads, no live/prod changes; node2 prevalidation/
+  gate obeys BUILD vs MEASURE isolation per `deploy/prompts/goal-loop.md` (build phase full-width BUILD; measure
+  phase clean/exclusive MEASURE under `node2-test-mode.sh enter`); abort on PSI memory avg10 >5.0 or MemAvailable
+  <2.0 GiB; teardown `/tmp/exl3_lfm3_realprefill_perf_*`; receipts under `--gate-out`.

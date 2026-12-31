@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Inner phase script for tools/exl3_lfm3_realprefill_perf_prereg.py (card 45513a).
+
+Phases:
+  build  : parallel compile of the g++ card-30685a parity probe (numeric parity, unchanged) + hipcc gfx1151 perf
+           probe (dense-EXL3 vs dense/BF16 MEASURE) + 4 planted perf negative-control binaries (hipcc).
+  parity : run the unchanged 30685a fixed-prompt real LFM3 prefill parity tool (token_parity / logits_rel<=1e-3 /
+           repeat bitwise / finite) against the real W1 pack; the gate validator re-checks the receipt fail-closed.
+  measure: write the frozen selection manifest and run the HIP perf probe under gpu_gate (clean MEASURE window);
+           writes exl3_lfm3_realprefill_perf_measure.json (load_s / prefill_tok_s / decode_tok_s per arm).
+  planted: run each planted negative-control binary; each MUST exit rc=1 fail-closed.
+  gate   : verify parity + measure + planted phase outputs exist and are ok.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+PLANTED = [
+    "STRATA_NEGCTL_EXL3_LFM3_PERF_ALLOW_BAD_SELECTION",
+    "STRATA_NEGCTL_EXL3_LFM3_PERF_SKIP_FINITE",
+    "STRATA_NEGCTL_EXL3_LFM3_PERF_SKIP_ARM_PARITY",
+    "STRATA_NEGCTL_EXL3_LFM3_PERF_SKIP_REPEAT_BITWISE",
+]
+PARITY_PLANTED = [
+    "STRATA_NEGCTL_EXL3_LFM3_REALPREFILL_ALLOW_NON_LFM3",
+    "STRATA_NEGCTL_EXL3_LFM3_REALPREFILL_SKIP_LAYER_TYPES",
+    "STRATA_NEGCTL_EXL3_LFM3_REALPREFILL_SKIP_SCHEDULED",
+    "STRATA_NEGCTL_EXL3_LFM3_REALPREFILL_SKIP_FINITE",
+]
+PARITY_CORE_SRCS = [
+    "src/prefill/exl3_lfm3_model_attach.cpp",
+    "src/prefill/exl3_dense_loader_host.cpp",
+    "src/prefill/exl3_dense_wiring.cpp",
+    "src/prefill/exl3_dense_dispatch.cpp",
+    "src/prefill/exl3_dense_callsite.cpp",
+    "src/prefill/exl3_prefill_wiring.cpp",
+    "src/prefill/exl3_integration.cpp",
+    "src/prefill/exl3_prompt.cpp",
+    "src/core/exl3_loader.cpp",
+    "src/core/exl3_pack.cpp",
+]
+PERF_CORE_SRCS = [
+    "src/prefill/exl3_dense_dispatch.cpp",
+    "src/prefill/exl3_integration.cpp",
+    "src/prefill/exl3_prompt.cpp",
+    "src/core/exl3_loader.cpp",
+    "src/core/exl3_pack.cpp",
+    "src/kernels/exl3_dense_dequant_f16.cu",
+    "src/kernels/exl3_wave32.cu",
+]
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_json(p, o):
+    pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(p).write_text(json.dumps(o, indent=1, sort_keys=True, allow_nan=False) + "\n")
+
+
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for c in iter(lambda: f.read(1 << 20), b""):
+            h.update(c)
+    return h.hexdigest()
+
+
+def resolve_hipcc() -> str:
+    cand = os.environ.get("HIPCC")
+    if cand and pathlib.Path(cand).is_file():
+        return cand
+    for rocm in (os.environ.get("ROCM_PATH"), "/opt/rocm", "/opt/rocm-6.2.0"):
+        if rocm:
+            p = pathlib.Path(rocm) / "bin" / "hipcc"
+            if p.is_file():
+                return str(p)
+    return shutil.which("hipcc") or "hipcc"
+
+
+def compile_cmds(root: pathlib.Path, bindir: pathlib.Path, gxx: str, hipcc: str):
+    cmds = []
+    parity_srcs = [str(root / s) for s in PARITY_CORE_SRCS]
+    parity_base = [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas",
+                   f"-I{root / 'include'}", str(root / "tools" / "exl3_lfm3_realprefill_probe.cpp")]
+    cmds.append(("exl3_lfm3_realprefill_probe",
+                 parity_base + parity_srcs + ["-o", str(bindir / "exl3_lfm3_realprefill_probe")]))
+    for m in PARITY_PLANTED:
+        cmds.append((f"negp_{m}", [parity_base[0], f"-D{m}"] + parity_base[1:] + parity_srcs +
+                     ["-o", str(bindir / f"negp_{m}")]))
+    perf_srcs = [str(root / s) for s in PERF_CORE_SRCS]
+    perf_base = [hipcc, "--offload-arch=gfx1151", "-O3", "-std=c++20", "-ffp-contract=off",
+                 "-Wno-unknown-pragmas", f"-I{root / 'include'}",
+                 f"-I{root / 'include' / 'strata' / 'hip_compat'}",
+                 str(root / "tools" / "exl3_lfm3_realprefill_perf_probe.cu")]
+    libs = []
+    for libdir in ("/opt/rocm/lib", "/opt/rocm-6.2.0/lib"):
+        if pathlib.Path(libdir).is_dir():
+            libs = [f"-L{libdir}", f"-Wl,-rpath,{libdir}"]
+            break
+    link = libs + ["-lhipblas"]
+    cmds.append(("exl3_lfm3_realprefill_perf_probe",
+                 perf_base + perf_srcs + ["-o", str(bindir / "exl3_lfm3_realprefill_perf_probe")] + link))
+    for m in PLANTED:
+        cmds.append((f"neg_{m}", [perf_base[0], f"-D{m}"] + perf_base[1:] + perf_srcs +
+                     ["-o", str(bindir / f"neg_{m}")] + link))
+    return cmds
+
+
+def build(a):
+    root = pathlib.Path(a.root)
+    gate_out = pathlib.Path(a.gate_out)
+    gate_out.mkdir(parents=True, exist_ok=True)
+    bindir = pathlib.Path(a.build_dir)
+    bindir.mkdir(parents=True, exist_ok=True)
+    gxx = os.environ.get("CXX") or "g++"
+    hipcc = resolve_hipcc()
+    try:
+        jobs = max(1, int(os.environ.get("BUILD_JOBS", "4")))
+    except ValueError:
+        jobs = 4
+    cmds = compile_cmds(root, bindir, gxx, hipcc)
+
+    def run_one(item):
+        name, cmd = item
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            return name, p.returncode, (p.stdout or "") + (p.stderr or ""), cmd
+        except Exception as e:
+            return name, 127, str(e), cmd
+
+    bins = {}
+    ok = True
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(cmds))) as ex:
+        futs = [ex.submit(run_one, c) for c in cmds]
+        for f in concurrent.futures.as_completed(futs):
+            name, rc, log, cmd = f.result()
+            (gate_out / f"build_{name}.log").write_text(log)
+            path = bindir / name
+            bins[name] = {"rc": rc, "sha256": sha256_file(path) if path.is_file() else None, "command": cmd}
+            if rc != 0:
+                ok = False
+    write_json(gate_out / "build_phase.json", {"ok": ok, "binaries": bins, "gxx": gxx, "hipcc": hipcc,
+                                               "utc": now()})
+    print(json.dumps({"phase": "build", "ok": ok, "binaries": len(bins)}))
+    return 0 if ok else 1
+
+
+def parity(a):
+    root = pathlib.Path(a.root)
+    gate_out = pathlib.Path(a.gate_out)
+    bindir = pathlib.Path(a.build_dir)
+    probe = bindir / "exl3_lfm3_realprefill_probe"
+    work = gate_out / "parity_work"
+    work.mkdir(parents=True, exist_ok=True)
+    tool = root / "tools" / "exl3_lfm3_realprefill.py"
+    receipt = gate_out / "exl3_lfm3_realprefill_perf_parity_raw.json"
+    cmd = [sys.executable, str(tool), "--phase", "parity", "--pack", a.pack, "--probe", str(probe),
+           "--workdir", str(work), "--gate-out", str(gate_out), "--receipt", str(receipt),
+           "--timeout", str(a.timeout)]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=int(a.timeout) + 120)
+    (gate_out / "parity_phase.log").write_text((p.stdout or "") + (p.stderr or ""))
+    rc = p.returncode
+    try:
+        raw = json.loads(receipt.read_text())
+    except Exception:
+        raw = {}
+    # The unchanged 30685a parity tool produces the receipt; acceptance thresholds, counters and negctl shapes
+    # are re-validated fail-closed against the real pack by tools/exl3_lfm3_realprefill_perf.py gate validator
+    # (30685a planted binaries rc=1 are collected in the planted phase).
+    pf = raw.get("prefill") if isinstance(raw.get("prefill"), dict) else {}
+    base_ok = bool(raw.get("ok") is True and pf.get("ok") is True and pf.get("executed") is True and
+                   pf.get("finite_exl3") is True and pf.get("finite_bf16") is True and
+                   pf.get("repeat_bitwise") is True and
+                   (pf.get("token_parity") is True or
+                    (isinstance(pf.get("logits_rel"), (int, float)) and pf.get("logits_rel") <= 1e-3)))
+    ok = bool(rc == 0 and base_ok)
+    rec = {
+        "ok": ok, "rc": rc, "numeric_accept_ok": base_ok,
+        "pack_sha256": raw.get("pack_sha256"), "prefill": raw.get("prefill"),
+        "graph_sha256": raw.get("graph_sha256"), "model_config": raw.get("model_config"),
+        "fixed_prompt": raw.get("fixed_prompt"), "receipt": str(receipt), "utc": now(),
+    }
+    write_json(gate_out / "parity_phase.json", rec)
+    print(json.dumps({"phase": "parity", "ok": ok, "numeric_accept_ok": base_ok}))
+    return 0 if ok else 1
+
+
+def measure(a):
+    root = pathlib.Path(a.root)
+    gate_out = pathlib.Path(a.gate_out)
+    bindir = pathlib.Path(a.build_dir)
+    tool = root / "tools" / "exl3_lfm3_realprefill_perf.py"
+    work = gate_out / "measure_work"
+    work.mkdir(parents=True, exist_ok=True)
+    sel_json = work / "selection.json"
+    p1 = subprocess.run([sys.executable, str(tool), "--phase", "select", "--pack", a.pack,
+                         "--workdir", str(work), "--receipt", str(sel_json)],
+                        capture_output=True, text=True, timeout=600)
+    (gate_out / "measure_select.log").write_text((p1.stdout or "") + (p1.stderr or ""))
+    if p1.returncode != 0:
+        write_json(gate_out / "measure_phase.json", {"ok": False, "error": "select failed", "utc": now()})
+        print(json.dumps({"phase": "measure", "ok": False, "error": "select failed"}))
+        return 1
+    receipt = gate_out / "exl3_lfm3_realprefill_perf_measure.json"
+    cmd = [sys.executable, str(tool), "--phase", "measure", "--pack", a.pack,
+           "--probe", str(bindir / "exl3_lfm3_realprefill_perf_probe"),
+           "--workdir", str(work), "--selection", str(sel_json),
+           "--raw-receipt", str(work / "probe_raw.json"), "--receipt", str(receipt),
+           "--timeout", str(min(int(a.timeout), 900))]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=min(int(a.timeout), 900) + 120)
+    (gate_out / "measure_phase.log").write_text((p.stdout or "") + (p.stderr or ""))
+    ok = p.returncode == 0
+    write_json(gate_out / "measure_phase.json", {"ok": ok, "rc": p.returncode, "receipt": str(receipt),
+                                                 "utc": now()})
+    print(json.dumps({"phase": "measure", "ok": ok, "rc": p.returncode}))
+    return 0 if ok else 1
+
+
+def planted(a):
+    root = pathlib.Path(a.root)
+    gate_out = pathlib.Path(a.gate_out)
+    bindir = pathlib.Path(a.build_dir)
+    sel = gate_out / "measure_work" / "selection.txt"
+    graph = gate_out / "parity_work" / "graph.tsv"
+    rows = []
+    prows = []
+    ok = True
+    pok = True
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="exl3_lfm3_perf_planted_"))
+    try:
+        for m in PLANTED:
+            exe = bindir / f"neg_{m}"
+            if not exe.is_file() or not sel.is_file():
+                rows.append({"name": m, "rc": None, "ok": False})
+                ok = False
+                continue
+            wd = tmp / m
+            wd.mkdir(parents=True, exist_ok=True)
+            cmd = [str(exe), "--pack", a.pack, "--select", str(sel), "--workdir", str(wd),
+                   "--receipt", str(wd / "receipt.json")]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            (gate_out / f"planted_{m}.log").write_text((p.stdout or "") + (p.stderr or ""))
+            rows.append({"name": m, "rc": p.returncode, "ok": p.returncode == 1})
+            ok = ok and p.returncode == 1
+        for m in PARITY_PLANTED:
+            exe = bindir / f"negp_{m}"
+            if not exe.is_file() or not graph.is_file():
+                prows.append({"name": m, "rc": None, "ok": False})
+                pok = False
+                continue
+            wd = tmp / f"p_{m}"
+            wd.mkdir(parents=True, exist_ok=True)
+            cmd = [str(exe), "--pack", a.pack, "--graph", str(graph), "--workdir", str(wd),
+                   "--receipt", str(wd / "receipt.json")]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            (gate_out / f"planted_parity_{m}.log").write_text((p.stdout or "") + (p.stderr or ""))
+            prows.append({"name": m, "rc": p.returncode, "ok": p.returncode == 1})
+            pok = pok and p.returncode == 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    allok = bool(ok and pok)
+    write_json(gate_out / "planted_phase.json", {"ok": allok, "planted": rows, "parity_planted": prows,
+                                                  "utc": now()})
+    print(json.dumps({"phase": "planted", "ok": allok, "planted": len(rows), "parity_planted": len(prows)}))
+    return 0 if allok else 1
+
+
+def gate(a):
+    gate_out = pathlib.Path(a.gate_out)
+    gate_out.mkdir(parents=True, exist_ok=True)
+    try:
+        par = json.loads((gate_out / "parity_phase.json").read_text())
+    except Exception:
+        par = {}
+    try:
+        meas = json.loads((gate_out / "exl3_lfm3_realprefill_perf_measure.json").read_text())
+    except Exception:
+        meas = {}
+    try:
+        pl = json.loads((gate_out / "planted_phase.json").read_text())
+    except Exception:
+        pl = {}
+    ok = bool(par.get("ok") is True and meas.get("ok") is True and pl.get("ok") is True)
+    write_json(gate_out / "gate_phase.json", {"ok": ok, "parity_ok": par.get("ok"), "measure_ok": meas.get("ok"),
+                                              "planted_ok": pl.get("ok"), "utc": now()})
+    print(json.dumps({"phase": "gate", "ok": ok}))
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--phase", choices=["build", "parity", "measure", "planted", "gate"], required=True)
+    ap.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
+    ap.add_argument("--build-dir", required=True)
+    ap.add_argument("--gate-out", required=True)
+    ap.add_argument("--pack", default="/home/ctmar/scratch/unbiased-halo/5d640a-path-a-prep/node2-gate/lfm3_q4.exl3pack")
+    ap.add_argument("--timeout", default="1800")
+    a = ap.parse_args()
+    if a.phase == "build":
+        return build(a)
+    if a.phase == "parity":
+        return parity(a)
+    if a.phase == "measure":
+        return measure(a)
+    if a.phase == "planted":
+        return planted(a)
+    return gate(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
