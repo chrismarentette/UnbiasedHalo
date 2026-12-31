@@ -541,8 +541,13 @@ def validate_chunked_measure_block(c, M: int, where: str = "receipt") -> list[st
                 errs.append(f"{where} chunked_measure chunk {idx} rounds != {REPEATS_PER_WINDOW}")
             if not _hex64(e.get("raw_sha256")):
                 errs.append(f"{where} chunked_measure chunk {idx} raw_sha256 invalid")
+            if e.get("isolation_verified") is not True:
+                errs.append(f"{where} chunked_measure chunk {idx} isolation_verified must be true")
         if seen != set(range(REPEAT_WINDOWS)):
             errs.append(f"{where} chunked_measure chunk window coverage incomplete")
+    pis = c.get("per_chunk_isolation_verified")
+    if not isinstance(pis, list) or len(pis) != REPEAT_WINDOWS or any(x is not True for x in pis):
+        errs.append(f"{where} chunked_measure per_chunk_isolation_verified must be {REPEAT_WINDOWS} true entries")
     ht = c.get("chunk_hook_totals")
     if not isinstance(ht, dict):
         errs.append(f"{where} chunked_measure chunk_hook_totals missing")
@@ -1090,7 +1095,12 @@ def phase_measure(a) -> int:
             print(json.dumps({"phase": "measure-chunk", "ok": rc == 0, "probe_rc": rc}, sort_keys=True))
             return 0 if rc == 0 else 1
         return p.returncode
-    if getattr(a, "aggregate_chunks", None):
+    if getattr(a, "aggregate_chunks", None) is not None:
+        if len(a.aggregate_chunks) != REPEAT_WINDOWS:
+            print(json.dumps({"phase": "measure-chunked-aggregate", "ok": False,
+                              "error": f"aggregate requires exactly {REPEAT_WINDOWS} chunk receipts",
+                              "chunks": len(a.aggregate_chunks)}, sort_keys=True))
+            return 1
         args = [sys.executable, str(chunk_script), "--mode", "aggregate",
                 "--pack", a.pack, "--receipt", a.receipt or str(workdir / "aggregate_receipt.json"),
                 "--raw-receipt", a.raw_receipt or str(workdir / "probe_raw_aggregate.json"),

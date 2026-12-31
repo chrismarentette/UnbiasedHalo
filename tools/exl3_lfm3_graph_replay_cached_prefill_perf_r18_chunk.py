@@ -427,6 +427,11 @@ def aggregate_chunk_records(records: list[dict], sel: dict, pack_sha: str) -> tu
         if rw.get("repeats") != REPEATS_PER_WINDOW or rw.get("total_repeats") != V.PREFILL_REPEATS:
             errs.append(f"chunk receipt window repeats invalid for {idx}")
             continue
+        iso = rec.get("isolation")
+        if rec.get("isolation_verified") is not True or not isinstance(iso, dict) or \
+                iso.get("isolation_verified") is not True or iso.get("cleanup_verified") is not True:
+            errs.append(f"chunk receipt {idx} missing/failed per-chunk isolation_verified")
+            continue
         raw = rec.get("raw")
         vok, verrs = validate_chunk_probe_obj(raw, idx, count)
         if not vok:
@@ -613,10 +618,18 @@ def aggregate_chunk_records(records: list[dict], sel: dict, pack_sha: str) -> tu
         "chunk_timing_s_sum": {"eager_s": eager_s, "graph_replay_s": graph_s,
                                "cached_s": cached_s, "cached_graph_replay_s": cached_graph_s},
         "chunk_probe_wall_s_sum": sum(float(r.get("wall_s") or 0.0) for r in by_idx.values()),
+        "per_chunk_isolation_verified": [True] * REPEAT_WINDOWS,
+        "per_chunk_isolation_scopes": [by_idx[i].get("isolation", {}).get("phase_scope") for i in range(REPEAT_WINDOWS)],
+        "per_chunk_isolation_covered_phases": [by_idx[i].get("isolation", {}).get("covered_phases") for i in range(REPEAT_WINDOWS)],
+        "per_chunk_isolation_cleanup_verified": [by_idx[i].get("isolation", {}).get("cleanup_verified") for i in range(REPEAT_WINDOWS)],
         "chunks": [{"index": i, "receipt_sha256": sha256_file(r["_receipt_path"]) if r.get("_receipt_path") else r.get("_receipt_sha256"),
                     "raw_sha256": r.get("raw_sha256"), "rounds": raw_by_idx[i]["graph"]["multi_repeat_rounds"],
                     "graph_multi_repeat_rounds": raw_by_idx[i]["graph"]["multi_repeat_rounds"],
                     "cached_multi_repeat_rounds": raw_by_idx[i]["cached"]["multi_repeat_rounds"],
+                    "isolation_verified": True,
+                    "isolation_scope": (r.get("isolation") or {}).get("phase_scope"),
+                    "isolation_covered_phases": (r.get("isolation") or {}).get("covered_phases"),
+                    "isolation_cleanup_verified": (r.get("isolation") or {}).get("cleanup_verified"),
                     "ok": r["ok"]}
                    for i, r in ((i, by_idx[i]) for i in range(REPEAT_WINDOWS))],
     }
@@ -829,10 +842,18 @@ def _synth_records(M: int = 13, variant: str = "") -> list[dict]:
     recs = []
     for i in range(REPEAT_WINDOWS):
         raw = _synth_chunk_raw(i, M=M, variant=variant if i == 3 else "")
+        iso = {"driver_owned": True, "phase_scope": "parity_planted_measure",
+               "covered_phases": ["parity", "planted", "measure"],
+               "isolation_verified": True, "cleanup_verified": True,
+               "hud_paused": True, "hud_restored": True, "targets_clear": True,
+               "enter_rc": 0, "status_rc": 0, "hud_stop_rc": 0, "exit_rc": 0, "hud_start_rc": 0,
+               "stopped_services": [], "window_ack": "GO-9b5e16-test",
+               "utc": "2026-12-31T18:00:00Z"}
         recs.append({
             "kind": KIND_CHUNK, "ok": True, "repeat_window": window_meta(i, REPEAT_WINDOWS),
             "pack_sha256": "a" * 64, "selection_sha256": "b" * 64,
             "probe_sha256": "c" * 64, "raw_sha256": "d" * 64,
+            "isolation_verified": True, "isolation": iso,
             "raw": raw, "wall_s": 1.0,
         })
     return recs
@@ -899,6 +920,19 @@ class ChunkSelftest(unittest.TestCase):
         recs[0]["ok"] = False
         self.assertIsNone(aggregate_chunk_records(recs, sel, "a" * 64)[0])
         self.assertIsNone(aggregate_chunk_records(["bad"], sel, "a" * 64)[0])
+        # per-chunk isolation missing/failed refused (F1 fail-closed)
+        for mut in (lambda r: r.pop("isolation_verified"),
+                    lambda r: r.update(isolation_verified=False),
+                    lambda r: r["isolation"].update(cleanup_verified=False),
+                    lambda r: r["isolation"].update(isolation_verified=False)):
+            recs = _synth_records()
+            mut(recs[2])
+            self.assertIsNone(aggregate_chunk_records(recs, sel, "a" * 64)[0])
+        # aggregate CLI with 0 chunk paths refuses fail-closed (F2)
+        with tempfile.TemporaryDirectory() as td:
+            rc = main(["--mode", "aggregate", "--pack", str(pathlib.Path(td) / "nope.exl3pack"),
+                       "--receipt", str(pathlib.Path(td) / "r.json"), "--chunks"])
+            self.assertEqual(rc, 2)
 
     def test_probe_source_has_repeat_window_support(self):
         src = (ROOT / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe.cu").read_text()

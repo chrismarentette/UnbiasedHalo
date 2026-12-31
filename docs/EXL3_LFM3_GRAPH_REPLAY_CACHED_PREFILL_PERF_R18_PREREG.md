@@ -41,12 +41,12 @@ pack-queue (source head `a088f33ee...`; amendment 1 repeat-window chunked measur
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18.py` | `ba344b67a45cf2374678a2b8a07ce3e1500f1e9ef5c3e7d112c7ed98027f7230` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18.py` | `a0a9a55d22eef102955cbbb4d14d7aaf99ad68935232cddf6089198884d10b0b` |
 | `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe.cu` | `dc38ce7a646e4a991243a89232ef05525ff645e5132ac698403dd671e14ebe58` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py` | `e52ee463dc597b1421e7f1f27719ef861c71024e939304aa59a0add6d7191423` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py` | `d5d6bf314f0f680a5293af237b733ef9a4041c4bee7d838c5ad224d1fb24b102` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prevalidate.py` | `91df990867ecb008a8055f071cfb31c0493612bf419982c9a8b6d05b08ac256d` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py` | `b6204873203250806e5ceb14063709864a8824cfe9937b4e2b6e40e93186bc76` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py` | `5d174c574685fec75f8268145cdc716f27f9ec91a134c6e195fbea10c739ea66` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py` | `8a62ac7f6a96a08c6cd7e014ef10d617ad0e6ec485e3b36e19cd37918a3df5cf` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prevalidate.py` | `298f74a8acd00262f3c13bed65f2961e93b1065fdc1a9e78a2864219533769f6` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py` | `6a55a3fa4f47870505b5b9aa2727b1de2bfbe08a8ab70012a4a58e50153fa6d8` |
 | `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r18.py` | `4c25b8f1ccd3dcd2e08d63fa27d1b1762869272347116a0e24e1c4ed7e288ad2` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
@@ -489,6 +489,42 @@ per-gate chunk target. No threshold or parity criterion is relaxed; only the mea
   (`node2-run.py --mode script`, node2 gap scheduler); node3 stays RO/light edits. S1 receipt may be
   produced by node2 with `--host-role cheap_s1` (same cheap host-only checks/planted-macro rc1 smoke/
   hipcc compile-only; `host` records actual node2, `host_role=cheap_s1`).
+
+### 7.1 Exact chunked gate workflow commands (F1/F2 rework)
+
+All commands run ON node2 via `node2-run.py --mode script` (CPU/prep) or the bounded MEASURE wrapper; no
+downloads/no node2 GPU in this prep. The build step produces the fresh 22-binary full_compile set (fresh S2
+after review); no measurements in build.
+
+```bash
+# 0) fresh build (CPU BUILD, outside isolation) once
+ssh node2 'cd <NODE2_ROOT> && python3 tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py --phase build --root <NODE2_ROOT> --build-dir <NODE2_WORK>/bin --gate-out <SHARED>/gate_out'
+# 1) combined parity+planted+chunk stage, k = 0..7 (ONE clean isolation per chunk; scope=parity_planted_measure
+#    covered_phases exactly [parity, planted, measure]; chunk receipt records isolation_verified + isolation block)
+for k in 0 1 2 3 4 5 6 7; do
+  ssh node2 'cd <NODE2_ROOT> && timeout --kill-after=5 900 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 800 -- python3 tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py --window-ack <GO-id> --stage measure --repeat-window '"$k"'/8 --combined-parity-planted --work <NODE2_WORK> --gate-out <SHARED>/gate_out --prevalidation-receipt <PREVALIDATION_RECEIPT>'
+done
+# 2) aggregate verify + gate receipt (host-only, no GPU; aggregates 8 chunk_*.json receipts, verifies
+#    windows 0..7 + 64 graph/cached parity rounds + thresholds, merges persisted per-chunk isolation history
+#    into phase_scope=parity_planted_measure covered_phases exactly [parity, planted, measure])
+ssh node2 'cd <NODE2_ROOT> && timeout --kill-after=5 600 python3 ~/house/jigs/node2-run.py --mode script --max-jobs 4 --timeout 500 -- python3 tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py --window-ack <GO-id> --stage gate --aggregate-chunks --work <NODE2_WORK> --gate-out <SHARED>/gate_out --prevalidation-receipt <PREVALIDATION_RECEIPT>'
+```
+
+Alternative separate-phase chunk layout (supported; persisted `gate_out/isolation_history.jsonl` records each
+driver isolation boundary and is merged at gate): run `--stage parity` and `--stage planted` (each writes
+its own isolation history record), then `--stage measure --repeat-window k/8` for k=0..7 (measure-only chunks,
+each records its own `isolation_verified` in `measure_chunks/chunk_<k>.json`), then
+`--stage gate --aggregate-chunks`. `assemble_gate_receipt` merges the persisted/chunk isolation records and
+requires all records verified+cleanup_verified, union of covered phases = {parity, planted, measure}, and
+emits the validator-required `phase_scope: parity_planted_measure` / `covered_phases: [parity, planted,
+measure]`; it includes `isolation_history_merged`, `merged_history_records`, and
+`per_chunk_isolation_verified` in the gate receipt isolation block. Missing/failed per-chunk isolation is
+refused fail-closed in aggregate verify and in gate assembly.
+
+Fail-closed F2: `--aggregate-chunks` is detected with `is not None` (empty list no longer falls through to
+the legacy 64-repeat probe); `tool.py` phase_measure refuses when chunk count != 8, `phase.py` measure-agg
+refuses when `len(chunk_paths) != 8`, and `phase.py` gate aggregate requires exactly 8 `chunk_*.json`.
+
 - **S2 binding:** the old S2 receipt `9874792f` bound the pre-amendment probe binary and is
   historical/quarantined; because probe.cu changed, a fresh node2 S2 build is required after cold
   review. No thresholds changed.

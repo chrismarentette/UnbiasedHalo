@@ -248,6 +248,8 @@ def main(argv=None) -> int:
     import exl3_lfm3_realprefill as B  # noqa: E402
     import exl3_lfm3_graph_replay_cached_prefill_perf_r18 as A  # noqa: E402
     import exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase as PH  # noqa: E402
+    import exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk as CK  # noqa: E402
+    import exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg as PR  # noqa: E402
     from test_exl3_lfm3_graph_replay_cached_prefill_perf_r18 import cached_block, good_receipt, assembled_receipt_for_probe  # noqa: E402
 
     script_sha = sha256_file(TOOL)
@@ -738,6 +740,86 @@ def main(argv=None) -> int:
                 brec["graph"].get("multi_repeat_rounds") is None and
                 arec["graph"].get("multi_repeat_parity") is True and
                 arec["graph"].get("multi_repeat_rounds") == A.PREFILL_REPEATS)
+
+        # F1: chunked per-chunk isolation history merge + missing-isolation refusal
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as ctd:
+            cdir = pathlib.Path(ctd)
+            (cdir / "measure_chunks").mkdir()
+            for i in range(8):
+                iso = {"driver_owned": True, "phase_scope": "parity_planted_measure",
+                       "covered_phases": ["parity", "planted", "measure"],
+                       "isolation_verified": True, "cleanup_verified": True,
+                       "hud_paused": True, "hud_restored": True, "targets_clear": True,
+                       "enter_rc": 0, "status_rc": 0, "hud_stop_rc": 0, "exit_rc": 0,
+                       "hud_start_rc": 0, "stopped_services": [], "window_ack": "GO-preval-test",
+                       "utc": "2026-12-31T18:00:00Z"}
+                (cdir / "measure_chunks" / f"chunk_{i}.json").write_text(json.dumps({
+                    "kind": CK.KIND_CHUNK, "ok": True,
+                    "repeat_window": CK.window_meta(i, CK.REPEAT_WINDOWS),
+                    "isolation_verified": True, "isolation": iso}))
+            cm = {"enabled": True, "aggregate_verify": True}
+            merged, mok, merrs = PR._merge_chunk_isolation(str(cdir), {}, cm)
+            add("chunked_isolation_merge_ok",
+                mok and merged.get("phase_scope") == "parity_planted_measure" and
+                merged.get("covered_phases") == ["parity", "planted", "measure"] and
+                merged.get("isolation_verified") is True and merged.get("cleanup_verified") is True and
+                merged.get("per_chunk_isolation_verified") == [True] * 8,
+                f"errors={merrs}")
+            pbad = cdir / "measure_chunks" / "chunk_3.json"
+            bad = json.loads(pbad.read_text())
+            bad["isolation_verified"] = False
+            pbad.write_text(json.dumps(bad))
+            _, badok, baderrs = PR._merge_chunk_isolation(str(cdir), {}, cm)
+            add("chunked_isolation_missing_refused", not badok and bool(baderrs),
+                f"errors={baderrs[:2]}")
+        # F1: separate parity/planted + measure-only chunk isolation histories merge to exact scope
+        with _tf.TemporaryDirectory() as htd:
+            hdir = pathlib.Path(htd)
+            (hdir / "measure_chunks").mkdir()
+            hist = []
+            def _iso(scope, covered):
+                return {"driver_owned": True, "phase_scope": scope, "covered_phases": covered,
+                        "isolation_verified": True, "cleanup_verified": True,
+                        "hud_paused": True, "hud_restored": True, "targets_clear": True,
+                        "enter_rc": 0, "status_rc": 0, "hud_stop_rc": 0, "exit_rc": 0,
+                        "hud_start_rc": 0, "stopped_services": [], "window_ack": "GO-preval-split",
+                        "utc": "2026-12-31T18:00:00Z"}
+            hist.append({"iso": _iso("single_parity", ["parity"]), "utc": "t"})
+            hist.append({"iso": _iso("single_planted", ["planted"]), "utc": "t"})
+            (hdir / "isolation_history.jsonl").write_text(
+                "".join(json.dumps(x, sort_keys=True) + "\n" for x in hist))
+            for i in range(8):
+                (hdir / "measure_chunks" / f"chunk_{i}.json").write_text(json.dumps({
+                    "kind": CK.KIND_CHUNK, "ok": True,
+                    "repeat_window": CK.window_meta(i, CK.REPEAT_WINDOWS),
+                    "isolation_verified": True,
+                    "isolation": _iso("single_measure", ["measure"])}))
+            merged2, mok2, merrs2 = PR._merge_chunk_isolation(
+                str(hdir), _iso("single_measure", ["measure"]), cm)
+            add("chunked_isolation_split_history_merge_ok",
+                mok2 and merged2.get("phase_scope") == "parity_planted_measure" and
+                merged2.get("covered_phases") == ["parity", "planted", "measure"],
+                f"errors={merrs2}")
+        # F2: empty aggregate-chunks must fail closed (no legacy 64-repeat fallthrough)
+        agg_tmp = tmpdir / "agg_empty"
+        agg_sel = agg_tmp / "selection.json"
+        rc, o, e = run([sys.executable, str(TOOL), "--phase", "select", "--pack", str(p1),
+                        "--workdir", str(agg_tmp), "--receipt", str(agg_sel)], 120)
+        rc_t, o_t, e_t = run([sys.executable, str(TOOL), "--phase", "measure", "--pack", str(p1),
+                              "--probe", "/nonexistent_probe_binary", "--workdir", str(agg_tmp),
+                              "--selection", str(agg_sel), "--aggregate-chunks",
+                              "--receipt", str(agg_tmp / "measure.json")], 120)
+        add("tool_empty_aggregate_refused",
+            rc == 0 and rc_t != 0 and "measure-chunked-aggregate" in (o_t + e_t) and
+            '\"ok\": false' in (o_t + e_t),
+            f"rc={rc_t} out={(o_t + e_t).strip()[-160:]}")
+        rc_p, o_p, e_p = run([sys.executable, str(PHASE), "--phase", "measure", "--root", str(ROOT),
+                              "--build-dir", str(agg_tmp / "bin"), "--gate-out", str(agg_tmp / "go"),
+                              "--pack", str(p1), "--aggregate-chunks"], 120)
+        add("phase_empty_aggregate_refused",
+            rc_p != 0 and "need 8 chunk receipts" in (o_p + e_p),
+            f"rc={rc_p} out={(o_p + e_p).strip()[-160:]}")
 
         rc, o, e = run([sys.executable, str(TOOL), "--phase", "select", "--pack",
                         str(tmpdir / "missing.exl3pack")], 60)

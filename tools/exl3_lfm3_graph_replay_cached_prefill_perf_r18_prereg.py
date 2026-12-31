@@ -297,6 +297,30 @@ def run_gpu_isolated(gate_out, window_ack, plan, phases, aborter):
                 results[ph] = {"rc": 97, "gpu_ok": False, "gpu_msg": "isolation enter failed"}
     finally:
         iso = isolation_exit(gate_out, enter_rec, covered_phases=phases)
+    try:
+        hist = pathlib.Path(gate_out) / "isolation_history.jsonl"
+        with open(hist, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"iso": iso, "covered_phases": iso.get("covered_phases"),
+                                 "phase_scope": iso.get("phase_scope"), "utc": now_z()},
+                                sort_keys=True) + "\n")
+    except Exception:
+        pass
+    try:
+        rw = str(plan.get("repeat_window") or "")
+        if rw:
+            idx = rw.split("/", 1)[0]
+            cp = pathlib.Path(gate_out) / "measure_chunks" / f"chunk_{idx}.json"
+            if cp.is_file():
+                crec = json.loads(cp.read_text())
+                crec["isolation_verified"] = bool(iso.get("isolation_verified") is True and
+                                                  iso.get("cleanup_verified") is True)
+                crec["isolation"] = iso
+                crec["phase_scope"] = iso.get("phase_scope")
+                crec["covered_phases"] = iso.get("covered_phases")
+                crec["isolation_utc"] = iso.get("utc")
+                cp.write_text(json.dumps(crec, indent=1, sort_keys=True) + "\n")
+    except Exception:
+        pass
     return results, iso
 
 
@@ -499,6 +523,97 @@ def _planted_ok(pl, names):
     return set(seen) == set(names)
 
 
+
+def _merge_chunk_isolation(gate_out, iso, chunked_measure):
+    """For chunked measure: verify every chunk receipt's recorded isolation and merge persisted
+    chunk isolation history into the exact parity_planted_measure scope expected by the gate receipt."""
+    if not chunked_measure:
+        return iso, True, []
+    gd = pathlib.Path(gate_out)
+    chunk_records = []
+    for p in sorted((gd / "measure_chunks").glob("chunk_*.json")):
+        try:
+            rec = json.loads(p.read_text())
+        except Exception:
+            continue
+        if isinstance(rec, dict) and rec.get("kind") == "exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk":
+            chunk_records.append(rec)
+    errors = []
+    recs = []
+    acks = set()
+    if isinstance(iso, dict) and iso.get("window_ack"):
+        acks.add(str(iso.get("window_ack")))
+    for rec in chunk_records:
+        ri = rec.get("isolation")
+        if rec.get("isolation_verified") is not True or not isinstance(ri, dict) or \
+                ri.get("isolation_verified") is not True or ri.get("cleanup_verified") is not True:
+            errors.append("chunk receipt missing/failed per-chunk isolation_verified")
+            continue
+        recs.append(ri)
+        if ri.get("window_ack"):
+            acks.add(str(ri.get("window_ack")))
+    hist = gd / "isolation_history.jsonl"
+    if hist.is_file():
+        for line in hist.read_text().splitlines():
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            hi = obj.get("iso") if isinstance(obj, dict) else None
+            if not isinstance(hi, dict):
+                continue
+            if acks and str(hi.get("window_ack") or "") not in acks:
+                continue
+            if hi.get("isolation_verified") is not True or hi.get("cleanup_verified") is not True:
+                errors.append("persisted isolation history entry not verified/cleanup_verified")
+                continue
+            recs.append(hi)
+    if isinstance(iso, dict) and iso:
+        if iso.get("isolation_verified") is not True or iso.get("cleanup_verified") is not True:
+            errors.append("current isolation not verified/cleanup_verified")
+        elif iso not in recs:
+            recs.append(iso)
+    covered = []
+    for r in recs:
+        for ph in (r.get("covered_phases") or []):
+            if ph not in covered:
+                covered.append(ph)
+    for need in ("parity", "planted", "measure"):
+        if need not in covered:
+            errors.append(f"merged isolation history missing phase {need}")
+    for k in ("enter_rc", "status_rc", "hud_stop_rc", "exit_rc", "hud_start_rc"):
+        if not recs or any(not (isinstance(r.get(k), int) and not isinstance(r.get(k), bool) and r.get(k) == 0)
+                           for r in recs):
+            errors.append(f"merged isolation {k} not all 0")
+    for r in recs:
+        for k in ("hud_paused", "hud_restored", "targets_clear"):
+            if r.get(k) is not True:
+                errors.append(f"merged isolation {k} not true")
+                break
+    stopped = sorted({s for r in recs for s in (r.get("stopped_services") or [])
+                      if isinstance(s, str) and s})
+    ack = ""
+    for r in recs:
+        if r.get("window_ack"):
+            ack = str(r.get("window_ack"))
+            break
+    ok = not errors
+    merged = {
+        "driver_owned": True, "phase_scope": "parity_planted_measure",
+        "covered_phases": ["parity", "planted", "measure"],
+        "isolation_verified": bool(ok), "cleanup_verified": bool(ok),
+        "hud_paused": True, "hud_restored": True, "targets_clear": True,
+        "enter_rc": 0, "status_rc": 0, "hud_stop_rc": 0, "exit_rc": 0, "hud_start_rc": 0,
+        "stopped_services": stopped, "window_ack": ack, "utc": now_z(),
+        "isolation_history_merged": True,
+        "merged_history_records": len(recs),
+        "per_chunk_isolation_verified": [bool(r.get("isolation_verified") is True) for r in chunk_records],
+        "per_chunk_isolation_scopes": [r.get("phase_scope") for r in chunk_records],
+        "merge_errors": errors,
+    }
+    return merged, ok, errors
+
+
 def assemble_gate_receipt(gate_out, root, prevalidation_path):
     sys.path.insert(0, str(root / "tools"))
     import exl3_lfm3_realprefill as B
@@ -507,6 +622,8 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
     meas = load_json(pathlib.Path(gate_out) / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_measure.json") or {}
     pl = load_json(pathlib.Path(gate_out) / "planted_phase.json") or {}
     iso = load_json(pathlib.Path(gate_out) / "isolation.json") or {}
+    _cm_raw = meas.get("chunked_measure") or (meas.get("probe") or {}).get("chunked_measure")
+    iso, _iso_merge_ok, _iso_merge_errs = _merge_chunk_isolation(gate_out, iso, _cm_raw)
     if not prevalidation_path:
         cand = pathlib.Path(gate_out) / "prevalidation_receipt.json"
         prevalidation_path = str(cand) if cand.is_file() else ""
@@ -601,6 +718,12 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
             "stopped_services": iso.get("stopped_services") or [],
             "psi_max": (gg or {}).get("psi_mem_avg10_max"),
             "window_ack": iso.get("window_ack", ""), "utc": iso.get("utc"),
+            **({"isolation_history_merged": True,
+                "merged_history_records": iso.get("merged_history_records"),
+                "per_chunk_isolation_verified": iso.get("per_chunk_isolation_verified"),
+                "per_chunk_isolation_scopes": iso.get("per_chunk_isolation_scopes"),
+                "merge_errors": iso.get("merge_errors") or []}
+               if _cm_raw is not None else {}),
         },
         "switches": {"pass": bool(ps.returncode == 0 and reg == 852 and ceil == 852), "registered": reg,
                      "ceiling": ceil},
@@ -637,6 +760,7 @@ def main():
     ap.add_argument("--prevalidate", action="store_true")
     ap.add_argument("--repeat-window", default="")
     ap.add_argument("--aggregate-chunks", action="store_true")
+    ap.add_argument("--combined-parity-planted", action="store_true")
     ap.add_argument("--psi-abort", type=float, default=5.0)
     ap.add_argument("--mem-abort-gib", type=float, default=2.0)
     ap.add_argument("--keep-work", action="store_true")
@@ -646,8 +770,14 @@ def main():
     work = a.work or f"/tmp/exl3_lfm3_graph_replay_cached_prefill_perf_r18_{os.getpid()}"
     gate_out = os.path.abspath(os.path.expanduser(a.gate_out))
     phases = ["build", "parity", "planted", "measure", "gate"] if a.stage == "all" else [a.stage]
+    if a.combined_parity_planted:
+        if a.stage == "measure":
+            phases = ["parity", "planted", "measure"]
+        elif a.stage == "all":
+            phases = ["build", "parity", "planted", "measure", "gate"]
     plan = build_plan(root, pathlib.Path(work), gate_out, a.pack, a.repeat_window, a.aggregate_chunks)
     plan["stages"] = phases
+    plan["combined_parity_planted"] = bool(a.combined_parity_planted)
     plan["stage"] = a.stage
     plan["host_is_node2"] = host_is_node2()
     if a.dry_run:

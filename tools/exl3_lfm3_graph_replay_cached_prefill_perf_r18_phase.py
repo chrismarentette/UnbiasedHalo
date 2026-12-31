@@ -333,6 +333,13 @@ def measure(a):
             return 1
         chunks_dir = gate_out / "measure_chunks"
         chunk_paths = sorted(chunks_dir.glob("chunk_*.json"))
+        if len(chunk_paths) != 8:
+            write_json(gate_out / "measure_phase.json", {"ok": False,
+                                                         "error": f"aggregate requires exactly 8 chunk receipts, got {len(chunk_paths)}",
+                                                         "chunks": len(chunk_paths), "utc": now()})
+            print(json.dumps({"phase": "measure-chunked-aggregate", "ok": False,
+                              "error": f"need 8 chunk receipts, got {len(chunk_paths)}"}))
+            return 1
         receipt = gate_out / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_measure.json"
         cmd = [sys.executable, str(tool), "--phase", "measure", "--pack", a.pack,
                "--probe", str(bindir / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe"),
