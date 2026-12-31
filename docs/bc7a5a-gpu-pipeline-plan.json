@@ -1,10 +1,10 @@
 {
   "schema": "gpu_pipeline.plan/v1",
-  "script_root": "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-gate-plan-prep}",
+  "script_root": "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl}",
   "execution": {
     "receipts_dirs": [
       "/home/ctmar/scratch/house/prevalidation/bc7a5a",
-      "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-gate-plan-prep}/deploy/prevalidation/receipts"
+      "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl}/deploy/prevalidation/receipts"
     ],
     "gate_out": "/home/ctmar/scratch/house/node2-gpu-gates",
     "remote_run_root": "/home/ctmar/scratch/house/gpu-pass-runs"
@@ -34,12 +34,18 @@
           "min_avail_gib": null,
           "wrap": true,
           "argv": [
-            "bash", "-c", "BUILD_JOBS=30 exec \"$@\"", "_",
+            "bash",
+            "-c",
+            "BUILD_JOBS=30 exec \"$@\"",
+            "_",
             "{stage}/tools/exl3_dense_mlp_fullpath_prereg.py",
             "--prevalidate",
-            "--window-ack", "${BC7A5A_WINDOW_ACK:-GO-REQUIRED}",
-            "--work", "{out}/work",
-            "--gate-out", "{gate_out}"
+            "--window-ack",
+            "${BC7A5A_WINDOW_ACK:-HOLD}",
+            "--work",
+            "{out}/work",
+            "--gate-out",
+            "{gate_out}"
           ],
           "result_json": "{gate_out}/prevalidation_receipt.json"
         }
@@ -69,18 +75,26 @@
           "allow_loaded": false,
           "wrap": true,
           "argv": [
-            "bash", "-c", "exec \"$@\"", "_",
+            "bash",
+            "-c",
+            "exec \"$@\"",
+            "_",
             "{stage}/tools/exl3_dense_mlp_fullpath_prereg.py",
-            "--window-ack", "${BC7A5A_WINDOW_ACK:-GO-REQUIRED}",
-            "--stage", "all",
-            "--work", "{out}/work",
-            "--gate-out", "{gate_out}",
-            "--prevalidation-receipt", "${BC7A5A_PREVALIDATION_RECEIPT:-/home/ctmar/scratch/house/node2-gpu-gates/prevalidation_receipt.json}"
+            "--window-ack",
+            "${BC7A5A_WINDOW_ACK:-HOLD}",
+            "--stage",
+            "all",
+            "--work",
+            "{out}/work",
+            "--gate-out",
+            "{gate_out}",
+            "--prevalidation-receipt",
+            "${BC7A5A_PREVALIDATION_RECEIPT:-/home/ctmar/scratch/house/node2-gpu-gates/prevalidation_receipt.json}"
           ],
           "result_json": "{gate_out}/exl3-dense-mlp-fullpath-gate-receipt.json"
         }
       ],
-      "notes": "pass_class FUNCTIONAL: deterministic correctness product; no throughput claims; GPU liveness floor not enforced (gpu_pass class contract); isolation envelope (node2 test-mode enter/exit + node1 HUD stop/start) handled by gpu_pass; final gate receipt validated against frozen PREREG schema (host dequant<=1e-3/GEMM<=2e-2, device<=5e-3, dequant_calls==gemm_calls==M*C, repeat bitwise, non-EXL3 bit-identical, 16 named runtime + 8 planted negctls, switches 852==852, doc citations, gpu_gate PSI/mem)."
+      "notes": "pass_class FUNCTIONAL: deterministic correctness product; no throughput claims; GPU liveness floor not enforced (gpu_pass class contract); isolation envelope (node2 test-mode enter/exit + node1 HUD stop/start) handled by gpu_pass; final gate receipt validated against frozen PREREG schema (host dequant<=1e-3/GEMM<=2e-2, device<=5e-3, dequant_calls==gemm_calls==M*C, repeat bitwise, non-EXL3 bit-identical, 16 named runtime + 8 planted negctls, switches 852==852, doc citations, gpu_gate PSI/mem). NOTE: --stage all includes inner build phase (driver rebuilds host test/8 negctls/subset probe/hipcc device gate under {out}/work) inside the functional pass; FUNCTIONAL is not MEASURE/throughput so rebuild is permitted, or coordinator may point BC7A5A_PREVALIDATION_RECEIPT at BUILD-pass receipt and accept rebuild; clean stale inner receipts under gate_out before admission. Outer receipt filename: exl3-dense-mlp-fullpath--functional-all.json; embedded gpu_gate_receipt is inner exl3-dense-mlp-fullpath--gate.json."
     },
     {
       "id": "bc7a5a-measure-throughput",
