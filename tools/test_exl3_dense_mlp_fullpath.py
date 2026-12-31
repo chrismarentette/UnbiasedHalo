@@ -33,7 +33,9 @@ def good_receipt():
         "switches": {"pass": True, "registered": 852, "ceiling": 852},
         "doc_citations": {"pass": True},
         "prevalidation": {"ok": True, "admission_ready": True, "compile_mode": "full_compile",
-                          "script_sha256": "0" * 64},
+                          "script_sha256": F.expected_driver_sha(),
+                          "prereg_sha256": F.sha256_file(F.PREREG),
+                          "source_identity": F.compute_source_identity()},
         "gpu_gate_receipt": {"exit_code": 0, "samples_n": 2, "psi_mem_avg10_max": 0.1,
                              "mem_available_min_gib": 50.0},
         "outer_gpu_gate_receipt": "exl3-dense-mlp-fullpath--driver-all.json",
@@ -105,6 +107,14 @@ class FullpathPlanTests(unittest.TestCase):
                 lambda d: d["prevalidation"].update(admission_ready=False),
                 lambda d: d["prevalidation"].update(compile_mode="lightweight"),
                 lambda d: d["prevalidation"].update(script_sha256=""),
+                lambda d: d["prevalidation"].update(script_sha256="a" * 64),
+                lambda d: d["prevalidation"].update(prereg_sha256="b" * 64),
+                lambda d: d["prevalidation"]["source_identity"].update(
+                    {F.PREREG_IDENTITY_FILES[-1]: "c" * 64}),
+                lambda d: d["prevalidation"].pop("source_identity"),
+                lambda d: d["prevalidation"].pop("prereg_sha256"),
+                lambda d: d.update(outer_gpu_gate_receipt="arbitrary-wrapper.json"),
+                lambda d: d.pop("outer_gpu_gate_receipt"),
                 lambda d: d["gpu_gate_receipt"].update(psi_mem_avg10_max=6.0),
                 lambda d: d["gpu_gate_receipt"].update(mem_available_min_gib=1.0),
                 lambda d: d["gpu_gate_receipt"].update(samples_n=0),
@@ -120,13 +130,24 @@ class FullpathPlanTests(unittest.TestCase):
                                          "max_gemm_rel": 0.0, "repeat_bitwise": True, "matrices": M,
                                          "chunks": C, "dequant_calls": M * C, "gemm_calls": M * C}
                 self.assertTrue(F.validate_gate_receipt_obj(d)[0], (M, C))
-            # frozen baseline mismatch helper
-            exp = {rel: "0" * 64 for rel in F.BASELINE_FILES}
-            ok, errs = F.validate_baseline_hashes(exp, {rel: "1" * 64 for rel in F.BASELINE_FILES})
+            # frozen baseline mismatch helper (all 22 PREREG identity rows required)
+            for rel in F.PREREG_IDENTITY_FILES:
+                self.assertIn(rel, F.parse_prereg_frozen_hashes())
+            exp = {rel: "0" * 64 for rel in F.PREREG_IDENTITY_FILES}
+            ok, errs = F.validate_baseline_hashes(exp, {rel: "1" * 64 for rel in F.PREREG_IDENTITY_FILES})
             self.assertFalse(ok)
-            ok, errs = F.validate_baseline_hashes({F.BASELINE_FILES[0]: "0" * 64},
-                                                  {F.BASELINE_FILES[0]: "0" * 64})
+            ok, errs = F.validate_baseline_hashes({F.PREREG_IDENTITY_FILES[0]: "0" * 64},
+                                                  {F.PREREG_IDENTITY_FILES[0]: "0" * 64})
             self.assertFalse(ok)  # missing PREREG rows for other baseline files
+            bmap = F.parse_prereg_frozen_hashes()
+            base = F.compute_source_identity()
+            self.assertTrue(F.validate_baseline_hashes(bmap, base)[0])
+            for idx in (0, len(F.PREREG_IDENTITY_FILES) - 1):
+                rel = F.PREREG_IDENTITY_FILES[idx]
+                b = dict(bmap); b[rel] = "f" * 64
+                self.assertFalse(F.validate_baseline_hashes(b, base)[0], rel)
+            b = dict(bmap); b.pop(F.PREREG_IDENTITY_FILES[-1])
+            self.assertFalse(F.validate_baseline_hashes(b, base)[0])
 
 
 if __name__ == "__main__":

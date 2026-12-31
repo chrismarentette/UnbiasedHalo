@@ -1,10 +1,10 @@
 {
   "schema": "gpu_pipeline.plan/v1",
-  "script_root": "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl}",
+  "script_root": "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo}",
   "execution": {
     "receipts_dirs": [
       "/home/ctmar/scratch/house/prevalidation/bc7a5a",
-      "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo/bc7a5a-mlp-fullpath-impl}/deploy/prevalidation/receipts"
+      "${BC7A5A_ROOT:-/home/ctmar/work/wt/unbiased-halo}/deploy/prevalidation/receipts"
     ],
     "gate_out": "/home/ctmar/scratch/house/node2-gpu-gates",
     "remote_run_root": "/home/ctmar/scratch/house/gpu-pass-runs"
@@ -12,7 +12,7 @@
   "passes": [
     {
       "id": "bc7a5a-build",
-      "title": "bc7a5a dense-EXL3 MLP full-path MODE BUILD: full-width 32c/-j30/full RAM/no nice compile of host+8 negctls+device gate + full_compile prevalidation receipt binding source/binary",
+      "title": "bc7a5a dense-EXL3 MLP full-path MODE BUILD: parallel full-width compile pool (driver honors BUILD_JOBS=30 over 11 compile jobs; node2-run --max-jobs capped at its hard 12) of host+8 negctls+device gate + full_compile prevalidation receipt binding PREREG/source(22 rows)/binary sha256",
       "order": 10,
       "mode": "BUILD",
       "enabled": true,
@@ -29,15 +29,17 @@
           "phase": "build",
           "mode": "build",
           "timeout": 1200,
-          "max_jobs": 30,
+          "max_jobs": 12,
           "allow_loaded": true,
-          "min_avail_gib": null,
+          "min_avail_gib": 0.5,
           "wrap": true,
           "argv": [
-            "bash",
-            "-c",
-            "BUILD_JOBS=30 exec \"$@\"",
-            "_",
+            "env",
+            "BUILD_JOBS=30",
+            "BUILD_MAX_JOBS=12",
+            "BUILD_ALLOW_LOADED=1",
+            "BUILD_MIN_AVAIL_GIB=0.5",
+            "python3",
             "{stage}/tools/exl3_dense_mlp_fullpath_prereg.py",
             "--prevalidate",
             "--window-ack",
@@ -50,7 +52,7 @@
           "result_json": "{gate_out}/prevalidation_receipt.json"
         }
       ],
-      "notes": "BUILD records no performance; full-width node2 BUILD mode (32c/-j30/full RAM/no nice; node3 stays light). Admission requires gpu_pass pre-validation receipt for tools/exl3_dense_mlp_fullpath_prereg.py; --prevalidate writes full_compile receipt (admission_ready=true) binding PREREG/source hashes + compiled binary sha256."
+      "notes": "BUILD records no performance; full-width node2 BUILD mode: driver parallelizes all 11 compile jobs honoring BUILD_JOBS=30 (no serial compile), node2-run outer flag --max-jobs is capped at its hard limit 12, BUILD_ALLOW_LOADED=1 and min_avail_gib=0.5 (lowest valid; no high clamp) in MODE BUILD; node3 stays light. Admission requires gpu_pass pre-validation receipt for tools/exl3_dense_mlp_fullpath_prereg.py; --prevalidate writes full_compile receipt (admission_ready=true) binding driver/PREREG sha256 + all 22 PREREG §1 source rows + compiled binary sha256."
     },
     {
       "id": "bc7a5a-functional",
@@ -75,10 +77,9 @@
           "allow_loaded": false,
           "wrap": true,
           "argv": [
-            "bash",
-            "-c",
-            "exec \"$@\"",
-            "_",
+            "env",
+            "BC7A5A_OUTER_RECEIPT=exl3-dense-mlp-fullpath--functional-all.json",
+            "python3",
             "{stage}/tools/exl3_dense_mlp_fullpath_prereg.py",
             "--window-ack",
             "${BC7A5A_WINDOW_ACK:-HOLD}",

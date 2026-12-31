@@ -74,12 +74,44 @@ class Aborter:
             time.sleep(0.5)
     def finish(self): self.stop = True; self.t.join(timeout=2)
 
-def run_wrapped(phase, mode, timeout, inner, gate_out, aborter):
+def build_settings():
+    """BUILD phase settings: parallel compile pool (BUILD_JOBS) + node2-run flags (max_jobs capped at its hard 12).
+
+    Plan JSON sets BUILD_JOBS=30 (full-width compile pool), BUILD_MAX_JOBS=12 (node2-run flag ceiling),
+    BUILD_ALLOW_LOADED=1 and BUILD_MIN_AVAIL_GIB unset for MODE BUILD.  Non-BUILD phases keep serial safety
+    (max-jobs 4, loaded refused, min-avail 16 GiB).
+    """
+    try:
+        jobs = int(os.environ.get("BUILD_JOBS", "4"))
+    except ValueError:
+        jobs = 4
+    jobs = max(1, jobs)
+    try:
+        max_jobs = int(os.environ.get("BUILD_MAX_JOBS", str(min(jobs, 12))))
+    except ValueError:
+        max_jobs = min(jobs, 12)
+    max_jobs = max(1, min(max_jobs, 12))  # node2-run hard cap is 12; fail-safe clamp
+    allow_loaded = os.environ.get("BUILD_ALLOW_LOADED", "0").strip().lower() in ("1", "true", "yes")
+    min_avail = os.environ.get("BUILD_MIN_AVAIL_GIB", "").strip()
+    try:
+        # MODE BUILD: no high min-avail clamp (node2-run default is 16 GiB); 0.5 GiB is its lowest valid floor.
+        min_avail_gib = float(min_avail) if min_avail else 0.5
+    except ValueError:
+        min_avail_gib = 0.5
+    return {"jobs": jobs, "max_jobs": max_jobs, "allow_loaded": allow_loaded, "min_avail_gib": min_avail_gib}
+
+
+def run_wrapped(phase, mode, timeout, inner, gate_out, aborter, max_jobs=4, allow_loaded=False, min_avail_gib=16.0):
     nr = os.path.expanduser("~/house/jigs/node2-run.py")
     gg = os.path.expanduser("~/house/jigs/gpu_gate.py")
-    cmd = [sys.executable, nr, "--mode", mode, "--max-jobs", "4", "--timeout", str(timeout), "--",
-           sys.executable, gg, "--gate", GATE, "--phase", phase, "--out", gate_out, "--"] + list(inner)
-    print(f"[{GATE}] phase={phase} mode={mode}: {' '.join(cmd)}", flush=True)
+    cmd = [sys.executable, nr, "--mode", mode, "--max-jobs", str(max_jobs), "--timeout", str(timeout)]
+    if allow_loaded:
+        cmd += ["--allow-loaded"]
+    if min_avail_gib is not None:
+        cmd += ["--min-avail-gib", str(min_avail_gib)]
+    cmd += ["--", sys.executable, gg, "--gate", GATE, "--phase", phase, "--out", gate_out, "--"] + list(inner)
+    print(f"[{GATE}] phase={phase} mode={mode} max_jobs={max_jobs} allow_loaded={allow_loaded} "
+          f"min_avail_gib={min_avail_gib}: {' '.join(cmd)}", flush=True)
     p = subprocess.Popen(cmd, start_new_session=True); aborter.proc = p; rc = p.wait(); aborter.proc = None
     return rc
 
@@ -98,8 +130,39 @@ def validate_gpu_receipt(gate_out, phase, psi=5.0, mem=2.0):
         return False, "gpu_gate mem fail"
     return True, "ok"
 
-def build_plan(root, work, gate_out, hipcc, gxx, pack):
+# Parallel compile pool: honors BUILD_JOBS (plan sets 30; default 4). Invoked as a direct python3 command
+# (mode BUILD node2-run rejects bash -c shell wrappers). Never serializes compiles on one core.
+PARALLEL_BUILD_PY = r"""
+import concurrent.futures, os, shlex, subprocess, sys
+bindir = sys.argv[1]
+cmds = sys.argv[2:]
+try:
+    jobs = max(1, int(os.environ.get("BUILD_JOBS", "4")))
+except ValueError:
+    jobs = 4
+os.makedirs(bindir, exist_ok=True)
+def run_one(cmd):
+    try:
+        p = subprocess.run(shlex.split(cmd), capture_output=True, text=True)
+        return cmd, p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return cmd, 127, "", str(e)
+rc = 0
+with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+    futs = [ex.submit(run_one, c) for c in cmds]
+    for f in concurrent.futures.as_completed(futs):
+        cmd, r, out, err = f.result()
+        if r != 0:
+            rc = 1
+            sys.stderr.write("BUILD FAIL rc=%d: %s\n%s%s\n" % (r, cmd, out, err))
+print("parallel build: jobs=%d compiles=%d rc=%d" % (jobs, len(cmds), rc), flush=True)
+sys.exit(rc)
+"""
+
+
+def build_plan(root, work, gate_out, hipcc, gxx, pack, build_jobs=None):
     g = gxx or "g++"; h = hipcc or "hipcc"
+    bj = int(build_jobs) if build_jobs is not None else build_settings()["jobs"]
     host_srcs = (f"{root}/tests/prefill/exl3_dense_mlp_fullpath_test.cpp {root}/src/prefill/exl3_dense_loader_host.cpp "
                  f"{root}/src/prefill/exl3_dense_callsite.cpp {root}/src/prefill/exl3_dense_wiring.cpp "
                  f"{root}/src/prefill/exl3_dense_dispatch.cpp {root}/src/core/exl3_loader.cpp {root}/src/core/exl3_pack.cpp")
@@ -118,7 +181,8 @@ def build_plan(root, work, gate_out, hipcc, gxx, pack):
                          f"{root}/src/core/exl3_pack.cpp")
     subset_probe_cmd = (f"{g} -std=c++20 -O2 -Wall -Wextra -Werror -I{root}/include {subset_probe_srcs} "
                         f"-o {work}/bin/exl3_dense_lfm3_subset_probe")
-    build_cmd = ["bash", "-c", f"set -euo pipefail; mkdir -p {work}/bin; " + "; ".join([host_cmd, dev_cmd, subset_probe_cmd] + neg_cmds)]
+    compile_cmds = [host_cmd, dev_cmd, subset_probe_cmd] + neg_cmds
+    build_cmd = [sys.executable, "-c", PARALLEL_BUILD_PY, f"{work}/bin"] + compile_cmds
     py = str(root / "tools/exl3_dense_mlp_fullpath_phase.py")
     phase_common = ["--root", str(root), "--build-dir", f"{work}/bin", "--gate-out", gate_out]
     cmds = {
@@ -129,11 +193,14 @@ def build_plan(root, work, gate_out, hipcc, gxx, pack):
         "gate": [sys.executable, py, "--phase", "gate"] + phase_common,
     }
     return {"gate": GATE, "root": str(root), "work": str(work), "gate_out": gate_out, "hipcc": h, "gxx": g,
-            "pack": pack, "planted": PLANTED, "runtime": RUNTIME, "commands": cmds}
+            "pack": pack, "planted": PLANTED, "runtime": RUNTIME, "build_jobs": bj,
+            "build_parallel": True, "compile_jobs": len(compile_cmds), "commands": cmds}
 
 def run_prevalidate(root, work, gate_out, hipcc, gxx, pack, aborter):
-    plan = build_plan(root, work, gate_out, hipcc, gxx, pack)
-    rc = run_wrapped("build", "build", 1200, plan["commands"]["build"], gate_out, aborter)
+    bs = build_settings()
+    plan = build_plan(root, work, gate_out, hipcc, gxx, pack, build_jobs=bs["jobs"])
+    rc = run_wrapped("build", "build", 1200, plan["commands"]["build"], gate_out, aborter,
+                     max_jobs=bs["max_jobs"], allow_loaded=bs["allow_loaded"], min_avail_gib=bs["min_avail_gib"])
     g_ok, _ = validate_gpu_receipt(gate_out, "build")
     if rc != 0 or not g_ok:
         print("prevalidate: build failed"); return None
@@ -157,12 +224,32 @@ def run_prevalidate(root, work, gate_out, hipcc, gxx, pack, aborter):
     prep_ok = pvprep.returncode == 0
     sw = subprocess.run([sys.executable, str(root / "tools/check_switches.py"), str(root)], capture_output=True, text=True)
     dc = subprocess.run([sys.executable, str(root / "tools/check_doc_citations.py"), str(root)], capture_output=True, text=True)
-    ok = ut_ok and prep_ok and sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0
+    # Bind frozen PREREG sha + all 22 §1 source rows + compiled binary shas fail-closed.
+    sys.path.insert(0, str(root / "tools"))
+    import exl3_dense_mlp_fullpath as V
+    prereg_sha = sha256_file(root / "PREREG-node2.md")
+    source_identity = V.compute_source_identity(pathlib.Path(root))
+    prereg_map = V.parse_prereg_frozen_hashes(pathlib.Path(root) / "PREREG-node2.md")
+    ident_ok, ident_errs = V.validate_baseline_hashes(prereg_map, source_identity)
+    binaries = {}
+    for bname in ["exl3_dense_mlp_fullpath_test", "exl3_dense_mlp_fullpath_gate", "exl3_dense_lfm3_subset_probe"] + \
+                 [f"neg_{m}" for m in PLANTED]:
+        bp = pathlib.Path(work) / "bin" / bname
+        binaries[bname] = sha256_file(bp) if bp.is_file() else None
+    bin_ok = all(isinstance(v, str) and len(v) == 64 for v in binaries.values())
+    ok = ut_ok and prep_ok and sw.returncode == 0 and "852" in sw.stdout and dc.returncode == 0 and \
+        ident_ok and bin_ok
     rec = {"kind": "exl3-dense-mlp-fullpath-prevalidation", "ok": bool(ok),
            "compile_mode": "full_compile", "admission_ready": bool(ok),
            "script_sha256": sha256_file(pathlib.Path(__file__)),
+           "driver_sha256": sha256_file(pathlib.Path(__file__)),
+           "prereg_sha256": prereg_sha, "source_identity": source_identity,
+           "source_identity_ok": bool(ident_ok), "source_identity_errors": ident_errs,
+           "binaries": binaries, "binaries_ok": bool(bin_ok),
+           "build_jobs": bs["jobs"], "build_max_jobs": bs["max_jobs"],
+           "build_allow_loaded": bs["allow_loaded"], "build_min_avail_gib": bs["min_avail_gib"],
            "checks": ["build", "host-parity", "device-tiny", "unittest-driver+subset", "synthetic-roundtrip",
-                      "switches 852", "doc citations"],
+                      "switches 852", "doc citations", "prereg+source identity (22 rows)", "compiled binaries sha256"],
            "unit_tests_ok": ut_ok, "synthetic_roundtrip_ok": prep_ok,
            "switches_ok": bool(sw.returncode == 0 and "852" in sw.stdout),
            "doc_citations_ok": dc.returncode == 0, "utc": now_z()}
@@ -198,9 +285,12 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "real_lfm3_subset": sb,
         "switches": {"pass": ps.returncode == 0 and reg == 852 and ceil == 852, "registered": reg, "ceiling": ceil},
         "doc_citations": {"pass": pd.returncode == 0},
-        "prevalidation": {k: (pv or {}).get(k) for k in ("ok", "admission_ready", "compile_mode", "script_sha256")},
+        "prevalidation": {k: (pv or {}).get(k) for k in (
+            "ok", "admission_ready", "compile_mode", "script_sha256", "driver_sha256", "prereg_sha256",
+            "source_identity", "binaries", "build_jobs", "build_max_jobs", "build_allow_loaded",
+            "build_min_avail_gib", "utc")},
         "gpu_gate_receipt": gg,
-        "outer_gpu_gate_receipt": f"{GATE}--driver-all.json",
+        "outer_gpu_gate_receipt": os.environ.get("BC7A5A_OUTER_RECEIPT", f"{GATE}--driver-all.json"),
         "utc": now_z(),
     }
     # validate with prep frozen validator when available
@@ -241,9 +331,11 @@ def main():
     gxx = os.environ.get("CXX") or shutil.which("g++")
     phases = ["build", "host-parity", "device-tiny", "gate"] if a.stage == "tiny" else \
              ["build", "host-parity", "device-tiny", "subset", "gate"]
-    plan = build_plan(root, pathlib.Path(work), gate_out, hipcc, gxx, a.pack)
+    bs = build_settings()
+    plan = build_plan(root, pathlib.Path(work), gate_out, hipcc, gxx, a.pack, build_jobs=bs["jobs"])
     plan["stages"] = phases
     plan["host_is_node2"] = host_is_node2()
+    plan["node2_run_build_settings"] = bs
     if a.dry_run:
         print(json.dumps(plan, indent=1)); return 0
     if not host_is_node2():
@@ -261,11 +353,17 @@ def main():
         if a.prevalidate:
             p = run_prevalidate(root, pathlib.Path(work), gate_out, hipcc, gxx, a.pack, aborter)
             return 0 if p else 1
+        bs = build_settings()
         modes = {"build": ("build", 1200), "host-parity": ("bench", 600), "device-tiny": ("bench", 600),
                  "subset": ("script", 1500), "gate": ("script", 300)}
         for ph in phases:
             mode, to = modes[ph]
-            rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter)
+            if ph == "build":
+                rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter,
+                                 max_jobs=bs["max_jobs"], allow_loaded=bs["allow_loaded"],
+                                 min_avail_gib=bs["min_avail_gib"])
+            else:
+                rc = run_wrapped(ph, mode, to, plan["commands"][ph], gate_out, aborter)
             gok, gmsg = validate_gpu_receipt(gate_out, ph)
             if rc != 0 or not gok or aborter.aborted:
                 print(f"[{GATE}] phase={ph} FAILED rc={rc} {gmsg} {aborter.aborted}", flush=True)

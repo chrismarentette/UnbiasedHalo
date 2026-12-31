@@ -19,19 +19,19 @@ of node2 execution on node3.
 | `include/strata/prefill/exl3_dense_callsite.hpp` | `0909a1914c4371a9eadd815042e1559960229ba7f04969d7782d53bd673355a5` |
 | `src/prefill/exl3_dense_callsite.cpp` | `d1b03cd99cdad18be61dda5478d60bbdf9a60683eff950253fd4f4f4a6701e1a` |
 | `src/prefill/prefill.cpp` | `bcad00fe516993987f6481ae78a4a98aeb58e31a2a75696149e4c11c7dc9214d` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `629152ea71804eacfd4e41e50ab60545d15f6bba120b3f50aebbc877449c64ad` |
+| `tests/prefill/exl3_dense_callsite_test.cpp` | `9677d206e64f6c6f91c9dceb8b30a94a8b9302d829151251f83b291d2c22c219` |
 | `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
 | `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
-| `tools/exl3_dense_mlp_fullpath.py` | `9b507d212b2e4113f44773cda93d48e1d395bf0b31d3258c51731e2f655fae26` |
-| `tools/test_exl3_dense_mlp_fullpath.py` | `b56fea3101dbb67aaf0bcada678fa7a494011a7059877a240e6b712a5b72f041` |
+| `tools/exl3_dense_mlp_fullpath.py` | `3120c0484cb8a396845bd6156ff6ac15d8c32d16fceb95ba3034deb02c54d5ee` |
+| `tools/test_exl3_dense_mlp_fullpath.py` | `ea2999b0213444f76b0cdba099291d2d20739cd822a16d5c15749608b85bf28d` |
 | `include/strata/prefill/exl3_dense_loader_host.hpp` | `204b8c01d6907bb6c0bc1cd5adfcf5b5e748f78074a038bbc1811bc90a171ce6` |
-| `src/prefill/exl3_dense_loader_host.cpp` | `3f3e24327f4d31181bf26752fe7cbe845499624486a5d7af0d3b05ee5005f61c` |
-| `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `62126f8f47129206518dbd4e810cdd383f51ea2046277d18c19e9cbcaf93dac7` |
-| `src/kernels/exl3_dense_dequant_f16.cu` | `49021390bc565bfe0b961f6c297f00ef61a8a9f222c8a1337751063730be3878` |
-| `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `89f2c8f5f5001e99e979ff6c4254982f0941de46995727a038a84b7a4a69f824` |
-| `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `d514ee40edfb20e6fb60fdb57b39d4f1c2cabc03126d0e0d237eb130b04b7edf` |
+| `src/prefill/exl3_dense_loader_host.cpp` | `aa1ca3550a33390ff51caa42f783c21aa2d1c494053ac51cfd62930d155665e9` |
+| `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `9fcfb27401db1df12dd34a1e3f750fefdfa5276be657b27ac900251ee08f5e38` |
+| `src/kernels/exl3_dense_dequant_f16.cu` | `99ef3b05625bd924abc9fa77ef87888816853931de2254de64438a850e55464f` |
+| `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `23c87525fb81a8c55ad7082be144d0153ae383b6a724546961b0fec24d46a95b` |
+| `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `9c04836105870c86374948bde669307b7b9d239547619d48195aafd5822f99f2` |
 | `tools/exl3_dense_mlp_fullpath_phase.py` | `406c81f9e5530dc27b7a6cc177211e5a6f17a1f42d5aade4768fa30755c73fc0` |
-| `tools/exl3_dense_mlp_fullpath_prereg.py` | `6de5f3ea3372987e91725ef576ef27b8f7ed6db2b3b6c3edf111b95747d3928b` |
+| `tools/exl3_dense_mlp_fullpath_prereg.py` | `656997b3dbb17af43dae40367a0d35f2d391569823ae6edcadff556ac626bac8` |
 | `tools/exl3_dense_lfm3_subset.py` | `df4408aba910643d771cdc584348d2e70c9cb05ca6f9a9cf75e727a5c54d8721` |
 | `tools/exl3_dense_lfm3_subset_probe.cpp` | `fa6b5a89108f176051def281a4466126a4dd7352dbb47757adcdd2e01b2284c7` |
 | `tools/test_exl3_dense_lfm3_subset.py` | `febf39403babf172407f1cc00e1a72a776a34877d035e2223bd66fa55854c26b` |
@@ -81,10 +81,13 @@ of node2 execution on node3.
     matrices:M in 1..8, chunks:C>=1, dequant_calls:M*C, gemm_calls:M*C}` (multi-matrix subset allowed).
   - `non_exl3_bit_identical:true`; `switches:{pass:true, registered:852, ceiling:852}`;
     `doc_citations:{pass:true}`; `prevalidation:{ok:true, admission_ready:true, compile_mode:"full_compile",
-    script_sha256:<64hex>}`; `gpu_gate_receipt:{exit_code:0, samples_n>=1, psi_mem_avg10_max<=5.0,
-    mem_available_min_gib>=2.0}` (embedded inner `exl3-dense-mlp-fullpath--gate.json` receipt; outer wrapper
-    `--phase functional-all`/`driver-all` receipt recorded in `outer_gpu_gate_receipt` name and validated by runner);
-    `outer_gpu_gate_receipt:"exl3-dense-mlp-fullpath--functional-all.json"`.
+    script_sha256:<64hex == current tools/exl3_dense_mlp_fullpath_prereg.py sha256>,
+    prereg_sha256:<64hex == current PREREG-node2.md sha256>, source_identity:{<all 22 §1 file rows>:<current sha256>},
+    binaries:{...}}` (stale driver/PREREG/source identity rejected fail-closed; validator compares to live tree);
+    `gpu_gate_receipt:{exit_code:0, samples_n>=1, psi_mem_avg10_max<=5.0, mem_available_min_gib>=2.0}` (embedded inner
+    `exl3-dense-mlp-fullpath--gate.json` receipt; outer wrapper receipt name recorded in `outer_gpu_gate_receipt`
+    must be exactly `exl3-dense-mlp-fullpath--functional-all.json` or `exl3-dense-mlp-fullpath--driver-all.json`;
+    arbitrary/missing outer names rejected fail-closed).
   - `fail_closed_negctls:{ok:true, all_rc1:true, runtime:[{name,ok:true}...], planted:[{name,rc:1,ok:true}...]}`;
     required runtime names (16): `missing_pack`, `truncated_pack`, `missing_descriptor`, `short_blob`,
     `corrupt_descriptor`, `geometry_mismatch`, `mixed_layout`, `partial_role`, `ambiguous_alias_or_overlap`,
@@ -101,16 +104,21 @@ of node2 execution on node3.
 ## 3. Prevalidation plan (implementation admission requires full_compile)
 
 - Prep validator (from prep card): `--phase dry-run` prints plan/baseline sha256s; `--phase prevalidate` runs
-  py_compile + prep unit tests + switches 852 + doc citations + non-tautological PREREG §1 hash equality +
-  synthetic gate receipt round-trip/falsy-zero/multi-matrix/named-negctl/device-negctl negctls (writes a
-  `spec_only`/non-admission prep receipt keyed to its own sha).
+  py_compile + prep unit tests + switches 852 + doc citations + non-tautological PREREG §1 hash equality over ALL
+  22 rows (fail-closed on missing/extra rows) + synthetic gate receipt round-trip/falsy-zero/multi-matrix/
+  named-negctl/device-negctl/stale-driver-sha/stale-PREREG-sha/stale-source-identity/arbitrary-outer-receipt
+  negctls (writes a `spec_only`/non-admission prep receipt keyed to its own sha).
 - Implementation prevalidation (node2 CPU BUILD slot): `tools/exl3_dense_mlp_fullpath_prereg.py --prevalidate`
   runs build (host fullpath test + 8 planted negctls + subset probe + hipcc gfx1151 device gate), host-parity,
   device-tiny, driver+subset unit tests, prep synthetic checks, switches/docs and writes `prevalidation_receipt.json`
-  (`compile_mode=full_compile`, `ok=true`, `admission_ready=true`, driver `script_sha256`); `--stage all` loads
-  `--prevalidation-receipt` or `<gate-out>/prevalidation_receipt.json` and fails closed if missing/invalid.
-- Implementation card (node2 CPU BUILD slot, parallel `BUILD_JOBS=30`): compile host full-path test + planted
-  negctls + loader host/probe + device tiny gate; run unit tests/switches/docs/dry-run/synthetic round-trip; write
+  (`compile_mode=full_compile`, `ok=true`, `admission_ready=true`, driver `script_sha256` == live driver sha,
+  `prereg_sha256` == live PREREG sha, all 22 `source_identity` rows == live tree, compiled `binaries` sha256);
+  `--stage all` loads `--prevalidation-receipt` or `<gate-out>/prevalidation_receipt.json` and fails closed if
+  missing/invalid/stale.
+- Implementation card (node2 CPU BUILD slot, parallel compile pool honoring `BUILD_JOBS=30` over all 11 compile
+  jobs; node2-run `--max-jobs` flag capped at its hard 12, `--allow-loaded`, `min_avail_gib=0.5` lowest valid/no
+  high clamp): compile host full-path test + planted negctls + loader host/probe + device tiny gate; run
+  unit tests/switches/docs/dry-run/synthetic round-trip; write
   fresh **`compile_mode=full_compile`, `ok=true`, `admission_ready=true`** script-sha-keyed receipt AND include it in
   the gate receipt (`prevalidation.script_sha256`).  `--from-existing`/incomplete compile is non-admission.
 - Gate driver (implementation card): outer wrapper uses distinct outermost phase `driver-all` (one node2-run +
@@ -156,7 +164,13 @@ teardown `/tmp/exl3_dense_mlp_fullpath_*` unless `--keep-work`; receipts under `
   scheduled hook returns staged device pointers, no host ptr passed to device hook).
 - Host/device swiglu uses the exact production `swiglu_pair_kernel` expression
   `f16_sat(a / (1 + exp(-a)) * u)` (host CPU reference uses float exp; device uses `__expf`); no arithmetic change
-  in prefill (`swiglu_pair` itself untouched). Host partial-family fallback test now executes the inactive-role
-  fallback path with bit-identical check + zero EXL3 hook calls.
+  in prefill (`swiglu_pair` itself untouched). Host + callsite partial-family tests now use a non-tautological
+  distinct native sentinel callback through the per-role gate (inactive role -> native path only, zero EXL3 hook
+  calls) and additionally assert a direct callsite call on an inactive role fails closed (no silent fallback).
+- Device dense dequant API validates layout offsets/blob_bytes vs canonical `[suh|svh|trellis]` bounds before any
+  pointer arithmetic and counts `dequant_calls` only on successful launch; loader host hook likewise counts only
+  success. Loader host rejects cross-layer matrix blob-span overlap. Device gate exercises 9 negctls including
+  short/null scheduled device blob staging, short scheduled dispatch, and layout blob-bounds mismatches (>=4
+  frozen minimum unchanged).
 - `gpu_gate_receipt` embedded in final gate receipt is the inner `--gate` receipt; outer wrapper
   `--phase functional-all`/`driver-all` receipt is recorded separately as `outer_gpu_gate_receipt` (no collision).

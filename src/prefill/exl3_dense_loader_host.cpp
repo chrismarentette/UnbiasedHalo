@@ -81,6 +81,13 @@ const DenseLayerBinding* find_layer_binding(const Exl3DenseLoaderHost* host, int
     return nullptr;
 }
 
+bool spans_overlap(uint64_t a_off, uint64_t a_bytes, uint64_t b_off, uint64_t b_bytes) {
+    if (a_bytes == 0 || b_bytes == 0) return false;
+    if (a_off > UINT64_MAX - a_bytes || b_off > UINT64_MAX - b_bytes) return true;
+    const uint64_t a_end = a_off + a_bytes, b_end = b_off + b_bytes;
+    return a_off < b_end && b_off < a_end;
+}
+
 const DenseDequantLayout* find_layout_by_name(const Exl3DenseLoaderHost* host, const char* name,
                                               const DenseLayerBinding** out_binding, size_t* out_ridx) {
     if (!host || !name || !name[0]) return nullptr;
@@ -123,12 +130,15 @@ bool loader_dequant_hook(void* raw, const uint8_t* blob, const DenseDequantLayou
                          void* stream) {
     auto* host = static_cast<Exl3DenseLoaderHost*>(raw);
     if (!host || !blob || !w16 || host->fail_dequant) return false;
-    ++host->dequant_calls;
+    bool ok = false;
     if (host->dequant_hook != nullptr) {
-        return host->dequant_hook(host->dequant_ctx, blob, lay, w16, stream);
+        ok = host->dequant_hook(host->dequant_ctx, blob, lay, w16, stream);
+    } else {
+        std::string err;
+        ok = dequant_dense_exl3_matrix_cpu(blob, lay.blob_bytes, lay, w16, err);
     }
-    std::string err;
-    return dequant_dense_exl3_matrix_cpu(blob, lay.blob_bytes, lay, w16, err);
+    if (ok) ++host->dequant_calls;
+    return ok;
 }
 
 }  // namespace
@@ -300,6 +310,31 @@ bool build_exl3_dense_loader_host(const Exl3Pack& pack,
         err = "exl3 dense loader: no EXL3 dense-projection layers in pack for supplied geometry";
         return false;
     }
+#if !defined(STRATA_NEGCTL_EXL3_DENSE_WIRING_ALLOW_AMBIGUOUS)
+    // Cross-layer overlap: every EXL3 dense matrix blob span across ALL built layers must be disjoint.
+    for (size_t li = 0; li < layers.size(); ++li) {
+        for (size_t ri = 0; ri < kDenseProjectionRoles; ++ri) {
+            if (!layers[li].present[ri]) continue;
+            const DenseDequantLayout& a = layers[li].layouts[ri];
+            for (size_t lj = 0; lj < layers.size(); ++lj) {
+                for (size_t rj = 0; rj < kDenseProjectionRoles; ++rj) {
+                    if (!layers[lj].present[rj]) continue;
+                    if (li == lj && rj <= ri) continue;   // same-layer pairs already checked by wiring
+                    if (li == lj) continue;
+                    const DenseDequantLayout& b = layers[lj].layouts[rj];
+                    if (spans_overlap(a.blob_offset, a.blob_bytes, b.blob_offset, b.blob_bytes)) {
+                        err = "exl3 dense loader: cross-layer matrix blob overlap between layer " +
+                              std::to_string(layers[li].layer) + " " + dense_projection_role_name(
+                                  (DenseProjectionRole) ri) + " ('" + a.name + "') and layer " +
+                              std::to_string(layers[lj].layer) + " " + dense_projection_role_name(
+                                  (DenseProjectionRole) rj) + " ('" + b.name + "') refused ambiguous";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+#endif
     std::sort(layers.begin(), layers.end(),
               [](const DenseLayerBinding& a, const DenseLayerBinding& b) { return a.layer < b.layer; });
     out.pack = pack;
