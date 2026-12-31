@@ -46,6 +46,7 @@
 #include "strata/prefill/combine_norm_fuse.hpp"
 #include "strata/prefill/exl3_prefill_wiring.hpp"
 #include "strata/prefill/exl3_dense_callsite.hpp"
+#include "strata/prefill/exl3_lfm3_model_attach.hpp"
 
 #include <cuda_runtime.h>
 
@@ -1106,6 +1107,25 @@ void Prefill::set_exl3_prefill(const exl3::Exl3PrefillHost& host) {
 void Prefill::set_exl3_dense_prefill(const exl3::Exl3DensePrefillHost& host) {
     exl3_dense_host_ = std::make_shared<exl3::Exl3DensePrefillHost>(host);
     if (impl_) impl_->exl3_dense_host = exl3_dense_host_;
+}
+
+bool Prefill::set_exl3_lfm3_attach(const exl3::Lfm3ModelAttach& attach) {
+    exl3::Lfm3WiredHosts hosts;
+    std::string herr;
+    if (!exl3::wire_lfm3_model_attach(const_cast<exl3::Lfm3ModelAttach*>(&attach), hosts, herr)) return false;
+    if (hosts.has_dense) {
+        set_exl3_dense_prefill(hosts.dense);
+    } else {
+        exl3_dense_host_.reset();
+        if (impl_) impl_->exl3_dense_host.reset();
+    }
+    if (hosts.has_expert) {
+        set_exl3_prefill(hosts.expert);
+    } else {
+        exl3_host_.reset();
+        if (impl_) impl_->exl3_host.reset();
+    }
+    return true;
 }
 
 void* Prefill::stream() const { return impl_ ? (void*) impl_->cs : nullptr; }

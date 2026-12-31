@@ -785,6 +785,18 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME exl3_dense_mlp_fullpath_test COMMAND exl3_dense_mlp_fullpath_test
            --prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
   set_tests_properties(exl3_dense_mlp_fullpath_test PROPERTIES TIMEOUT 120)
+  # 1c3dab: canonical LFM3 pack loader-host/model attach (config-derived geometry, dense+expert host wiring,
+  # scheduled blobs, default-off non-EXL3 + fail-closed runtime/planted negctls)
+  add_executable(exl3_lfm3_model_attach_test
+           tests/prefill/exl3_lfm3_model_attach_test.cpp src/prefill/exl3_lfm3_model_attach.cpp
+           src/prefill/exl3_dense_loader_host.cpp src/prefill/exl3_dense_callsite.cpp
+           src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_prefill_wiring.cpp
+           src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
+           src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_lfm3_model_attach_test PRIVATE include tests/prefill)
+  add_test(NAME exl3_lfm3_model_attach_test COMMAND exl3_lfm3_model_attach_test
+           --prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/prefill.cpp)
+  set_tests_properties(exl3_lfm3_model_attach_test PROPERTIES TIMEOUT 120)
   # e52156: production EXL3 prefill wiring (per-expert + F16A small seams, mixed-v8 peer/cache refusals, negctls)
   add_executable(exl3_prefill_wiring_test
            tests/prefill/exl3_prefill_wiring_test.cpp src/prefill/exl3_prefill_wiring.cpp
@@ -1303,7 +1315,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp
     src/prefill/exl3_prefill_wiring.cpp src/prefill/exl3_integration.cpp src/prefill/exl3_prompt.cpp
     src/prefill/exl3_dense_dispatch.cpp src/prefill/exl3_dense_wiring.cpp src/prefill/exl3_dense_callsite.cpp
-    src/prefill/exl3_dense_loader_host.cpp
+    src/prefill/exl3_dense_loader_host.cpp src/prefill/exl3_lfm3_model_attach.cpp
     src/core/exl3_pack.cpp)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
