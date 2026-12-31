@@ -40,8 +40,8 @@ dependency; coordinator can merge passes into `node2-uh.yaml`/ledger or run dire
   - `src/prefill/exl3_dense_loader_host.cpp`: `3f3e24327f4d31181bf26752fe7cbe845499624486a5d7af0d3b05ee5005f61c`
   - `tools/exl3_dense_mlp_fullpath_prereg.py`: `6de5f3ea3372987e91725ef576ef27b8f7ed6db2b3b6c3edf111b95747d3928b`
   - `tools/exl3_dense_mlp_fullpath_phase.py`: `406c81f9e5530dc27b7a6cc177211e5a6f17a1f42d5aade4768fa30755c73fc0`
-  - `tools/exl3_dense_lfm3_subset.py`: `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97`
-  - `tools/exl3_dense_lfm3_subset_probe.cpp`: `87fd915b01f9b2281934e4036535e114f6a47f8975a45a7a9d6ed4834e2d5b77`
+  - `tools/exl3_dense_lfm3_subset.py`: `df4408aba910643d771cdc584348d2e70c9cb05ca6f9a9cf75e727a5c54d8721`
+  - `tools/exl3_dense_lfm3_subset_probe.cpp`: `fa6b5a8901f9b2281934e4036535e114f6a47f8975a45a7a9d6ed4834e2d5b77`
   - `tools/exl3_dense_mlp_fullpath.py`: `9b507d212b2e4113f44773cda93d48e1d395bf0b31d3258c51731e2f655fae26`
   - `tools/test_exl3_dense_mlp_fullpath.py`: `b56fea3101dbb67aaf0bcada678fa7a494011a7059877a240e6b712a5b72f041`
   - `PREREG-node2.md`: `c91e45f7cdede98b646945b39eb774795cca74ca49a08d9645776408e779f5ac`

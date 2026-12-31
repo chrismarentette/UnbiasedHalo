@@ -17,9 +17,9 @@ of node2 execution on node3.
 | `include/strata/prefill/exl3_dense_wiring.hpp` | `0d9181678619bf4fdc986643c61038f2cf4ff0f1c4db20312eebcd9c4f203316` |
 | `src/prefill/exl3_dense_wiring.cpp` | `65038984677271f5e3a7bd97568d396f279fc3f2234e2c4fd36ceeedfc1ecebd` |
 | `include/strata/prefill/exl3_dense_callsite.hpp` | `0909a1914c4371a9eadd815042e1559960229ba7f04969d7782d53bd673355a5` |
-| `src/prefill/exl3_dense_callsite.cpp` | `1bccc91056014a251c2886e41463a683dc1e111a7262ac25642998a74bcb7b4b` |
+| `src/prefill/exl3_dense_callsite.cpp` | `d1b03cd99cdad18be61dda5478d60bbdf9a60683eff950253fd4f4f4a6701e1a` |
 | `src/prefill/prefill.cpp` | `bcad00fe516993987f6481ae78a4a98aeb58e31a2a75696149e4c11c7dc9214d` |
-| `tests/prefill/exl3_dense_callsite_test.cpp` | `4b7064b2e30288bff507bfce19fcb0e9b93b77bc7338ea82f0fc06bf82337053` |
+| `tests/prefill/exl3_dense_callsite_test.cpp` | `629152ea71804eacfd4e41e50ab60545d15f6bba120b3f50aebbc877449c64ad` |
 | `tools/exl3_dense_wiring_prereg.py` | `1253f43b60021cc541209c0684c03492bccbfd1ef7945d8642a99d3a600c09a5` |
 | `tools/exl3_dense_wiring_prevalidate.py` | `183a53fbd07171a429a9f2be88fdbc449242e75fdc1bd3a01e5ee97523c4b8ff` |
 | `tools/exl3_dense_mlp_fullpath.py` | `9b507d212b2e4113f44773cda93d48e1d395bf0b31d3258c51731e2f655fae26` |
@@ -32,9 +32,9 @@ of node2 execution on node3.
 | `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `d514ee40edfb20e6fb60fdb57b39d4f1c2cabc03126d0e0d237eb130b04b7edf` |
 | `tools/exl3_dense_mlp_fullpath_phase.py` | `406c81f9e5530dc27b7a6cc177211e5a6f17a1f42d5aade4768fa30755c73fc0` |
 | `tools/exl3_dense_mlp_fullpath_prereg.py` | `6de5f3ea3372987e91725ef576ef27b8f7ed6db2b3b6c3edf111b95747d3928b` |
-| `tools/exl3_dense_lfm3_subset.py` | `55aa9fe5f238e240503fd919b57fcbd46e57c11a78cbd3cf5b8907cf5a5b7e97` |
+| `tools/exl3_dense_lfm3_subset.py` | `df4408aba910643d771cdc584348d2e70c9cb05ca6f9a9cf75e727a5c54d8721` |
 | `tools/exl3_dense_lfm3_subset_probe.cpp` | `fa6b5a89108f176051def281a4466126a4dd7352dbb47757adcdd2e01b2284c7` |
-| `tools/test_exl3_dense_lfm3_subset.py` | `70bd7a95a145add88b2096377904ceb3545a36e2458409f5837a2223bab9d159` |
+| `tools/test_exl3_dense_lfm3_subset.py` | `febf39403babf172407f1cc00e1a72a776a34877d035e2223bd66fa55854c26b` |
 | `tools/exl3_dense_lfm3_subset_prevalidate.py` | `6c322551abfc1ca10180f2b2ee9377cebb0176f239ef5e081f01e7ea26ce01a9` |
 
 ## 2. Frozen thresholds / invariants (NEVER relaxed; fix lands in code)
