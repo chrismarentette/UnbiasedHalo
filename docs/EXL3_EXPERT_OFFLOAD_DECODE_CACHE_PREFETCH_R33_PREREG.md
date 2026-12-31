@@ -48,8 +48,8 @@ prevalidation receipt with `compile_jobs` for node2 pack-queue; cold review befo
 | `tools/exl3_expert_offload_decode_cache_prefetch_r33.py` | `fbc3d3e19e5553d0c896b40f20a1db03b1b02403197e2a09117291b12ad4fdd2` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r33_probe.cu` | `0bddf31a52c62538bdd56a0d5c4d266c28ffee8f80dcb6823e0c4d0afbbe9fc3` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r33_phase.py` | `244ed7d50285b65e3d2428239b6ab5db3b33c5680df486e42d83b941b3d7f363` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r33_prereg.py` | `01be746f08c96755e60ad68b833da39a088c7deeb5e96bf5c8b688189c6c09a5` |
-| `tools/exl3_expert_offload_decode_cache_prefetch_r33_prevalidate.py` | `6f57fc77183536b817d8aa08222afdb972eaefcb35e10d16cbcdf312f8c16346` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r33_prereg.py` | `8fe72098170ea3d2f16740c8b4de7da79f8ab6ecd479f103e5731cc6cee70a98` |
+| `tools/exl3_expert_offload_decode_cache_prefetch_r33_prevalidate.py` | `7b0dc06f219736100b2e8caa95e667d7e4fbdfbcb909da73e668b62634f90f2a` |
 | `tools/test_exl3_expert_offload_decode_cache_prefetch_r33.py` | `aaae3e09300e61b2812c118b8876a7f77a9064a6bef23ae6325271eae223e678` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r30.py` | `8326dbc801bdc60a3c443f824501dfb1cd833abc370747bac15434413f6212ba` |
 | `tools/exl3_expert_offload_decode_cache_prefetch_r30_probe.cu` | `73d478f142f5403b38f4318b000a9d522652db05e6ddc5b79f7a75393e0c6d81` |

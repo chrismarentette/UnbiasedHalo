@@ -25,7 +25,7 @@ from __future__ import annotations
 import concurrent.futures, copy, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/801ab1-expert-offload-decode-cache-prefetch-r30"))
+SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/801ab1-expert-offload-decode-cache-prefetch-r33"))
 HERE = pathlib.Path(os.path.expanduser("~/house/receipts/prevalidation"))
 TOOL = ROOT / "tools" / "exl3_expert_offload_decode_cache_prefetch_r33.py"
 TEST = ROOT / "tools" / "test_exl3_expert_offload_decode_cache_prefetch_r33.py"
