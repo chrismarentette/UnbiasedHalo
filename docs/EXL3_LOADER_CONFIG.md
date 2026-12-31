@@ -3,7 +3,9 @@
 Status: **host-side loader/config boundary reconciled with the canonical full EXL3 pack v1 schema
 (`feat/dd955f-exl3-packfmt` @ `4469d7e75`, `docs/EXL3_PACK_FORMAT.md`) on `feat/54b412-exl3-loader-v2`
 off `main` `e0f4abfa4`. CPU-only synthetic + canonical-fixture tests pass; no engine decode integration,
-no GPU/device test, no model/weight download.**
+no GPU/device test, no model/weight download.** Follow-up card `965fc1` adds the QFN-specific
+structural validator `tools/exl3_qfn_validate.py` + deterministic synthetic fixture/tests
+`tools/test_exl3_qfn_validate.py` (see §7.1) — still structural-only, no real QFN EXL3 weights.
 
 The loader now consumes the canonical single-file `uh-exl3-pack` v1 format **directly and natively**
 (magic `UHX3PACK`, 80-byte header, JSON manifest, v8 per-expert layout tables, half-step bitrates,
@@ -293,6 +295,91 @@ Executed in this worktree (no GPU, no downloads, no model weights; card `5d640a`
 - No `cmake` full build or GPU/device test was run (card policy: node2 CPU host-only while baseline
   sweep runs).
 
+### 7.1 QFN (qwen4exp) canonical-pack structural validator (card `965fc1`, prep review-ready)
+
+`tools/exl3_qfn_validate.py PACK.exl3pack [--json [FILE]]` validates a canonical `UHX3PACK` v1
+pack structurally **without downloading anything, reading weight payload bytes, or claiming real
+QFN weight validation** (no QFN EXL3 checkpoint exists on hand). It runs the canonical `PackFile`
+reader first and then enforces QFN-specific rules grounded in the merged loader hook above and
+llama.cpp's `conversion/qwen4exp.py` / `conversion/qwen.py` + `gguf-py/gguf/tensor_mapping.py`
+QWEN4EXP entries (the `third_party/llama.cpp` submodule is unpopulated in this worktree; the
+read-only reference copy in the local llama.cpp checkout was used):
+
+- **Config**: `model_type == "qwen4exp"`, flat or nested `text_config`, required geometry keys,
+  architecture allow-list, `rms_norm_eps`/`norm_eps`, `layer_types` exact length and values,
+  `tie_word_embeddings` boolean — mirrors the C++ `validate_qwen4exp_config_json` hook. If both
+  `model_config` and aux `config.json` are embedded, both are validated and must agree on geometry.
+- **Tokenizer/aux**: embedded `tokenizer.json` aux is required and must be a JSON object with
+  `model.type == "BPE"`; config must be present (manifest `model_config` or aux `config.json`).
+  Multiple `*tokenizer.json` aux files are refused as ambiguous (Python/C++ selection could differ).
+- **Required per-layer presence** (fail-closed): every layer `0..num_hidden_layers-1` must carry
+  core QFN tensors — router `mlp.gate`, `mlp.shared_expert_gate`, shared-expert
+  `gate_proj`/`up_proj`/`down_proj`, and the attention surface matching `layer_types[L]`:
+  `full_attention` requires `self_attn.{q,k,v,o}_proj`, `self_attn.{q,k}_norm`, indexer
+  `q_layernorm`/`k_layernorm` and either `indexer.index_qk_proj` or both `indexer.{q,k}_proj`;
+  `linear_attention` requires `linear_attn.{in_proj_qkv|in_proj_qkvz}, in_proj_z,
+  in_proj_{a|ba}, in_proj_{b|ba}, conv1d, out_proj, norm, A_log, dt_bias`. Global
+  `model.embed_tokens` and `model.norm.weight` are required, and untied packs
+  (`tie_word_embeddings=false`) also require `lm_head`.
+- **MoE expert layouts**: every layer `0..num_hidden_layers-1` exactly once in increasing order,
+  name `layers.L.experts`, `n_embd == hidden_size`, `n_ff == moe_intermediate_size`,
+  `n_experts == num_experts`; every 32-byte v8 record has valid EXL3 type tags (half-step
+  `k2=3/5/7` requires `cb=2` mul1) and exact `align64(gate)+align64(up)` / down byte geometry.
+  Routed experts must live in these layouts, not as standalone EXL3 matrices.
+- **Names/shapes**: QFN HF-style tensor-name allow-list (global `embed_tokens`/`lm_head`/
+  `model.norm`/`hyper_connection_mixer`, PLE `ple_embedding`, and per-layer QFN
+  `model.layers.N.*` patterns); out-of-range layer indices, unknown names, duplicates, and any
+  `.trellis`/`.suh`/`.svh`/`.su`/`.sv`/`.signs`/`.mul1`/`.mcg` suffix leaked as `kind=dense`
+  are refused. Every dense tensor must carry a shape; shape rules cover all allow-listed names,
+  deriving dims from the config (optional HF QFN hparams `hc_count`, `hc_lowrank`,
+  `indexer_n_heads`, `indexer_head_dim`, `linear_key_head_dim`, `linear_value_head_dim`,
+  `linear_num_key_heads`, `linear_num_value_heads`, `linear_conv_kernel_dim`,
+  `ple_conv_kernel_size`, `embedding_length_per_layer_input`, `ngram_size`, `heads_per_ngram`
+  are type-checked when present and explicitly required only when a tensor needs them; missing
+  required hparam fails closed with an explicit "cannot validate shape" error). Covered surfaces
+  include embed_tokens/lm_head/norm, attention q/k/v/o and q/k norms, indexer projections/norms,
+  all linear_attn projections/conv1d/dt_proj/A_log/dt_bias/norm/out_proj, PLE projections and
+  merged/per-expert dense experts, router/shared-expert shapes, and hyper-connection mixers.
+  Token embeddings must match `rows == vocab_size`, `dim == hidden_size`; PLE ngram tables must
+  carry mul1 hash metadata and match configured `ngram_size`/`heads_per_ngram`/
+  `embedding_length_per_layer_input` when present.
+- **Fixture builder**: `python3 tools/exl3_qfn_validate.py --fixture-out FILE [--nested-text-config]`
+  (no positional PACK required) writes a small deterministic synthetic QFN-shaped canonical pack
+  (2 layers — one linear_attention + one full_attention with indexer — 2 experts/layer
+  mixed-rate v8 records, token embedding, ngram table, dense QFN surface tensors, aux
+  config/BPE tokenizer; no weights). `make_qfn_fixture()` is importable for tests.
+
+Verification evidence (node3 CPU, host-only; card `965fc1`; no node2/GPU/weights):
+
+- `python3 -m unittest tools.test_exl3_qfn_validate -v` -> `Ran 4 tests ... OK`: positive flat and
+  nested `text_config` fixtures pass validator CLI (rc 0) and merged C++ loader
+  `exl3_loader_test --check` (`schema=canonical family=qwen4exp`); documented fixture CLI works
+  with no positional PACK; **24 planted negative controls** each fail closed validator rc=1
+  (`bad_config_family`, `missing_tokenizer_aux`, `missing_all_config`, `bad_tokenizer_schema`,
+  `leaked_trellis_dense`, `duplicate_tensor_name`, `unknown_tensor_name`, `wrong_dense_shape`,
+  `malformed_expert_layout_layer`, `bad_half_step_record`, `bad_expert_record_geometry`,
+  `config_geometry_mismatch`, `bad_embedding_dim`, `missing_all_layer_tensors`,
+  `missing_router_all_layers`, `missing_linear_attention_surface`,
+  `missing_full_attention_indexer`, `bad_dense_o_proj_shape`,
+  `bad_linear_attn_out_proj_shape`, `bad_indexer_q_proj_shape`,
+  `bad_linear_attn_in_proj_qkv_rank`, `bad_merged_experts_gate_up_shape`,
+  `bad_matrix_o_proj_dims`, `ambiguous_tokenizer_aux`); merged C++ loader refuses the key
+  config/tokenizer/half-step/record-geometry negative fixtures. **Loader asymmetry:** the merged
+  C++ canonical loader validates container/records plus its config/tokenizer family hook and is
+  intentionally less strict than this validator (it accepts skeleton packs, incomplete/reordered
+  expert-layout layer coverage, leaked sidecar dense names, wrong dense/matrix dims, aux-vs-
+  manifest geometry disagreement and missing untied `lm_head`); the Python validator is the
+  stricter structural gate, not a parity claim.
+- `python3 -m unittest tools.test_exl3_pack` -> `Ran 30 tests ... OK` (existing suite unchanged).
+- `python3 tools/exl3_pack.py selftest` -> `EXL3 PACK PY SELFTEST OK`;
+  `python3 tools/check_switches.py .` -> PASS (852 == 852, ceiling 852);
+  `python3 tools/check_doc_citations.py .` -> PASS (42 anchors / 90 citations).
+
+Limits: structural validation only; it does not decode or verify weight payload values, does not
+replace a real QFN EXL3 checkpoint acceptance gate, and the name allow-list/shape rules are
+QFN-surface-focused (an unforeseen legitimate QFN tensor name or shape convention would be refused
+fail-closed until extended). `tools/test_exl3_pack.py` remains the low-level codec/container suite.
+
 ## 8. Explicitly not done / blockers
 
 - No engine main/CLI wiring (`src/poly/main.cpp`, `src/program/generate.cpp`, `src/dsv41/*`) — this
@@ -301,6 +388,7 @@ Executed in this worktree (no GPU, no downloads, no model weights; card `5d640a`
   run, no large model downloads. The loader validates descriptors/ranges only and never reads weight
   payload bytes.
 - No real QFN EXL3 checkpoint validation (hook validates config/tokenizer/tensor-name surface only;
-  no QFN EXL3 weights on hand).
+  no QFN EXL3 weights on hand). Card `965fc1` adds structural-only QFN pack validation (§7.1), but
+  real QFN weight/quantization validation remains gated on obtaining a QFN EXL3 checkpoint.
 - The legacy `exl3-pack` directory/`EXL3PK01` adapter remains supported explicitly for already
   exported dirs, but canonical `uh-exl3-pack` single-file packs are the preferred/native path.

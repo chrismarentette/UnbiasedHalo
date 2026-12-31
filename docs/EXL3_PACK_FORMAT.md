@@ -10,6 +10,8 @@ Owner files (all new/isolated; existing `src/dsv41/vendor/exl3*` reference files
 | `tests/core/exl3_pack_test.cpp` | C++ host self-tests, negctls, and CLI (`--write-pack`, `--verify-pack`, `--dump-matrix`, `--dump-weight`, `--dump-expert`) |
 | `tools/exl3_pack.py` | Pure-Python/numpy reference codec, pack reader/writer, ExLlamaV3 checkpoint converter, synthetic fixture generator, CLI |
 | `tools/test_exl3_pack.py` | Python unittest + cross-language parity/negctls (compiles and runs the C++ test harness) |
+| `tools/exl3_qfn_validate.py` | QFN (`qwen4exp`) structural-only canonical-pack validator + synthetic QFN fixture builder (card `965fc1`) |
+| `tools/test_exl3_qfn_validate.py` | QFN validator positive/negative-control tests + merged C++ loader `--check` cross-check (card `965fc1`) |
 | `tests/data/exl3/synthetic.exl3pack` | Deterministic committed synthetic fixture pack (`tools/exl3_pack.py fixture` + `convert`, seed 1234) |
 | `docs/EXL3_PACK_FORMAT.md` | This spec |
 
@@ -600,6 +602,23 @@ The C++ `PackReader` and Python `PackFile` implement the same validation rules. 
 fixture now includes a non-expert matrix bias on q_proj; fixture expert 0 is gu K3/down K2 and
 expert 1 is gu K4/down K1.5 (both rectangular 256×128/128×256).
 
+### 9.1 QFN structural validator (card `965fc1`)
+
+`python3 tools/exl3_qfn_validate.py PACK.exl3pack [--json [FILE]]` validates a canonical pack as
+a QFN (`qwen4exp`) payload structurally: QFN config (flat/nested `text_config`, matching the
+merged loader hook; optional QFN shape hparams type-checked/required when a tensor needs them),
+required BPE tokenizer aux/config presence (multiple `*tokenizer.json` aux refused as ambiguous),
+required per-layer QFN tensor presence (router/shared-expert/attention surface per `layer_types`),
+every-layer MoE v8 expert layouts and record type/geometry consistency, QFN tensor-name allow-list
+with duplicate/unknown name refusal, full allow-list dense/matrix/embedding/ngram shape checks,
+and refusal of EXL3 sidecar suffixes (`.trellis`/`.suh`/`.svh`/...) leaked as dense tensors. It
+is fail-closed (CLI rc=1), never reads weight bytes, and **does not claim real QFN weight
+validation** (no real QFN EXL3 checkpoint on hand). `--fixture-out FILE [--nested-text-config]`
+(no positional PACK required) writes a deterministic synthetic QFN-shaped fixture (no weights);
+`tools/test_exl3_qfn_validate.py` covers flat+nested positives, the fixture CLI, **24 planted
+fail-closed negctls**, and merged C++ `exl3_loader_test --check` cross-checks (with the validator
+intentionally stricter than the merged C++ canonical loader/config hook).
+
 ## 10. Known limits / follow-ups
 
 - One pack is a single file; multi-terabyte models may want split pack files / external blob
@@ -608,3 +627,8 @@ expert 1 is gu K4/down K1.5 (both rectangular 256×128/128×256).
   with-open whole file into RAM). `PackReader::read_at` preads ranges.
 - FP8 n-gram tables are passed through as dense tensors (no trellis codec upstream either).
 - No `.codegraph/` in this repo at card time; targeted `rg`/reads used.
+- QFN structural validation (`tools/exl3_qfn_validate.py`) is structural-only and grounded in
+  llama.cpp's `conversion/qwen4exp.py`/`qwen.py`/tensor-name map plus the merged loader hook; no
+  real QFN EXL3 checkpoint has been validated, and any unforeseen legitimate QFN tensor name or
+  shape convention is refused fail-closed until extended. The validator is intentionally stricter
+  than the merged C++ canonical loader hook (see `docs/EXL3_LOADER_CONFIG.md` §7.1).
