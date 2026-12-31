@@ -561,15 +561,13 @@ int main(int argc, char** argv) {
         Exl3DensePrefillHost mh = host; mh.resolve_dense = nullptr;
         ok = !validate_dense_prefill_host(mh, err);
         record("missing_hooks", ok);
-        // non128_or_halfstep (helper detects half-step; also check geometry non-128 via helper)
+        // non128_or_halfstep (helper detects half-step; non-128 geometry axis must also be refused)
         p = pack;
         for (auto& m : p.matrices) if (m.name == kGate) { m.k2 = 3; m.type_id = strata::exl3load::exl3_type_id(2, 3); break; }
-        DenseDequantLayout lay_k;
+        const DenseProjectionGeometry non128_geom{96, 256, 128, 256};
         ok = !exl3_dense_fullpath_check_half_step(p, 0, err) &&
-             !exl3_dense_fullpath_check_geometry(DenseProjectionRole::MlpGate,
-                                                 DenseProjectionGeometry{128, 256, 128, 256},
+             !exl3_dense_fullpath_check_geometry(DenseProjectionRole::MlpGate, non128_geom,
                                                  loader.layers[0].layouts[(size_t) DenseProjectionRole::MlpGate], err);
-        (void) lay_k;
         record("non128_or_halfstep", ok);
         // malformed_host (non-EXL3 layer malformed hooks must fail closed in callsite validation)
         Exl3DensePrefillHost badh = host;

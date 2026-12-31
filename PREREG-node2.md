@@ -28,7 +28,7 @@ of node2 execution on node3.
 | `src/prefill/exl3_dense_loader_host.cpp` | `3f3e24327f4d31181bf26752fe7cbe845499624486a5d7af0d3b05ee5005f61c` |
 | `include/strata/kernels/exl3_dense_dequant_f16.hpp` | `62126f8f47129206518dbd4e810cdd383f51ea2046277d18c19e9cbcaf93dac7` |
 | `src/kernels/exl3_dense_dequant_f16.cu` | `49021390bc565bfe0b961f6c297f00ef61a8a9f222c8a1337751063730be3878` |
-| `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `193a5868a64ab4cdceed32550704c0c223110eeb95683423c935512f247765f5` |
+| `tests/prefill/exl3_dense_mlp_fullpath_test.cpp` | `89f2c8f5f5001e99e979ff6c4254982f0941de46995727a038a84b7a4a69f824` |
 | `tests/hip/exl3_dense_mlp_fullpath_gate.cu` | `d514ee40edfb20e6fb60fdb57b39d4f1c2cabc03126d0e0d237eb130b04b7edf` |
 | `tools/exl3_dense_mlp_fullpath_phase.py` | `406c81f9e5530dc27b7a6cc177211e5a6f17a1f42d5aade4768fa30755c73fc0` |
 | `tools/exl3_dense_mlp_fullpath_prereg.py` | `6de5f3ea3372987e91725ef576ef27b8f7ed6db2b3b6c3edf111b95747d3928b` |
