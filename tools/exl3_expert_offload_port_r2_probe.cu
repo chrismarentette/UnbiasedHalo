@@ -853,6 +853,11 @@ int main(int argc, char** argv) {
                 check(cache_exact_boundary_ok, "cache exact-capacity boundary exercise (cap8 sequence 0..7 x2)");
                 cache_destroy(x_cache);
             }
+#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE)
+            // Planted negative control: force the dequant-once aggregate verdict false so the binary
+            // exits rc=1 even when the live seam counters are correct.
+            dequant_once = false;
+#endif
             const int64_t expected_parity_dq = kTotalExperts * 3 * 2;   // 8 experts x 3 arms x 2 repeats
             const bool parity_ok = rows_out.size() == (size_t) kTotalExperts && deq_max <= 1e-3 &&
                                    gemm_max <= 2e-2 && cross_max <= 2e-2 && cached_max <= 2e-2 &&

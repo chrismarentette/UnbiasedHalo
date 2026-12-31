@@ -371,6 +371,25 @@ class TestExpertOffloadBench(unittest.TestCase):
         self.assertIn('arm_json(cch, "cached", 2, false)', src)
         self.assertNotIn('std::string(name) == "prefill"', src)
 
+    def test_planted_skip_dequant_once_macro_guard_regression(self):
+        # Regression from run-62: R2 probe lost the final SKIP_DEQUANT_ONCE planted-fail guard, so the
+        # neg_STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE binary exited rc=0 instead of rc=1
+        # when the live seam counters were exactly 1 dequant / 2 GEMM / 1 swiglu per dispatch.
+        src = (ROOT / "tools" / "exl3_expert_offload_port_r2_probe.cu").read_text()
+        self.assertIn(
+            "#if defined(STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE)\n"
+            "            // Planted negative control: force the dequant-once aggregate verdict false so the binary\n"
+            "            // exits rc=1 even when the live seam counters are correct.\n"
+            "            dequant_once = false;\n"
+            "#endif",
+            src,
+        )
+        self.assertIn("finite_all && dequant_once && counters_ok", src)
+        # Every declared planted macro must appear in the probe source and be in the planted negctl list.
+        for m in V.PLANTED_NEGCTLS:
+            self.assertIn(m, src, f"planted macro missing from probe: {m}")
+        self.assertEqual(len(V.PLANTED_NEGCTLS), 8)
+
     def test_select_rejects_missing_and_truncated(self):
         with self.assertRaises(Exception):
             V.select_subset(self.tmp / "missing.exl3pack")

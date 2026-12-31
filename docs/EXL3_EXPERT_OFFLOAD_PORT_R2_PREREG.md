@@ -1,6 +1,6 @@
 # FROZEN PREREG — UnbiasedHalo `3e4412` [exl3-expert-offload-port-r2]
 
-Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only python/synthetic-fixture checks + node3
+Status: **R1 REFROZEN PREREG (run-62 planted `SKIP_DEQUANT_ONCE` fail guard restored in probe + regression test; no threshold change) + prep landed on node3 (light edits + host-only python/synthetic-fixture checks + node3
 compile-only hipcc pass on the `.cu` probe + node3 devkit parallel prebuild `-j6` into card scratch staging; NO
 node2/GPU/heavy node2 compile, NO real weights/downloads, NO external clone); node2 BUILD-slot authoritative
 full_compile/full_compile-verify + clean MEASURE gate NOT RUN.**  Branch `feat/3e4412-expert-offload-port-r2`
@@ -21,11 +21,11 @@ prebuild; frozen PREREG + prevalidation receipt; cold review before node2 BUILD/
 | File | sha256 |
 |---|---|
 | `tools/exl3_expert_offload_port_r2.py` | `6a5af858034c50dbd6ee5d8e68c8e33d7ec0274f7eedaa941edbc755261032bb` |
-| `tools/exl3_expert_offload_port_r2_probe.cu` | `f46dd21e4a5b462963dbe2de8856143e63457aba4184e33b34e1c93a92ab7e5f` |
+| `tools/exl3_expert_offload_port_r2_probe.cu` | `1f9e6a70372e66a115c7736833b2a44fd1c5be5c079d9dffc74002df58f3b18e` |
 | `tools/exl3_expert_offload_port_r2_phase.py` | `ee4a704b9f3d68942f06ef83998f843497eb02cf887cadb8dd30b36d7c14a04a` |
 | `tools/exl3_expert_offload_port_r2_prereg.py` | `128ec4638910c18c28e0a235928e08af22fd632dd64371d8b2ab890c7de0ef9e` |
 | `tools/exl3_expert_offload_port_r2_prevalidate.py` | `dbfd343dee81bb8fb9bd45af96dae4ff2cf40309fbf80a5b62e536ed45c224d7` |
-| `tools/test_exl3_expert_offload_port_r2.py` | `7f4e20a6dde5abf417ffd72d04f787be18dda382ce91ef28a765a6437a97eff2` |
+| `tools/test_exl3_expert_offload_port_r2.py` | `983e47c01b9ebde10dae072ba7d0782419075c954d9312c678aea8a87db53409` |
 | `tools/exl3_expert_offload_port.py` | `94d9eabaf1895e904448993be24d8f6fd4bab0af16f354c302830fc8d51b34e7` |
 | `tools/exl3_expert_offload_port_probe.cu` | `55a43b9d269c3d0c9a3ccbd2ab644ce1acc9df29507e2ef96b051aa1848cabd5` |
 | `tools/exl3_expert_offload_port_phase.py` | `3f2a1dfcabbbd6bc62f3e6970626c0a0c44789eac5917754c3d9b5e3b8921283` |
