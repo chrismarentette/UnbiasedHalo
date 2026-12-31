@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Node2 one-command scripted PREREG driver for card b2a816 (exl3-expert-offload-realpath-r3).
 
-Frozen one-command pass (NO real weights, NO downloads): synthetic QFN/qwen4exp canonical expert_layouts pack
-through the merged a2b5a8 canonical model attach/placement/peer guards; resident vs staged/offloaded expert blob
-streaming clean MEASURE on gfx1151 with fixed prompt/decode steps; numeric parity exact/cross-arm bitwise +
-rel<=0.02; dequant-once counters; fail-closed named runtime + planted (rc=1) negctls; switches 852; doc citations;
-driver-owned clean/exclusive MEASURE isolation boundary with sustained >=20% GPU floor; load_s/prefill/decode/H2D
-bytes reported separately.
+Frozen one-command pass (NO downloads): deterministic real-W1-blob QFN/qwen4exp canonical expert_layouts pack
+built from the real on-hand W1 lfm3_q4.exl3pack EXL3 matrix blobs (byte-copied, no re-quantization; uniform K=4
+mul1 layout) through the merged a2b5a8 canonical model attach/placement/uniform-layout guards; resident vs
+staged/offloaded expert blob streaming clean MEASURE on gfx1151 with fixed prompt/decode steps; numeric parity
+exact/cross-arm bitwise + rel<=0.02; dequant-once counters; fail-closed named runtime + 8 planted (rc=1) negctls
+(+ probe) with S1 literal planted-macro rc1 smoke; switches 852; doc citations; driver-owned clean/exclusive
+MEASURE isolation boundary with sustained >=20% GPU floor; load_s/prefill/decode/H2D bytes reported separately.
 
-Phases: fixture (deterministic synthetic pack) -> build (outside isolation: pinned-SDK hipcc gfx1151 probe + 5
-planted negctls) -> parity (outside isolation: device vs host reference parity/counters/guards/runtime negctls)
+Phases: fixture (deterministic real-W1-blob QFN pack) -> build (outside isolation: pinned-SDK hipcc gfx1151 probe
++ 8 planted negctls) -> parity (outside isolation: device vs host reference parity/counters/guards/runtime negctls)
 -> planted (outside isolation: 8 planted binaries each rc=1) -> measure (driver-owned isolation enter/HUD-stop ->
 measure -> exit/HUD-start; clean MEASURE) -> gate (aggregate receipt validated fail-closed).
 
@@ -416,9 +417,9 @@ def collect_prevalidation_block(root, gate_out, work, aborter, iso):
         "checks": ["parallel_setup ok (parity + measure setup_s>0, threads>=1)",
                    "hipcc compile-only node3 pass (hipcc_compile_only ok, probe sha bound; pinned SDK fields + runtime resolved libhipblas negctl ok, root consistent)",
                    "build outside isolation (pinned-SDK hipcc gfx1151 probe + 8 planted negctls)",
-                   "parity (synthetic QFN fixture resident/staged/cached expert blob device vs host reference, repeat/cross-arm bitwise, dequant-once, cache LRU eviction exercise, guards, runtime negctls)",
+                   "parity (real-W1-blob QFN fixture resident/staged/cached expert blob device vs host reference, repeat/cross-arm bitwise, dequant-once, cache LRU eviction exercise, uniform-layout guards, runtime negctls)",
                    "planted negctls rc1 (outside isolation)",
-                   "measure (driver-owned clean MEASURE isolation enter/HUD-stop -> resident/staged ec0f31 baseline vs forged cached MoE expert-cache arm -> exit/HUD-start; load_s/prefill/decode/H2D separate; >=20% GPU floor)",
+                   "measure (driver-owned clean MEASURE isolation enter/HUD-stop -> resident/staged baseline vs forged cached MoE expert-cache arm -> exit/HUD-start; load_s/prefill/decode/H2D separate; >=20% GPU floor)",
                    "unittest", "prep-validator", "switches 852", "doc citations"],
         "unit_tests_ok": ut_ok, "prep_validator_ok": prep_ok,
         "switches_ok": bool(sw.returncode == 0 and "852" in sw.stdout),

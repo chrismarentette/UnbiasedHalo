@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Script-sha-keyed lightweight node3 prevalidation receipt for card b2a816 (exl3-expert-offload-realpath-r3).
 
-Lightweight mode (NO GPU, NO real weights/downloads, NO heavy node3 compile): py_compile, unittest (zero skips),
-switches 852 + doc citations gates, frozen PREREG baseline-hash check, deterministic synthetic QFN fixture +
-selection + mixed-rate expert blob manifest, driver dry-run, aggregate receipt round-trip + falsy-zero + mutation
-negctls, missing/truncated pack fail-closed checks, PLUS:
+Lightweight mode (NO GPU, NO downloads, NO heavy node3 compile; real W1 pack absent on node3): py_compile,
+unittest (zero skips), switches 852 + doc citations gates, frozen PREREG baseline-hash check, deterministic
+mock-source real-W1-shaped QFN fixture (node3 dry-run/prevalidation only) + selection + uniform real-blob expert
+manifest, driver dry-run, aggregate receipt round-trip + falsy-zero + mutation negctls, missing/truncated pack
+fail-closed checks, PLUS:
   * PA directive node3 compile-only hipcc pass on the .cu MEASURE probe (`~/house/jigs/hipcc-prep-check.py`,
     auto-local `--machine ""`, TheRock-7.14.1 gfx1151 -fsyntax-only), recorded as `hipcc_compile_only`
     {ok, probe_sha256, kit, offload_arch, mode, cmd, json_path, json_sha256, result};
   * pinned single-kit SDK fields + runtime-resolved libhipblas negctl (link/run tiny hipblasCreate probe against
     the SAME SDK root, ldd under SDK root, not /opt/rocm, soname matches);
-  * parallel setup probe (thread pool reading the 4 expert blobs from the synthetic fixture, hw capped 32) with
+  * parallel setup probe (thread pool reading the 4 expert blobs from the node3 mock-source fixture, hw capped 32) with
     probe source feature checks (std::thread/hardware_concurrency/setup_s/parallel_threads/hipMemcpyAsync/
     hipHostMalloc/ExpertCache/cache_acquire/cached arm) recording setup_s/threads.
 
@@ -67,7 +68,7 @@ PLANTED_MACROS = [
 
 
 def node3_prebuild(root: pathlib.Path, scratch: pathlib.Path) -> dict:
-    """Prebuild R2 probe + 8 planted negctl binaries + core objects on node3 devkit at -j<=6
+    """Prebuild R3 probe + 8 planted negctl binaries + core objects on node3 devkit at -j<=6
     (nice -n 19, leaves a core for nemo-speech), staged under <scratch>/prebuild for node2 link/verify."""
     sdk = NODE3_SDK
     hipcc = sdk / "bin" / "hipcc"
@@ -556,7 +557,7 @@ def main() -> int:
             "setup_s": round(par_s, 6), "single_core_est": round(serial_s, 6),
             "threads": p_threads, "threads_cap": 32, "items": len(targets),
             "ok": par_ok, "probe_source_features_ok": bool(feat_ok),
-            "mode": "synthetic_expert_blob_read_threadpool",
+            "mode": "node3_mock_source_fixture_blob_read_threadpool",
             "probe_features": {"threads": "std::thread" in src and "hardware_concurrency" in src,
                                "setup_s_threads_recorded": "setup_s" in src and "parallel_threads" in src,
                                "staged_h2d_memcpy": "hipMemcpyAsync" in src and "hipHostMalloc" in src,

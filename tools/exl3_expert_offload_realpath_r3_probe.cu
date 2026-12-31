@@ -1,10 +1,12 @@
-// tools/exl3_expert_offload_realpath_r3_probe.cu - forged upstream MoE expert-cache path + ec0f31 resident/staged
+// tools/exl3_expert_offload_realpath_r3_probe.cu - forged upstream MoE expert-cache path + resident/staged
 // baseline MEASURE probe on gfx1151 (card b2a816, exl3-expert-offload-realpath-r3).
 //
-// NO real weights, NO downloads. Consumes the deterministic synthetic QFN canonical pack written by
-// tools/exl3_qfn_model_attach.py (via tools/exl3_expert_offload_realpath_r3.py) through the merged a2b5a8 canonical
-// model attach seam: load_qfn_model_attach() -> dense loader host + bounded scheduled blobs + canonical
-// expert_layouts v8 mixed-rate bindings + mixed-family peer/profile/scheduled-bounds guards.
+// NO downloads. Consumes the deterministic real-W1-blob QFN canonical pack written by
+// tools/exl3_expert_offload_realpath_r3.py from the real on-hand W1 lfm3_q4.exl3pack EXL3 matrix blobs
+// (byte-copied, uniform K=4 mul1 layout) through the merged a2b5a8 canonical model attach seam:
+// load_qfn_model_attach() -> dense loader host + bounded scheduled blobs + canonical expert_layouts v8 uniform
+// bindings + uniform-layout guard policy (peer/uniform cache allowed on uniform layout; engine staged blob
+// mismatch/zero refused fail-closed).
 //
 // Upstream design attribution (no vendor source copied; design adapted, MIT-licensed references):
 //   - vcruz305/exllamav3-amd README.strix-halo.md @e00ee9e2a (MIT; gfx1151 Strix Halo EXL3 expert/offload
@@ -25,15 +27,15 @@
 //                    measure receipt JSON.  Must run inside driver-owned clean isolation (MEASURE window).
 //
 // Arms:
-//   resident : all 8 expert blobs (4 layers x 2 experts, shaped mixed-rate v8) loaded once to device memory; every
-//              dispatch reads the resident device blob (resolver hook path), no per-step H2D.
+//   resident : all 4 expert blobs (2 layers x 2 experts, uniform K=4 mul1 real W1 blobs) loaded once to device
+//              memory; every dispatch reads the resident device blob (resolver hook path), no per-step H2D.
 //   staged   : expert blobs held in pinned host buffers; one bounded per-expert device staging slot is filled
 //              by hipMemcpyAsync per dispatch (H2D bytes counted exactly per expert blob) and the scheduled
 //              blob path is used (scheduled_blob override, zero resolver calls).
-//   cached   : forged upstream MoE expert-cache arm: pinned host store for all 8 experts + bounded device slots
-//              (per-expert-sized, 8 slots for the 8-expert shaped family, max_cache_bytes cap); lazy fill on
-//              first access, deterministic LRU eviction on miss, hits reuse the cached device slot with zero
-//              H2D; H2D bytes counted only on misses; scheduled_blob path (zero resolver calls).
+//   cached   : forged upstream MoE expert-cache arm: pinned host store for all 4 real experts + bounded device
+//              slots (per-expert-sized, 4 slots x 6316032 B, max_cache_bytes=25264128); lazy fill on first
+//              access, deterministic LRU eviction on miss, hits reuse the cached device slot with zero H2D;
+//              H2D bytes counted only on misses; scheduled_blob path (zero resolver calls).
 //
 // Planted negative controls (compile with -D<macro>, binary MUST exit rc=1):
 //   -DSTRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_ALLOW_SHORT_STAGED_BLOB
@@ -653,7 +655,7 @@ int main(int argc, char** argv) {
             };
             std::vector<RowOut> rows_out;
 
-            // Forged upstream MoE expert cache instance for parity (8 slots, bounds from frozen config).
+            // Forged upstream MoE expert cache instance for parity (4 slots, bounds from frozen config).
             ExpertCache p_cache;
             bool cache_init_ok = cache_init(p_cache, (int) kTotalExperts, max_blob_bytes, (uint64_t) kTotalExperts * max_blob_bytes);
             check(cache_init_ok, "parity expert cache init [" + p_cache.err + "]");
@@ -820,8 +822,8 @@ int main(int argc, char** argv) {
                                   std::to_string(bi.expert) + ")");
                 (void) idx;
             }
-            // Cache parity accounting: first access per expert misses (8 = sum_all), second run hits (8),
-            // no evictions (capacity 8 == 8-expert shaped family).
+            // Cache parity accounting: first access per expert misses (4 = sum_all), second run hits (4),
+            // no evictions (capacity 4 == 4-expert real-blob family).
             int64_t cache_parity_hits = p_cache.hits;
             int64_t cache_parity_misses = p_cache.misses;
             int64_t cache_parity_evictions = p_cache.evictions;
@@ -1307,7 +1309,7 @@ int main(int argc, char** argv) {
             };
 
             bool counters_ok = true;
-            // ---- resident arm (ec0f31 baseline) ----
+            // ---- resident arm (baseline semantics) ----
             ArmResult res, stg, cch;
             {
                 const auto t0 = std::chrono::steady_clock::now();
@@ -1329,7 +1331,7 @@ int main(int argc, char** argv) {
                 res.ok = ok;
                 check(ok, "resident arm measure run");
             }
-            // ---- staged arm (ec0f31 baseline) ----
+            // ---- staged arm (baseline semantics) ----
             {
                 const auto t0 = std::chrono::steady_clock::now();
                 bool ok = true;

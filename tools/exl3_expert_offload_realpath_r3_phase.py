@@ -4,8 +4,8 @@
 Phases:
   build   : parallel pinned-SDK hipcc gfx1151 compile of the MEASURE probe (object-level compile + link) and the
             8 planted negative-control binaries; records sdk_root/hipcc/link flags and binary sha256.
-  parity  : run tools/exl3_expert_offload_realpath_r3.py --phase parity on the synthetic QFN fixture (device vs host
-            reference parity, repeat/cross-arm bitwise, dequant-once counters, guards, runtime negctls).
+  parity  : run tools/exl3_expert_offload_realpath_r3.py --phase parity on the real-W1-blob QFN fixture (device vs
+            host reference parity, repeat/cross-arm bitwise, dequant-once counters, guards, runtime negctls).
   planted : run each planted negctl binary (--mode parity); each MUST exit rc=1.
   measure : run tools/exl3_expert_offload_realpath_r3.py --phase measure (requires EXL3_OFFLOAD_ISOLATED=1 set by the
             driver-owned isolation boundary; clean/exclusive MEASURE).

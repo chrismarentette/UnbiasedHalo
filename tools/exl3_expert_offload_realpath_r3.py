@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Synthetic QFN/qwen4exp expert_layouts forged-upstream MoE expert-cache path MEASURE harness
-(card b2a816, exl3-expert-offload-realpath-r3).  NO real weights, NO downloads.
+"""Real-W1-blob QFN/qwen4exp expert_layouts forged-upstream MoE expert-cache path MEASURE harness
+(card b2a816, exl3-expert-offload-realpath-r3).  NO downloads; real on-hand W1 LFM3 EXL3 weights read-only.
 
-Builds on the ec0f31 synthetic baseline fixture and arm semantics (same canonical QFN/qwen4exp expert_layouts v8
-mixed-rate pack, fixture sha e24be702..., through merged a2b5a8 model attach/placement/peer guards).  Adds the
-forged upstream expert-offload/MoE cache arm: pinned host expert store + bounded per-expert-sized GPU slots with
-deterministic LRU, lazy warmup, hit/miss/eviction accounting and H2D counted only on misses.  Reports resident
-(ec0f31 baseline), staged (ec0f31 baseline) and cached (new port) arms separately: load_s / prefill_tok_s /
-decode_tok_s / H2D bytes; dequant-once counters unchanged (1 dequant / 2 GEMM / 1 swiglu per dispatch); parity
-exact / cross-arm + repeat bitwise / rel<=0.02 (dequant<=1e-3); 12 runtime + 8 planted (rc=1) negctls; switches
-852, docs PASS; clean isolation floor>=20%; frozen PREREG + prevalidation receipt.
+Builds the deterministic canonical QFN/qwen4exp expert_layouts v8 uniform K=4 mul1 fixture from the REAL on-hand
+W1 LFM3 dense-EXL3 pack (`lfm3_q4.exl3pack`, frozen sha256/bytes, 26 selected real matrix blobs byte-copied with
+no re-quantization) through merged a2b5a8 model attach/placement/uniform-layout guards.  A deterministic
+mock-source fixture (sha eadb42b9...) exists ONLY for node3 dry-run/prevalidation where the W1 pack is absent;
+the real fixture sha256 is computed/double-build-checked at gate time and the gate validator requires
+real_source_verified=true + mock_source=false.  Adds the forged upstream expert-offload/MoE cache arm: pinned host
+real-blob store + bounded per-expert-sized GPU slots (4 slots x 6316032 B) with deterministic LRU, lazy warmup,
+hit/miss/eviction accounting and H2D counted only on misses.  Reports resident, staged and cached arms separately:
+load_s / prefill_tok_s / decode_tok_s / H2D bytes; dequant-once counters unchanged (1 dequant / 2 GEMM / 1 swiglu
+per dispatch); parity exact / cross-arm + repeat bitwise / rel<=0.02 (dequant<=1e-3); 12 runtime + 8 planted
+(rc=1) negctls; switches 852, docs PASS; clean isolation floor>=20%; frozen PREREG + prevalidation receipt.
 
 Upstream design reference (no source copied; attribution header in probe .cu):
 vcruz305/exllamav3-amd README.strix-halo.md @e00ee9e2a (MIT, gfx1151 Strix Halo EXL3) and turboderp-org/exllamav3

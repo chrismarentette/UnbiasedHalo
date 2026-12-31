@@ -382,7 +382,7 @@ class TestExpertOffloadBench(unittest.TestCase):
         self.assertNotIn('std::string(name) == "prefill"', src)
 
     def test_planted_skip_dequant_once_macro_guard_regression(self):
-        # Regression from run-62: R2 probe lost the final SKIP_DEQUANT_ONCE planted-fail guard, so the
+        # Regression from run-62: prior synthetic R2 probe lost the final SKIP_DEQUANT_ONCE planted-fail guard, so the
         # neg_STRATA_NEGCTL_EXL3_EXPERT_OFFLOAD_SKIP_DEQUANT_ONCE binary exited rc=0 instead of rc=1
         # when the live seam counters were exactly 1 dequant / 2 GEMM / 1 swiglu per dispatch.
         src = (ROOT / "tools" / "exl3_expert_offload_realpath_r3_probe.cu").read_text()
