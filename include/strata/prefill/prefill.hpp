@@ -24,7 +24,7 @@
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
-namespace strata::prefill::exl3 { struct Exl3PrefillHost; struct Exl3DensePrefillHost; struct Lfm3ModelAttach; }
+namespace strata::prefill::exl3 { struct Exl3PrefillHost; struct Exl3DensePrefillHost; struct Lfm3ModelAttach; struct QfnModelAttach; }
 
 namespace strata::prefill {
 
@@ -259,6 +259,11 @@ public:
     /// Default-off: a dense-only attach clears any previously attached expert host (and vice versa); a malformed
     /// attach returns false without changing the current attachment.  `attach` must outlive this Prefill.
     bool set_exl3_lfm3_attach(const exl3::Lfm3ModelAttach& attach);
+    /// Canonical QFN/qwen4exp pack loader-host attach (card a2b5a8): wires the loaded dense loader host (with
+    /// bounded scheduled blobs) and the canonical expert_layouts v8 expert host (mixed-rate; every configured
+    /// layer) into this Prefill.  Default-off: clearing mirrors set_exl3_lfm3_attach; a malformed attach returns
+    /// false without changing the current attachment.  `attach` must outlive this Prefill.
+    bool set_exl3_qfn_attach(const exl3::QfnModelAttach& attach);
     /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
     /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 3072) instead of 1024.
     /// Before any `bytes_needed` (the ring and the small-chunk buffers follow the limit); `init` also sets it.

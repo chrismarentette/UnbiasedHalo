@@ -47,6 +47,7 @@
 #include "strata/prefill/exl3_prefill_wiring.hpp"
 #include "strata/prefill/exl3_dense_callsite.hpp"
 #include "strata/prefill/exl3_lfm3_model_attach.hpp"
+#include "strata/prefill/exl3_qfn_model_attach.hpp"
 
 #include <cuda_runtime.h>
 
@@ -1113,6 +1114,25 @@ bool Prefill::set_exl3_lfm3_attach(const exl3::Lfm3ModelAttach& attach) {
     exl3::Lfm3WiredHosts hosts;
     std::string herr;
     if (!exl3::wire_lfm3_model_attach(const_cast<exl3::Lfm3ModelAttach*>(&attach), hosts, herr)) return false;
+    if (hosts.has_dense) {
+        set_exl3_dense_prefill(hosts.dense);
+    } else {
+        exl3_dense_host_.reset();
+        if (impl_) impl_->exl3_dense_host.reset();
+    }
+    if (hosts.has_expert) {
+        set_exl3_prefill(hosts.expert);
+    } else {
+        exl3_host_.reset();
+        if (impl_) impl_->exl3_host.reset();
+    }
+    return true;
+}
+
+bool Prefill::set_exl3_qfn_attach(const exl3::QfnModelAttach& attach) {
+    exl3::QfnWiredHosts hosts;
+    std::string herr;
+    if (!exl3::wire_qfn_model_attach(const_cast<exl3::QfnModelAttach*>(&attach), hosts, herr)) return false;
     if (hosts.has_dense) {
         set_exl3_dense_prefill(hosts.dense);
     } else {
