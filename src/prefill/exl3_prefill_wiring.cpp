@@ -30,7 +30,7 @@ bool layout_matches_v8_record(const V8LayerTable& table, int64_t expert, const E
 #endif
 }
 
-bool valid_binding(const Exl3PrefillLayerBinding& b, std::string& err) {
+bool valid_binding_uncached(const Exl3PrefillLayerBinding& b, std::string& err) {
     if (b.layer < 0 || b.n_embd <= 0 || b.n_ff <= 0) {
         err = "exl3 prefill: invalid layer binding geometry";
         return false;
@@ -57,14 +57,76 @@ bool valid_binding(const Exl3PrefillLayerBinding& b, std::string& err) {
     return true;
 }
 
+// Bounded per-thread memoization of immutable binding validation.  Key includes the binding address plus the
+// v8 record/layout storage pointers and sizes/geometry, so any rebuilt/copied layout or changed table key misses
+// and re-validates fail-closed; eviction is bounded (no unbounded growth across hosts/tests).  This keeps the
+// per-expert dispatch path O(1) instead of re-running summarize_v8_layer (allocation + insertion sort) per expert.
+struct BindingCacheEntry {
+    const Exl3PrefillLayerBinding* binding = nullptr;
+    const V8Record* rec_data = nullptr;
+    const ExpertDequantLayout* lay_data = nullptr;
+    size_t rec_n = 0;
+    size_t lay_n = 0;
+    int64_t layer = -1;
+    int64_t n_embd = 0;
+    int64_t n_ff = 0;
+};
+constexpr size_t kBindingCacheCap = 256;
+struct BindingCache {
+    BindingCacheEntry entries[kBindingCacheCap];
+    size_t n = 0;
+    size_t next = 0;
+};
+BindingCache& binding_cache() {
+    static thread_local BindingCache cache;
+    return cache;
+}
+bool binding_cache_matches(const BindingCacheEntry& e, const Exl3PrefillLayerBinding& b) {
+    return e.binding == &b && e.layer == b.layer && e.n_embd == b.n_embd && e.n_ff == b.n_ff &&
+           e.rec_data == b.v8_table.experts.data() && e.rec_n == b.v8_table.experts.size() &&
+           e.lay_data == b.experts.data() && e.lay_n == b.experts.size();
+}
+bool valid_binding_cached(const Exl3PrefillLayerBinding& b, std::string& err) {
+    BindingCache& c = binding_cache();
+    for (size_t i = 0; i < c.n; ++i) {
+        if (binding_cache_matches(c.entries[i], b)) return true;
+    }
+    if (!valid_binding_uncached(b, err)) return false;
+    BindingCacheEntry e;
+    e.binding = &b;
+    e.rec_data = b.v8_table.experts.data();
+    e.lay_data = b.experts.data();
+    e.rec_n = b.v8_table.experts.size();
+    e.lay_n = b.experts.size();
+    e.layer = b.layer;
+    e.n_embd = b.n_embd;
+    e.n_ff = b.n_ff;
+    if (c.n < kBindingCacheCap) c.entries[c.n++] = e;
+    else { c.entries[c.next] = e; c.next = (c.next + 1) % kBindingCacheCap; }
+    return true;
+}
+
 struct HookBridge {
     const Exl3PrefillHost* host = nullptr;
     const Exl3EngineOps* ops = nullptr;
+    int64_t layer = -1;
+    int64_t expert = -1;
+    const uint8_t* scheduled_blob = nullptr;
+    uint64_t scheduled_blob_bytes = 0;
 };
 
 bool bridge_resolve(void* raw, int64_t layer, int64_t expert, const uint8_t** blob, uint64_t* bytes) {
     auto* b = static_cast<HookBridge*>(raw);
-    if (!b || !b->host || !b->host->resolve_expert) return false;
+    if (!b || !b->host || !blob || !bytes) return false;
+    if (b->scheduled_blob != nullptr) {
+        // Honor the engine's already-scheduled device blob explicitly (prefill ring/cache slot).  The seam must be
+        // asked for the exact (layer, expert) it scheduled and the record-sized blob must be present.
+        if (layer != b->layer || expert != b->expert || b->scheduled_blob_bytes == 0) return false;
+        *blob = b->scheduled_blob;
+        *bytes = b->scheduled_blob_bytes;
+        return true;
+    }
+    if (!b->host->resolve_expert) return false;
     return b->host->resolve_expert(b->host->ctx, layer, expert, blob, bytes);
 }
 
@@ -145,7 +207,7 @@ bool build_exl3_prefill_bindings(const Exl3Pack& pack, std::vector<Exl3PrefillLa
             }
             b.experts[(size_t) e] = lay;
         }
-        if (!valid_binding(b, err)) {
+        if (!valid_binding_uncached(b, err)) {
             layers.clear();
             return false;
         }
@@ -180,7 +242,7 @@ bool resolve_exl3_prefill_layer(const Exl3PrefillHost& host, int64_t layer,
         err = "exl3 prefill: EXL3 layer " + std::to_string(layer) + " has no v8 layer binding";
         return false;
     }
-    if (!valid_binding(*found, err)) return false;
+    if (!valid_binding_cached(*found, err)) return false;
     if (out) *out = found;
     return true;
 }
@@ -198,7 +260,7 @@ bool validate_exl3_prefill_host(const Exl3PrefillHost& host, bool peer_mode, boo
     std::vector<V8LayerSummary> summaries;
     summaries.reserve(host.n_layers);
     for (size_t i = 0; i < host.n_layers; ++i) {
-        if (!valid_binding(host.layers[i], err)) return false;
+        if (!valid_binding_cached(host.layers[i], err)) return false;
         for (size_t j = 0; j < i; ++j) {
             if (host.layers[j].layer == host.layers[i].layer) {
                 err = "exl3 prefill: duplicate EXL3 layer binding " + std::to_string(host.layers[i].layer);
@@ -246,6 +308,32 @@ bool validate_exl3_prefill_host(const Exl3PrefillHost& host, bool peer_mode, boo
     return true;
 }
 
+bool validate_exl3_prefill_scheduling(const Exl3PrefillLayerBinding& binding,
+                                      bool engine_staging_or_cache_active, uint64_t engine_layer_blob_bytes,
+                                      bool uniform_cache_open, std::string& err) {
+    if (!valid_binding_cached(binding, err)) return false;
+    if (uniform_cache_open && !binding.v8_summary.uniform_stride) {
+        err = "v8 uniform cache open refused: EXL3 layer " + std::to_string(binding.layer) +
+              " is non-uniform (per-expert strides/types); use per-expert sized slots";
+        return false;
+    }
+    if (engine_staging_or_cache_active) {
+        if (!binding.v8_summary.uniform_stride) {
+            err = "exl3 prefill: mixed/non-uniform v8 layer " + std::to_string(binding.layer) +
+                  " cannot use the engine's uniform staging/cache (per-expert offsets/blob_bytes are authoritative; "
+                  "per-expert slot staging is not wired) - fail-closed";
+            return false;
+        }
+        if (engine_layer_blob_bytes != binding.v8_summary.blob_bytes_per_expert) {
+            err = "exl3 prefill: uniform v8 layer " + std::to_string(binding.layer) + " engine staged blob bytes " +
+                  std::to_string(engine_layer_blob_bytes) + " != v8 record blob bytes " +
+                  std::to_string(binding.v8_summary.blob_bytes_per_expert) + " - refuse mis-schedule";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool dispatch_exl3_prefill_seam(Exl3PrefillSeam seam, const Exl3PrefillHost& host, const Exl3EngineOps& ops,
                                 const Exl3SeamRun& run, PromptRunStats* stats, std::string& err) {
     if (stats) *stats = PromptRunStats{};
@@ -270,7 +358,7 @@ bool dispatch_exl3_prefill_seam(Exl3PrefillSeam seam, const Exl3PrefillHost& hos
         return fail("exl3 prefill: expert " + std::to_string(run.expert) + " out of range for layer " +
                     std::to_string(run.layer));
     }
-    if (!valid_binding(b, err)) return false;
+    if (!valid_binding_cached(b, err)) return false;
     const ExpertDequantLayout& lay = b.experts[(size_t) run.expert];
     if (run.n_embd != b.n_embd || run.n_ff != b.n_ff) {
         return fail("exl3 prefill: run geometry (" + std::to_string(run.n_embd) + "x" +
@@ -278,14 +366,22 @@ bool dispatch_exl3_prefill_seam(Exl3PrefillSeam seam, const Exl3PrefillHost& hos
                     std::to_string(b.n_ff) + ")");
     }
     if (seam == Exl3PrefillSeam::F16ASmallExpert) {
-        if (run.routed_rows <= 0 || run.routed_rows >= 64) {
-            return fail("exl3 prefill: F16A small-expert seam requires 1..63 routed rows (got " +
+        if (run.routed_rows < 33 || run.routed_rows > 63) {
+            return fail("exl3 prefill: F16A small-expert seam requires 33..63 routed rows (got " +
                         std::to_string(run.routed_rows) + ")");
         }
+    }
+    if (run.scheduled_blob != nullptr && run.scheduled_blob_bytes < lay.blob_bytes) {
+        return fail("exl3 prefill: scheduled device blob (" + std::to_string(run.scheduled_blob_bytes) +
+                    " B) is shorter than the v8 record (" + std::to_string(lay.blob_bytes) + " B)");
     }
     HookBridge bridge;
     bridge.host = &host;
     bridge.ops = &ops;
+    bridge.layer = run.layer;
+    bridge.expert = run.expert;
+    bridge.scheduled_blob = run.scheduled_blob;
+    bridge.scheduled_blob_bytes = run.scheduled_blob_bytes;
     Exl3PromptHooks hooks;
     hooks.ctx = &bridge;
     hooks.resolve_expert = &bridge_resolve;

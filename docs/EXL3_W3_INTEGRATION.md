@@ -9,9 +9,13 @@ Scope is deliberately a **bounded synthetic/small-tensor integration harness**, 
   the prompt orchestration (`run_exl3_prompt_expert`), and the kernel hooks (`dequant_expert_f16`,
   `resolve_expert`, FP16 GEMM/swiglu + Wave32 decode) execute end-to-end on a tiny deterministic canonical
   `UHX3PACK` fixture generated in code (128x128 experts, no model/weight download).
-- It does **not** patch `src/prefill/prefill.cpp`'s production per-expert branch or claim full LFM3 architecture
-  support. Unsupported families (`qwen4exp`, unknown), half-step `k2=3/5/7` prompt matrices, non-128 axes,
-  codebook mismatches, corrupt layouts, short blobs, missing hooks, and non-gfx1151 devices all fail closed.
+- This W3 card itself does **not** patch `src/prefill/prefill.cpp` and does not claim full LFM3 architecture
+  support. Follow-up card `e52156` (`feat/e52156-w3-prefill-wiring`) adds the production prefill dispatch seam
+  (`include/strata/prefill/exl3_prefill_wiring.hpp`, `src/prefill/exl3_prefill_wiring.cpp`) at the per-expert
+  compute and F16A small-expert branches (default-off; non-EXL3 paths unchanged; mixed-v8 peer/uniform-cache
+  refused fail-closed; active uniform engine staging/cache refused for mixed v8). Unsupported families
+  (`qwen4exp`, unknown), half-step `k2=3/5/7` prompt matrices, non-128 axes, codebook mismatches, corrupt layouts,
+  short blobs, missing hooks, and non-gfx1151 devices all fail closed.
 
 ## 1. Files and call-sites
 
@@ -41,10 +45,13 @@ Scope is deliberately a **bounded synthetic/small-tensor integration harness**, 
   `validate_exl3_captured_nodes` (4096 cap, 8192 hang guard).
 - Resolver hook in the device gate is a pure host lookup over pre-staged device blob pointers (host prepare zone);
   it is not called inside the captured graph. The graph capture contains only kernel launches + caller buffers.
-- No production engine wiring: `src/prefill/prefill.cpp`'s per-expert and F16A branches are untouched. The
-  integration seam is the call-site contract those branches should use: host prepare resolves the v8 record and
-  stages the blob; capture zone calls `dequant_expert_f16` once per distinct expert then the existing FP16 GEMM /
-  swiglu pair; mixed v8 layers keep peer mode refused and use per-expert offsets/sized slots.
+- Production engine wiring landed in follow-up card `e52156` (`exl3_prefill_wiring.*` + `src/prefill/prefill.cpp`):
+  EXL3 layers dispatch through `run_exl3_prompt_expert` at the per-expert compute seam and the F16A small-expert
+  branch (`F16ASmallExpert` is wired/tested; EXL3 layers currently force the fused/F16A path off, so that branch is
+  not reached until an EXL3 F16A hybrid is enabled), prefer the engine's explicitly scheduled device blob when
+  present, and refuse mixed-v8 with active uniform engine staging/cache fail-closed. Attaching a canonical EXL3
+  model loader/cache to supply `Exl3PrefillHost` for a real LFM3/GPTQ-style model run remains a separate engine
+  integration step; mixed v8 layers keep peer mode refused and use per-expert offsets/sized slots.
 
 ## 2. PREREG (frozen before any node2 data; node2 NOT RUN)
 

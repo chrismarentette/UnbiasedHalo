@@ -2992,15 +2992,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         exl3_ops.gemm_f16 = [](void* raw, const uint16_t* x, const uint16_t* w, float* y, int64_t TT, int64_t NN,
                                int64_t KK, void* st) -> bool {
             (void) st;
+            if (!raw || !x || !w || !y || TT <= 0 || NN <= 0 || KK <= 0) return false;
             static_cast<Impl*>(raw)->gemm.f16(x, w, y, TT, NN, KK);
-            return true;
+            return cudaGetLastError() == cudaSuccess;
         };
         exl3_ops.swiglu_interleaved = [](void* raw, const float* gu, uint16_t* h16, int64_t rows, int64_t n_ff,
                                          void* st) -> bool {
-            if (n_ff != F) return false;
+            if (!raw || !gu || !h16 || rows <= 0 || n_ff != F) return false;
             auto* mm = static_cast<Impl*>(raw);
             swiglu_interleaved(gu, h16, rows, st != nullptr ? st : (void*) mm->cs);
-            return true;
+            return cudaGetLastError() == cudaSuccess;
         };
         bool exl3_host_validated = false;
         // Ensure any queued host callbacks finish before layer_ticks destructs, even on early error return.
@@ -3583,11 +3584,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // resolve this layer's binding, and fail closed on missing hooks/thin bindings/peer mode.
                     const exl3::Exl3PrefillLayerBinding* exl3_binding = nullptr;
                     bool exl3_layer = false;
+                    // Derive the cache mode from the actual ExpertCache, not caller self-report: a valid cache with no
+                    // slot-offset table is the uniform ExpertCache::open() path (refused for mixed v8 below).
+                    const bool exl3_uniform_cache_open =
+                        m.exl3_host && (((m.cache != nullptr && m.cache->valid() && m.cache->slot_offsets() == nullptr)) ||
+                                        m.exl3_host->uniform_cache_open);
                     if (m.exl3_host) {
                         if (!exl3_host_validated) {
                             std::string eerr;
                             if (!exl3::validate_exl3_prefill_host(*m.exl3_host, !no_peer || m.pp != nullptr,
-                                                                  m.exl3_host->uniform_cache_open, eerr)) {
+                                                                  exl3_uniform_cache_open, eerr)) {
                                 err = "prefill: " + eerr;
                                 return false;
                             }
@@ -3612,6 +3618,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (m.Xs == nullptr || m.Hh == nullptr) {
                                 err = "prefill: EXL3 layer " + std::to_string(l) +
                                       " requires the FP16 fallback buffers (Xs/Hh)";
+                                return false;
+                            }
+                            // The existing engine staging/stager/cache copies uniform lay.blob_bytes(l); refuse
+                            // mixed-v8 or a byte-count mismatch explicitly instead of silently mis-scheduling.
+                            const bool engine_scheduled = m.src != nullptr ||
+                                                          (m.cache != nullptr && m.cache->valid()) ||
+                                                          m.host_res != nullptr;
+                            std::string serr;
+                            if (!exl3::validate_exl3_prefill_scheduling(*exl3_binding, engine_scheduled,
+                                                                        (uint64_t) lay.blob_bytes(l),
+                                                                        exl3_uniform_cache_open, serr)) {
+                                err = "prefill: " + serr;
                                 return false;
                             }
                         }
@@ -3872,6 +3890,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         er.gu_capacity_bytes = (uint64_t) GU * (uint64_t) N * 2u;
                                         er.down_capacity_bytes = (uint64_t) N * (uint64_t) F * 2u;
                                         er.stream = m.cs;
+                                        er.scheduled_blob = blob;
+                                        er.scheduled_blob_bytes =
+                                            (e >= 0 && (size_t) e < exl3_binding->experts.size())
+                                                ? exl3_binding->experts[(size_t) e].blob_bytes : 0;
                                         std::string eerr;
                                         if (!exl3::dispatch_exl3_prefill_seam(exl3::Exl3PrefillSeam::F16ASmallExpert,
                                                                                *m.exl3_host, exl3_ops, er, nullptr, eerr)) {
@@ -4821,6 +4843,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 er.gu_capacity_bytes = (uint64_t) GU * (uint64_t) N * 2u;
                                 er.down_capacity_bytes = (uint64_t) N * (uint64_t) F * 2u;
                                 er.stream = m.cs;
+                                er.scheduled_blob = blob_dev;
+                                er.scheduled_blob_bytes =
+                                    (e >= 0 && (size_t) e < exl3_binding->experts.size())
+                                        ? exl3_binding->experts[(size_t) e].blob_bytes : 0;
                                 std::string eerr;
                                 if (!exl3::dispatch_exl3_prefill_seam(exl3::Exl3PrefillSeam::PerExpertCompute,
                                                                        *m.exl3_host, exl3_ops, er, nullptr, eerr)) {

@@ -34,6 +34,9 @@
 namespace strata::prefill::exl3 {
 
 /// One EXL3 layer's v8 record table + resolved prompt layouts (indexed by expert id).
+/// Treated as IMMUTABLE after build_exl3_prefill_bindings(): validation is memoized on the binding/layout pointer
+/// identity + geometry; any change requires rebuilding the bindings (a copy or new vector has a new key, so the
+/// bounded cache misses and re-validates fail-closed).
 struct Exl3PrefillLayerBinding {
     int64_t layer = -1;
     int64_t n_embd = 0;
@@ -99,6 +102,12 @@ struct Exl3SeamRun {
     float* down_acc = nullptr;
     uint64_t gu_capacity_bytes = 0, down_capacity_bytes = 0;
     void* stream = nullptr;
+    /// Schedule context (prefill.cpp): the engine's already-scheduled device blob for this (layer, expert) and
+    /// its guaranteed usable byte count (per-expert v8 record size).  When non-null the seam resolver honors this
+    /// scheduled pointer explicitly instead of calling the loader hook; when null the loader resolve_expert hook
+    /// supplies the blob.  A scheduled blob shorter than the v8 record fails closed.
+    const uint8_t* scheduled_blob = nullptr;
+    uint64_t scheduled_blob_bytes = 0;
 };
 
 /// Looks up `layer` in the attached host: non-EXL3 layers return is_exl3=false/out=nullptr (existing engine path
@@ -111,8 +120,18 @@ bool resolve_exl3_prefill_layer(const Exl3PrefillHost& host, int64_t layer,
 bool validate_exl3_prefill_host(const Exl3PrefillHost& host, bool peer_mode, bool uniform_cache_open,
                                 std::string& err);
 
+/// Scheduling/cache precondition for one EXL3 layer (prefill.cpp):
+///   * mixed/non-uniform v8 with an active engine staging/cache path is REFUSED fail-closed (the existing engine
+///     staging ring/stager/cache copy uniform lay.blob_bytes; per-expert slot staging is not wired yet);
+///   * a uniform v8 layer additionally requires engine_layer_blob_bytes == the v8 per-expert blob_bytes (never
+///     silently mis-copy a shorter/longer blob); uniform cache open stays refused for mixed v8 by the policy above.
+bool validate_exl3_prefill_scheduling(const Exl3PrefillLayerBinding& binding, bool engine_staging_or_cache_active,
+                                      uint64_t engine_layer_blob_bytes, bool uniform_cache_open, std::string& err);
+
 /// Dispatches one expert through the merged run_exl3_prompt_expert() contract at the named seam.  Validates the
-/// authoritative per-expert v8 record/layout, geometry, seam-row bounds and scratch fit before calling hooks.
+/// authoritative per-expert v8 record/layout (memoized once per immutable binding), geometry, scheduled-blob size,
+/// seam-row bounds and scratch fit before calling hooks.  F16ASmallExpert requires 33..63 routed rows (the prefill
+/// F16A hybrid's window); PerExpertCompute accepts any non-negative routed count (zero does no work).
 bool dispatch_exl3_prefill_seam(Exl3PrefillSeam seam, const Exl3PrefillHost& host, const Exl3EngineOps& ops,
                                 const Exl3SeamRun& run, PromptRunStats* stats, std::string& err);
 

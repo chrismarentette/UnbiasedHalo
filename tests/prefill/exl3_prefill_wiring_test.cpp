@@ -39,12 +39,23 @@ void check(bool ok, const std::string& what) {
     }
 }
 
+std::vector<std::string> g_tmp_paths;
+
 std::string tmp_path(const std::string& name) {
     const auto p = std::filesystem::temp_directory_path() /
                    ("exl3-prefill-wiring-test-" + std::to_string((long long) getpid()) + "-" + name);
     std::error_code ec;
     std::filesystem::remove_all(p, ec);
+    g_tmp_paths.push_back(p.string());
     return p.string();
+}
+
+void cleanup_tmp_paths() {
+    for (const auto& p : g_tmp_paths) {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+    }
+    g_tmp_paths.clear();
 }
 
 struct TestCtx {
@@ -274,20 +285,63 @@ void test_seams_dispatch_hooks() {
                   std::memcmp(b_f16.down_acc.data(), b_ref.down_acc.data(), b_f16.down_acc.size() * sizeof(float)) == 0,
               "F16A small seam output is bitwise identical to per-expert seam");
 
-        // F16A seam rejects out-of-range row counts (must only serve the 1..63 small-expert window).
+        // F16A seam matches the prefill branch's 33..63 small-expert window (32 and 64 refused fail-closed).
         SeamBuffers b_bad;
         init_seam_buffers(b_bad, 64, N, F);
         Exl3SeamRun r_bad = make_run(mixed, 1, 64, b_bad, N, F);
         err.clear();
         check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, ops, r_bad, nullptr, err) &&
-                  err.find("1..63") != std::string::npos,
+                  err.find("33..63") != std::string::npos,
               "F16A small seam rejects 64 routed rows fail-closed [" + err + "]");
+        SeamBuffers b_low;
+        init_seam_buffers(b_low, 32, N, F);
+        Exl3SeamRun r_low = make_run(mixed, 1, 32, b_low, N, F);
+        err.clear();
+        check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, ops, r_low, nullptr, err) &&
+                  err.find("33..63") != std::string::npos,
+              "F16A small seam rejects 32 routed rows fail-closed [" + err + "]");
         SeamBuffers b_zero;
         init_seam_buffers(b_zero, 1, N, F);
         Exl3SeamRun r_zero = make_run(mixed, 1, 0, b_zero, N, F);
         err.clear();
         check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::F16ASmallExpert, host, ops, r_zero, nullptr, err),
               "F16A small seam rejects zero routed rows fail-closed");
+
+        // Scheduled device blob is honored explicitly (bridge resolver not called) and must cover the v8 record.
+        cpu_ctx.resolve_calls = cpu_ctx.dequant_calls = cpu_ctx.gemm_calls = cpu_ctx.swiglu_calls = 0;
+        t.resolve_calls = 0;
+        t.fail_resolve = true;
+        SeamBuffers b_sched, b_ref3;
+        init_seam_buffers(b_sched, 3, N, F);
+        init_seam_buffers(b_ref3, 3, N, F);
+        Exl3SeamRun r_sched = make_run(mixed, 1, 3, b_sched, N, F);
+        r_sched.scheduled_blob = mixed.blobs[1].data();
+        r_sched.scheduled_blob_bytes = mixed.blobs[1].size();
+        PromptRunStats st_sched;
+        err.clear();
+        check(dispatch_exl3_prefill_seam(Exl3PrefillSeam::PerExpertCompute, host, ops, r_sched, &st_sched, err),
+              "scheduled device blob dispatches without loader resolver [" + err + "]");
+        check(t.resolve_calls == 0 && st_sched.blob_bytes == (int64_t) mixed.blobs[1].size() &&
+                  st_sched.dequant_calls == 1 && st_sched.gemm_calls == 2 && st_sched.swiglu_calls == 1,
+              "scheduled blob path honors engine pointer (no resolve hook call, record-size bytes)");
+        t.fail_resolve = false;
+        Exl3SeamRun r_res3 = make_run(mixed, 1, 3, b_ref3, N, F);
+        PromptRunStats st_res3;
+        err.clear();
+        check(dispatch_exl3_prefill_seam(Exl3PrefillSeam::PerExpertCompute, host, ops, r_res3, &st_res3, err),
+              "resolver path reference for scheduled-blob compare [" + err + "]");
+        check(std::memcmp(b_sched.down_acc.data(), b_ref3.down_acc.data(),
+                          b_sched.down_acc.size() * sizeof(float)) == 0,
+              "scheduled blob output bitwise equals resolver path");
+        SeamBuffers b_thin_sched;
+        init_seam_buffers(b_thin_sched, 3, N, F);
+        Exl3SeamRun r_thin_sched = make_run(mixed, 1, 3, b_thin_sched, N, F);
+        r_thin_sched.scheduled_blob = mixed.blobs[1].data();
+        r_thin_sched.scheduled_blob_bytes = mixed.bindings[0].experts[1].blob_bytes - 1;
+        err.clear();
+        check(!dispatch_exl3_prefill_seam(Exl3PrefillSeam::PerExpertCompute, host, ops, r_thin_sched, nullptr, err) &&
+                  err.find("scheduled device blob") != std::string::npos,
+              "thin scheduled device blob fails closed [" + err + "]");
     }
 }
 
@@ -355,6 +409,33 @@ void test_guards_and_fail_closed() {
     check(resolve_exl3_prefill_layer(nhost, 0, &found, &is_exl3, err) && !is_exl3 && found == nullptr &&
               nt.resolve_calls == 0,
           "non-EXL3 layer resolves as fallback with no hook calls [" + err + "]");
+
+    // Scheduling/cache preconditions: mixed-v8 refuses active engine staging/cache + uniform cache open;
+    // uniform v8 requires exact engine blob byte match; uniform peer/cache allowed.
+    {
+        err.clear();
+        check(!validate_exl3_prefill_scheduling(mixed.bindings[0], true, 0, false, err) &&
+                  err.find("mixed/non-uniform") != std::string::npos,
+              "mixed-v8 active engine staging/cache refused fail-closed [" + err + "]");
+        err.clear();
+        check(validate_exl3_prefill_scheduling(mixed.bindings[0], false, 0, false, err),
+              "mixed-v8 with no engine staging/cache passes scheduling check [" + err + "]");
+        err.clear();
+        check(!validate_exl3_prefill_scheduling(mixed.bindings[0], false, 0, true, err) &&
+                  err.find("uniform cache open") != std::string::npos,
+              "mixed-v8 scheduling + uniform cache open refused [" + err + "]");
+        const uint64_t ubytes = tiny.bindings[0].v8_summary.blob_bytes_per_expert;
+        err.clear();
+        check(validate_exl3_prefill_scheduling(tiny.bindings[0], true, ubytes, false, err),
+              "uniform v8 engine-staged blob-byte match passes [" + err + "]");
+        err.clear();
+        check(!validate_exl3_prefill_scheduling(tiny.bindings[0], true, ubytes - 1, false, err) &&
+                  err.find("refuse mis-schedule") != std::string::npos,
+              "uniform v8 engine staged byte-count mismatch refused [" + err + "]");
+        err.clear();
+        check(validate_exl3_prefill_scheduling(tiny.bindings[0], true, ubytes, true, err),
+              "uniform v8 scheduling + uniform cache allowed [" + err + "]");
+    }
 
     // Missing/ineligible hooks fail closed.
     Exl3PrefillHost missing = host;
@@ -507,6 +588,7 @@ int main(int argc, char** argv) {
     test_seams_dispatch_hooks();
     test_guards_and_fail_closed();
     test_prefill_source_wiring(argc > 1 ? argv[1] : nullptr);
+    cleanup_tmp_paths();
     std::printf("exl3_prefill_wiring_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
 }
