@@ -741,6 +741,14 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME exl3_prompt_graph_test COMMAND exl3_prompt_graph_test)
   set_tests_properties(exl3_prompt_graph_test PROPERTIES TIMEOUT 60)
 
+  # 6f3272: EXL3 W3 integration seam (canonical pack loader + v8 expert resolve + prompt path CPU reference)
+  add_executable(exl3_w3_integration_test
+           tests/prefill/exl3_w3_integration_test.cpp src/prefill/exl3_integration.cpp
+           src/prefill/exl3_prompt.cpp src/core/exl3_loader.cpp src/core/exl3_pack.cpp)
+  target_include_directories(exl3_w3_integration_test PRIVATE include tests/prefill)
+  add_test(NAME exl3_w3_integration_test COMMAND exl3_w3_integration_test)
+  set_tests_properties(exl3_w3_integration_test PROPERTIES TIMEOUT 120)
+
   # id:ccd4df: BF16 hc_pad guard against STRATA_HIP_PROMPT_F16 (m.f16_io)
   add_executable(hc_pad_policy_test tests/prefill/hc_pad_policy_test.cpp)
   target_include_directories(hc_pad_policy_test PRIVATE include)
