@@ -326,19 +326,28 @@ def validate_gpu_receipt(gate_out, phase, psi=5.0, mem=2.0, require_floor=False)
     return True, "ok"
 
 
-def build_plan(root, work, gate_out, pack):
+def build_plan(root, work, gate_out, pack, repeat_window="", aggregate_chunks=False):
     py = str(root / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py")
     bindir = str(pathlib.Path(work) / "bin")
     common = ["--root", str(root), "--build-dir", bindir, "--gate-out", gate_out]
+    measure_cmd = [sys.executable, py, "--phase", "measure"] + common + ["--pack", pack]
+    if repeat_window:
+        measure_cmd += ["--repeat-window", repeat_window]
+    gate_cmd = [sys.executable, py, "--phase", "gate"] + common
+    if aggregate_chunks:
+        gate_cmd += ["--aggregate-chunks"]
     cmds = {
         "build": [sys.executable, py, "--phase", "build"] + common,
         "parity": [sys.executable, py, "--phase", "parity"] + common + ["--pack", pack],
         "planted": [sys.executable, py, "--phase", "planted"] + common + ["--pack", pack],
-        "measure": [sys.executable, py, "--phase", "measure"] + common + ["--pack", pack],
-        "gate": [sys.executable, py, "--phase", "gate"] + common,
+        "measure": measure_cmd,
+        "gate": gate_cmd,
     }
     return {"gate": GATE, "root": str(root), "work": str(work), "gate_out": gate_out, "pack": pack,
             "commands": cmds, "bindir": bindir,
+            "repeat_window": repeat_window, "aggregate_chunks": bool(aggregate_chunks),
+            "chunked_measure": {"repeat_windows": 8, "repeats_per_window": 8,
+                                "mode": "repeat-window-chunked"},
             "stages": ["build", "parity", "planted", "measure", "gate"],
             "stage_choices": ["all", "build", "parity", "planted", "measure", "gate"],
             "pass_class": "MEASURE", "throughput_claims": True, "gpu_floor_enforced": True,
@@ -604,6 +613,9 @@ def assemble_gate_receipt(gate_out, root, prevalidation_path):
         "outer_gpu_gate_receipt_role": OUTER_ROLE,
         "utc": now_z(),
     }
+    _cm = meas.get("chunked_measure") or probe.get("chunked_measure")
+    if _cm is not None:
+        rec["chunked_measure"] = _cm
     vok, errs = V.validate_gate_receipt_obj(rec)
     rec["ok"] = bool(rec["ok"] and vok)
     rec["validation_errors"] = errs
@@ -623,6 +635,8 @@ def main():
     ap.add_argument("--prevalidation-receipt", default="")
     ap.add_argument("--node3-s1-receipt", default="")
     ap.add_argument("--prevalidate", action="store_true")
+    ap.add_argument("--repeat-window", default="")
+    ap.add_argument("--aggregate-chunks", action="store_true")
     ap.add_argument("--psi-abort", type=float, default=5.0)
     ap.add_argument("--mem-abort-gib", type=float, default=2.0)
     ap.add_argument("--keep-work", action="store_true")
@@ -632,7 +646,7 @@ def main():
     work = a.work or f"/tmp/exl3_lfm3_graph_replay_cached_prefill_perf_r18_{os.getpid()}"
     gate_out = os.path.abspath(os.path.expanduser(a.gate_out))
     phases = ["build", "parity", "planted", "measure", "gate"] if a.stage == "all" else [a.stage]
-    plan = build_plan(root, pathlib.Path(work), gate_out, a.pack)
+    plan = build_plan(root, pathlib.Path(work), gate_out, a.pack, a.repeat_window, a.aggregate_chunks)
     plan["stages"] = phases
     plan["stage"] = a.stage
     plan["host_is_node2"] = host_is_node2()

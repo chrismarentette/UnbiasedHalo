@@ -269,17 +269,89 @@ def parity(a):
     return 0 if ok else 1
 
 
+def _ensure_selection(a, tool, work, gate_out):
+    sel_json = work / "selection.json"
+    if not sel_json.is_file() or not (work / "selection.txt").is_file():
+        p1 = subprocess.run([sys.executable, str(tool), "--phase", "select", "--pack", a.pack,
+                             "--workdir", str(work), "--receipt", str(sel_json)],
+                            capture_output=True, text=True, timeout=600)
+        (gate_out / "measure_select.log").write_text((p1.stdout or "") + (p1.stderr or ""))
+        if p1.returncode != 0:
+            return None
+    try:
+        sel_obj = json.loads(sel_json.read_text())
+        if sha256_file(pathlib.Path(a.pack)) != sel_obj.get("pack_sha256"):
+            return None
+    except Exception:
+        return None
+    return sel_json
+
+
 def measure(a):
     root = pathlib.Path(a.root)
     gate_out = pathlib.Path(a.gate_out)
     bindir = pathlib.Path(a.build_dir)
     tool = root / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18.py"
+    work = gate_out / "measure_work"
+    repeat_window = getattr(a, "repeat_window", "") or ""
+    aggregate_chunks = getattr(a, "aggregate_chunks", None)
+    if repeat_window:
+        if os.environ.get("EXL3_GRAPH_REPLAY_CACHED_PREFILL_PERF_R18_ISOLATED") != "1":
+            write_json(gate_out / "measure_phase.json", {"ok": False, "error": "chunk measure requires driver isolation",
+                                                         "utc": now()})
+            print(json.dumps({"phase": "measure", "ok": False, "error": "not isolated"}))
+            return 1
+        work.mkdir(parents=True, exist_ok=True)
+        sel_json = _ensure_selection(a, tool, work, gate_out)
+        if sel_json is None:
+            write_json(gate_out / "measure_phase.json", {"ok": False, "error": "select/pack hash failed", "utc": now()})
+            print(json.dumps({"phase": "measure", "ok": False, "error": "select/pack hash failed"}))
+            return 1
+        idx = repeat_window.split("/", 1)[0]
+        chunks_dir = gate_out / "measure_chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        chunk_rcpt = chunks_dir / f"chunk_{idx}.json"
+        chunk_raw = chunks_dir / f"raw_{idx}.json"
+        cmd = [sys.executable, str(tool), "--phase", "measure", "--pack", a.pack,
+               "--probe", str(bindir / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe"),
+               "--workdir", str(work), "--selection", str(sel_json),
+               "--raw-receipt", str(chunk_raw), "--receipt", str(chunk_rcpt),
+               "--repeat-window", repeat_window, "--timeout", str(min(int(a.timeout), 1200))]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=min(int(a.timeout), 1200) + 120)
+        (gate_out / "measure_phase.log").write_text((p.stdout or "") + (p.stderr or ""))
+        ok = p.returncode == 0
+        write_json(gate_out / "measure_phase.json", {"ok": ok, "rc": p.returncode, "receipt": str(chunk_rcpt),
+                                                     "repeat_window": repeat_window, "utc": now()})
+        print(json.dumps({"phase": "measure-chunk", "window": repeat_window, "ok": ok, "rc": p.returncode}))
+        return 0 if ok else 1
+    if aggregate_chunks is not None:
+        work.mkdir(parents=True, exist_ok=True)
+        sel_json = _ensure_selection(a, tool, work, gate_out)
+        if sel_json is None:
+            write_json(gate_out / "measure_phase.json", {"ok": False, "error": "select/pack hash failed", "utc": now()})
+            print(json.dumps({"phase": "measure", "ok": False, "error": "select/pack hash failed"}))
+            return 1
+        chunks_dir = gate_out / "measure_chunks"
+        chunk_paths = sorted(chunks_dir.glob("chunk_*.json"))
+        receipt = gate_out / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_measure.json"
+        cmd = [sys.executable, str(tool), "--phase", "measure", "--pack", a.pack,
+               "--probe", str(bindir / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe"),
+               "--workdir", str(work), "--selection", str(sel_json),
+               "--raw-receipt", str(work / "probe_raw_aggregate.json"), "--receipt", str(receipt),
+               "--aggregate-chunks"] + [str(c) for c in chunk_paths]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        (gate_out / "measure_phase.log").write_text((p.stdout or "") + (p.stderr or ""))
+        ok = p.returncode == 0
+        write_json(gate_out / "measure_phase.json", {"ok": ok, "rc": p.returncode, "receipt": str(receipt),
+                                                     "aggregate_chunks": len(chunk_paths), "utc": now()})
+        print(json.dumps({"phase": "measure-chunked-aggregate", "ok": ok, "rc": p.returncode}))
+        return 0 if ok else 1
     if os.environ.get("EXL3_GRAPH_REPLAY_CACHED_PREFILL_PERF_R18_ISOLATED") != "1":
         write_json(gate_out / "measure_phase.json", {"ok": False, "error": "measure phase requires driver isolation",
                                                      "utc": now()})
         print(json.dumps({"phase": "measure", "ok": False, "error": "not isolated"}))
         return 1
-    work = gate_out / "measure_work"
+    work.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     sel_json = work / "selection.json"
     if not sel_json.is_file() or not (work / "selection.txt").is_file():
@@ -369,6 +441,33 @@ def planted(a):
 def gate(a):
     gate_out = pathlib.Path(a.gate_out)
     gate_out.mkdir(parents=True, exist_ok=True)
+    if getattr(a, "aggregate_chunks", None) is not None:
+        root = pathlib.Path(a.root)
+        tool = root / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18.py"
+        work = gate_out / "measure_work"
+        work.mkdir(parents=True, exist_ok=True)
+        sel_json = _ensure_selection(a, tool, work, gate_out)
+        chunks_dir = gate_out / "measure_chunks"
+        chunk_paths = sorted(chunks_dir.glob("chunk_*.json"))
+        if sel_json is None or len(chunk_paths) != 8:
+            write_json(gate_out / "gate_phase.json", {"ok": False, "error": "aggregate chunks/selection incomplete",
+                                                      "chunks": len(chunk_paths), "utc": now()})
+            print(json.dumps({"phase": "gate", "ok": False, "error": "aggregate chunks incomplete"}))
+            return 1
+        receipt = gate_out / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_measure.json"
+        cmd = [sys.executable, str(tool), "--phase", "measure", "--pack", a.pack,
+               "--probe", str(pathlib.Path(a.build_dir) / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe"),
+               "--workdir", str(work), "--selection", str(sel_json),
+               "--raw-receipt", str(work / "probe_raw_aggregate.json"), "--receipt", str(receipt),
+               "--aggregate-chunks"] + [str(c) for c in chunk_paths]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        (gate_out / "aggregate_phase.log").write_text((p.stdout or "") + (p.stderr or ""))
+        if p.returncode != 0:
+            write_json(gate_out / "gate_phase.json", {"ok": False, "error": "aggregate failed", "utc": now()})
+            print(json.dumps({"phase": "gate", "ok": False, "error": "aggregate failed"}))
+            return 1
+        write_json(gate_out / "measure_phase.json", {"ok": True, "rc": 0, "receipt": str(receipt),
+                                                     "aggregate_chunks": len(chunk_paths), "utc": now()})
     try:
         par = json.loads((gate_out / "parity_phase.json").read_text())
     except Exception:
@@ -392,6 +491,8 @@ def gate(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=["build", "parity", "measure", "planted", "gate"], required=True)
+    ap.add_argument("--repeat-window", default="")
+    ap.add_argument("--aggregate-chunks", nargs="*", default=None)
     ap.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
     ap.add_argument("--build-dir", required=True)
     ap.add_argument("--gate-out", required=True)

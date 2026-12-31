@@ -523,23 +523,24 @@ bool multi_prompt_parity_ok(const float* a, const float* b, size_t n) {
 
 // Incremental per-round predicate: accepts any completed round 1..expected_rounds (bitwise equal).
 bool multi_repeat_round_parity_ok(const float* a, const float* b, size_t n, int64_t rounds,
-                                  int64_t expected_rounds) {
+                                  int64_t expected_rounds, int64_t total_limit = kPrefillRepeats) {
 #ifdef STRATA_NEGCTL_EXL3_LFM3_GRAPH_REPLAY_CACHED_PREFILL_PERF_R18_SKIP_MULTI_REPEAT_PARITY
     (void) a; (void) b; (void) n; (void) rounds; (void) expected_rounds;
     return true;   // planted negctl skips multi-repeat incremental round parity
 #else
-    return expected_rounds == kPrefillRepeats && rounds >= 1 && rounds <= expected_rounds && n > 0 &&
+    return expected_rounds == total_limit && rounds >= 1 && rounds <= expected_rounds && n > 0 &&
            a != nullptr && b != nullptr && std::memcmp(a, b, n * sizeof(float)) == 0;
 #endif
 }
 
 // Final all-rounds predicate: requires all kPrefillRepeats rounds complete (rounds == expected == 64).
-bool multi_repeat_parity_ok(const float* a, const float* b, size_t n, int64_t rounds, int64_t expected_rounds) {
+bool multi_repeat_parity_ok(const float* a, const float* b, size_t n, int64_t rounds, int64_t expected_rounds,
+                            int64_t total_limit = kPrefillRepeats) {
 #ifdef STRATA_NEGCTL_EXL3_LFM3_GRAPH_REPLAY_CACHED_PREFILL_PERF_R18_SKIP_MULTI_REPEAT_PARITY
     (void) a; (void) b; (void) n; (void) rounds; (void) expected_rounds;
     return true;   // planted negctl skips multi-repeat final round-count + bitwise parity
 #else
-    return expected_rounds == kPrefillRepeats && rounds == expected_rounds && n > 0 &&
+    return expected_rounds == total_limit && rounds == expected_rounds && n > 0 &&
            a != nullptr && b != nullptr && std::memcmp(a, b, n * sizeof(float)) == 0;
 #endif
 }
@@ -652,6 +653,26 @@ int main(int argc, char** argv) {
     const std::string select_path = arg_value(argc, argv, "--select");
     const std::string workdir = arg_value(argc, argv, "--workdir");
     const std::string receipt_path = arg_value(argc, argv, "--receipt");
+    const std::string repeat_window_arg = arg_value(argc, argv, "--repeat-window");
+    int64_t repeat_window_index = 0, repeat_window_count = 1;
+    if (!repeat_window_arg.empty()) {
+        const size_t slash = repeat_window_arg.find('/');
+        bool parse_ok = slash != std::string::npos && slash > 0 && slash + 1 < repeat_window_arg.size();
+        if (parse_ok) {
+            try {
+                repeat_window_index = std::stoll(repeat_window_arg.substr(0, slash));
+                repeat_window_count = std::stoll(repeat_window_arg.substr(slash + 1));
+            } catch (...) { parse_ok = false; }
+        }
+        if (!parse_ok || repeat_window_count < 1 || repeat_window_count > kPrefillRepeats ||
+            (kPrefillRepeats % repeat_window_count) != 0 ||
+            repeat_window_index < 0 || repeat_window_index >= repeat_window_count) {
+            std::fprintf(stderr, "invalid --repeat-window '%s' (expected k/n with n|64, 0<=k<n)\n",
+                         repeat_window_arg.c_str());
+            return 2;
+        }
+    }
+    const int64_t window_repeats = kPrefillRepeats / repeat_window_count;
     bool negctl_smoke = false;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--negctl-smoke") negctl_smoke = true;
@@ -1475,7 +1496,7 @@ int main(int argc, char** argv) {
         graph_multi_repeat_rounds = 1;
         graph_multi_repeat_ok = first_replay_ok &&
                                 multi_repeat_round_parity_ok(y_replay.data(), y_eager1.data(), y_total,
-                                                             graph_multi_repeat_rounds, sel.prefill_repeats);
+                                                             graph_multi_repeat_rounds, window_repeats, window_repeats);
         replay_finite = replay_finite && finite_ok(y_replay);
         replay_max_rel = first_replay_ok ? max_rel_vec(y_replay, y_eager1) : replay_max_rel;
         check(graph_parity_ok, "eager->replay outputs bitwise equal");
@@ -1483,7 +1504,7 @@ int main(int argc, char** argv) {
         check(graph_batch_prompt_distinct, "graph replay distinct prompt rows differ (batch-prompt distinctness)");
         check(replay_finite, "replay outputs finite");
         check(std::isfinite(replay_max_rel) && replay_max_rel <= 2e-2, "eager->replay max_rel <= 2e-2");
-        for (int64_t r = 1; r < sel.prefill_repeats; ++r) {
+        for (int64_t r = 1; r < window_repeats; ++r) {
             check(hip_ok(hipMemsetAsync(d_y, 0, y_total * 4u, stream), "replay repeat memset"),
                   "replay repeat memset");
             check(hip_ok(hipGraphLaunch(exec, stream), "hipGraphLaunch repeat"), "hipGraphLaunch repeat");
@@ -1498,14 +1519,14 @@ int main(int argc, char** argv) {
                 replay_repeat_ok = false;
             }
             if (!multi_repeat_round_parity_ok(y_replay_repeat.data(), y_eager1.data(), y_total,
-                                              graph_multi_repeat_rounds, sel.prefill_repeats)) {
+                                              graph_multi_repeat_rounds, window_repeats, window_repeats)) {
                 graph_multi_repeat_ok = false;
             }
         }
         graph_multi_repeat_ok = graph_multi_repeat_ok &&
-                                graph_multi_repeat_rounds == sel.prefill_repeats &&
+                                graph_multi_repeat_rounds == window_repeats &&
                                 multi_repeat_parity_ok(y_replay.data(), y_eager1.data(), y_total,
-                                                       graph_multi_repeat_rounds, sel.prefill_repeats);
+                                                       graph_multi_repeat_rounds, window_repeats, window_repeats);
         check(replay_repeat_ok, "graph replay repeat bitwise identical");
         check(graph_multi_repeat_ok, "graph replay multi-repeat bitwise parity across prefill_repeats rounds");
     } else {
@@ -1625,7 +1646,7 @@ int main(int argc, char** argv) {
         cache_multi_repeat_rounds = 1;
         cache_multi_repeat_ok = cache_first_replay_ok &&
                                 multi_repeat_round_parity_ok(y_cache_replay.data(), y_cache1.data(), y_total,
-                                                             cache_multi_repeat_rounds, sel.prefill_repeats);
+                                                             cache_multi_repeat_rounds, window_repeats, window_repeats);
         cache_replay_finite = cache_first_replay_ok && finite_ok(y_cache_replay);
         if (cache_first_replay_ok) cache_replay_max_rel = max_rel_vec(y_cache_replay, y_cache1);
         check(cache_graph_parity_ok, "cached eager->cached-graph-replay outputs bitwise equal");
@@ -1634,7 +1655,7 @@ int main(int argc, char** argv) {
         check(cache_replay_finite, "cached graph replay outputs finite");
         check(std::isfinite(cache_replay_max_rel) && cache_replay_max_rel <= 2e-2,
               "cached eager->replay max_rel <= 2e-2");
-        for (int64_t r = 1; r < sel.prefill_repeats; ++r) {
+        for (int64_t r = 1; r < window_repeats; ++r) {
             check(hip_ok(hipMemsetAsync(d_y, 0, y_total * 4u, stream), "cached replay repeat memset"),
                   "cached replay repeat memset");
             check(hip_ok(hipGraphLaunch(cache_exec, stream), "cached hipGraphLaunch repeat"),
@@ -1651,14 +1672,14 @@ int main(int argc, char** argv) {
                 cache_replay_repeat_ok = false;
             }
             if (!multi_repeat_round_parity_ok(y_cache_rep.data(), y_cache1.data(), y_total,
-                                              cache_multi_repeat_rounds, sel.prefill_repeats)) {
+                                              cache_multi_repeat_rounds, window_repeats, window_repeats)) {
                 cache_multi_repeat_ok = false;
             }
         }
         cache_multi_repeat_ok = cache_multi_repeat_ok &&
-                                cache_multi_repeat_rounds == sel.prefill_repeats &&
+                                cache_multi_repeat_rounds == window_repeats &&
                                 multi_repeat_parity_ok(y_cache_replay.data(), y_cache1.data(), y_total,
-                                                       cache_multi_repeat_rounds, sel.prefill_repeats);
+                                                       cache_multi_repeat_rounds, window_repeats, window_repeats);
         check(cache_replay_repeat_ok, "cached graph replay repeat bitwise identical");
         check(cache_multi_repeat_ok, "cached graph replay multi-repeat bitwise parity across prefill_repeats rounds");
     } else {
@@ -1706,7 +1727,7 @@ int main(int argc, char** argv) {
         gr.calls = 0;
         const double t_eager0 = now_s();
         bool eager_ok = true;
-        for (int64_t r = 0; r < sel.prefill_repeats; ++r) eager_ok = eager_ok && enqueue_eager_forward();
+        for (int64_t r = 0; r < window_repeats; ++r) eager_ok = eager_ok && enqueue_eager_forward();
         eager_ok = eager_ok && hip_ok(hipStreamSynchronize(stream), "measure eager sync");
         eager_s = now_s() - t_eager0;
         measure_eager_dequant_calls = dctx.dequant_calls;
@@ -1717,19 +1738,19 @@ int main(int argc, char** argv) {
         gr.calls = 0;
         const double t_graph0 = now_s();
         bool graph_ok = true;
-        for (int64_t r = 0; r < sel.prefill_repeats; ++r)
+        for (int64_t r = 0; r < window_repeats; ++r)
             graph_ok = graph_ok && hip_ok(hipGraphLaunch(exec, stream), "measure graph launch");
         graph_ok = graph_ok && hip_ok(hipStreamSynchronize(stream), "measure graph sync");
         graph_replay_s = now_s() - t_graph0;
         measure_graph_dequant_calls = dctx.dequant_calls;
         measure_graph_gemm_calls = gr.calls;
         check(graph_ok, "measure graph replay launches complete");
-        const int64_t expect_hooks = (int64_t) M * sel.prefill_repeats;
+        const int64_t expect_hooks = (int64_t) M * window_repeats;
         check(measure_eager_dequant_calls == expect_hooks && measure_eager_gemm_calls == expect_hooks,
               "measure eager dequant-once + one batched GEMM per matrix per forward");
         check(measure_graph_dequant_calls == 0 && measure_graph_gemm_calls == 0,
               "measure graph replay launches zero host hooks");
-        const double tokens = (double) (T_total * sel.prefill_repeats);
+        const double tokens = (double) (T_total * window_repeats);
         eager_tok_s = tokens / std::max(eager_s, 1e-9);
         graph_replay_tok_s = tokens / std::max(graph_replay_s, 1e-9);
         speedup = graph_replay_tok_s / std::max(eager_tok_s, 1e-9);
@@ -1766,7 +1787,7 @@ int main(int argc, char** argv) {
         gr.calls = 0;
         const double t_cached0 = now_s();
         bool cached_ok_launch = true;
-        for (int64_t r = 0; r < sel.prefill_repeats; ++r)
+        for (int64_t r = 0; r < window_repeats; ++r)
             cached_ok_launch = cached_ok_launch && enqueue_cached_forward();
         cached_ok_launch = cached_ok_launch && hip_ok(hipStreamSynchronize(stream), "measure cached sync");
         cached_s = now_s() - t_cached0;
@@ -1777,7 +1798,7 @@ int main(int argc, char** argv) {
         gr.calls = 0;
         const double t_cached_graph0 = now_s();
         bool cached_graph_ok = true;
-        for (int64_t r = 0; r < sel.prefill_repeats; ++r)
+        for (int64_t r = 0; r < window_repeats; ++r)
             cached_graph_ok = cached_graph_ok &&
                               hip_ok(hipGraphLaunch(cache_exec, stream), "measure cached graph launch");
         cached_graph_ok = cached_graph_ok &&
@@ -1786,12 +1807,12 @@ int main(int argc, char** argv) {
         measure_cached_graph_dequant_calls = dctx.dequant_calls;
         measure_cached_graph_gemm_calls = gr.calls;
         check(cached_graph_ok, "measure cached graph replay launches complete");
-        const int64_t expect_hooks = (int64_t) M * sel.prefill_repeats;
+        const int64_t expect_hooks = (int64_t) M * window_repeats;
         check(measure_cached_dequant_calls == 0 && measure_cached_gemm_calls == expect_hooks,
               "measure cached per-forward dequant == 0 + one batched GEMM per matrix per forward");
         check(measure_cached_graph_dequant_calls == 0 && measure_cached_graph_gemm_calls == 0,
               "measure cached graph replay launches zero host hooks");
-        const double tokens = (double) (T_total * sel.prefill_repeats);
+        const double tokens = (double) (T_total * window_repeats);
         cached_tok_s = tokens / std::max(cached_s, 1e-9);
         cached_graph_replay_tok_s = tokens / std::max(cached_graph_replay_s, 1e-9);
         cached_speedup = cached_graph_replay_tok_s / std::max(cached_tok_s, 1e-9);
@@ -1851,7 +1872,11 @@ int main(int argc, char** argv) {
               << kCrossBaseSha256[1] << "\", \"" << kCrossBaseSha256[2] << "\", \""
               << kCrossBaseSha256[3] << "\"]"
               << ", \"prefill_repeats\": " << sel.prefill_repeats
-              << ", \"replay_repeats\": " << sel.replay_repeats << ", \"matrices\": " << M << "},\n"
+              << ", \"replay_repeats\": " << sel.replay_repeats
+              << ", \"repeat_window_index\": " << repeat_window_index
+              << ", \"repeat_window_count\": " << repeat_window_count
+              << ", \"repeat_window_repeats\": " << window_repeats
+              << ", \"matrices\": " << M << "},\n"
               << " \"prompts\": [";
             for (size_t pi = 0; pi < sel.prompts.size(); ++pi) {
                 r << (pi ? ", [" : "[");
@@ -1901,7 +1926,10 @@ int main(int argc, char** argv) {
               << ", \"eager_vs_replay_bitwise\": " << (graph_parity_ok ? "true" : "false")
               << ", \"replay_repeat_bitwise\": " << (replay_repeat_ok ? "true" : "false")
               << ", \"eager_repeat_bitwise\": " << (eager_repeat_bitwise ? "true" : "false")
-              << ", \"replay_repeats\": " << sel.replay_repeats
+              << ", \"replay_repeats\": " << window_repeats
+              << ", \"repeat_window_index\": " << repeat_window_index
+              << ", \"repeat_window_count\": " << repeat_window_count
+              << ", \"repeat_window_repeats\": " << window_repeats
               << ", \"multi_repeat_parity\": " << (graph_multi_repeat_ok ? "true" : "false")
               << ", \"multi_repeat_rounds\": " << graph_multi_repeat_rounds
               << ", \"elapsed_s\": " << (capture_s + replay_s)
@@ -1928,8 +1956,12 @@ int main(int argc, char** argv) {
               << ", \"dequant_calls_per_matrix_per_pass\": 1, \"gemm_calls_per_matrix_per_pass\": 1},\n"
               << " \"measure\": {\"prompt_lengths\": [256, 512, 1024, 2048], \"total_prompt_tokens\": "
               << T_total << ", \"prompt_count\": " << P
-              << ", \"prefill_repeats\": " << sel.prefill_repeats
-              << ", \"tokens\": " << (T_total * sel.prefill_repeats)
+              << ", \"prefill_repeats\": " << window_repeats
+              << ", \"tokens\": " << (T_total * window_repeats)
+              << ", \"total_prefill_repeats\": " << sel.prefill_repeats
+              << ", \"repeat_window_index\": " << repeat_window_index
+              << ", \"repeat_window_count\": " << repeat_window_count
+              << ", \"repeat_window_repeats\": " << window_repeats
               << ", \"eager_s\": " << eager_s << ", \"graph_replay_s\": " << graph_replay_s
               << ", \"eager_tok_s\": " << eager_tok_s << ", \"graph_replay_tok_s\": " << graph_replay_tok_s
               << ", \"speedup\": " << speedup << ", \"min_speedup\": " << kMinSpeedup
@@ -1960,7 +1992,10 @@ int main(int argc, char** argv) {
               << ", \"graph_instantiate_ok\": " << (cache_instantiate_ok ? "true" : "false")
               << ", \"pointer_stability_verified\": " << (cache_ptr_ok ? "true" : "false")
               << ", \"capture_safe\": " << (cache_zone_plan.capture_safe ? "true" : "false")
-              << ", \"replay_repeats\": " << sel.replay_repeats
+              << ", \"replay_repeats\": " << window_repeats
+              << ", \"repeat_window_index\": " << repeat_window_index
+              << ", \"repeat_window_count\": " << repeat_window_count
+              << ", \"repeat_window_repeats\": " << window_repeats
               << ", \"multi_repeat_parity\": " << (cache_multi_repeat_ok ? "true" : "false")
               << ", \"multi_repeat_rounds\": " << cache_multi_repeat_rounds
               << ", \"cached_graph_vs_cached_bitwise\": " << (cache_graph_parity_ok ? "true" : "false")

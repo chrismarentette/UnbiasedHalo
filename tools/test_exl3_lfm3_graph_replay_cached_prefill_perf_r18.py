@@ -236,6 +236,11 @@ class GraphReplayCachedPrefillR18Tests(unittest.TestCase):
         self.assertEqual(A.TOTAL_TOKENS, 245760)
         self.assertEqual(A.PREFILL_REPEATS, 64)
         self.assertEqual(A.REPLAY_REPEATS, 64)
+        self.assertEqual(A.REPEAT_WINDOWS, 8)
+        self.assertEqual(A.REPEATS_PER_WINDOW, 8)
+        self.assertEqual(A.TOTAL_ROUNDS, 64)
+        self.assertIn("tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py", A.BASELINE_FILES)
+        self.assertEqual(A.CHUNK_SCRIPT, "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py")
         self.assertEqual(len(A.PERF_PROMPT_IDS), 256)
         self.assertEqual(A.sha256_text(json.dumps(A.PERF_PROMPT_IDS)), A.PERF_PROMPT_SHA256)
         self.assertEqual(A.NODE_CAP, 4096)
@@ -318,7 +323,8 @@ class GraphReplayCachedPrefillR18Tests(unittest.TestCase):
                        "batch_prompt_distinct_equal", "kCrossBaseIds", "kCrossBaseSha256",
                        "batch_prompt_family", "batch_prompt_base_shas",
                        "SKIP_BATCH_PROMPT_GUARD", "SKIP_BATCH_PROMPT_PARITY",
-                       "SKIP_MULTI_REPEAT_PARITY"):
+                       "SKIP_MULTI_REPEAT_PARITY", "--repeat-window",
+                       "repeat_window_index", "repeat_window_count", "repeat_window_repeats"):
             self.assertIn(marker, src)
 
     def test_driver_plan_is_clean_measure(self):
@@ -358,6 +364,7 @@ class GraphReplayCachedPrefillR18Tests(unittest.TestCase):
                 "driver": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py")},
                 "prevalidate": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prevalidate.py")},
                 "test": {"sha256": A.sha256_file(A.ROOT / "tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r18.py")},
+                "chunk": {"sha256": A.sha256_file(A.ROOT / "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py")},
             },
             "hipcc_compile_only": {"ok": True, "probe_sha256": probe_sha, "offload_arch": "gfx1151"},
             "sdk_fields": {"negctl_runtime_resolved_libhipblas": {"ok": True},

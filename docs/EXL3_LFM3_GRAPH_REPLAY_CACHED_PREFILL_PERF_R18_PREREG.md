@@ -4,7 +4,12 @@ Status: **FROZEN PREREG + prep landed on node3 (light edits + host-only python/u
 node3 compile-only `hipcc -fsyntax-only` on the `.cu` probe + cheap host-only S1 planted-macro rc1 smoke;
 NO heavy g++/hipcc prebuild compile on node3, NO node2/GPU/heavy compile, NO real weights/downloads, NO
 external clone, NO merge/done); node2 BUILD-slot full_compile prevalidation + clean MEASURE gate NOT RUN.**
-Branch `feat/9b5e16-lfm3-graph-replay-cached-prefill-perf-r18` off UH main `7af3dc4df`; worktree
+**AMENDMENT 1 (card 9b5e16 rework, §7): measure mode is split into 8 repeat-window chunks (`k/8`, k=0..7,
+8 repeats each, ~237s <=4min) with aggregate verify preserving all 64 graph+cached parity rounds and all
+thresholds unchanged; probe supports `--repeat-window k/8`; new measure-only split script
+`tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py`; S2 9874792f is historical/quarantined
+and a fresh node2 S2 build is required after cold review (source changed).**
+Branch `feat/9b5e16-lfm3-graph-replay-cached-prefill-perf-r18` off UH main `a088f33ee`; worktree
 `/home/ctmar/work/wt/unbiased-halo/9b5e16-lfm3-graph-replay-cached-prefill-perf-r18`; scratch
 `/home/ctmar/scratch/unbiased-halo/9b5e16-lfm3-graph-replay-cached-prefill-perf-r18`. No `.codegraph/` in this
 repo (targeted `rg`/reads only; flagged in handoff).
@@ -30,18 +35,19 @@ speedups >= 0.95: graph/eager, cached-graph/cached, cached/eager), unchanged 306
 parity `<= 1e-3` embedded, fail-closed negctls (28 runtime + 16 planted rc1 + 4 parity planted rc1), switches
 852/docs PASS, forged upstream refs cited, clean MEASURE isolation boundary + >=20% GPU floor, frozen PREREG
 + node3 S1 prevalidation receipt `ok=true` with planted-macro rc1 smoke + node2 compile jobs reported for
-pack-queue (source head `7af3dc4df...`).
+pack-queue (source head `a088f33ee...`; amendment 1 repeat-window chunked measure mode).
 
 ## 1. Frozen source identity (one row per file; checked non-tautologically by tool/tests)
 
 | File | sha256 |
 |---|---|
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18.py` | `e59af8e2effcab71b813ea698ea8129413e67c7939221cdfb021046a87fc7a1d` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe.cu` | `99de75423a0682426c217a65cc83f1c4e5d8e98fa2e996c496d6ba1f0d1197cd` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py` | `a0b33ce6da644cb13303448283a086d07208c1108d9ad0649b1cc05c19b5dc05` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py` | `36f0a0bad4f96fda3f532e1bd5774c6d0d123782f862e4583ce5c91c2de666a9` |
-| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prevalidate.py` | `8c55541642f77cac42cf0891faa7616c29ef4530781ac9248891c88cae518be0` |
-| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r18.py` | `1fced6324f2723e5d30b6702834a3fa2865ae6ba0858fd303c7a1957f61a5201` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18.py` | `ba344b67a45cf2374678a2b8a07ce3e1500f1e9ef5c3e7d112c7ed98027f7230` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe.cu` | `dc38ce7a646e4a991243a89232ef05525ff645e5132ac698403dd671e14ebe58` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py` | `e52ee463dc597b1421e7f1f27719ef861c71024e939304aa59a0add6d7191423` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py` | `d5d6bf314f0f680a5293af237b733ef9a4041c4bee7d838c5ad224d1fb24b102` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prevalidate.py` | `91df990867ecb008a8055f071cfb31c0493612bf419982c9a8b6d05b08ac256d` |
+| `tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py` | `b6204873203250806e5ceb14063709864a8824cfe9937b4e2b6e40e93186bc76` |
+| `tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r18.py` | `4c25b8f1ccd3dcd2e08d63fa27d1b1762869272347116a0e24e1c4ed7e288ad2` |
 | `docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md` | `be9c95cf123ce580b049ab8a8a67c2c4240a317869ba3948476b6ddbcfe3743d` |
 | `include/strata/core/hip_graph_guard.hpp` | `8a08f0684ee42712847b29685e9397f8a1fbc3f75555c1f4d08cb60d9dd13e0c` |
 | `include/strata/prefill/exl3_prompt_graph.hpp` | `00466835c6a17f070e6e8f88001fb452fc763d20c2334245f3f9daf22205f79b` |
@@ -289,7 +295,7 @@ the cache is device-memory only in this probe (no disk cache, no weights changed
   pass via `hipcc-prep-check.py --machine ""` records `hipcc_compile_only` + `sdk_fields` + runtime-resolved
   libhipblas negctl; parallel setup `setup_s > 0`/`threads >= 1`.
 - **Node3 cheap S1 + node2 pack-queue compile jobs:** node3 does NOT run heavy g++/hipcc prebuild compiles.
-  S1 receipt records `source_head` (`7af3dc4df`), `compile_jobs` list (`id`, `n_tu`, `est_wall_s`,
+  S1 receipt records `source_head` (`a088f33ee`), `compile_jobs` list (`id`, `n_tu`, `est_wall_s`,
   `s1_receipt`, `cmd`, `cwd`, `source_head`) for the node2 pack-queue full_compile BUILD job (21 binaries:
   graph probe + 16 planted, parity probe + 4 planted) plus `s2_build_data` (`n_tu`, `est_wall_s`,
   `build_cmd`, `s1_receipt`). Node3 S1 receipt is `ok:true`, `compile_mode:"lightweight_node3_prevalidation"`,
@@ -436,3 +442,53 @@ ssh node2 'timeout --kill-after=5 3000 python3 ~/house/jigs/node2-run.py --mode 
   MemAvailable <2.0 GiB; teardown `/tmp/exl3_lfm3_graph_replay_cached_prefill_perf_r18_*` unless `--keep-work`;
   receipts under `--gate-out`.
 - Cold review before any node2 BUILD/MEASURE admission; no node2 GPU/perf claim is made by this node3 prep.
+
+## 7. Amendment 1 — 8x8 repeat-window chunked measure mode (card 9b5e16 rework)
+
+Reason: single-run 64-repeat MEASURE is ~1900s (29.65s/repeat x 64 measured from R17), exceeding the <=4min
+per-gate chunk target. No threshold or parity criterion is relaxed; only the measure execution is split.
+
+- **Repeat windows:** `PREFILL_REPEATS = REPLAY_REPEATS = 64` stays frozen; measure runs 8 windows
+  `repeat-window k/8` for `k = 0..7` (`REPEAT_WINDOWS = 8`, `REPEATS_PER_WINDOW = 8`,
+  `TOTAL_ROUNDS = 64`). Each window invokes the same built probe binary with
+  `--repeat-window k/8` and the unchanged canonical selection manifest (no selection format change).
+- **Probe repeat-window support (`exl3_lfm3_graph_replay_cached_prefill_perf_r18_probe.cu`):**
+  `--repeat-window k/n` (default absent = `0/1` full 64-repeat legacy mode; `n` divides 64, `0<=k<n`;
+  invalid refused rc2). For window mode each chunk executes 8 repeat rounds for graph parity and cached
+  graph parity (incremental + final all-rounds predicates use `window_repeats` with the same 4096/8192
+  node guard, capture-safe hooks, pointer stability, historical hook counts, and bitwise parity/tolerance
+  checks) and 8-repeat timed eager/graph/cached/cached-graph arms (chunk tokens = 3840*8 = 30720;
+  hooks per chunk = M*8; chunk receipts carry `repeat_window_index/count/repeats` and
+  `total_prefill_repeats=64`). Thresholds inside each chunk stay unchanged (>=0.95, tolerance 2e-2,
+  logits 1e-3, node cap 4096 / hang guard 8192).
+- **New measure-only split script (`tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py`):**
+  `--mode run-chunk --pack P --probe B --workdir W --repeat-window k/8 --raw-receipt R --receipt C`
+  runs one window; `--mode aggregate --pack P --chunks c0..c7 --raw-receipt R --receipt M` verifies all
+  8 window receipts (unique indices 0..7, 8 rounds each = 64 graph + 64 cached parity rounds covered,
+  all parity/node-guard/capture flags true, identical prompts/batch/negctls/pack/selection/probe sha),
+  sums the four arm times, computes `tokens = 245760`, `eager_tok_s = tokens / sum(eager_s)`,
+  `graph_replay_tok_s = tokens / sum(graph_replay_s)`, `cached_tok_s`, `cached_graph_replay_tok_s`,
+  speedups with the SAME `min_speedup = 0.95` gates (graph/eager, cached-graph/cached, cached/eager),
+  sums measure hooks to `M*64` and cached_gemm_calls to `M*64`, keeps per-chunk capture hooks (`2*M`,
+  `M`) with both graphs' node guard verified per window, and emits the standard 64-repeat probe raw
+  receipt plus final measure receipt validated by `validate_probe_obj` (including a
+  `chunked_measure` block with `repeat_windows=8`, `repeats_per_window=8`, `parity_rounds=64`,
+  `aggregate_verify=true`, 8 chunk entries with window indices and raw sha256s). Fail-closed negctls
+  in the chunk script: wrong window string, missing/duplicate window receipt, incomplete round coverage,
+  bad chunk parity/rounds/speedup/window metadata, differing chunk metadata, pack sha mismatch,
+  unparseable/ok=false receipt.
+- **Driver/phase chunk flags:** `exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py` accepts
+  `--repeat-window k/8` (measure stage runs that window under driver isolation, ~237s) and
+  `--aggregate-chunks` (gate stage aggregates the 8 `gate_out/measure_chunks/chunk_*.json` receipts into
+  the standard measure receipt before gate verification). `..._prereg.py` accepts the same
+  `--repeat-window` / `--aggregate-chunks` and forwards them; `build_plan` reports
+  `chunked_measure:{repeat_windows:8,repeats_per_window:8}`. Legacy full-mode measure remains available
+  for compatibility, but the card's chunked workflow is parity/planted once + 8 repeat-window measure
+  passes + aggregate gate.
+- **Placement (PA un-invert):** CPU S1 prevalidation/prep routes to node2 while no MEASURE is active
+  (`node2-run.py --mode script`, node2 gap scheduler); node3 stays RO/light edits. S1 receipt may be
+  produced by node2 with `--host-role cheap_s1` (same cheap host-only checks/planted-macro rc1 smoke/
+  hipcc compile-only; `host` records actual node2, `host_role=cheap_s1`).
+- **S2 binding:** the old S2 receipt `9874792f` bound the pre-amendment probe binary and is
+  historical/quarantined; because probe.cu changed, a fresh node2 S2 build is required after cold
+  review. No thresholds changed.

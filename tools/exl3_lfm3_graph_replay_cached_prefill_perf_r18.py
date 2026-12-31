@@ -54,6 +54,10 @@ PROMPT_COUNT = 4
 TOTAL_PROMPT_TOKENS = sum(PROMPT_LENGTHS)
 PREFILL_REPEATS = 64
 REPLAY_REPEATS = 64
+REPEAT_WINDOWS = 8
+REPEATS_PER_WINDOW = PREFILL_REPEATS // REPEAT_WINDOWS
+TOTAL_ROUNDS = REPEAT_WINDOWS * REPEATS_PER_WINDOW
+CHUNK_SCRIPT = "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py"
 # Frozen LONG-CONTEXT BATCH-PROMPT FAMILY prompt family: four distinct frozen 5-token base families (A = canonical LFM3
 # prompt ids, B = reversed ids, C/D = distinct rotations/permutations), each modulo-cycled to its own frozen
 # length in [256,512,1024,2048]. No prompt is a prefix of another (first tokens 597/355/5205/3980 differ).
@@ -136,6 +140,7 @@ BASELINE_FILES = [
     "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py",
     "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py",
     "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_prevalidate.py",
+    "tools/exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py",
     "tools/test_exl3_lfm3_graph_replay_cached_prefill_perf_r18.py",
     "docs/EXL3_LFM3_PREFILL_GRAPH_REPLAY_PREREG.md",
     "include/strata/core/hip_graph_guard.hpp",
@@ -178,6 +183,9 @@ THRESHOLDS = {
     "total_tokens": TOTAL_TOKENS,
     "prefill_repeats": PREFILL_REPEATS,
     "replay_repeats": REPLAY_REPEATS,
+    "repeat_windows": REPEAT_WINDOWS,
+    "repeats_per_window": REPEATS_PER_WINDOW,
+    "total_parity_rounds": TOTAL_ROUNDS,
     "min_speedup": MIN_SPEEDUP,
     "cached_min_speedup": MIN_SPEEDUP,
     "cache_not_slower_min_ratio": MIN_SPEEDUP,
@@ -496,6 +504,58 @@ def _validate_cached_block(c, M: int, where: str, errs: list[str]) -> None:
             errs.append(f"{where} cached measure cached graph replay hooks must be 0")
 
 
+def validate_chunked_measure_block(c, M: int, where: str = "receipt") -> list[str]:
+    errs = []
+    if not isinstance(c, dict):
+        return [f"{where} chunked_measure not an object"]
+    if c.get("enabled") is not True or c.get("aggregate_verify") is not True:
+        errs.append(f"{where} chunked_measure enabled/aggregate_verify must be true")
+    if c.get("repeat_windows") != REPEAT_WINDOWS or c.get("repeats_per_window") != REPEATS_PER_WINDOW or \
+            c.get("total_repeats") != PREFILL_REPEATS:
+        errs.append(f"{where} chunked_measure repeat-window constants mismatch")
+    if c.get("parity_rounds") != TOTAL_ROUNDS or c.get("parity_rounds_graph") != TOTAL_ROUNDS or \
+            c.get("parity_rounds_cached") != TOTAL_ROUNDS:
+        errs.append(f"{where} chunked_measure parity round coverage must be {TOTAL_ROUNDS}")
+    if c.get("windows_covered") != list(range(REPEAT_WINDOWS)):
+        errs.append(f"{where} chunked_measure windows_covered must be 0..{REPEAT_WINDOWS - 1}")
+    if not _hex64(c.get("probe_sha256")) or not _hex64(c.get("selection_sha256")):
+        errs.append(f"{where} chunked_measure probe/selection sha invalid")
+    ch = c.get("chunks")
+    if not isinstance(ch, list) or len(ch) != REPEAT_WINDOWS:
+        errs.append(f"{where} chunked_measure chunks must list {REPEAT_WINDOWS} windows")
+    else:
+        seen = set()
+        for e in ch:
+            if not isinstance(e, dict) or e.get("ok") is not True:
+                errs.append(f"{where} chunked_measure chunk entry invalid")
+                continue
+            idx = e.get("index")
+            if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= REPEAT_WINDOWS:
+                errs.append(f"{where} chunked_measure chunk index invalid: {idx!r}")
+                continue
+            if idx in seen:
+                errs.append(f"{where} chunked_measure duplicate chunk index {idx}")
+            seen.add(idx)
+            if e.get("rounds") != REPEATS_PER_WINDOW or e.get("graph_multi_repeat_rounds") != REPEATS_PER_WINDOW \
+                    or e.get("cached_multi_repeat_rounds") != REPEATS_PER_WINDOW:
+                errs.append(f"{where} chunked_measure chunk {idx} rounds != {REPEATS_PER_WINDOW}")
+            if not _hex64(e.get("raw_sha256")):
+                errs.append(f"{where} chunked_measure chunk {idx} raw_sha256 invalid")
+        if seen != set(range(REPEAT_WINDOWS)):
+            errs.append(f"{where} chunked_measure chunk window coverage incomplete")
+    ht = c.get("chunk_hook_totals")
+    if not isinstance(ht, dict):
+        errs.append(f"{where} chunked_measure chunk_hook_totals missing")
+    elif _int_pos(M):
+        if ht.get("eager_dequant_calls") != M * PREFILL_REPEATS or ht.get("eager_gemm_calls") != M * PREFILL_REPEATS:
+            errs.append(f"{where} chunked_measure eager hook totals != M*64")
+        if ht.get("cached_gemm_calls") != M * PREFILL_REPEATS:
+            errs.append(f"{where} chunked_measure cached_gemm_calls != M*64")
+        if ht.get("graph_replay_hooks") != 0 or ht.get("cached_graph_replay_hooks") != 0:
+            errs.append(f"{where} chunked_measure replay hooks must be 0")
+    return errs
+
+
 def validate_probe_obj(raw: dict) -> tuple[bool, list[str]]:
     errs = []
     if not isinstance(raw, dict):
@@ -648,6 +708,8 @@ def validate_probe_obj(raw: dict) -> tuple[bool, list[str]]:
             extra = sorted(set(seen) - set(RUNTIME_NEGCTLS))
             if extra:
                 errs.append(f"probe unknown runtime negctl names: {extra}")
+    if "chunked_measure" in raw:
+        errs.extend(validate_chunked_measure_block(raw.get("chunked_measure"), M, "probe"))
     return not errs, errs
 
 
@@ -981,6 +1043,10 @@ def validate_gate_receipt_obj(rec, require_planted=True) -> tuple[bool, list[str
         errs.append(f"outer_gpu_gate_receipt missing/invalid: {outer!r}")
     if rec.get("outer_gpu_gate_receipt_role") != OUTER_ROLE:
         errs.append("outer_gpu_gate_receipt_role missing/invalid")
+    if "chunked_measure" in rec:
+        gm = rec.get("graph") or {}
+        errs.extend(validate_chunked_measure_block(rec.get("chunked_measure"),
+                                                   gm.get("matrices") or 0, "gate"))
     return not errs, errs
 
 
@@ -1008,6 +1074,34 @@ def phase_select(a) -> int:
 
 def phase_measure(a) -> int:
     workdir = pathlib.Path(a.workdir)
+    chunk_script = ROOT / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py"
+    if getattr(a, "repeat_window", ""):
+        args = [sys.executable, str(chunk_script), "--mode", "run-chunk",
+                "--pack", a.pack, "--probe", a.probe, "--workdir", str(workdir),
+                "--repeat-window", a.repeat_window, "--receipt", a.receipt or str(workdir / "chunk_receipt.json"),
+                "--raw-receipt", a.raw_receipt or str(workdir / "probe_chunk_raw.json"),
+                "--timeout", str(a.timeout)]
+        if a.selection:
+            args += ["--selection", a.selection]
+        p = subprocess.run(args, capture_output=True, text=True, timeout=int(a.timeout) + 120)
+        (workdir / "chunk.log").write_text((p.stdout or "") + (p.stderr or ""))
+        if a.receipt:
+            rc = p.returncode
+            print(json.dumps({"phase": "measure-chunk", "ok": rc == 0, "probe_rc": rc}, sort_keys=True))
+            return 0 if rc == 0 else 1
+        return p.returncode
+    if getattr(a, "aggregate_chunks", None):
+        args = [sys.executable, str(chunk_script), "--mode", "aggregate",
+                "--pack", a.pack, "--receipt", a.receipt or str(workdir / "aggregate_receipt.json"),
+                "--raw-receipt", a.raw_receipt or str(workdir / "probe_raw_aggregate.json"),
+                "--chunks"] + [str(c) for c in a.aggregate_chunks]
+        if a.selection:
+            args += ["--selection", a.selection]
+        p = subprocess.run(args, capture_output=True, text=True, timeout=600)
+        (workdir / "aggregate.log").write_text((p.stdout or "") + (p.stderr or ""))
+        print(json.dumps({"phase": "measure-chunked-aggregate", "ok": p.returncode == 0,
+                          "rc": p.returncode}, sort_keys=True))
+        return p.returncode
     workdir.mkdir(parents=True, exist_ok=True)
     sel_json = pathlib.Path(a.selection) if a.selection else None
     if sel_json and sel_json.is_file():
@@ -1111,6 +1205,10 @@ def dry_run_plan() -> dict:
         "thresholds": THRESHOLDS,
         "runtime_negctls": RUNTIME_NEGCTLS,
         "planted_negctls": PLANTED_NEGCTLS,
+        "chunked_measure": {"repeat_windows": REPEAT_WINDOWS,
+                            "repeats_per_window": REPEATS_PER_WINDOW,
+                            "total_rounds": TOTAL_ROUNDS,
+                            "script": CHUNK_SCRIPT},
         "baseline_sha256": base,
         "fixed_prompt": {"ids": FIXED_PROMPT_IDS, "sha256": sha256_text(json.dumps(FIXED_PROMPT_IDS))},
         "prereg": {"path": str(PREREG), "sha256": sha256_file(PREREG) if PREREG.is_file() else None,
@@ -1143,6 +1241,8 @@ def main() -> int:
     ap.add_argument("--selection", default="")
     ap.add_argument("--raw-receipt", default="")
     ap.add_argument("--receipt", default="")
+    ap.add_argument("--repeat-window", default="")
+    ap.add_argument("--aggregate-chunks", nargs="*", default=None)
     ap.add_argument("--timeout", default="1200")
     a = ap.parse_args()
     if a.phase == "select":

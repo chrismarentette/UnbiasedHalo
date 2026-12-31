@@ -41,6 +41,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRATCH = pathlib.Path(os.path.expanduser("~/scratch/unbiased-halo/9b5e16-lfm3-graph-replay-cached-prefill-perf-r18"))
 HERE = pathlib.Path(os.path.expanduser("~/house/receipts/prevalidation"))
 TOOL = ROOT / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18.py"
+CHUNK = ROOT / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_chunk.py"
 TEST = ROOT / "tools" / "test_exl3_lfm3_graph_replay_cached_prefill_perf_r18.py"
 PREREG_DRIVER = ROOT / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_prereg.py"
 PHASE = ROOT / "tools" / "exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py"
@@ -54,7 +55,9 @@ EXPECTED_PREBUILD_BINARIES = 22
 EXPECTED_PLANTED_MACROS = 16
 
 
-def git_head() -> str:
+def git_head(override: str = "") -> str:
+    if override and len(override) == 40 and all(c in "0123456789abcdef" for c in override):
+        return override
     try:
         r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=20)
         return (r.stdout or "").strip() if r.returncode == 0 else ""
@@ -117,8 +120,10 @@ def validate_node3_s1_receipt_obj(rec: dict, tool_sha: str, probe_sha: str, prer
         return False, ["node3 S1 receipt not an object"], {}
     if rec.get("kind") != "exl3-lfm3-graph-replay-cached-prefill-perf-r18-prevalidation":
         errs.append("node3 S1 kind mismatch")
-    if not str(rec.get("host", "")).startswith("node3"):
-        errs.append(f"node3 S1 host not node3: {rec.get('host')!r}")
+    host = str(rec.get("host", ""))
+    if not (host.startswith("node3") or
+            (host.startswith("node2") and rec.get("host_role") in ("cheap_s1", "node3"))):
+        errs.append(f"S1 host not node3/cheap_s1-node2: {rec.get('host')!r}")
     if rec.get("ok") is not True or rec.get("pass_class") != "MEASURE" or rec.get("throughput_claims") is not True:
         errs.append("node3 S1 ok/pass_class/throughput_claims invalid")
     if rec.get("compile_mode") != "lightweight_node3_prevalidation":
@@ -138,6 +143,8 @@ def validate_node3_s1_receipt_obj(rec: dict, tool_sha: str, probe_sha: str, prer
         errs.append("node3 S1 prevalidate sha256 does not match current prevalidate")
     if (scripts.get("test") or {}).get("sha256") != sha256_file(TEST):
         errs.append("node3 S1 test sha256 does not match current test")
+    if (scripts.get("chunk") or {}).get("sha256") != sha256_file(CHUNK):
+        errs.append("node3 S1 chunk script sha256 does not match current chunk")
     hc = rec.get("hipcc_compile_only") or {}
     if hc.get("ok") is not True or hc.get("probe_sha256") != probe_sha or hc.get("offload_arch") != "gfx1151":
         errs.append("node3 S1 hipcc_compile_only invalid")
@@ -225,15 +232,17 @@ def validate_node2_build_obj(rec: dict, probe_sha: str):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host-role", choices=["auto", "node3", "node2"], default="auto")
+    ap.add_argument("--host-role", choices=["auto", "node3", "node2", "cheap_s1"], default="auto")
     ap.add_argument("--node3-s1-receipt", default="")
     ap.add_argument("--node2-build-receipt", default="")
+    ap.add_argument("--source-head", default="")
     args = ap.parse_args(argv)
     host = os.uname().nodename
     if args.host_role == "auto":
         role = "node2" if host.startswith("node2") else "node3"
     else:
         role = args.host_role
+    is_s1_role = role in ("node3", "cheap_s1")
     t_start = time.monotonic()
     sys.path.insert(0, str(ROOT / "tools"))
     import exl3_lfm3_realprefill as B  # noqa: E402
@@ -252,13 +261,16 @@ def main(argv=None) -> int:
             ok_all = False
         print(f"{'PASS' if ok else 'FAIL'} {name} {detail}")
 
-    py_files = [TOOL, TEST, PREREG_DRIVER, PHASE, pathlib.Path(__file__).resolve()]
+    py_files = [TOOL, CHUNK, TEST, PREREG_DRIVER, PHASE, pathlib.Path(__file__).resolve()]
     rc, out, err = run([sys.executable, "-m", "py_compile"] + [str(p) for p in py_files], 60)
     add("py_compile", rc == 0, (err or out).strip()[-200:] if rc else "")
     rc, out, err = run([sys.executable, "-m", "unittest", str(TEST)], 300)
     combined = (out or "") + (err or "")
     add("unittest_no_skips", rc == 0 and "skipped" not in combined.lower(),
         combined.strip().splitlines()[-1] if combined.strip() else "")
+    rc, out, err = run([sys.executable, str(CHUNK), "--mode", "selftest"], 120)
+    add("chunk_script_selftest", rc == 0 and "OK" in (out + err),
+        (out or err).strip().splitlines()[-1] if (out or err).strip() else "")
     rc, out, err = run([sys.executable, str(ROOT / "tools/check_switches.py"), "."], 60)
     add("check_switches_852", rc == 0 and "PASS:" in out and "852" in out,
         out.strip().splitlines()[-1] if out.strip() else err[-200:])
@@ -907,7 +919,7 @@ def main(argv=None) -> int:
         node3_s1_ok = False
         node2_build_ok = False
         pb = {}
-        if role == "node3":
+        if is_s1_role:
             # 1) probe source must carry --negctl-smoke and every planted macro literal in its guard chain
             probe_src_smoke = PROBE_CU.read_text()
             source_guards_ok = bool("--negctl-smoke" in probe_src_smoke and
@@ -1045,14 +1057,14 @@ def main(argv=None) -> int:
         "exl3_lfm3_graph_replay_cached_prefill_perf_r18_phase.py --phase build --root <NODE2_ROOT> "
         "--build-dir <node2-work>/bin --gate-out <NODE2_GATE_OUT>'")
     est_wall_s = float(pb.get("compile_s") or 0.0)
-    if role == "node3":
+    if is_s1_role:
         est_wall_s = round(261.952 * EXPECTED_PREBUILD_BINARIES / 14.0, 3)
         s1_ok = bool(ok_all and h_ok and smoke_ok and prebuild_ok)
     else:
         s1_ok = bool(ok_all and h_ok and node3_s1_ok and node2_build_ok)
     pre_paths = []
     pre_scratch_path = SCRATCH / "prevalidation" / f"{script_sha}.json"
-    source_head = git_head()
+    source_head = git_head(getattr(args, "source_head", ""))
     compile_jobs = [{
         "id": "build_all_node2_full_compile",
         "n_tu": n_tu,
@@ -1062,19 +1074,20 @@ def main(argv=None) -> int:
         "cmd": build_cmd_s2,
         "cwd": str(ROOT),
         "source_head": source_head,
-    }] if role == "node3" else []
+    }] if is_s1_role else []
     rec = {
         "kind": "exl3-lfm3-graph-replay-cached-prefill-perf-r18-prevalidation",
         "validator_version": VALIDATOR_VERSION,
         "prereg_sha256": sha256_file(PREREG) if PREREG.is_file() else None,
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "host": host, "host_role": role, "root": str(ROOT), "source_head": source_head,
+        "host": host, "host_role": role, "is_s1_role": is_s1_role,
+        "root": str(ROOT), "source_head": source_head,
         "pass_class": "MEASURE", "throughput_claims": True,
         "hipcc_compile_only": h_ok_block,
         "sdk_fields": sdk_fields,
         "parallel_setup": parallel_setup,
         "planted_macro_rc1_smoke": planted_macro_smoke,
-        "compile_jobs": compile_jobs if role == "node3" else (node3_s1_receipt.get("compile_jobs") or []),
+        "compile_jobs": compile_jobs if is_s1_role else (node3_s1_receipt.get("compile_jobs") or []),
         "node3_prebuild": node3_prebuild,
         "node3_s1_receipt": node3_s1_receipt,
         "node2_build": node2_build,
@@ -1127,6 +1140,7 @@ def main(argv=None) -> int:
         "scripts": {
             "tool": {"path": str(TOOL), "sha256": script_sha},
             "test": {"path": str(TEST), "sha256": sha256_file(TEST)},
+            "chunk": {"path": str(CHUNK), "sha256": sha256_file(CHUNK)},
             "driver": {"path": str(PREREG_DRIVER), "sha256": sha256_file(PREREG_DRIVER)},
             "phase": {"path": str(PHASE), "sha256": sha256_file(PHASE)},
             "probe_cu": {"path": str(PROBE_CU), "sha256": sha256_file(PROBE_CU)},
@@ -1163,7 +1177,7 @@ def main(argv=None) -> int:
     for d in (SCRATCH / "prevalidation", HERE):
         d.mkdir(parents=True, exist_ok=True)
         p = d / f"{script_sha}.json"
-        if role == "node3":
+        if is_s1_role:
             rec["s2_build_data"]["s1_receipt"] = str(out_paths[0] if out_paths else p)
         p.write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
         out_paths.append(p)
