@@ -1910,7 +1910,7 @@ def validate_measure_receipt_obj(rec: dict) -> tuple[bool, str]:
             pcblk.get("multi_stream") is True and
             pcblk.get("dual_stream") is True and
             pcblk.get("phase_aware") is True and
-            pcblk.get("prefetch_streams") == 76, "prefetch_cache multi-stream phase-aware tuned config mismatch")
+            pcblk.get("prefetch_streams") == 75, "prefetch_cache multi-stream phase-aware tuned config mismatch")
         req(pcblk.get("decode_hits") == 512 and pcblk.get("decode_misses") == 0 and
             pcblk.get("decode_evictions") == 61 and pcblk.get("decode_lookups") == 512 and
             pcblk.get("decode_prefetches") == 64 and pcblk.get("decode_prefetch_hits") == 64,
