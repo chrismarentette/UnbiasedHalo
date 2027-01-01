@@ -132,6 +132,8 @@ def run_wrapped(phase, mode, timeout, inner, gate_out, aborter, max_jobs=4, extr
     cmd = [sys.executable, nr, "--mode", mode, "--max-jobs", str(max_jobs), "--timeout", str(timeout), "--",
            sys.executable, gg, "--gate", GATE, "--phase", phase, "--out", gate_out,
            "--min-gpu-pct", str(GPU_FLOOR_PCT), "--low-util-mean", str(GPU_FLOOR_PCT), "--"] + list(inner)
+    if mode == "build":
+        cmd.insert(2, "--allow-loaded")
     print(f"[{GATE}] phase={phase} mode={mode}: {' '.join(cmd)}", flush=True)
     env = None
     if extra_env:
